@@ -1360,6 +1360,33 @@ mod tests {
         }
     }
 
+    mod hunk {
+        mod after {
+            use crate::model::selector::{Hunk, LineSpan};
+            use core::num::NonZeroU32;
+
+            fn present() -> LineSpan {
+                let one = NonZeroU32::new(1).expect("one is positive");
+                LineSpan::Present {
+                    start: one,
+                    count: one,
+                }
+            }
+
+            #[test]
+            fn returns_present_and_absent_after_sides() {
+                let present_after =
+                    Hunk::new(present(), present()).expect("a modification hunk must build");
+                let absent = LineSpan::Absent { after: 6 };
+                let absent_after =
+                    Hunk::new(present(), absent).expect("a deletion hunk must build");
+
+                assert_eq!(present_after.after(), present());
+                assert_eq!(absent_after.after(), absent);
+            }
+        }
+    }
+
     /// The `Hunk::new` contract.
     mod hunk_new {
         use crate::model::selector::{Error, Hunk, LineSpan};
@@ -2667,6 +2694,46 @@ mod proptests {
                     SelectorKind::CurrentChange => String::new(),
                 };
                 prop_assert_eq!(parsed, start);
+            }
+        }
+    }
+
+    mod hunk {
+        mod after {
+            use crate::model::selector::{Hunk, LineSpan};
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_present_or_absent_after_sides(
+                    before_line in any::<u16>(),
+                    after_line in any::<u16>(),
+                    after_count in any::<u16>(),
+                    attachment in any::<u16>(),
+                    absent in any::<bool>(),
+                ) {
+                    let one = NonZeroU32::new(1).expect("one is positive");
+                    let before = LineSpan::Present {
+                        start: NonZeroU32::new(u32::from(before_line) + 1)
+                            .expect("generated starts are positive"),
+                        count: one,
+                    };
+                    let after = if absent {
+                        LineSpan::Absent { after: u32::from(attachment) }
+                    } else {
+                        LineSpan::Present {
+                            start: NonZeroU32::new(u32::from(after_line) + 1)
+                                .expect("generated starts are positive"),
+                            count: NonZeroU32::new(u32::from(after_count) + 1)
+                                .expect("generated counts are positive"),
+                        }
+                    };
+                    let hunk = Hunk::new(before, after)
+                        .expect("a present before-side makes a valid hunk");
+
+                    prop_assert_eq!(hunk.after(), after);
+                }
             }
         }
     }
