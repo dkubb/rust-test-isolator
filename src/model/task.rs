@@ -1896,6 +1896,25 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod capture {
+        mod empty {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn records_no_retained_or_produced_bytes() {
+                let empty = Capture::empty();
+
+                assert_eq!(empty.retained(), "");
+                assert_eq!(empty.total_bytes(), 0);
+                assert!(!empty.is_truncated());
+                assert_eq!(
+                    empty,
+                    Capture::new("", 0).expect("zero bytes must be valid")
+                );
+            }
+        }
+    }
+
     mod uncovered_item {
         mod fmt {
             mod display {
@@ -4082,6 +4101,27 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod capture {
+        mod empty {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn equals_only_generated_zero_length_complete_captures(
+                    text in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(text.len())
+                        .expect("the generated length must fit in u64");
+                    let generated = Capture::new(&text, total)
+                        .expect("the generated complete capture must build");
+
+                    prop_assert_eq!(Capture::empty() == generated, text.is_empty());
+                }
+            }
+        }
+    }
+
     mod uncovered_item {
         mod fmt {
             mod display {
