@@ -3041,6 +3041,27 @@ mod tests {
         }
     }
 
+    mod source_position {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::SourcePosition;
+
+                    #[test]
+                    fn renders_both_one_based_coordinates() {
+                        let first =
+                            SourcePosition::new(1, 1).expect("the first position must build");
+                        let largest = SourcePosition::new(u64::from(u32::MAX), u64::from(u32::MAX))
+                            .expect("the largest position must build");
+
+                        assert_eq!(first.to_string(), "1:1");
+                        assert_eq!(largest.to_string(), "4294967295:4294967295");
+                    }
+                }
+            }
+        }
+    }
+
     /// The `SourcePosition::new` contract.
     mod source_position_new {
         use crate::model::task::{Error, SourcePosition};
@@ -4397,6 +4418,34 @@ mod proptests {
                 #[test]
                 fn derives_every_disposition_for_every_generated_rotation(_rotate in any::<bool>()) {
                     exercise_verdict_contract();
+                }
+            }
+        }
+    }
+
+    mod source_position {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::SourcePosition;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_positive_coordinates(
+                            line in 1..=u32::MAX,
+                            column in 1..=u32::MAX,
+                        ) {
+                            let position = SourcePosition::new(
+                                u64::from(line), u64::from(column)
+                            ).expect("the generated position must build");
+
+                            prop_assert_eq!(
+                                position.to_string(),
+                                format!("{line}:{column}")
+                            );
+                        }
+                    }
                 }
             }
         }
