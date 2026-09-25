@@ -2161,6 +2161,32 @@ mod tests {
     }
 
     mod resolved_change {
+        mod selector {
+            use super::super::{commit_tree, range_dispatch};
+            use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
+
+            #[test]
+            fn returns_the_composed_range_and_shorthand_selectors() {
+                let empty = ChangeSet::new(Vec::new()).expect("an empty change set must build");
+                let range = Selector::parse("main..").expect("the range selector must parse");
+                let resolved_range =
+                    ResolvedChange::compose(range.clone(), range_dispatch(), empty.clone())
+                        .expect("the range selector and rule must compose");
+                let shorthand = Selector::parse("HEAD").expect("the shorthand must parse");
+                let resolved_shorthand = ResolvedChange::compose(
+                    shorthand.clone(),
+                    Dispatch::Root {
+                        head: commit_tree('b'),
+                    },
+                    empty,
+                )
+                .expect("the shorthand and root rule must compose");
+
+                assert_eq!(resolved_range.selector(), &range);
+                assert_eq!(resolved_shorthand.selector(), &shorthand);
+            }
+        }
+
         mod dispatch {
             use super::super::{commit_tree, range_dispatch};
             use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
@@ -2725,6 +2751,37 @@ mod proptests {
     }
 
     mod resolved_change {
+        mod selector {
+            use super::super::dispatch;
+            use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_compatible_selector(
+                    rule in dispatch(),
+                    start in "[a-z]{1,8}",
+                ) {
+                    let selector_text = match rule {
+                        Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. } => {
+                            format!("{start}..")
+                        }
+                        Dispatch::PendingCheckout { .. }
+                        | Dispatch::FirstParent { .. }
+                        | Dispatch::Root { .. } => "HEAD".to_owned(),
+                    };
+                    let selector = Selector::parse(&selector_text)
+                        .expect("the compatible selector must parse");
+                    let empty = ChangeSet::new(Vec::new())
+                        .expect("an empty change set must build");
+                    let resolved = ResolvedChange::compose(selector.clone(), rule, empty)
+                        .expect("the generated compatible pair must compose");
+
+                    prop_assert_eq!(resolved.selector(), &selector);
+                }
+            }
+        }
+
         mod dispatch {
             use super::super::dispatch;
             use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
