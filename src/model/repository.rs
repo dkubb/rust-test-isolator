@@ -1904,51 +1904,63 @@ mod tests {
         }
     }
 
-    /// The `PreRelease::parse` contract.
-    mod pre_release_parse {
-        use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
+    mod pre_release {
+        /// The `PreRelease::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
 
-        #[test]
-        fn accepts_a_token_carrying_a_dot_and_a_dash() {
-            let token = PreRelease::parse("rc.1-2").expect("a dotted token must parse");
-            assert_eq!(token.text(), "rc.1-2");
-        }
+            #[test]
+            fn accepts_a_token_carrying_a_dot_and_a_dash() {
+                let token = PreRelease::parse("rc.1-2").expect("a dotted token must parse");
+                assert_eq!(token.text(), "rc.1-2");
+            }
 
-        #[test]
-        fn accepts_the_longest_token() {
-            let longest = "a".repeat(MAX_PRE_RELEASE_BYTES);
-            let token = PreRelease::parse(&longest).expect("the longest token must parse");
-            assert_eq!(token.text(), longest);
-        }
+            #[test]
+            fn accepts_the_longest_token() {
+                let longest = "a".repeat(MAX_PRE_RELEASE_BYTES);
+                let token = PreRelease::parse(&longest).expect("the longest token must parse");
+                assert_eq!(token.text(), longest);
+            }
 
-        #[test]
-        fn rejects_one_byte_past_the_longest_token() {
-            let length = MAX_PRE_RELEASE_BYTES.wrapping_add(1);
-            assert_eq!(
-                PreRelease::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "pre-release",
-                    limit: MAX_PRE_RELEASE_BYTES,
-                    length,
-                })
-            );
-        }
+            #[test]
+            fn rejects_one_byte_past_the_longest_token() {
+                let length = MAX_PRE_RELEASE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    PreRelease::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "pre-release",
+                        limit: MAX_PRE_RELEASE_BYTES,
+                        length,
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_character_outside_the_grammar() {
-            assert_eq!(
-                PreRelease::parse("night_ly"),
-                Err(Error::Malformed {
-                    domain: "pre-release",
-                    detail: "character '_' is not allowed in a pre-release".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_character_outside_the_grammar() {
+                assert_eq!(
+                    PreRelease::parse("night_ly"),
+                    Err(Error::Malformed {
+                        domain: "pre-release",
+                        detail: "character '_' is not allowed in a pre-release".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let token = PreRelease::parse("nightly").expect("the fixture token must parse");
-            assert_eq!(token.to_string(), "nightly");
+            #[test]
+            fn rejects_an_empty_token() {
+                assert_eq!(
+                    PreRelease::parse(""),
+                    Err(Error::Empty {
+                        domain: "pre-release",
+                    })
+                );
+            }
+
+            #[test]
+            fn renders_back_to_the_parsed_text() {
+                let token = PreRelease::parse("nightly").expect("the fixture token must parse");
+                assert_eq!(token.to_string(), "nightly");
+            }
         }
     }
 
@@ -3221,6 +3233,70 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod pre_release {
+        mod parse {
+            use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated tokens are valid")]
+                fn preserves_generated_valid_tokens(
+                    text in "[A-Za-z0-9.-]{1,32}",
+                ) {
+                    let token = PreRelease::parse(&text)
+                        .expect("generated token text must parse");
+                    prop_assert_eq!(token.text(), text);
+                }
+
+                #[test]
+                fn rejects_generated_forbidden_characters_and_empty_tokens(
+                    prefix in "[A-Za-z0-9.-]{0,16}",
+                    suffix in "[A-Za-z0-9.-]{0,16}",
+                    refused in prop_oneof![
+                        Just('_'), Just('/'), Just('\0'), Just('\u{e9}')
+                    ],
+                ) {
+                    let text = format!("{prefix}{refused}{suffix}");
+                    prop_assert_eq!(
+                        PreRelease::parse(&text),
+                        Err(Error::Malformed {
+                            domain: "pre-release",
+                            detail: format!(
+                                "character {refused:?} is not allowed in a pre-release"
+                            ),
+                        })
+                    );
+                    prop_assert_eq!(
+                        PreRelease::parse(""),
+                        Err(Error::Empty {
+                            domain: "pre-release",
+                        })
+                    );
+                }
+
+                #[test]
+                #[expect(
+                    clippy::separated_literal_suffix,
+                    reason = "the generated range needs a usize strategy"
+                )]
+                fn rejects_generated_overlong_tokens(
+                    extra in 1_usize..=16,
+                ) {
+                    let length = MAX_PRE_RELEASE_BYTES.wrapping_add(extra);
+                    prop_assert_eq!(
+                        PreRelease::parse(&"a".repeat(length)),
+                        Err(Error::TooLong {
+                            domain: "pre-release",
+                            limit: MAX_PRE_RELEASE_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
     mod tool_versions {
         mod new {
             use crate::model::repository::{Error, ToolName, ToolVersions, Version};
