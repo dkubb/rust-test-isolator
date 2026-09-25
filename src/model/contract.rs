@@ -1348,26 +1348,6 @@ mod tests {
         }
     }
 
-    /// The `TestName` rendering contract.
-    mod test_name_display {
-        use super::{RefusingWriter, test_name};
-        use core::fmt::{self, Write as _};
-
-        #[test]
-        fn refuses_to_render_past_a_refused_head_write() {
-            let name = test_name("tests::try_new::rejects_empty");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
-        }
-
-        #[test]
-        fn refuses_to_render_past_a_refused_tail_write() {
-            let name = test_name("tests::try_new::rejects_empty");
-            let mut sink = RefusingWriter { accepted: 1 };
-            assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
-        }
-    }
-
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
         mod module_path {
@@ -1952,6 +1932,38 @@ mod tests {
                         length,
                     })
                 );
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, test_name};
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_bare_and_qualified_names() {
+                        assert_eq!(test_name("smoke").to_string(), "smoke");
+                        assert_eq!(
+                            test_name("tests::try_new::rejects_empty").to_string(),
+                            "tests::try_new::rejects_empty"
+                        );
+                    }
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_head_write() {
+                        let name = test_name("tests::try_new::rejects_empty");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_tail_write() {
+                        let name = test_name("tests::try_new::rejects_empty");
+                        let mut sink = RefusingWriter { accepted: 1 };
+                        assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
+                    }
+                }
             }
         }
     }
@@ -2928,6 +2940,67 @@ mod proptests {
                             length,
                         }),
                     );
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{MAX_NAME_COMPONENTS, TestName};
+                    use core::fmt::{self, Write as _};
+                    use core::iter::once;
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the default methods route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            match self.accepted.checked_sub(1) {
+                                Some(remaining) => {
+                                    self.accepted = remaining;
+                                    Ok(())
+                                }
+                                None => Err(fmt::Error),
+                            }
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_names_and_propagates_writer_refusals(
+                            head in "[a-z][a-z0-9_]{0,7}",
+                            tail in prop::collection::vec(
+                                "[a-z][a-z0-9_]{0,7}",
+                                1..MAX_NAME_COMPONENTS,
+                            ),
+                        ) {
+                            let name_text = once(head.as_str())
+                                .chain(tail.iter().map(String::as_str))
+                                .collect::<Vec<_>>()
+                                .join("::");
+                            let name = TestName::parse(&name_text)
+                                .expect("the generated name must parse");
+
+                            prop_assert_eq!(name.to_string(), name_text);
+                            prop_assert_eq!(
+                                TestName::parse(&head)
+                                    .expect("the head must parse alone")
+                                    .to_string(),
+                                head.as_str(),
+                            );
+                            for accepted in [0, 1] {
+                                let mut sink = RefusingWriter { accepted };
+                                prop_assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
+                            }
+                        }
+                    }
                 }
             }
         }
