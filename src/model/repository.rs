@@ -1831,18 +1831,6 @@ mod tests {
         }
     }
 
-    /// The `TargetTriple` rendering contract.
-    mod target_triple_bound {
-        use crate::model::repository::TargetTriple;
-
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let triple =
-                TargetTriple::parse("aarch64-apple-darwin").expect("the fixture triple must parse");
-            assert_eq!(triple.to_string(), "aarch64-apple-darwin");
-        }
-    }
-
     mod profile {
         mod fmt {
             mod display {
@@ -2491,6 +2479,21 @@ mod tests {
     }
 
     mod target_triple {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::TargetTriple;
+
+                    #[test]
+                    fn renders_back_to_the_parsed_text() {
+                        let triple = TargetTriple::parse("aarch64-apple-darwin")
+                            .expect("the fixture triple must parse");
+                        assert_eq!(triple.to_string(), "aarch64-apple-darwin");
+                    }
+                }
+            }
+        }
+
         /// The `TargetTriple::parse` contract.
         mod parse {
             use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
@@ -4260,6 +4263,29 @@ mod proptests {
     }
 
     mod target_triple {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::TargetTriple;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_valid_triples(
+                            first in "[a-z0-9_.]{1,12}",
+                            second in "[a-z0-9_.]{1,12}",
+                            third in "[a-z0-9_.]{1,12}",
+                        ) {
+                            let text = format!("{first}-{second}-{third}");
+                            let triple = TargetTriple::parse(&text)
+                                .expect("generated triple must parse");
+                            prop_assert_eq!(triple.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
             use proptest::prelude::*;
