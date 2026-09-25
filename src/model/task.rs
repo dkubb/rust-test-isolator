@@ -3149,26 +3149,38 @@ mod tests {
         }
     }
 
-    /// The `CoverageDimension` branch-side contract.
     mod coverage_dimension {
-        use crate::model::task::{BranchSide, CoverageDimension};
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{BranchSide, CoverageDimension};
 
-        #[test]
-        fn renders_each_branch_side_exactly() {
-            let taken = CoverageDimension::Branch {
-                side: BranchSide::Taken,
-            };
-            let not_taken = CoverageDimension::Branch {
-                side: BranchSide::NotTaken,
-            };
+                    #[test]
+                    fn renders_each_dimension_and_branch_side() {
+                        let dimensions = [
+                            (CoverageDimension::Function, "function"),
+                            (CoverageDimension::Line, "line"),
+                            (CoverageDimension::Region, "region"),
+                            (
+                                CoverageDimension::Branch {
+                                    side: BranchSide::Taken,
+                                },
+                                "branch taken",
+                            ),
+                            (
+                                CoverageDimension::Branch {
+                                    side: BranchSide::NotTaken,
+                                },
+                                "branch not-taken",
+                            ),
+                        ];
 
-            let rendered = (taken.to_string(), not_taken.to_string());
-
-            assert_eq!(
-                rendered,
-                ("branch taken".to_owned(), "branch not-taken".to_owned()),
-                "each branch finding must name its exact side"
-            );
+                        for (dimension, expected) in dimensions {
+                            assert_eq!(dimension.to_string(), expected);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3893,6 +3905,48 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod coverage_dimension {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{BranchSide, CoverageDimension};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_dimension_with_generated_branch_order(
+                            first_is_taken in any::<bool>(),
+                        ) {
+                            for (dimension, expected) in [
+                                (CoverageDimension::Function, "function"),
+                                (CoverageDimension::Line, "line"),
+                                (CoverageDimension::Region, "region"),
+                            ] {
+                                prop_assert_eq!(dimension.to_string(), expected);
+                            }
+                            for is_taken in [first_is_taken, !first_is_taken] {
+                                let side = if is_taken {
+                                    BranchSide::Taken
+                                } else {
+                                    BranchSide::NotTaken
+                                };
+                                let expected = if is_taken {
+                                    "branch taken"
+                                } else {
+                                    "branch not-taken"
+                                };
+                                prop_assert_eq!(
+                                    CoverageDimension::Branch { side }.to_string(),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod branch_side {
         mod fmt {
             mod display {
