@@ -1502,34 +1502,33 @@ mod tests {
                 assert_eq!(rename.from(), &before);
             }
         }
-    }
 
-    /// The `Rename::new` contract.
-    mod rename_new {
-        use super::path;
-        use crate::model::selector::{Error, PURE_RENAME_SCORE, Rename, SimilarityScore};
+        mod new {
+            use super::super::path;
+            use crate::model::selector::{Error, PURE_RENAME_SCORE, Rename, SimilarityScore};
 
-        /// The exact-rename score.
-        fn exact() -> SimilarityScore {
-            SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds")
-        }
+            /// The exact-rename score.
+            fn exact() -> SimilarityScore {
+                SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds")
+            }
 
-        #[test]
-        fn accepts_two_distinct_paths() {
-            let rename = Rename::new(path("src/old.rs"), path("src/new.rs"), exact())
-                .expect("a move builds");
-            assert_eq!(rename.from(), &path("src/old.rs"));
-            assert_eq!(rename.to(), &path("src/new.rs"));
-        }
+            #[test]
+            fn accepts_two_distinct_paths() {
+                let rename = Rename::new(path("src/old.rs"), path("src/new.rs"), exact())
+                    .expect("a move builds");
+                assert_eq!(rename.from(), &path("src/old.rs"));
+                assert_eq!(rename.to(), &path("src/new.rs"));
+            }
 
-        #[test]
-        fn rejects_one_path_on_both_sides() {
-            assert_eq!(
-                Rename::new(path("src/lib.rs"), path("src/lib.rs"), exact()),
-                Err(Error::IdentityRename {
-                    path: path("src/lib.rs")
-                })
-            );
+            #[test]
+            fn rejects_one_path_on_both_sides() {
+                assert_eq!(
+                    Rename::new(path("src/lib.rs"), path("src/lib.rs"), exact()),
+                    Err(Error::IdentityRename {
+                        path: path("src/lib.rs")
+                    })
+                );
+            }
         }
     }
 
@@ -2968,6 +2967,40 @@ mod proptests {
                         .expect("generated distinct paths must form a rename");
 
                     prop_assert_eq!(rename.from(), &before);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{Error, PURE_RENAME_SCORE, Rename, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_distinct_generated_paths_and_refuses_identity(
+                    old_name in "[a-z]{1,8}",
+                    new_name in "[a-z]{1,8}",
+                    score_value in 1..=PURE_RENAME_SCORE,
+                ) {
+                    let identity = RepositoryPath::parse(&old_name)
+                        .expect("generated identity paths must parse");
+                    let before = RepositoryPath::parse(&format!("{old_name}-old"))
+                        .expect("generated old paths must parse");
+                    let after = RepositoryPath::parse(&format!("{new_name}-new"))
+                        .expect("generated new paths must parse");
+                    let score = SimilarityScore::new(score_value)
+                        .expect("generated scores are valid");
+
+                    prop_assert_eq!(
+                        Rename::new(identity.clone(), identity.clone(), score),
+                        Err(Error::IdentityRename { path: identity }),
+                    );
+                    let rename = Rename::new(before.clone(), after.clone(), score)
+                        .expect("generated distinct paths must form a rename");
+                    prop_assert_eq!(rename.from(), &before);
+                    prop_assert_eq!(rename.to(), &after);
+                    prop_assert_eq!(rename.score(), score);
                 }
             }
         }
