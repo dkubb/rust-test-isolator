@@ -1731,34 +1731,40 @@ mod tests {
         }
     }
 
-    /// The `ToolName::name` and `ToolName` rendering contracts.
+    mod tool_name {
+        mod name {
+            use crate::model::repository::ToolName;
+
+            #[test]
+            fn names_every_pinned_tool() {
+                assert_eq!(
+                    [
+                        ToolName::Cargo,
+                        ToolName::CargoBranchCoverage,
+                        ToolName::Rustc,
+                        ToolName::RustcBranchCoverage,
+                        ToolName::CargoNextest,
+                        ToolName::CargoLlvmCov,
+                        ToolName::CargoMutants,
+                    ]
+                    .map(ToolName::name),
+                    [
+                        "cargo",
+                        "cargo-branch-coverage",
+                        "rustc",
+                        "rustc-branch-coverage",
+                        "cargo-nextest",
+                        "cargo-llvm-cov",
+                        "cargo-mutants",
+                    ]
+                );
+            }
+        }
+    }
+
+    /// The `ToolName` rendering contract.
     mod tool_name_name {
         use crate::model::repository::ToolName;
-
-        #[test]
-        fn names_every_pinned_tool() {
-            assert_eq!(
-                [
-                    ToolName::Cargo,
-                    ToolName::CargoBranchCoverage,
-                    ToolName::Rustc,
-                    ToolName::RustcBranchCoverage,
-                    ToolName::CargoNextest,
-                    ToolName::CargoLlvmCov,
-                    ToolName::CargoMutants,
-                ]
-                .map(ToolName::name),
-                [
-                    "cargo",
-                    "cargo-branch-coverage",
-                    "rustc",
-                    "rustc-branch-coverage",
-                    "cargo-nextest",
-                    "cargo-llvm-cov",
-                    "cargo-mutants",
-                ]
-            );
-        }
 
         #[test]
         fn renders_a_tool_as_its_name() {
@@ -2906,6 +2912,42 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod tool_name {
+        mod name {
+            use crate::model::repository::ToolName;
+            use proptest::prelude::*;
+
+            const CASES: [(ToolName, &str); 7] = [
+                (ToolName::Cargo, "cargo"),
+                (ToolName::CargoBranchCoverage, "cargo-branch-coverage"),
+                (ToolName::Rustc, "rustc"),
+                (ToolName::RustcBranchCoverage, "rustc-branch-coverage"),
+                (ToolName::CargoNextest, "cargo-nextest"),
+                (ToolName::CargoLlvmCov, "cargo-llvm-cov"),
+                (ToolName::CargoMutants, "cargo-mutants"),
+            ];
+
+            proptest! {
+                #[test]
+                fn names_selected_tools_exactly(
+                    (tool, expected) in prop::sample::select(&CASES),
+                ) {
+                    prop_assert_eq!(tool.name(), expected);
+                }
+
+                #[test]
+                fn distinct_tools_have_distinct_names(
+                    (first, _) in prop::sample::select(&CASES),
+                    (second, _) in prop::sample::select(&CASES),
+                ) {
+                    if first != second {
+                        prop_assert_ne!(first.name(), second.name());
+                    }
+                }
+            }
+        }
+    }
+
     mod target_triple {
         mod parse {
             use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
