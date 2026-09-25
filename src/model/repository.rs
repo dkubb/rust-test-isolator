@@ -1803,19 +1803,25 @@ mod tests {
         }
     }
 
-    /// The `Subdirectory` rendering contract.
-    mod subdirectory_display {
-        use crate::model::repository::{RepositoryPath, Subdirectory};
+    mod subdirectory {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::{RepositoryPath, Subdirectory};
 
-        #[test]
-        fn renders_the_root_as_the_current_directory() {
-            assert_eq!(Subdirectory::Root.to_string(), ".");
-        }
+                    #[test]
+                    fn renders_the_root_as_the_current_directory() {
+                        assert_eq!(Subdirectory::Root.to_string(), ".");
+                    }
 
-        #[test]
-        fn renders_a_directory_below_the_root_as_its_path() {
-            let path = RepositoryPath::parse("crates/core").expect("the fixture path must parse");
-            assert_eq!(Subdirectory::Under(path).to_string(), "crates/core");
+                    #[test]
+                    fn renders_a_directory_below_the_root_as_its_path() {
+                        let path = RepositoryPath::parse("crates/core")
+                            .expect("the fixture path must parse");
+                        assert_eq!(Subdirectory::Under(path).to_string(), "crates/core");
+                    }
+                }
+            }
         }
     }
 
@@ -3352,6 +3358,35 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod subdirectory {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::{RepositoryPath, Subdirectory};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_singleton_root(directory in Just(Subdirectory::Root)) {
+                            prop_assert_eq!(directory.to_string(), ".");
+                        }
+
+                        #[test]
+                        fn renders_generated_under_paths(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                        ) {
+                            let text = format!("{first}/{second}");
+                            let path = RepositoryPath::parse(&text)
+                                .expect("generated components must form a path");
+                            prop_assert_eq!(Subdirectory::Under(path).to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod profile {
         mod fmt {
             mod display {
