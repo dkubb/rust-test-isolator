@@ -882,6 +882,19 @@ mod tests {
     }
 
     mod function_query {
+        mod original {
+            use super::super::FunctionQuery;
+
+            #[test]
+            fn preserves_the_exact_qualified_caller_spelling() {
+                let text = "rust-test-isolator/bin:rti/evidence::render";
+                let query =
+                    FunctionQuery::parse_query(text).expect("the exact qualified query must parse");
+
+                assert_eq!(query.original(), text);
+            }
+        }
+
         mod parse_query {
             use super::super::{
                 Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
@@ -1687,6 +1700,29 @@ mod proptests {
     }
 
     mod function_query {
+        mod original {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_qualified_caller_spellings(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    library in any::<bool>(),
+                ) {
+                    let kind = if library { "lib" } else { "bin" };
+                    let text = format!("{package}/{kind}:{target}/{module}::{function}");
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("generated qualified queries must parse");
+
+                    prop_assert_eq!(query.original(), text);
+                }
+            }
+        }
+
         mod parse_query {
             use super::super::*;
             use crate::model::function::{
