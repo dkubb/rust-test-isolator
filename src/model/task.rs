@@ -1896,6 +1896,33 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod uncovered_item {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{
+                        CoverageDimension, SourceLocation, SourcePosition, UncoveredItem,
+                    };
+
+                    #[test]
+                    fn renders_the_exact_location_and_dimension() {
+                        let start =
+                            SourcePosition::new(7, 2).expect("the fixture start must build");
+                        let end = SourcePosition::new(7, 3).expect("the fixture end must build");
+                        let location = SourceLocation::new(start, end)
+                            .expect("the fixture location must build");
+                        let item = UncoveredItem {
+                            dimension: CoverageDimension::Line,
+                            location,
+                        };
+
+                        assert_eq!(item.to_string(), "7:2-7:3 uncovered line count=0");
+                    }
+                }
+            }
+        }
+    }
+
     mod task_id {
         mod fmt {
             mod display {
@@ -4055,6 +4082,62 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod uncovered_item {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{
+                        BranchSide, CoverageDimension, SourceLocation, SourcePosition,
+                        UncoveredItem,
+                    };
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_locations_for_every_dimension(
+                            line in 1..=u32::from(u16::MAX),
+                            start_column in 1..=u32::from(u16::MAX),
+                            width in 1..=u32::from(u16::MAX),
+                        ) {
+                            let end_column = start_column.wrapping_add(width);
+                            let start = SourcePosition::new(
+                                u64::from(line), u64::from(start_column)
+                            ).expect("the generated start must build");
+                            let end = SourcePosition::new(
+                                u64::from(line), u64::from(end_column)
+                            ).expect("the generated end must build");
+                            let location = SourceLocation::new(start, end)
+                                .expect("the generated location must build");
+                            let cases = [
+                                (CoverageDimension::Function, "function"),
+                                (CoverageDimension::Line, "line"),
+                                (CoverageDimension::Region, "region"),
+                                (
+                                    CoverageDimension::Branch { side: BranchSide::Taken },
+                                    "branch taken",
+                                ),
+                                (
+                                    CoverageDimension::Branch { side: BranchSide::NotTaken },
+                                    "branch not-taken",
+                                ),
+                            ];
+
+                            for (dimension, name) in cases {
+                                let item = UncoveredItem { dimension, location };
+                                prop_assert_eq!(
+                                    item.to_string(),
+                                    format!(
+                                        "{line}:{start_column}-{line}:{end_column} uncovered {name} count=0"
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod task_id {
         mod fmt {
             mod display {
