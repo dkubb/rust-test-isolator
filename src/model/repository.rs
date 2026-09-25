@@ -3007,6 +3007,28 @@ mod tests {
                 assert_eq!(exact.version(ToolName::CargoMutants), None);
             }
         }
+
+        mod exact {
+            use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+
+            #[test]
+            fn returns_only_the_retained_raw_probe() {
+                let probe =
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
+                        .expect("the exact compiler report must parse");
+                let exact = ToolVersions::from_probes(vec![probe.clone()])
+                    .expect("an exact compiler pin must build");
+                let declared = ToolVersions::new(vec![(
+                    ToolName::Rustc,
+                    Version::parse("1.98.1").expect("the declared version must parse"),
+                )])
+                .expect("a declared compiler pin must build");
+
+                assert_eq!(exact.exact(ToolName::Rustc), Some(&probe));
+                assert_eq!(declared.exact(ToolName::Rustc), None);
+                assert_eq!(exact.exact(ToolName::CargoMutants), None);
+            }
+        }
     }
 
     /// The `RepositorySnapshot::new` contract.
@@ -3355,6 +3377,37 @@ mod proptests {
                     );
                     prop_assert_eq!(declared.version(ToolName::CargoMutants), None);
                     prop_assert_eq!(exact.version(ToolName::CargoMutants), None);
+                }
+            }
+        }
+
+        mod exact {
+            use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated reports are valid")]
+                fn retains_generated_exact_probes_only(
+                    probed_major in any::<u16>(),
+                    declared_major in any::<u16>(),
+                    build in "[a-z]{1,8}",
+                ) {
+                    let output = format!("rustc {probed_major}.0.0 (build-{build})");
+                    let probe = ToolProbe::parse(ToolName::Rustc, &output)
+                        .expect("the generated exact report must parse");
+                    let exact = ToolVersions::from_probes(vec![probe.clone()])
+                        .expect("the exact compiler pin must build");
+                    let declared_version = Version::parse(&format!("{declared_major}.0.0"))
+                        .expect("the generated declared version must parse");
+                    let declared = ToolVersions::new(vec![
+                        (ToolName::Rustc, declared_version),
+                    ])
+                    .expect("the declared compiler pin must build");
+
+                    prop_assert_eq!(exact.exact(ToolName::Rustc), Some(&probe));
+                    prop_assert_eq!(declared.exact(ToolName::Rustc), None);
+                    prop_assert_eq!(exact.exact(ToolName::CargoMutants), None);
                 }
             }
         }
