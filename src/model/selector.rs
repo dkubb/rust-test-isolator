@@ -991,50 +991,52 @@ mod tests {
         }
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use super::path;
-        use crate::model::selector::Error;
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::path;
+                    use crate::model::selector::Error;
 
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "revision expression",
-                }
-                .to_string(),
-                "revision expression must not be empty"
-            );
-        }
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "revision expression",
+                            }
+                            .to_string(),
+                            "revision expression must not be empty"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "selector",
-                    limit: 512,
-                    length: 513,
-                }
-                .to_string(),
-                "selector is 513 bytes, above the 512-byte limit"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "selector",
+                                limit: 512,
+                                length: 513,
+                            }
+                            .to_string(),
+                            "selector is 513 bytes, above the 512-byte limit"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_value_outside_its_grammar() {
-            assert_eq!(
-                Error::Malformed {
-                    domain: "revision expression",
-                    detail: "a leading dash would reach Git as an option".to_owned(),
-                }
-                .to_string(),
-                "revision expression is malformed: a leading dash would reach Git as an option"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_outside_its_grammar() {
+                        assert_eq!(
+                            Error::Malformed {
+                                domain: "revision expression",
+                                detail: "a leading dash would reach Git as an option".to_owned(),
+                            }
+                            .to_string(),
+                            "revision expression is malformed: a leading dash would reach Git as an option"
+                        );
+                    }
 
-        #[test]
-        fn renders_an_unsupported_form_with_the_selector_escaped() {
-            assert_eq!(
+                    #[test]
+                    fn renders_an_unsupported_form_with_the_selector_escaped() {
+                        assert_eq!(
                 Error::UnsupportedForm {
                     selector: "main...HEAD".to_owned(),
                     reason: "three-dot ranges are outside the initial selector language",
@@ -1043,80 +1045,83 @@ mod tests {
                 "selector \"main...HEAD\" is unsupported: \
                  three-dot ranges are outside the initial selector language"
             );
-        }
+                    }
 
-        #[test]
-        fn renders_a_missing_range_start_with_the_selector_escaped() {
-            assert_eq!(
-                Error::MissingStart {
-                    selector: "..HEAD".to_owned(),
-                }
-                .to_string(),
-                "selector \"..HEAD\" is missing its range start"
-            );
-        }
+                    #[test]
+                    fn renders_a_missing_range_start_with_the_selector_escaped() {
+                        assert_eq!(
+                            Error::MissingStart {
+                                selector: "..HEAD".to_owned(),
+                            }
+                            .to_string(),
+                            "selector \"..HEAD\" is missing its range start"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_score_outside_gits_range() {
-            assert_eq!(
-                Error::Score { score: 101 }.to_string(),
-                "similarity score 101 is outside 1 through 100"
-            );
-        }
+                    #[test]
+                    fn renders_a_score_outside_gits_range() {
+                        assert_eq!(
+                            Error::Score { score: 101 }.to_string(),
+                            "similarity score 101 is outside 1 through 100"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_rename_that_names_one_path_twice() {
-            assert_eq!(
-                Error::IdentityRename {
-                    path: path("src/lib.rs"),
-                }
-                .to_string(),
-                "rename names src/lib.rs on both sides"
-            );
-        }
+                    #[test]
+                    fn renders_a_rename_that_names_one_path_twice() {
+                        assert_eq!(
+                            Error::IdentityRename {
+                                path: path("src/lib.rs"),
+                            }
+                            .to_string(),
+                            "rename names src/lib.rs on both sides"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_rename_whose_score_disagrees_with_its_hunks() {
-            assert_eq!(
-                Error::RenameHunks {
-                    score: 100,
-                    hunks: 2,
-                }
-                .to_string(),
-                "rename with similarity 100 carries 2 hunks; an exact rename carries none \
+                    #[test]
+                    fn renders_a_rename_whose_score_disagrees_with_its_hunks() {
+                        assert_eq!(
+                            Error::RenameHunks {
+                                score: 100,
+                                hunks: 2,
+                            }
+                            .to_string(),
+                            "rename with similarity 100 carries 2 hunks; an exact rename carries none \
                  and an inexact rename carries at least one"
-            );
-        }
+                        );
+                    }
 
-        #[test]
-        fn renders_a_hunk_that_names_no_lines() {
-            assert_eq!(
-                Error::EmptyHunk.to_string(),
-                "a hunk must name lines on at least one side"
-            );
-        }
+                    #[test]
+                    fn renders_a_hunk_that_names_no_lines() {
+                        assert_eq!(
+                            Error::EmptyHunk.to_string(),
+                            "a hunk must name lines on at least one side"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_repeated_path() {
-            assert_eq!(
-                Error::DuplicatePath {
-                    path: path("src/lib.rs"),
+                    #[test]
+                    fn renders_a_repeated_path() {
+                        assert_eq!(
+                            Error::DuplicatePath {
+                                path: path("src/lib.rs"),
+                            }
+                            .to_string(),
+                            "two changes claim the path src/lib.rs"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_dispatch_that_cannot_follow_the_selector() {
+                        assert_eq!(
+                            Error::DispatchMismatch {
+                                selector: "current-change",
+                                dispatch: "range",
+                            }
+                            .to_string(),
+                            "a current-change selector cannot resolve through the range rule"
+                        );
+                    }
                 }
-                .to_string(),
-                "two changes claim the path src/lib.rs"
-            );
-        }
-
-        #[test]
-        fn renders_a_dispatch_that_cannot_follow_the_selector() {
-            assert_eq!(
-                Error::DispatchMismatch {
-                    selector: "current-change",
-                    dispatch: "range",
-                }
-                .to_string(),
-                "a current-change selector cannot resolve through the range rule"
-            );
+            }
         }
     }
 
@@ -2071,6 +2076,97 @@ mod proptests {
                 .prop_map(|(start, head)| Dispatch::Range { start, head }),
         ]
         .boxed()
+    }
+
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::RepositoryPath;
+                    use crate::model::selector::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_fields_across_every_variant(
+                            selector in "[a-z]{1,8}",
+                            detail in "[a-z ]{1,16}",
+                            component in "[a-z]{1,8}",
+                            score in any::<u8>(),
+                            hunks in any::<u8>(),
+                        ) {
+                            let path = RepositoryPath::parse(&component)
+                                .expect("generated components must form paths");
+
+                            prop_assert_eq!(
+                                Error::Empty { domain: "selector" }.to_string(),
+                                "selector must not be empty"
+                            );
+                            prop_assert_eq!(
+                                Error::TooLong {
+                                    domain: "selector",
+                                    limit: 100,
+                                    length: usize::from(score),
+                                }.to_string(),
+                                format!("selector is {score} bytes, above the 100-byte limit")
+                            );
+                            prop_assert_eq!(
+                                Error::Malformed {
+                                    domain: "selector",
+                                    detail: detail.clone(),
+                                }.to_string(),
+                                format!("selector is malformed: {detail}")
+                            );
+                            prop_assert_eq!(
+                                Error::UnsupportedForm {
+                                    selector: selector.clone(),
+                                    reason: "unsupported",
+                                }.to_string(),
+                                format!("selector {selector:?} is unsupported: unsupported")
+                            );
+                            prop_assert_eq!(
+                                Error::MissingStart { selector: selector.clone() }.to_string(),
+                                format!("selector {selector:?} is missing its range start")
+                            );
+                            prop_assert_eq!(
+                                Error::Score { score }.to_string(),
+                                format!("similarity score {score} is outside 1 through 100")
+                            );
+                            prop_assert_eq!(
+                                Error::IdentityRename { path: path.clone() }.to_string(),
+                                format!("rename names {component} on both sides")
+                            );
+                            prop_assert_eq!(
+                                Error::RenameHunks {
+                                    score,
+                                    hunks: usize::from(hunks),
+                                }.to_string(),
+                                format!(
+                                    "rename with similarity {score} carries {hunks} hunks; \
+                                     an exact rename carries none and an inexact rename carries \
+                                     at least one"
+                                )
+                            );
+                            prop_assert_eq!(
+                                Error::EmptyHunk.to_string(),
+                                "a hunk must name lines on at least one side"
+                            );
+                            prop_assert_eq!(
+                                Error::DuplicatePath { path }.to_string(),
+                                format!("two changes claim the path {component}")
+                            );
+                            prop_assert_eq!(
+                                Error::DispatchMismatch {
+                                    selector: "current-change",
+                                    dispatch: "range",
+                                }.to_string(),
+                                "a current-change selector cannot resolve through the range rule"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     mod revision_expression {
