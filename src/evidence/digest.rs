@@ -193,6 +193,20 @@ mod tests {
         }
     }
 
+    mod encoder {
+        mod new {
+            use crate::model::digest::Encoder;
+
+            #[test]
+            fn starts_with_no_framed_bytes() {
+                let encoder = Encoder::new();
+
+                assert!(encoder.bytes().is_empty());
+                assert_eq!(encoder, Encoder::default());
+            }
+        }
+    }
+
     /// The `Encoder::field` contract.
     mod encoder_field {
         use crate::model::digest::Encoder;
@@ -305,6 +319,28 @@ mod proptests {
                             prop_assert_eq!(digest.to_string(), format!("{:032x}", digest.get()));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod encoder {
+        mod new {
+            use crate::model::digest::Encoder;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn starts_empty_before_each_generated_field(
+                    bytes in prop::collection::vec(any::<u8>(), 0..128),
+                ) {
+                    let mut encoder = Encoder::new();
+                    prop_assert!(encoder.bytes().is_empty());
+
+                    encoder.field_bytes(&bytes);
+                    let mut expected = format!("{}:", bytes.len()).into_bytes();
+                    expected.extend_from_slice(&bytes);
+                    prop_assert_eq!(encoder.bytes(), expected);
                 }
             }
         }
