@@ -1818,14 +1818,19 @@ mod tests {
         }
     }
 
-    /// The `SimilarityScore` rendering contract.
-    mod similarity_score_display {
-        use crate::model::selector::SimilarityScore;
+    mod similarity_score {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::selector::SimilarityScore;
 
-        #[test]
-        fn renders_the_score_as_its_number() {
-            let score = SimilarityScore::new(75).expect("the fixture score builds");
-            assert_eq!(score.to_string(), "75");
+                    #[test]
+                    fn renders_the_score_as_its_number() {
+                        let score = SimilarityScore::new(75).expect("the fixture score builds");
+                        assert_eq!(score.to_string(), "75");
+                    }
+                }
+            }
         }
     }
 
@@ -2045,6 +2050,26 @@ mod proptests {
                             let expression = RevisionExpression::parse(&text)
                                 .expect("generated revision text must parse");
                             prop_assert_eq!(expression.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod similarity_score {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_each_generated_valid_score(score in 1..=PURE_RENAME_SCORE) {
+                            let value = SimilarityScore::new(score)
+                                .expect("generated scores are within the valid range");
+                            prop_assert_eq!(value.to_string(), score.to_string());
                         }
                     }
                 }
