@@ -1959,6 +1959,22 @@ mod tests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod starts_with {
+            use crate::model::repository::RepositoryPath;
+
+            #[test]
+            fn compares_whole_components_not_character_prefixes() {
+                let path = RepositoryPath::parse("src/model/repository.rs")
+                    .expect("the fixture path must parse");
+                let directory =
+                    RepositoryPath::parse("src/model").expect("the fixture prefix must parse");
+                let partial =
+                    RepositoryPath::parse("src/mod").expect("the fixture near-prefix must parse");
+                assert!(path.starts_with(&directory));
+                assert!(!path.starts_with(&partial));
+            }
+        }
+
         mod parent {
             use crate::model::repository::RepositoryPath;
 
@@ -2937,6 +2953,39 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod starts_with {
+            use crate::model::repository::RepositoryPath;
+            use proptest::prelude::*;
+
+            const FIRST_COMPONENT: usize = 1;
+            const LIMIT_COMPONENTS: usize = 8;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn accepts_generated_component_prefixes_only(
+                    components in prop::collection::vec("[a-z]{1,8}", 1..8),
+                    requested in FIRST_COMPONENT..LIMIT_COMPONENTS,
+                ) {
+                    let path = RepositoryPath::parse(&components.join("/"))
+                        .expect("generated components must form a path");
+                    let prefix_parts: Vec<&str> = components
+                        .iter()
+                        .take(requested)
+                        .map(String::as_str)
+                        .collect();
+                    let prefix = RepositoryPath::parse(&prefix_parts.join("/"))
+                        .expect("generated prefix must form a path");
+                    let partial = format!("{}x", prefix_parts.first().expect("prefix is nonempty"));
+                    let near_prefix = RepositoryPath::parse(&partial)
+                        .expect("generated near-prefix must form a path");
+
+                    prop_assert!(path.starts_with(&prefix));
+                    prop_assert!(!path.starts_with(&near_prefix));
+                }
+            }
+        }
+
         mod parent {
             use crate::model::repository::RepositoryPath;
             use proptest::prelude::*;
