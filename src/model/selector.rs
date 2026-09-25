@@ -1455,6 +1455,23 @@ mod tests {
     }
 
     mod rename {
+        mod to {
+            use super::super::path;
+            use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
+
+            #[test]
+            fn returns_the_after_side_path() {
+                let before = path("src/old.rs");
+                let after = path("src/new.rs");
+                let score =
+                    SimilarityScore::new(PURE_RENAME_SCORE).expect("the exact score must build");
+                let rename = Rename::new(before, after.clone(), score)
+                    .expect("distinct paths must form a rename");
+
+                assert_eq!(rename.to(), &after);
+            }
+        }
+
         mod from {
             use super::super::path;
             use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
@@ -2865,6 +2882,32 @@ mod proptests {
     }
 
     mod rename {
+        mod to {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_after_side_paths(
+                    old_name in "[a-z]{1,8}",
+                    new_name in "[a-z]{1,8}",
+                    score_value in 1..=PURE_RENAME_SCORE,
+                ) {
+                    let before = RepositoryPath::parse(&format!("{old_name}-old"))
+                        .expect("generated old paths must parse");
+                    let after = RepositoryPath::parse(&format!("{new_name}-new"))
+                        .expect("generated new paths must parse");
+                    let score = SimilarityScore::new(score_value)
+                        .expect("generated scores are valid");
+                    let rename = Rename::new(before, after.clone(), score)
+                        .expect("generated distinct paths must form a rename");
+
+                    prop_assert_eq!(rename.to(), &after);
+                }
+            }
+        }
+
         mod from {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
