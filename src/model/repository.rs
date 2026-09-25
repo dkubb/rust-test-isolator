@@ -1882,21 +1882,6 @@ mod tests {
         }
     }
 
-    /// The `AbsolutePath::relative` contract.
-    mod absolute_path_relative {
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
-
-        #[test]
-        fn reports_the_path_below_the_filesystem_root() {
-            let absolute =
-                AbsolutePath::parse("/home/user/repo").expect("the fixture path must parse");
-            assert_eq!(
-                *absolute.relative(),
-                RepositoryPath::parse("home/user/repo").expect("the fixture path must parse")
-            );
-        }
-    }
-
     mod subdirectory {
         mod fmt {
             mod display {
@@ -2494,6 +2479,20 @@ mod tests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod relative {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+
+            #[test]
+            fn reports_the_path_below_the_filesystem_root() {
+                let absolute =
+                    AbsolutePath::parse("/home/user/repo").expect("the fixture path must parse");
+                assert_eq!(
+                    *absolute.relative(),
+                    RepositoryPath::parse("home/user/repo").expect("the fixture path must parse")
+                );
+            }
+        }
+
         mod from_relative {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
 
@@ -5009,6 +5008,25 @@ mod proptests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod relative {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_the_validated_relative_path(
+                    relative in "[a-z]{1,8}(/[a-z]{1,8}){0,3}",
+                ) {
+                    let expected = RepositoryPath::parse(&relative)
+                        .expect("generated components must form a relative path");
+                    let absolute = AbsolutePath::parse(&format!("/{relative}"))
+                        .expect("generated components must form an absolute path");
+
+                    prop_assert_eq!(absolute.relative(), &expected);
+                }
+            }
+        }
+
         mod from_relative {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
             use proptest::prelude::*;
