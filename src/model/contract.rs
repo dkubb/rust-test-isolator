@@ -1172,53 +1172,6 @@ mod tests {
         }
     }
 
-    /// The `Error::source` contract.
-    mod error_source {
-        use crate::model::contract::Error;
-        use crate::model::function::Error as FunctionError;
-        use core::error::Error as _;
-
-        #[test]
-        fn reports_the_underlying_identity_failure() {
-            let refusal = Error::Identity {
-                source: FunctionError::Empty {
-                    domain: "identifier",
-                },
-            };
-            assert_eq!(
-                refusal.source().map(ToString::to_string),
-                Some("identifier must not be empty".to_owned())
-            );
-        }
-
-        #[test]
-        fn reports_no_source_for_a_refusal_of_its_own() {
-            let refusals = [
-                Error::Empty {
-                    domain: "contract set",
-                },
-                Error::TooLong {
-                    domain: "contract set size",
-                    limit: 4096,
-                    length: 4097,
-                },
-                Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character '/' is not allowed in a binary ID".to_owned(),
-                },
-                Error::OutsidePrefix {
-                    prefix: "model::tests::try_new".to_owned(),
-                    test: "model::tests::parse::rejects_empty".to_owned(),
-                },
-                Error::ForeignModule {
-                    target_module: "model".to_owned(),
-                    prefix_module: "other".to_owned(),
-                },
-            ];
-            assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
-        }
-    }
-
     mod error {
         mod from {
             mod function_error {
@@ -1244,6 +1197,64 @@ mod tests {
 
                     for source in sources {
                         assert_eq!(Error::from(source.clone()), Error::Identity { source });
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn reports_the_underlying_identity_failure() {
+                        let refusal = Error::Identity {
+                            source: FunctionError::Empty {
+                                domain: "identifier",
+                            },
+                        };
+                        assert_eq!(
+                            refusal.source().map(ToString::to_string),
+                            Some("identifier must not be empty".to_owned())
+                        );
+                    }
+
+                    #[test]
+                    fn reports_no_source_for_a_refusal_of_its_own() {
+                        let refusals = [
+                            Error::Empty {
+                                domain: "contract set",
+                            },
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4096,
+                                length: 4097,
+                            },
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "character '/' is not allowed in a binary ID".to_owned(),
+                            },
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::try_new".to_owned(),
+                                test: "model::tests::parse::rejects_empty".to_owned(),
+                            },
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            },
+                        ];
+                        assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
                     }
                 }
             }
@@ -2916,6 +2927,68 @@ mod proptests {
                                 Error::from(source.clone()),
                                 Error::Identity { source },
                             );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn exposes_only_generated_underlying_identity_failures(
+                            detail in "[a-zA-Z0-9 ]{0,16}",
+                            limit in any::<usize>(),
+                            length in any::<usize>(),
+                        ) {
+                            let underlying = FunctionError::TooLong {
+                                domain: "identifier length",
+                                limit,
+                                length,
+                            };
+                            let expected = underlying.to_string();
+                            let wrapped = Error::Identity { source: underlying };
+                            prop_assert_eq!(
+                                wrapped.source().map(ToString::to_string),
+                                Some(expected),
+                            );
+
+                            let refusals = [
+                                Error::Empty { domain: "contract set" },
+                                Error::TooLong {
+                                    domain: "contract set size",
+                                    limit,
+                                    length,
+                                },
+                                Error::Malformed {
+                                    domain: "runner binary ID",
+                                    detail,
+                                },
+                                Error::OutsidePrefix {
+                                    prefix: "model::tests::parse".to_owned(),
+                                    test: "other::case".to_owned(),
+                                },
+                                Error::ForeignModule {
+                                    target_module: "model".to_owned(),
+                                    prefix_module: "other".to_owned(),
+                                },
+                            ];
+                            prop_assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
                         }
                     }
                 }
