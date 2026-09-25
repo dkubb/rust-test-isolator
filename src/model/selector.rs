@@ -1238,6 +1238,22 @@ mod tests {
         }
     }
 
+    mod selector_kind {
+        mod name {
+            use crate::model::selector::{RevisionExpression, SelectorKind};
+
+            #[test]
+            fn names_both_selector_forms() {
+                let range = SelectorKind::BaseToHead {
+                    start: RevisionExpression::parse("main").expect("the range start must parse"),
+                };
+
+                assert_eq!(SelectorKind::CurrentChange.name(), "current-change");
+                assert_eq!(range.name(), "base-to-head");
+            }
+        }
+    }
+
     mod selector {
         mod original {
             use crate::model::selector::Selector;
@@ -3005,6 +3021,28 @@ mod proptests {
                     Err(error) => prop_assert!(false, "unexpected composition refusal: {error}"),
                 }
             }
+            }
+        }
+    }
+
+    mod selector_kind {
+        mod name {
+            use crate::model::selector::{RevisionExpression, SelectorKind};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_each_generated_range_and_current_change(
+                    start in "[a-z][a-z0-9]{0,15}",
+                ) {
+                    let range = SelectorKind::BaseToHead {
+                        start: RevisionExpression::parse(&start)
+                            .expect("the generated range start must parse"),
+                    };
+
+                    prop_assert_eq!(SelectorKind::CurrentChange.name(), "current-change");
+                    prop_assert_eq!(range.name(), "base-to-head");
+                }
             }
         }
     }
