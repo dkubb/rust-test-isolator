@@ -1868,6 +1868,19 @@ mod tests {
     }
 
     mod feature_selection {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::FeatureSelection;
+
+                    #[test]
+                    fn renders_the_default_selection_as_its_name() {
+                        assert_eq!(FeatureSelection::Default.to_string(), "default");
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::FeatureSelection;
 
@@ -1875,16 +1888,6 @@ mod tests {
             fn names_the_only_allowed_feature_selection() {
                 assert_eq!(FeatureSelection::Default.name(), "default");
             }
-        }
-    }
-
-    /// The `FeatureSelection` rendering contract.
-    mod feature_selection_display {
-        use crate::model::repository::FeatureSelection;
-
-        #[test]
-        fn renders_the_default_selection_as_its_name() {
-            assert_eq!(FeatureSelection::Default.to_string(), "default");
         }
     }
 
@@ -3301,6 +3304,24 @@ mod proptests {
     }
 
     mod feature_selection {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::FeatureSelection;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_singleton_selection(
+                            selection in Just(FeatureSelection::Default),
+                        ) {
+                            prop_assert_eq!(selection.to_string(), "default");
+                        }
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::FeatureSelection;
             use proptest::prelude::*;
