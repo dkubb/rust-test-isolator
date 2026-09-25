@@ -1450,6 +1450,87 @@ mod tests {
                 assert_eq!(object.bytes(), &expected);
             }
         }
+
+        /// The `ObjectId::parse` contract.
+        mod parse {
+            use super::super::SAMPLE_OID;
+            use crate::model::repository::{Error, ObjectId};
+
+            /// The refusal every wrong-length rendering carries.
+            fn wrong_length() -> Error {
+                Error::Malformed {
+                    domain: "object ID",
+                    detail: "expected 40 hexadecimal digits".to_owned(),
+                }
+            }
+
+            #[test]
+            fn accepts_forty_lowercase_hexadecimal_digits() {
+                let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+                assert_eq!(parsed.to_string(), SAMPLE_OID);
+            }
+
+            #[test]
+            fn decodes_every_byte() {
+                let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+                assert_eq!(
+                    *parsed.bytes(),
+                    [
+                        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+                        0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67
+                    ]
+                );
+            }
+
+            #[test]
+            fn rejects_uppercase_so_rendering_inverts_parsing() {
+                assert_eq!(
+                    ObjectId::parse("0123456789ABCDEF0123456789abcdef01234567"),
+                    Err(Error::Malformed {
+                        domain: "object ID",
+                        detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_non_hexadecimal_digit() {
+                assert_eq!(
+                    ObjectId::parse("g123456789abcdef0123456789abcdef01234567"),
+                    Err(Error::Malformed {
+                        domain: "object ID",
+                        detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_one_digit_short_of_the_boundary() {
+                let short: String = SAMPLE_OID.chars().take(39).collect();
+                assert_eq!(ObjectId::parse(&short), Err(wrong_length()));
+            }
+
+            #[test]
+            fn rejects_one_digit_past_the_boundary() {
+                assert_eq!(
+                    ObjectId::parse(&format!("{SAMPLE_OID}0")),
+                    Err(wrong_length())
+                );
+            }
+
+            #[test]
+            fn rejects_a_sha256_length_identifier() {
+                assert_eq!(
+                    ObjectId::parse(&format!("{SAMPLE_OID}{SAMPLE_OID}")),
+                    Err(wrong_length())
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_rendering() {
+                assert_eq!(ObjectId::parse(""), Err(wrong_length()));
+            }
+        }
     }
 
     mod path_segment {
@@ -1766,87 +1847,6 @@ mod tests {
         fn renders_back_to_the_parsed_text() {
             let token = PreRelease::parse("nightly").expect("the fixture token must parse");
             assert_eq!(token.to_string(), "nightly");
-        }
-    }
-
-    /// The `ObjectId::parse` contract.
-    mod object_id_parse {
-        use super::SAMPLE_OID;
-        use crate::model::repository::{Error, ObjectId};
-
-        /// The refusal every wrong-length rendering carries.
-        fn wrong_length() -> Error {
-            Error::Malformed {
-                domain: "object ID",
-                detail: "expected 40 hexadecimal digits".to_owned(),
-            }
-        }
-
-        #[test]
-        fn accepts_forty_lowercase_hexadecimal_digits() {
-            let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
-            assert_eq!(parsed.to_string(), SAMPLE_OID);
-        }
-
-        #[test]
-        fn decodes_every_byte() {
-            let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
-            assert_eq!(
-                *parsed.bytes(),
-                [
-                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
-                    0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67
-                ]
-            );
-        }
-
-        #[test]
-        fn rejects_uppercase_so_rendering_inverts_parsing() {
-            assert_eq!(
-                ObjectId::parse("0123456789ABCDEF0123456789abcdef01234567"),
-                Err(Error::Malformed {
-                    domain: "object ID",
-                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_non_hexadecimal_digit() {
-            assert_eq!(
-                ObjectId::parse("g123456789abcdef0123456789abcdef01234567"),
-                Err(Error::Malformed {
-                    domain: "object ID",
-                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_one_digit_short_of_the_boundary() {
-            let short: String = SAMPLE_OID.chars().take(39).collect();
-            assert_eq!(ObjectId::parse(&short), Err(wrong_length()));
-        }
-
-        #[test]
-        fn rejects_one_digit_past_the_boundary() {
-            assert_eq!(
-                ObjectId::parse(&format!("{SAMPLE_OID}0")),
-                Err(wrong_length())
-            );
-        }
-
-        #[test]
-        fn rejects_a_sha256_length_identifier() {
-            assert_eq!(
-                ObjectId::parse(&format!("{SAMPLE_OID}{SAMPLE_OID}")),
-                Err(wrong_length())
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_rendering() {
-            assert_eq!(ObjectId::parse(""), Err(wrong_length()));
         }
     }
 
@@ -2927,6 +2927,74 @@ mod proptests {
                 }
             }
         }
+
+        /// The `ObjectId::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, OBJECT_ID_BYTES, ObjectId};
+            use core::fmt::Write as _;
+            use proptest::array::uniform20;
+            use proptest::num::u8;
+            use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
+            use proptest::string::string_regex;
+
+            const DIGITS: usize = 40;
+
+            fn wrong_length() -> Error {
+                Error::Malformed {
+                    domain: "object ID",
+                    detail: "expected 40 hexadecimal digits".to_owned(),
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn rendering_inverts_parsing(
+                    text in string_regex("[0-9a-f]{40}").expect("the pattern must compile")
+                ) {
+                    let parsed = ObjectId::parse(&text).expect("a canonical ID must parse");
+                    prop_assert_eq!(parsed.to_string(), text);
+                }
+
+                #[test]
+                fn parsing_inverts_rendering(digest in uniform20(u8::ANY)) {
+                    let mut rendered = String::with_capacity(OBJECT_ID_BYTES);
+                    for byte in &digest {
+                        write!(&mut rendered, "{byte:02x}")
+                            .expect("writing to a string cannot fail");
+                    }
+                    let parsed = ObjectId::parse(&rendered).expect("a rendered ID must parse");
+                    prop_assert_eq!(*parsed.bytes(), digest);
+                }
+
+                #[test]
+                fn rejects_an_invalid_digit_at_any_generated_position(
+                    text in string_regex("[0-9a-f]{40}").expect("the pattern must compile"),
+                    position in 0..DIGITS,
+                    invalid in prop_oneof![Just('g'), Just('A'), Just('/')],
+                ) {
+                    let mut characters = text.chars().collect::<Vec<_>>();
+                    *characters.get_mut(position).expect("the generated position must exist") = invalid;
+                    let malformed = characters.into_iter().collect::<String>();
+
+                    prop_assert_eq!(
+                        ObjectId::parse(&malformed),
+                        Err(Error::Malformed {
+                            domain: "object ID",
+                            detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                        }),
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_wrong_lengths(
+                    short in "[0-9a-f]{0,39}",
+                    long in "[0-9a-f]{41,80}",
+                ) {
+                    prop_assert_eq!(ObjectId::parse(&short), Err(wrong_length()));
+                    prop_assert_eq!(ObjectId::parse(&long), Err(wrong_length()));
+                }
+            }
+        }
     }
 
     mod path_segment {
@@ -2995,37 +3063,6 @@ mod proptests {
                         })
                     );
                 }
-            }
-        }
-    }
-
-    /// The `ObjectId::parse` contract.
-    mod object_id_parse {
-        use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
-        use core::fmt::Write as _;
-        use proptest::array::uniform20;
-        use proptest::num::u8;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-
-        proptest! {
-            #[test]
-            fn rendering_inverts_parsing(
-                text in string_regex("[0-9a-f]{40}").expect("the pattern must compile")
-            ) {
-                let parsed = ObjectId::parse(&text).expect("a canonical ID must parse");
-                prop_assert_eq!(parsed.to_string(), text);
-            }
-
-            #[test]
-            fn parsing_inverts_rendering(digest in uniform20(u8::ANY)) {
-                let mut rendered = String::with_capacity(OBJECT_ID_BYTES);
-                for byte in &digest {
-                    write!(&mut rendered, "{byte:02x}")
-                        .expect("writing to a string cannot fail");
-                }
-                let parsed = ObjectId::parse(&rendered).expect("a rendered ID must parse");
-                prop_assert_eq!(*parsed.bytes(), digest);
             }
         }
     }
