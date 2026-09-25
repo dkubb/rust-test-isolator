@@ -1779,27 +1779,6 @@ mod tests {
         }
     }
 
-    /// The `RepositoryPath` rendering contract.
-    mod repository_path_display {
-        use super::RefusingWriter;
-        use crate::model::repository::RepositoryPath;
-        use core::fmt::{self, Write as _};
-
-        #[test]
-        fn refuses_to_render_past_a_refused_head_write() {
-            let path = RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
-        }
-
-        #[test]
-        fn refuses_to_render_past_a_refused_tail_write() {
-            let path = RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse");
-            let mut sink = RefusingWriter { accepted: 1 };
-            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
-        }
-    }
-
     /// The `AbsolutePath::relative` contract.
     mod absolute_path_relative {
         use crate::model::repository::{AbsolutePath, RepositoryPath};
@@ -2156,6 +2135,42 @@ mod tests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::repository::RepositoryPath;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_head_write() {
+                        let path = RepositoryPath::parse("src/lib.rs")
+                            .expect("the fixture path must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_tail_write() {
+                        let path = RepositoryPath::parse("src/lib.rs")
+                            .expect("the fixture path must parse");
+                        let mut sink = RefusingWriter { accepted: 1 };
+                        assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn renders_a_single_and_nested_path() {
+                        let single = RepositoryPath::parse("Cargo.toml")
+                            .expect("the fixture path must parse");
+                        let nested = RepositoryPath::parse("src/model/repository.rs")
+                            .expect("the fixture path must parse");
+                        assert_eq!(single.to_string(), "Cargo.toml");
+                        assert_eq!(nested.to_string(), "src/model/repository.rs");
+                    }
+                }
+            }
+        }
+
         /// The `RepositoryPath::parse` contract.
         mod parse {
             use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
@@ -4689,6 +4704,81 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::RepositoryPath;
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _: &str) -> fmt::Result {
+                            match self.accepted.checked_sub(1) {
+                                Some(remaining) => {
+                                    self.accepted = remaining;
+                                    Ok(())
+                                }
+                                None => Err(fmt::Error),
+                            }
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_single_paths(
+                            component in "[a-z]{1,8}",
+                        ) {
+                            let path = RepositoryPath::parse(&component)
+                                .expect("generated component must form a path");
+                            prop_assert_eq!(path.to_string(), component);
+                        }
+
+                        #[test]
+                        fn renders_generated_nested_paths(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                            third in "[a-z]{1,8}",
+                        ) {
+                            let text = format!("{first}/{second}/{third}");
+                            let path = RepositoryPath::parse(&text)
+                                .expect("generated components must form a path");
+                            prop_assert_eq!(path.to_string(), text);
+                        }
+
+                        #[test]
+                        fn propagates_generated_head_write_failures(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                        ) {
+                            let path = RepositoryPath::parse(&format!("{first}/{second}"))
+                                .expect("generated components must form a path");
+                            let mut sink = RefusingWriter { accepted: 0 };
+                            prop_assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                        }
+
+                        #[test]
+                        fn propagates_generated_tail_write_failures(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                        ) {
+                            let path = RepositoryPath::parse(&format!("{first}/{second}"))
+                                .expect("generated components must form a path");
+                            let mut sink = RefusingWriter { accepted: 1 };
+                            prop_assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
             use proptest::prelude::*;
