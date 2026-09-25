@@ -1831,6 +1831,21 @@ mod tests {
     }
 
     mod similarity_score {
+        mod is_exact {
+            use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
+
+            #[test]
+            fn only_the_maximum_score_is_exact() {
+                let exact =
+                    SimilarityScore::new(PURE_RENAME_SCORE).expect("the exact score must build");
+                let inexact = SimilarityScore::new(PURE_RENAME_SCORE - 1)
+                    .expect("the inexact score must build");
+
+                assert!(exact.is_exact());
+                assert!(!inexact.is_exact());
+            }
+        }
+
         mod get {
             use crate::model::selector::SimilarityScore;
 
@@ -2097,6 +2112,20 @@ mod proptests {
     }
 
     mod similarity_score {
+        mod is_exact {
+            use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn classifies_each_generated_valid_score(score in 1..=PURE_RENAME_SCORE) {
+                    let value = SimilarityScore::new(score)
+                        .expect("generated scores are within the valid range");
+                    prop_assert_eq!(value.is_exact(), score == PURE_RENAME_SCORE);
+                }
+            }
+        }
+
         mod get {
             use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
             use proptest::prelude::*;
