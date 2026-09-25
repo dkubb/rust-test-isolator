@@ -2495,6 +2495,31 @@ mod tests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::repository::AbsolutePath;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_a_root_prefixed_path() {
+                        let path = AbsolutePath::parse("/home/user/repo")
+                            .expect("the fixture path must parse");
+                        assert_eq!(path.to_string(), "/home/user/repo");
+                    }
+
+                    #[test]
+                    fn propagates_a_refused_write() {
+                        let path = AbsolutePath::parse("/home/user/repo")
+                            .expect("the fixture path must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+
         /// The `AbsolutePath::join` contract.
         mod join {
             use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
@@ -4872,6 +4897,29 @@ mod proptests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::AbsolutePath;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_root_prefixed_paths(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                            third in "[a-z]{1,8}",
+                        ) {
+                            let text = format!("/{first}/{second}/{third}");
+                            let path = AbsolutePath::parse(&text)
+                                .expect("generated components must form an absolute path");
+                            prop_assert_eq!(path.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+
         /// The `AbsolutePath::join` contract.
         mod join {
             use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
