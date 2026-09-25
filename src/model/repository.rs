@@ -1699,29 +1699,9 @@ mod tests {
         }
     }
 
-    /// The `TargetTriple` bound and rendering contracts.
+    /// The `TargetTriple` rendering contract.
     mod target_triple_bound {
-        use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
-
-        #[test]
-        fn accepts_the_longest_triple() {
-            let longest = format!("a-{}", "b".repeat(MAX_TRIPLE_BYTES.wrapping_sub(2)));
-            let triple = TargetTriple::parse(&longest).expect("the longest triple must parse");
-            assert_eq!(triple.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_triple() {
-            let length = MAX_TRIPLE_BYTES.wrapping_add(1);
-            assert_eq!(
-                TargetTriple::parse(&format!("a-{}", "b".repeat(length.wrapping_sub(2)))),
-                Err(Error::TooLong {
-                    domain: "target triple",
-                    limit: MAX_TRIPLE_BYTES,
-                    length,
-                })
-            );
-        }
+        use crate::model::repository::TargetTriple;
 
         #[test]
         fn renders_back_to_the_parsed_text() {
@@ -2273,60 +2253,84 @@ mod tests {
         }
     }
 
-    /// The `TargetTriple::parse` contract.
-    mod target_triple_parse {
-        use crate::model::repository::{Error, TargetTriple};
+    mod target_triple {
+        /// The `TargetTriple::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
 
-        /// The refusal a malformed component layout carries.
-        fn bad_components() -> Error {
-            Error::Malformed {
-                domain: "target triple",
-                detail: "a triple has at least two non-empty dash-separated components".to_owned(),
-            }
-        }
-
-        #[test]
-        fn accepts_a_four_component_triple() {
-            let triple = TargetTriple::parse("aarch64-unknown-linux-gnu")
-                .expect("a four-component triple must parse");
-            assert_eq!(triple.text(), "aarch64-unknown-linux-gnu");
-        }
-
-        #[test]
-        fn accepts_the_shortest_two_component_triple() {
-            let triple = TargetTriple::parse("wasm32-wasi").expect("a two-component triple parses");
-            assert_eq!(triple.text(), "wasm32-wasi");
-        }
-
-        #[test]
-        fn rejects_a_single_component() {
-            assert_eq!(TargetTriple::parse("wasm32"), Err(bad_components()));
-        }
-
-        #[test]
-        fn rejects_an_empty_component() {
-            assert_eq!(TargetTriple::parse("x86_64--linux"), Err(bad_components()));
-        }
-
-        #[test]
-        fn rejects_uppercase() {
-            assert_eq!(
-                TargetTriple::parse("X86_64-apple-darwin"),
-                Err(Error::Malformed {
+            /// The refusal a malformed component layout carries.
+            fn bad_components() -> Error {
+                Error::Malformed {
                     domain: "target triple",
-                    detail: "character 'X' is not allowed in a triple".to_owned(),
-                })
-            );
-        }
+                    detail: "a triple has at least two non-empty dash-separated components"
+                        .to_owned(),
+                }
+            }
 
-        #[test]
-        fn rejects_an_empty_triple() {
-            assert_eq!(
-                TargetTriple::parse(""),
-                Err(Error::Empty {
-                    domain: "target triple"
-                })
-            );
+            #[test]
+            fn accepts_a_four_component_triple() {
+                let triple = TargetTriple::parse("aarch64-unknown-linux-gnu")
+                    .expect("a four-component triple must parse");
+                assert_eq!(triple.text(), "aarch64-unknown-linux-gnu");
+            }
+
+            #[test]
+            fn accepts_the_shortest_two_component_triple() {
+                let triple =
+                    TargetTriple::parse("wasm32-wasi").expect("a two-component triple parses");
+                assert_eq!(triple.text(), "wasm32-wasi");
+            }
+
+            #[test]
+            fn accepts_the_longest_triple() {
+                let longest = format!("a-{}", "b".repeat(MAX_TRIPLE_BYTES.wrapping_sub(2)));
+                let triple = TargetTriple::parse(&longest).expect("the longest triple must parse");
+                assert_eq!(triple.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_triple() {
+                let length = MAX_TRIPLE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    TargetTriple::parse(&format!("a-{}", "b".repeat(length.wrapping_sub(2)))),
+                    Err(Error::TooLong {
+                        domain: "target triple",
+                        limit: MAX_TRIPLE_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_single_component() {
+                assert_eq!(TargetTriple::parse("wasm32"), Err(bad_components()));
+            }
+
+            #[test]
+            fn rejects_an_empty_component() {
+                assert_eq!(TargetTriple::parse("x86_64--linux"), Err(bad_components()));
+            }
+
+            #[test]
+            fn rejects_uppercase() {
+                assert_eq!(
+                    TargetTriple::parse("X86_64-apple-darwin"),
+                    Err(Error::Malformed {
+                        domain: "target triple",
+                        detail: "character 'X' is not allowed in a triple".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_triple() {
+                assert_eq!(
+                    TargetTriple::parse(""),
+                    Err(Error::Empty {
+                        domain: "target triple"
+                    })
+                );
+            }
         }
     }
 
@@ -2891,6 +2895,88 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod target_triple {
+        mod parse {
+            use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated triples are valid")]
+                fn accepts_generated_components(
+                    first in "[a-z0-9_.]{1,12}",
+                    second in "[a-z0-9_.]{1,12}",
+                    third in "[a-z0-9_.]{1,12}",
+                ) {
+                    let text = format!("{first}-{second}-{third}");
+                    let triple = TargetTriple::parse(&text)
+                        .expect("generated components must form a triple");
+                    prop_assert_eq!(triple.text(), text);
+                }
+
+                #[test]
+                fn rejects_generated_invalid_characters(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                    refused in prop_oneof![Just('A'), Just('/'), Just(' '), Just('\u{e9}')],
+                ) {
+                    let text = format!("{first}{refused}-{second}");
+                    prop_assert_eq!(
+                        TargetTriple::parse(&text),
+                        Err(Error::Malformed {
+                            domain: "target triple",
+                            detail: format!(
+                                "character {refused:?} is not allowed in a triple"
+                            ),
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_invalid_layouts(
+                    component in "[a-z]{1,8}",
+                ) {
+                    let error = Error::Malformed {
+                        domain: "target triple",
+                        detail: "a triple has at least two non-empty dash-separated components"
+                            .to_owned(),
+                    };
+                    prop_assert_eq!(TargetTriple::parse(&component), Err(error.clone()));
+                    prop_assert_eq!(
+                        TargetTriple::parse(&format!("{component}--{component}")),
+                        Err(error)
+                    );
+                    prop_assert_eq!(
+                        TargetTriple::parse(""),
+                        Err(Error::Empty {
+                            domain: "target triple",
+                        })
+                    );
+                }
+
+                #[test]
+                #[expect(
+                    clippy::separated_literal_suffix,
+                    reason = "the generated range needs a usize strategy"
+                )]
+                fn rejects_generated_overlong_triples(
+                    extra in 1_usize..=16,
+                ) {
+                    let length = MAX_TRIPLE_BYTES.wrapping_add(extra);
+                    let text = format!("a-{}", "b".repeat(length.wrapping_sub(2)));
+                    prop_assert_eq!(
+                        TargetTriple::parse(&text),
+                        Err(Error::TooLong {
+                            domain: "target triple",
+                            limit: MAX_TRIPLE_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
     mod object_id {
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
