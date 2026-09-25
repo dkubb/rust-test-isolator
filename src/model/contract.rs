@@ -1418,6 +1418,36 @@ mod tests {
         }
     }
 
+    mod test_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, test};
+                    use crate::model::contract::RunnerBinaryId;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_binary_and_qualified_test_name() {
+                        let mut id = test("tests::run::works");
+                        id.binary.runner_id = RunnerBinaryId::parse("runner/bin-01")
+                            .expect("the runner ID must parse");
+
+                        assert_eq!(id.to_string(), "runner/bin-01::tests::run::works");
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let id = test("tests::run::works");
+                        for accepted in [0, 1] {
+                            let mut sink = RefusingWriter { accepted };
+                            assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
         mod module_path {
@@ -3004,6 +3034,45 @@ mod proptests {
                             };
 
                             prop_assert_eq!(id.to_string(), runner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{
+                        BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName,
+                    };
+                    use crate::model::function::{PackageName, TargetName};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_binary_and_name_components(
+                            runner in "[A-Za-z0-9_:/-]{1,32}",
+                            components in prop::collection::vec("[a-z][a-z0-9_]{0,7}", 1..=8),
+                        ) {
+                            let name = components.join("::");
+                            let id = TestId {
+                                binary: TestBinaryId {
+                                    package: PackageName::parse("other-package")
+                                        .expect("the fixture package must parse"),
+                                    target: TargetName::parse("other-target")
+                                        .expect("the fixture target must parse"),
+                                    kind: BinaryKind::Test,
+                                    runner_id: RunnerBinaryId::parse(&runner)
+                                        .expect("the generated runner ID must parse"),
+                                },
+                                name: TestName::parse(&name)
+                                    .expect("the generated test name must parse"),
+                            };
+
+                            prop_assert_eq!(id.to_string(), format!("{runner}::{name}"));
                         }
                     }
                 }
