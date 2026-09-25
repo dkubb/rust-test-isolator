@@ -1239,6 +1239,20 @@ mod tests {
     }
 
     mod selector {
+        mod original {
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn retains_each_accepted_spelling() {
+                for spelling in ["HEAD", "main..", "main..HEAD"] {
+                    let selector =
+                        Selector::parse(spelling).expect("the fixture selector must parse");
+
+                    assert_eq!(selector.original(), spelling);
+                }
+            }
+        }
+
         mod kind {
             use crate::model::selector::{RevisionExpression, Selector, SelectorKind};
 
@@ -2996,6 +3010,29 @@ mod proptests {
     }
 
     mod selector {
+        mod original {
+            use crate::model::selector::Selector;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_range_spellings(
+                    start in "[a-z][a-z0-9]{0,15}",
+                    explicit_end in any::<bool>(),
+                ) {
+                    let spelling = if explicit_end {
+                        format!("{start}..HEAD")
+                    } else {
+                        format!("{start}..")
+                    };
+                    let selector = Selector::parse(&spelling)
+                        .expect("the generated selector must parse");
+
+                    prop_assert_eq!(selector.original(), spelling);
+                }
+            }
+        }
+
         mod kind {
             use crate::model::selector::{Selector, SelectorKind};
             use proptest::prelude::*;
