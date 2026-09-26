@@ -2549,6 +2549,23 @@ mod tests {
     }
 
     mod observation {
+        mod stdout {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn returns_exact_empty_complete_and_truncated_output_captures() {
+                let stderr = Capture::new("error", 5).expect("the stderr fixture is valid");
+                for stdout in [
+                    Capture::empty(),
+                    Capture::new("output", 6).expect("the complete stdout fixture is valid"),
+                    Capture::new("output", 12).expect("the truncated stdout fixture is valid"),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stdout(), &stdout);
+                }
+            }
+        }
+
         mod stderr {
             use crate::model::task::{Capture, Observation};
 
@@ -4610,6 +4627,28 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod stdout {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_output_capture_without_substituting_stderr(
+                    retained in "[a-z]{0,32}",
+                    extra in u64::MIN..32,
+                ) {
+                    let total = u64::try_from(retained.len())
+                        .expect("the generated length fits").wrapping_add(extra);
+                    let stdout = Capture::new(&retained, total)
+                        .expect("the generated stdout capture is valid");
+                    let stderr = Capture::new("ERROR", 5)
+                        .expect("the distinct stderr fixture is valid");
+                    let observed = Observation::captured(stdout.clone(), stderr);
+                    prop_assert_eq!(observed.stdout(), &stdout);
+                }
+            }
+        }
+
         mod stderr {
             use crate::model::task::{Capture, Observation};
             use proptest::prelude::*;
