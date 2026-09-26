@@ -413,6 +413,47 @@ pub fn account(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::mutants::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn exposes_the_retained_parse_error() {
+                        let expected = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let detail = expected.to_string();
+                        let failure = Error::Parse { source: expected };
+                        let actual = failure
+                            .source()
+                            .expect("the parse cause must exist")
+                            .downcast_ref::<serde_json::Error>()
+                            .expect("the cause must retain its JSON error type");
+                        assert_eq!(actual.to_string(), detail);
+                    }
+
+                    #[test]
+                    fn selection_and_accounting_failures_have_no_source() {
+                        for failure in [
+                            Error::EmptySelection,
+                            Error::Unaccounted {
+                                detail: "missing mutant".to_owned(),
+                            },
+                        ] {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::{
         Mutant, Outcomes, Scenario, Summary, account, exact_selection_regex, parse_list,
         parse_outcomes,
@@ -907,6 +948,46 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::mutants::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_causes(detail in "[a-z]{0,32}") {
+                            let document = format!("\"{detail}\"");
+                            let expected = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let message = expected.to_string();
+                            let failure = Error::Parse { source: expected };
+                            let actual = failure.source().expect("the parse cause must exist")
+                                .downcast_ref::<serde_json::Error>()
+                                .expect("the cause must retain its JSON error type");
+                            prop_assert_eq!(actual.to_string(), message);
+                        }
+
+                        #[test]
+                        fn generated_accounting_details_never_create_a_cause(
+                            detail in ".{0,32}",
+                        ) {
+                            for failure in [Error::EmptySelection, Error::Unaccounted { detail }] {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::exact_selection_regex;
 
     /// The metacharacters the projection must escape; every other ASCII
