@@ -644,6 +644,7 @@ mod tests {
 
     mod parse_list {
         use super::{LIST, MEMBER_MUTANT, Workspace, exact_selection_regex, list, parse_list};
+        use crate::mutants::Error;
 
         #[test]
         fn parses_the_captured_listing_with_structured_attribution() {
@@ -680,7 +681,7 @@ mod tests {
         #[test]
         fn rejects_a_document_outside_the_schema() {
             assert!(
-                parse_list("[{\"name\":1}]").is_err(),
+                matches!(parse_list("[{\"name\":1}]"), Err(Error::Parse { .. })),
                 "a document without the proven fields must fail parsing"
             );
         }
@@ -1095,6 +1096,89 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_list {
+        use crate::mutants::{Function, Mutant, Position, Span, parse_list};
+        use core::error::Error as _;
+        use proptest::collection;
+        use proptest::prelude::*;
+        use serde_json::json;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_listing_field(
+                names in collection::vec(".{0,16}", 0..12),
+                package in ".{0,16}",
+                file in ".{0,16}",
+                function_name in ".{0,16}",
+                return_type in ".{0,16}",
+                replacement in ".{0,16}",
+                genre in ".{0,16}",
+                positions in any::<[u64; 8]>(),
+            ) {
+                let [function_start_line, function_start_column, function_end_line,
+                    function_end_column, start_line, start_column, end_line, end_column] = positions;
+                let documents: Vec<_> = names.iter().map(|name| json!({
+                    "name": name,
+                    "package": package,
+                    "file": file,
+                    "function": {
+                        "function_name": function_name,
+                        "return_type": return_type,
+                        "span": {
+                            "start": {"line": function_start_line, "column": function_start_column},
+                            "end": {"line": function_end_line, "column": function_end_column},
+                        },
+                    },
+                    "span": {
+                        "start": {"line": start_line, "column": start_column},
+                        "end": {"line": end_line, "column": end_column},
+                    },
+                    "replacement": replacement,
+                    "genre": genre,
+                })).collect();
+                let document = serde_json::to_string(&documents)
+                    .expect("generated JSON values must serialize");
+                let expected: Vec<_> = names.into_iter().map(|name| Mutant {
+                    name,
+                    package: package.clone(),
+                    file: file.clone(),
+                    function: Function {
+                        function_name: function_name.clone(),
+                        return_type: return_type.clone(),
+                        span: Span {
+                            start: Position { line: function_start_line, column: function_start_column },
+                            end: Position { line: function_end_line, column: function_end_column },
+                        },
+                    },
+                    span: Span {
+                        start: Position { line: start_line, column: start_column },
+                        end: Position { line: end_line, column: end_column },
+                    },
+                    replacement: replacement.clone(),
+                    genre: genre.clone(),
+                }).collect();
+                prop_assert_eq!(
+                    parse_list(&document).expect("the complete listing schema must parse"),
+                    expected
+                );
+            }
+
+            #[test]
+            fn retains_schema_errors_for_generated_incomplete_records(name in ".{0,32}") {
+                let document = json!([{"name": name}]).to_string();
+                let failure = parse_list(&document).expect_err("required fields are absent");
+                let source = failure.source().expect("the JSON cause must be retained")
+                    .downcast_ref::<serde_json::Error>()
+                    .expect("the cause must retain its JSON error type");
+                prop_assert!(source.is_data());
+            }
+        }
+    }
+
     mod account {
         use crate::mutants::{Mutant, Outcome, Outcomes, Scenario, Summary, account, parse_list};
         use proptest::collection;
