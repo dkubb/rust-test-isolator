@@ -986,9 +986,12 @@ impl SourcePosition {
     /// Builds the first position on an already validated source line.
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the coverage line walker needs an infallible constructor for its validated bounds"
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the coverage line walker needs an infallible constructor for its validated bounds"
+        )
     )]
     pub(crate) const fn line_start(line: NonZeroU32) -> Self {
         Self {
@@ -3784,6 +3787,20 @@ mod tests {
                     let position =
                         SourcePosition::new(u64::from(line), 7).expect("the position builds");
                     assert_eq!(position.line().get(), line);
+                }
+            }
+        }
+
+        mod line_start {
+            use crate::model::task::SourcePosition;
+            use core::num::NonZeroU32;
+
+            #[test]
+            fn retains_line_bounds_at_the_first_column() {
+                for line in [NonZeroU32::MIN, NonZeroU32::MAX] {
+                    let position = SourcePosition::line_start(line);
+                    assert_eq!(position.line(), line);
+                    assert_eq!(position.column(), NonZeroU32::MIN);
                 }
             }
         }
@@ -6688,6 +6705,24 @@ mod proptests {
                     let position = SourcePosition::new(u64::from(line), u64::from(column))
                         .expect("the generated position builds");
                     prop_assert_eq!(position.line().get(), line);
+                }
+            }
+        }
+
+        mod line_start {
+            use crate::model::task::SourcePosition;
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn places_generated_lines_at_the_first_column(
+                    line in 1..=u32::MAX,
+                ) {
+                    let nonzero_line = NonZeroU32::new(line).expect("the generated line is positive");
+                    let position = SourcePosition::line_start(nonzero_line);
+                    prop_assert_eq!(position.line(), nonzero_line);
+                    prop_assert_eq!(position.column(), NonZeroU32::MIN);
                 }
             }
         }
