@@ -2508,7 +2508,7 @@ mod tests {
     }
 
     /// One exact structured mutation candidate with the given checked name.
-    fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+    pub(super) fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
         let function_start = SourcePosition::new(1, 1).expect("the function start must build");
         let function_end = SourcePosition::new(8, 1).expect("the function end must build");
         let mutation_start = SourcePosition::new(line, 5).expect("the mutation start must build");
@@ -2546,6 +2546,26 @@ mod tests {
         assert_eq!(claim.kind(), "source-level-union");
         assert_eq!(claim.boundary(), "task-target-owned-source-span");
         assert_eq!(claim.generated_function_count().get(), 2);
+    }
+
+    mod mutation_evidence {
+        mod caught {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn preserves_order_duplicates_and_empty_caught_sets() {
+                let first = mutation_candidate("first", 2);
+                let second = mutation_candidate("second", 3);
+                let caught = vec![second, first.clone(), first];
+                let evidence =
+                    MutationEvidence::new(caught.clone(), vec![mutation_candidate("unviable", 4)]);
+                assert_eq!(evidence.caught(), caught);
+                let empty =
+                    MutationEvidence::new(Vec::new(), vec![mutation_candidate("unviable", 4)]);
+                assert!(empty.caught().is_empty());
+            }
+        }
     }
 
     #[test]
@@ -4373,6 +4393,28 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod mutation_evidence {
+        mod caught {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_caught_candidates_without_projection(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = names.iter()
+                        .map(|name| mutation_candidate(name, 2))
+                        .collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(
+                        caught.clone(), vec![mutation_candidate("unviable", 4)],
+                    );
+                    prop_assert_eq!(evidence.caught(), caught);
+                }
+            }
+        }
+    }
+
     mod external_command {
         mod program {
             use crate::model::task::ExternalCommand;
