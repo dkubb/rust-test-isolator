@@ -3775,6 +3775,19 @@ mod tests {
             }
         }
 
+        mod line {
+            use crate::model::task::SourcePosition;
+
+            #[test]
+            fn returns_minimum_and_maximum_lines_exactly() {
+                for line in [1, u32::MAX] {
+                    let position =
+                        SourcePosition::new(u64::from(line), 7).expect("the position builds");
+                    assert_eq!(position.line().get(), line);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -6658,6 +6671,23 @@ mod proptests {
                     let position = SourcePosition::new(u64::from(line), u64::from(column))
                         .expect("the generated position builds");
                     prop_assert_eq!(position.column().get(), column);
+                }
+            }
+        }
+
+        mod line {
+            use crate::model::task::SourcePosition;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_lines_independently_of_the_column(
+                    line in 1..=u32::MAX,
+                    column in 1..=u32::MAX,
+                ) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated position builds");
+                    prop_assert_eq!(position.line().get(), line);
                 }
             }
         }
