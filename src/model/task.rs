@@ -1890,8 +1890,8 @@ mod tests {
         fixture_cargo_execution_inputs,
     };
     use crate::model::task::{
-        Capture, CoverageClaim, MutationEvidence, Observation, SourceLocation, SourcePosition,
-        Task, TaskScope, TerminalState,
+        Capture, CoverageClaim, Observation, SourceLocation, SourcePosition, Task, TaskScope,
+        TerminalState,
     };
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
@@ -2549,6 +2549,38 @@ mod tests {
     }
 
     mod mutation_evidence {
+        mod new {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn retains_both_collections_without_reordering_or_deduplication() {
+                let caught_candidate = mutation_candidate("caught", 2);
+                let unviable_candidate = mutation_candidate("unviable", 4);
+                for (caught, unviable) in [
+                    (Vec::new(), Vec::new()),
+                    (vec![caught_candidate.clone()], Vec::new()),
+                    (Vec::new(), vec![unviable_candidate.clone()]),
+                    (
+                        vec![
+                            mutation_candidate("caught-second", 3),
+                            caught_candidate.clone(),
+                            caught_candidate,
+                        ],
+                        vec![
+                            mutation_candidate("unviable-second", 5),
+                            unviable_candidate.clone(),
+                            unviable_candidate,
+                        ],
+                    ),
+                ] {
+                    let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+                    assert_eq!(evidence.caught(), caught);
+                    assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
         mod caught {
             use super::super::mutation_candidate;
             use crate::model::task::MutationEvidence;
@@ -2566,23 +2598,6 @@ mod tests {
                 assert!(empty.caught().is_empty());
             }
         }
-    }
-
-    #[test]
-    fn mutation_evidence_retains_each_candidate_identity_and_order() {
-        let caught = vec![
-            mutation_candidate("caught-second", 3),
-            mutation_candidate("caught-first", 2),
-        ];
-        let unviable = vec![
-            mutation_candidate("unviable-second", 5),
-            mutation_candidate("unviable-first", 4),
-        ];
-
-        let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
-
-        assert_eq!(evidence.caught(), caught);
-        assert_eq!(evidence.unviable(), unviable);
     }
 
     /// The fixture repository snapshot.
@@ -4394,6 +4409,27 @@ mod tests {
 )]
 mod proptests {
     mod mutation_evidence {
+        mod new {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_independently_generated_outcome_collections(
+                    caught_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    unviable_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = caught_names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let unviable = unviable_names.iter()
+                        .map(|name| mutation_candidate(name, 4)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+                    prop_assert_eq!(evidence.caught(), caught);
+                    prop_assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
         mod caught {
             use crate::model::task::{MutationEvidence, tests::mutation_candidate};
             use proptest::prelude::*;
