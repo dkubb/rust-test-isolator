@@ -4046,6 +4046,21 @@ mod tests {
     }
 
     pub(super) mod run_summary {
+        mod mode {
+            use super::super::snapshot;
+            use crate::cli::Mode;
+            use crate::model::task::RunSummary;
+
+            #[test]
+            fn retains_each_verification_mode() {
+                for mode in [Mode::Test, Mode::Coverage, Mode::Mutation] {
+                    let summary = RunSummary::from_outcomes(snapshot(), mode, Vec::new())
+                        .expect("an empty summary admits each mode");
+                    assert_eq!(summary.mode(), mode);
+                }
+            }
+        }
+
         mod count {
             use super::super::{passed, snapshot, task};
             use crate::cli::Mode;
@@ -6166,6 +6181,42 @@ mod proptests {
     }
 
     mod run_summary {
+        mod mode {
+            use crate::cli::Mode;
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+                fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::RunSummary;
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            proptest! {
+                #[test]
+                fn retains_generated_verification_modes(
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                        .expect("the object ID parses");
+                    let snapshot = RepositorySnapshot::new(
+                        AbsolutePath::parse("/home/user/repo").expect("the root parses"),
+                        object, object, Subdirectory::Root,
+                        BuildConfiguration {
+                            target: TargetTriple::parse("aarch64-apple-darwin").expect("the triple parses"),
+                            profile: Profile::Test, features: FeatureSelection::Default,
+                        }, fixture_cargo_execution_inputs(), BTreeSet::new(),
+                        ToolVersions::new(vec![(ToolName::Rustc,
+                            Version::parse("1.97.0").expect("the compiler version parses"))])
+                            .expect("the compiler pin is admitted"),
+                    ).expect("the snapshot is admitted");
+                    let summary = RunSummary::from_outcomes(snapshot, mode, Vec::new())
+                        .expect("an empty summary admits the generated mode");
+                    prop_assert_eq!(summary.mode(), mode);
+                }
+            }
+        }
+
         mod count {
             use crate::cli::Mode;
             use crate::model::contract::{
