@@ -1897,6 +1897,19 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod capture {
+        mod total_bytes {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn returns_zero_and_the_greatest_produced_byte_count() {
+                let greatest =
+                    Capture::new("out", u64::MAX).expect("the truncated fixture must build");
+
+                assert_eq!(Capture::empty().total_bytes(), 0);
+                assert_eq!(greatest.total_bytes(), u64::MAX);
+            }
+        }
+
         mod structured {
             use crate::model::task::{
                 Capture, Error, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES,
@@ -4163,6 +4176,27 @@ mod tests {
 )]
 mod proptests {
     mod capture {
+        mod total_bytes {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_produced_totals(
+                    text in "[a-z]{0,32}",
+                    produced in any::<u64>(),
+                ) {
+                    let retained_length = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let total = produced.max(retained_length);
+                    let capture = Capture::new(&text, total)
+                        .expect("the generated capture must build");
+
+                    prop_assert_eq!(capture.total_bytes(), total);
+                }
+            }
+        }
+
         mod structured {
             use crate::model::task::{Capture, Error};
             use proptest::prelude::*;
