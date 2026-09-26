@@ -1899,6 +1899,27 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod task {
+        mod id {
+            use super::super::{key, task as fixture_task};
+            use crate::model::task::{TaskDiscriminator, TaskId};
+
+            #[test]
+            fn returns_the_complete_identity_for_distinct_targets() {
+                for name in ["first", "second"] {
+                    let task = fixture_task(name);
+                    assert_eq!(
+                        task.id(),
+                        &TaskId {
+                            target: key(name),
+                            discriminator: TaskDiscriminator::Test,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
     mod external_command {
         mod program {
             use crate::model::task::ExternalCommand;
@@ -4911,6 +4932,87 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod task {
+        mod id {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskDiscriminator, TaskId, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated task setup"
+            )]
+            fn task(name: &str) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                Task::new(target, TaskScope::TestUnit { unit }).expect("the task is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn returns_generated_complete_task_identities(name in "[a-z]{1,16}") {
+                    let request = task(&name);
+                    let expected = TaskId {
+                        target: request.target().key().clone(),
+                        discriminator: TaskDiscriminator::Test,
+                    };
+                    prop_assert_eq!(request.id(), &expected);
+                }
+            }
+        }
+    }
+
     mod pending_state {
         mod name {
             use crate::model::task::PendingState;
