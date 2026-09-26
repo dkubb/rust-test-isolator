@@ -1899,6 +1899,72 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod task_failure {
+        mod class {
+            use super::super::mutation_candidate;
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            #[test]
+            fn preserves_every_runner_class_and_classifies_all_other_variants() {
+                for failure in verification_failures(NonZeroU32::MIN) {
+                    assert_eq!(failure.class(), FailureClass::Verification);
+                }
+                for class in FailureClass::every() {
+                    let failure = TaskFailure::RunnerFailure {
+                        class,
+                        detail: Diagnostic::new("runner refusal").expect("the diagnostic builds"),
+                    };
+                    assert_eq!(failure.class(), class);
+                }
+            }
+        }
+    }
+
     mod task_discriminator {
         mod name {
             use crate::model::task::TaskDiscriminator;
@@ -5037,6 +5103,107 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod task_failure {
+        mod class {
+            use crate::failure::FailureClass;
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the exact mutant"
+            )]
+            fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+                let function_start =
+                    SourcePosition::new(1, 1).expect("the function start must build");
+                let function_end = SourcePosition::new(8, 1).expect("the function end must build");
+                let mutation_start =
+                    SourcePosition::new(line, 5).expect("the mutation start must build");
+                let mutation_end =
+                    SourcePosition::new(line, 6).expect("the mutation end must build");
+                MutationCandidate::new(
+                    RepositoryPath::parse("src/lib.rs").expect("the candidate path must parse"),
+                    Identifier::parse("double").expect("the candidate function must parse"),
+                    SourceLocation::new(function_start, function_end)
+                        .expect("the function location must build"),
+                    "FnValue".to_owned(),
+                    SourceLocation::new(mutation_start, mutation_end)
+                        .expect("the mutation location must build"),
+                    name.to_owned(),
+                    PackageName::parse("rust-test-isolator")
+                        .expect("the candidate package must parse"),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                )
+            }
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn preserves_generated_runner_classes_and_verification_counts(
+                    class in prop::sample::select(FailureClass::every().to_vec()),
+                    count in 1..=u32::MAX,
+                    detail in "[a-z]{1,16}",
+                ) {
+                    let runner = TaskFailure::RunnerFailure {
+                        class, detail: Diagnostic::new(&detail).expect("the diagnostic builds"),
+                    };
+                    prop_assert_eq!(runner.class(), class);
+                    let nonzero_count = NonZeroU32::new(count).expect("the generated count is positive");
+                    for failure in verification_failures(nonzero_count) {
+                        prop_assert_eq!(failure.class(), FailureClass::Verification);
+                    }
+                }
+            }
+        }
+    }
+
     mod task_discriminator {
         mod name {
             use crate::model::task::TaskDiscriminator;
