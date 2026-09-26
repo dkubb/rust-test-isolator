@@ -3830,6 +3830,39 @@ mod tests {
     }
 
     mod source_location {
+        /// The `SourceLocation::spanning` contract.
+        mod spanning {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+                SourceLocation::new(
+                    SourcePosition::new(start.0, start.1).expect("the start must build"),
+                    SourcePosition::new(end.0, end.1).expect("the end must build"),
+                )
+                .expect("the fixture location must build")
+            }
+
+            #[test]
+            fn covers_both_locations() {
+                let first = location((3, 1), (4, 1));
+                let second = location((2, 1), (5, 1));
+
+                let spanning = first.spanning(second);
+
+                assert_eq!(spanning, location((2, 1), (5, 1)));
+            }
+
+            #[test]
+            fn retains_an_outer_first_location() {
+                let first = location((2, 1), (5, 1));
+                let second = location((3, 1), (4, 1));
+
+                let spanning = first.spanning(second);
+
+                assert_eq!(spanning, first);
+            }
+        }
+
         /// The `SourceLocation::new` contract.
         mod new {
             use crate::model::task::{Error, SourceLocation, SourcePosition};
@@ -3954,39 +3987,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// The `SourceLocation::spanning` contract.
-    mod source_location_spanning {
-        use crate::model::task::{SourceLocation, SourcePosition};
-
-        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
-            SourceLocation::new(
-                SourcePosition::new(start.0, start.1).expect("the start must build"),
-                SourcePosition::new(end.0, end.1).expect("the end must build"),
-            )
-            .expect("the fixture location must build")
-        }
-
-        #[test]
-        fn covers_both_locations() {
-            let first = location((3, 1), (4, 1));
-            let second = location((2, 1), (5, 1));
-
-            let spanning = first.spanning(second);
-
-            assert_eq!(spanning, location((2, 1), (5, 1)));
-        }
-
-        #[test]
-        fn retains_an_outer_first_location() {
-            let first = location((2, 1), (5, 1));
-            let second = location((3, 1), (4, 1));
-
-            let spanning = first.spanning(second);
-
-            assert_eq!(spanning, first);
         }
     }
 
@@ -6670,6 +6670,40 @@ mod proptests {
     }
 
     mod source_location {
+        mod spanning {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_the_exact_generated_enclosing_location(
+                    first_line in 1..=u32::from(u16::MAX),
+                    first_width in 1..=u32::from(u16::MAX),
+                    second_line in 1..=u32::from(u16::MAX),
+                    second_width in 1..=u32::from(u16::MAX),
+                ) {
+                    let first_start = SourcePosition::new(u64::from(first_line), 1)
+                        .expect("the first start builds");
+                    let first_end = SourcePosition::new(u64::from(first_line.wrapping_add(first_width)), 1)
+                        .expect("the first end builds");
+                    let second_start = SourcePosition::new(u64::from(second_line), 1)
+                        .expect("the second start builds");
+                    let second_end = SourcePosition::new(u64::from(second_line.wrapping_add(second_width)), 1)
+                        .expect("the second end builds");
+                    let first = SourceLocation::new(first_start, first_end)
+                        .expect("the first location builds");
+                    let second = SourceLocation::new(second_start, second_end)
+                        .expect("the second location builds");
+                    let expected = SourceLocation::new(
+                        first_start.min(second_start), first_end.max(second_end),
+                    ).expect("the enclosing location builds");
+
+                    prop_assert_eq!(first.spanning(second), expected);
+                    prop_assert_eq!(second.spanning(first), expected);
+                }
+            }
+        }
+
         /// The `SourceLocation::new` contract.
         mod new {
             use crate::model::task::{Error, SourceLocation, SourcePosition};
