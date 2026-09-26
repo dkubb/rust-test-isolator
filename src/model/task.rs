@@ -1899,6 +1899,38 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod uncovered_items {
+        mod iter {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+
+            fn item(line: u32, dimension: CoverageDimension) -> UncoveredItem {
+                UncoveredItem {
+                    dimension,
+                    location: SourceLocation::new(
+                        SourcePosition::new(u64::from(line), 1).expect("the start builds"),
+                        SourcePosition::new(u64::from(line), 2).expect("the end builds"),
+                    )
+                    .expect("the location builds"),
+                }
+            }
+
+            #[test]
+            fn retains_the_first_item_order_and_duplicates() {
+                let first = item(2, CoverageDimension::Function);
+                let second = item(1, CoverageDimension::Region);
+                let singleton = UncoveredItems::new(first, Vec::new());
+                assert_eq!(singleton.iter().copied().collect::<Vec<_>>(), vec![first]);
+                let rest = vec![second, first, second];
+                let mut expected = vec![first];
+                expected.extend(rest.clone());
+                let findings = UncoveredItems::new(first, rest);
+                assert_eq!(findings.iter().copied().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
     mod task_scope {
         mod mode {
             use super::super::{contracts, key};
@@ -5267,6 +5299,47 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod uncovered_items {
+        mod iter {
+            use crate::model::task::BranchSide;
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+            use proptest::prelude::*;
+
+            fn item(line: u32, dimension: CoverageDimension) -> UncoveredItem {
+                UncoveredItem {
+                    dimension,
+                    location: SourceLocation::new(
+                        SourcePosition::new(u64::from(line), 1).expect("the start builds"),
+                        SourcePosition::new(u64::from(line), 2).expect("the end builds"),
+                    )
+                    .expect("the location builds"),
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn retains_generated_items_in_exact_input_order(
+                    first_line in 1..=u32::MAX,
+                    rest in prop::collection::vec((1..=u32::MAX, prop_oneof![
+                        Just(CoverageDimension::Function), Just(CoverageDimension::Line),
+                        Just(CoverageDimension::Region),
+                        Just(CoverageDimension::Branch { side: BranchSide::Taken }),
+                        Just(CoverageDimension::Branch { side: BranchSide::NotTaken }),
+                    ]), 0..32),
+                ) {
+                    let first = item(first_line, CoverageDimension::Function);
+                    let remaining = rest.into_iter().map(|(line, dimension)| item(line, dimension)).collect::<Vec<_>>();
+                    let mut expected = vec![first];
+                    expected.extend(remaining.clone());
+                    let findings = UncoveredItems::new(first, remaining);
+                    prop_assert_eq!(findings.iter().copied().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
     mod task_scope {
         mod mode {
             use crate::cli::Mode;
