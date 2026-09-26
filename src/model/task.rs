@@ -2196,6 +2196,24 @@ mod tests {
     }
 
     mod diagnostic {
+        mod text {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn returns_short_unicode_and_maximum_length_text_unchanged() {
+                for text in [
+                    "a".to_owned(),
+                    "\u{3bb}\0".to_owned(),
+                    "a".repeat(MAX_DIAGNOSTIC_BYTES),
+                ] {
+                    let diagnostic = Diagnostic::new(&text)
+                        .expect("the fixture text is nonempty and within the byte limit");
+
+                    assert_eq!(diagnostic.text(), text);
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
 
@@ -4904,6 +4922,30 @@ mod proptests {
     }
 
     mod diagnostic {
+        mod text {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_admitted_text_unchanged(
+                    text in prop_oneof![
+                        vec(any::<char>(), 1..=64)
+                            .prop_map(|characters| characters.into_iter().collect::<String>()),
+                        (1..=MAX_DIAGNOSTIC_BYTES)
+                            .prop_map(|length| "a".repeat(length)),
+                        Just("a".repeat(MAX_DIAGNOSTIC_BYTES)),
+                    ],
+                ) {
+                    let diagnostic = Diagnostic::new(&text)
+                        .expect("the generated text is nonempty and within the byte limit");
+
+                    prop_assert_eq!(diagnostic.text(), text.as_str());
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
             use proptest::collection::vec;
