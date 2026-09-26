@@ -1900,6 +1900,36 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod task {
+        mod scope {
+            use super::super::{contracts, key, target};
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::{Task, TaskScope};
+
+            #[test]
+            fn retains_every_complete_scope_variant() {
+                let function = key("verify_scope");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for scope in [
+                    TaskScope::TestUnit { unit: unit.clone() },
+                    TaskScope::TestUnitAndProperty {
+                        unit: unit.clone(),
+                        property: property.clone(),
+                    },
+                    TaskScope::CoverageUnit { unit: unit.clone() },
+                    TaskScope::CoverageProperty {
+                        property: property.clone(),
+                    },
+                    TaskScope::MutationUnit { unit },
+                    TaskScope::MutationProperty { property },
+                ] {
+                    let request = Task::new(target(function.clone()), scope.clone())
+                        .expect("the scope names its target");
+                    assert_eq!(request.scope(), &scope);
+                }
+            }
+        }
+
         /// The `Task::new` contract.
         mod new {
             use super::super::{contracts, key, target, test_scope};
@@ -4973,6 +5003,92 @@ mod tests {
 )]
 mod proptests {
     mod task {
+        mod scope {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated scope inputs"
+            )]
+            fn inputs(name: &str) -> (TargetFunction, ContractSet<Unit>) {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                (target, unit)
+            }
+
+            proptest! {
+                #[test]
+                fn retains_generated_complete_scopes(
+                    name in "[a-z]{1,16}",
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let (target, unit) = inputs(&name);
+                    let scope = match mode {
+                        Mode::Test => TaskScope::TestUnit { unit },
+                        Mode::Coverage => TaskScope::CoverageUnit { unit },
+                        Mode::Mutation => TaskScope::MutationUnit { unit },
+                    };
+                    let request = Task::new(target, scope.clone())
+                        .expect("the generated scope names its target");
+                    prop_assert_eq!(request.scope(), &scope);
+                }
+            }
+        }
+
         mod new {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestClass,
