@@ -1900,6 +1900,41 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod uncovered_items {
+        /// The `UncoveredItems::new` contract.
+        mod new {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+
+            /// One uncovered line fixture.
+            fn item(line: u64) -> UncoveredItem {
+                let start = SourcePosition::new(line, 1).expect("the fixture start must build");
+                let end = SourcePosition::new(line, 2).expect("the fixture end must build");
+                UncoveredItem {
+                    dimension: CoverageDimension::Line,
+                    location: SourceLocation::new(start, end)
+                        .expect("the fixture location must build"),
+                }
+            }
+
+            #[test]
+            fn retains_the_required_first_item_and_every_remaining_item() {
+                let first = item(7);
+                let rest = vec![item(8), item(9)];
+
+                let findings = UncoveredItems::new(first, rest.clone());
+
+                assert_eq!(
+                    (
+                        findings.iter().count(),
+                        findings.iter().copied().collect::<Vec<_>>()
+                    ),
+                    (3, [vec![first], rest].concat()),
+                    "the collection must retain every exact finding"
+                );
+            }
+        }
+
         mod iter {
             use crate::model::task::{
                 CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
@@ -4479,40 +4514,6 @@ mod tests {
         }
     }
 
-    /// The `UncoveredItems::new` contract.
-    mod uncovered_items_new {
-        use crate::model::task::{
-            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
-        };
-
-        /// One uncovered line fixture.
-        fn item(line: u64) -> UncoveredItem {
-            let start = SourcePosition::new(line, 1).expect("the fixture start must build");
-            let end = SourcePosition::new(line, 2).expect("the fixture end must build");
-            UncoveredItem {
-                dimension: CoverageDimension::Line,
-                location: SourceLocation::new(start, end).expect("the fixture location must build"),
-            }
-        }
-
-        #[test]
-        fn retains_the_required_first_item_and_every_remaining_item() {
-            let first = item(7);
-            let rest = vec![item(8), item(9)];
-
-            let findings = UncoveredItems::new(first, rest.clone());
-
-            assert_eq!(
-                (
-                    findings.iter().count(),
-                    findings.iter().copied().collect::<Vec<_>>()
-                ),
-                (3, [vec![first], rest].concat()),
-                "the collection must retain every exact finding"
-            );
-        }
-    }
-
     pub(super) mod run_summary {
         mod snapshot {
             use super::super::snapshot as repository_snapshot;
@@ -5300,6 +5301,50 @@ mod tests {
 )]
 mod proptests {
     mod uncovered_items {
+        /// The `UncoveredItems::new` contract.
+        mod new {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+            use proptest::collection::vec;
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            /// One uncovered line fixture.
+            fn item(line: u32) -> UncoveredItem {
+                let start = SourcePosition::new(u64::from(line), 1)
+                    .expect("the generated start must build");
+                let end =
+                    SourcePosition::new(u64::from(line), 2).expect("the generated end must build");
+                UncoveredItem {
+                    dimension: CoverageDimension::Line,
+                    location: SourceLocation::new(start, end)
+                        .expect("the generated location must build"),
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn always_contains_the_required_head_and_every_tail_item(
+                    lines in vec(1..=u32::MAX, 0..16)
+                ) {
+                    let first = item(1);
+                    let rest: Vec<UncoveredItem> = lines.into_iter().map(item).collect();
+
+                    let findings = UncoveredItems::new(first, rest.clone());
+
+                    let expected = [vec![first], rest].concat();
+
+                    prop_assert_eq!(
+                        (
+                            findings.iter().count(),
+                            findings.iter().copied().collect::<Vec<_>>()
+                        ),
+                        (expected.len(), expected),
+                    );
+                }
+            }
+        }
+
         mod iter {
             use crate::model::task::BranchSide;
             use crate::model::task::{
@@ -8281,50 +8326,6 @@ mod proptests {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// The `UncoveredItems::new` contract.
-    mod uncovered_items_new {
-        use crate::model::task::{
-            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
-        };
-        use proptest::collection::vec;
-        use proptest::prelude::{prop_assert_eq, proptest};
-
-        /// One uncovered line fixture.
-        fn item(line: u32) -> UncoveredItem {
-            let start =
-                SourcePosition::new(u64::from(line), 1).expect("the generated start must build");
-            let end =
-                SourcePosition::new(u64::from(line), 2).expect("the generated end must build");
-            UncoveredItem {
-                dimension: CoverageDimension::Line,
-                location: SourceLocation::new(start, end)
-                    .expect("the generated location must build"),
-            }
-        }
-
-        proptest! {
-            #[test]
-            fn always_contains_the_required_head_and_every_tail_item(
-                lines in vec(1..=u32::MAX, 0..16)
-            ) {
-                let first = item(1);
-                let rest: Vec<UncoveredItem> = lines.into_iter().map(item).collect();
-
-                let findings = UncoveredItems::new(first, rest.clone());
-
-                let expected = [vec![first], rest].concat();
-
-                prop_assert_eq!(
-                    (
-                        findings.iter().count(),
-                        findings.iter().copied().collect::<Vec<_>>()
-                    ),
-                    (expected.len(), expected),
-                );
             }
         }
     }
