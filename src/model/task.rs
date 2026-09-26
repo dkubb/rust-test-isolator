@@ -2548,6 +2548,23 @@ mod tests {
         assert_eq!(claim.generated_function_count().get(), 2);
     }
 
+    mod mutation_failure_kind {
+        mod name {
+            use crate::model::task::MutationFailureKind;
+
+            #[test]
+            fn reports_each_stable_failure_name() {
+                for (kind, expected) in [
+                    (MutationFailureKind::Surviving, "surviving"),
+                    (MutationFailureKind::TimedOut, "timed-out"),
+                    (MutationFailureKind::Unaccounted, "unaccounted"),
+                ] {
+                    assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
     mod mutation_evidence {
         mod unviable {
             use super::super::mutation_candidate;
@@ -4426,6 +4443,26 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod mutation_failure_kind {
+        mod name {
+            use crate::model::task::MutationFailureKind;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_failure_name_mappings(
+                    (kind, expected) in prop_oneof![
+                        Just((MutationFailureKind::Surviving, "surviving")),
+                        Just((MutationFailureKind::TimedOut, "timed-out")),
+                        Just((MutationFailureKind::Unaccounted, "unaccounted")),
+                    ],
+                ) {
+                    prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
     mod mutation_evidence {
         mod unviable {
             use crate::model::task::{MutationEvidence, tests::mutation_candidate};
