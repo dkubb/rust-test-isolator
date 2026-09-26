@@ -413,6 +413,36 @@ pub fn account(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod position {
+        mod at_or_before {
+            use crate::mutants::Position;
+
+            #[test]
+            fn orders_lines_before_columns_and_includes_equal_positions() {
+                for (left, right, expected) in [
+                    ((0, 0), (0, 0), true),
+                    ((1, 2), (1, 3), true),
+                    ((1, 3), (1, 2), false),
+                    ((1, u64::MAX), (2, 0), true),
+                    ((2, 0), (1, u64::MAX), false),
+                    ((u64::MAX, u64::MAX), (u64::MAX, u64::MAX), true),
+                    ((u64::MAX, 0), (u64::MAX, u64::MAX), true),
+                    ((u64::MAX, u64::MAX), (u64::MAX, 0), false),
+                ] {
+                    let start = Position {
+                        line: left.0,
+                        column: left.1,
+                    };
+                    let end = Position {
+                        line: right.0,
+                        column: right.1,
+                    };
+                    assert_eq!(start.at_or_before(&end), expected);
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::module_inception,
         reason = "RTI's Error trait contract repeats the trait and type names"
@@ -976,6 +1006,33 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    mod position {
+        mod at_or_before {
+            use crate::mutants::Position;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn matches_lexicographic_order_for_generated_coordinates(
+                    left_line in any::<u64>(),
+                    right_line in any::<u64>(),
+                    left_column in any::<u64>(),
+                    right_column in any::<u64>(),
+                ) {
+                    let left = Position { line: left_line, column: left_column };
+                    let right = Position { line: right_line, column: right_column };
+                    prop_assert_eq!(
+                        left.at_or_before(&right),
+                        (left_line, left_column) <= (right_line, right_column)
+                    );
+                    prop_assert!(left.at_or_before(&left));
+                    let same_line = Position { line: left_line, column: right_column };
+                    prop_assert_eq!(left.at_or_before(&same_line), left_column <= right_column);
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::module_inception,
         reason = "RTI's Error trait contract repeats the trait and type names"
