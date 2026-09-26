@@ -413,6 +413,46 @@ pub fn account(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod span {
+        mod contains {
+            use crate::mutants::{Position, Span};
+
+            fn span(start: (u64, u64), end: (u64, u64)) -> Span {
+                Span {
+                    start: Position {
+                        line: start.0,
+                        column: start.1,
+                    },
+                    end: Position {
+                        line: end.0,
+                        column: end.1,
+                    },
+                }
+            }
+
+            #[test]
+            fn includes_boundaries_and_rejects_either_outside_endpoint() {
+                let outer = span((2, 3), (4, 5));
+                for (start, end, expected) in [
+                    ((2, 3), (4, 5), true),
+                    ((3, 0), (3, u64::MAX), true),
+                    ((2, 3), (3, 0), true),
+                    ((3, 0), (4, 5), true),
+                    ((2, 2), (4, 5), false),
+                    ((1, u64::MAX), (4, 5), false),
+                    ((2, 3), (4, 6), false),
+                    ((2, 3), (5, 0), false),
+                ] {
+                    assert_eq!(outer.contains(&span(start, end)), expected);
+                }
+                let widest = span((0, 0), (u64::MAX, u64::MAX));
+                assert!(widest.contains(&widest));
+                assert!(widest.contains(&outer));
+                assert!(!outer.contains(&widest));
+            }
+        }
+    }
+
     mod position {
         mod at_or_before {
             use crate::mutants::Position;
@@ -1006,6 +1046,44 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    mod span {
+        mod contains {
+            use crate::mutants::{Position, Span};
+            use proptest::prelude::*;
+
+            fn span(start: (u64, u64), end: (u64, u64)) -> Span {
+                Span {
+                    start: Position {
+                        line: start.0,
+                        column: start.1,
+                    },
+                    end: Position {
+                        line: end.0,
+                        column: end.1,
+                    },
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn checks_both_generated_endpoint_bounds(
+                    outer_start in any::<(u64, u64)>(),
+                    outer_end in any::<(u64, u64)>(),
+                    inner_start in any::<(u64, u64)>(),
+                    inner_end in any::<(u64, u64)>(),
+                ) {
+                    let outer = span(outer_start, outer_end);
+                    let inner = span(inner_start, inner_end);
+                    prop_assert_eq!(
+                        outer.contains(&inner),
+                        outer_start <= inner_start && inner_end <= outer_end
+                    );
+                    prop_assert!(outer.contains(&outer));
+                }
+            }
+        }
+    }
+
     mod position {
         mod at_or_before {
             use crate::mutants::Position;
