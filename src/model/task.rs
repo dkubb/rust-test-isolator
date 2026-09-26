@@ -3864,6 +3864,26 @@ mod tests {
             }
         }
 
+        mod end {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            fn returns_the_exact_excluded_endpoint() {
+                for (start_line, start_column, end_line, end_column) in [
+                    (1, 1, 1, 2),
+                    (2, 9, 3, 1),
+                    (1, 1, u64::from(u32::MAX), u64::from(u32::MAX)),
+                ] {
+                    let start = SourcePosition::new(start_line, start_column)
+                        .expect("the start position builds");
+                    let end =
+                        SourcePosition::new(end_line, end_column).expect("the end position builds");
+                    let location = SourceLocation::new(start, end).expect("the location builds");
+                    assert_eq!(location.end(), end);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -6675,6 +6695,27 @@ mod proptests {
                     let expected = SourceLocation::new(expected_start, expected_end).ok();
 
                     prop_assert_eq!(source.clipped(bound_start, bound_end), expected);
+                }
+            }
+        }
+
+        mod end {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_excluded_endpoints(
+                    line in 1..=u32::MAX,
+                    column in 2..=u32::MAX,
+                ) {
+                    let start = SourcePosition::new(u64::from(line), 1)
+                        .expect("the generated start builds");
+                    let end = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated end builds");
+                    let location = SourceLocation::new(start, end)
+                        .expect("the generated location builds");
+                    prop_assert_eq!(location.end(), end);
                 }
             }
         }
