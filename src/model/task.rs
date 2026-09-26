@@ -2810,6 +2810,22 @@ mod tests {
     }
 
     mod job_limit {
+        mod is_serial {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn distinguishes_one_job_from_both_parallel_bounds() {
+                for (jobs, expected) in [(1, true), (2, false), (MAX_JOBS, false)] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+
+                    assert_eq!(limit.is_serial(), expected);
+                }
+            }
+        }
+
         mod get {
             use crate::model::task::{JobLimit, MAX_JOBS};
             use core::num::NonZeroUsize;
@@ -4783,6 +4799,28 @@ mod proptests {
     }
 
     mod job_limit {
+        mod is_serial {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn classifies_generated_serial_and_parallel_limits(
+                    (jobs, expected) in prop_oneof![
+                        Just((1, true)),
+                        (2..=MAX_JOBS).prop_map(|jobs| (jobs, false)),
+                    ],
+                ) {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the generated count is positive");
+                    let limit = JobLimit::new(count).expect("the generated limit is admitted");
+
+                    prop_assert_eq!(limit.is_serial(), expected);
+                }
+            }
+        }
+
         mod get {
             use crate::model::task::{JobLimit, MAX_JOBS};
             use core::num::NonZeroUsize;
