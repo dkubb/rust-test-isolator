@@ -1897,6 +1897,21 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod capture {
+        mod retained {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn returns_retained_text_for_complete_truncated_and_empty_captures() {
+                let complete = Capture::new("output", 6).expect("the complete fixture must build");
+                let truncated =
+                    Capture::new("out", 4096).expect("the truncated fixture must build");
+
+                assert_eq!(complete.retained(), "output");
+                assert_eq!(truncated.retained(), "out");
+                assert_eq!(Capture::empty().retained(), "");
+            }
+        }
+
         mod new {
             use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
 
@@ -4118,6 +4133,29 @@ mod tests {
 )]
 mod proptests {
     mod capture {
+        mod retained {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_retained_text_independently_of_dropped_bytes(
+                    text in "[a-z]{0,32}",
+                    tail in "[a-z]{0,16}",
+                ) {
+                    let retained_length = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let dropped_length = u64::try_from(tail.len())
+                        .expect("the generated dropped length must fit");
+                    let capture = Capture::new(
+                        &text, retained_length.wrapping_add(dropped_length)
+                    ).expect("the generated capture must build");
+
+                    prop_assert_eq!(capture.retained(), text);
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
             use proptest::prelude::*;
