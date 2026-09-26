@@ -418,6 +418,34 @@ mod tests {
         reason = "RTI's Error trait contract repeats the trait and type names"
     )]
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::mutants::Error;
+
+                    #[test]
+                    fn renders_each_failure_with_its_context() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let expected =
+                            format!("mutants output did not match the proven schema: {source}");
+                        assert_eq!(Error::Parse { source }.to_string(), expected);
+                        assert_eq!(
+                            Error::EmptySelection.to_string(),
+                            "an exact mutant selection requires at least one name"
+                        );
+                        assert_eq!(
+                            Error::Unaccounted {
+                                detail: "missing mutant".to_owned()
+                            }
+                            .to_string(),
+                            "mutant accounting failed: missing mutant"
+                        );
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
@@ -953,6 +981,37 @@ mod proptests {
         reason = "RTI's Error trait contract repeats the trait and type names"
     )]
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::mutants::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_failure_details(
+                            text in "[a-z]{0,32}",
+                            detail in ".{0,32}",
+                        ) {
+                            let document = format!("\"{text}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let expected = format!(
+                                "mutants output did not match the proven schema: {source}"
+                            );
+                            prop_assert_eq!(Error::Parse { source }.to_string(), expected);
+                            prop_assert_eq!(
+                                Error::EmptySelection.to_string(),
+                                "an exact mutant selection requires at least one name"
+                            );
+                            let accounting_message = format!("mutant accounting failed: {detail}");
+                            prop_assert_eq!(Error::Unaccounted { detail }.to_string(), accounting_message);
+                        }
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
