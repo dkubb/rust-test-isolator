@@ -1896,6 +1896,22 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod coverage_claim {
+        mod boundary {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn names_the_task_owned_span_for_both_count_bounds() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.boundary(), "task-target-owned-source-span");
+                }
+            }
+        }
+    }
+
     mod capture {
         mod total_bytes {
             use crate::model::task::Capture;
@@ -4175,6 +4191,27 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod coverage_claim {
+        mod boundary {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_the_owned_span_for_every_generated_positive_count(
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.boundary(), "task-target-owned-source-span");
+                }
+            }
+        }
+    }
+
     mod capture {
         mod total_bytes {
             use crate::model::task::Capture;
