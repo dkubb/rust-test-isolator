@@ -1897,6 +1897,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod external_command {
+        mod program {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn returns_plain_spaced_and_unicode_executable_spellings_unchanged() {
+                for program in ["cargo", "./tools/Command name", "./tools/\u{39b}"] {
+                    let command = ExternalCommand::new(
+                        program.to_owned(),
+                        vec!["unrelated argument".to_owned()],
+                    );
+
+                    assert_eq!(command.program(), program);
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::ExternalCommand;
 
@@ -4343,6 +4359,27 @@ mod tests {
 )]
 mod proptests {
     mod external_command {
+        mod program {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_executable_spelling_unchanged(
+                    program in prop_oneof![
+                        "[a-zA-Z][a-zA-Z0-9_/ .-]{0,32}",
+                        "\u{3bb}[a-z]{0,16}",
+                    ],
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program.clone(), arguments);
+
+                    prop_assert_eq!(command.program(), program.as_str());
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::ExternalCommand;
             use proptest::collection::vec;
