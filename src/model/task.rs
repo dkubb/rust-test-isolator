@@ -1897,6 +1897,20 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod coverage_claim {
+        mod kind {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn names_the_source_level_union_at_both_count_bounds() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.kind(), "source-level-union");
+                }
+            }
+        }
+
         mod generated_function_count {
             use crate::model::task::CoverageClaim;
             use core::num::NonZeroUsize;
@@ -4206,6 +4220,25 @@ mod tests {
 )]
 mod proptests {
     mod coverage_claim {
+        mod kind {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_the_source_level_union_for_each_positive_count(
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.kind(), "source-level-union");
+                }
+            }
+        }
+
         mod generated_function_count {
             use crate::model::task::CoverageClaim;
             use core::num::NonZeroUsize;
