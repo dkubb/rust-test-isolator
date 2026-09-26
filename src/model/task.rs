@@ -2549,6 +2549,22 @@ mod tests {
     }
 
     mod observation {
+        mod command {
+            use crate::model::task::{ExternalCommand, Observation};
+
+            #[test]
+            fn distinguishes_absence_from_the_exact_attached_command() {
+                let blank = Observation::blank();
+                assert_eq!(blank.command(), None);
+                let command = ExternalCommand::new(
+                    "cargo".to_owned(),
+                    vec!["test".to_owned(), "--exact".to_owned()],
+                );
+                let observed = blank.with_command(command.clone());
+                assert_eq!(observed.command(), Some(&command));
+            }
+        }
+
         mod blank {
             use crate::model::task::{Capture, Observation};
 
@@ -4541,6 +4557,29 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod command {
+            use crate::model::task::{ExternalCommand, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_command_identity(
+                    attached in any::<bool>(),
+                    program in "[a-z]{0,16}",
+                    arguments in prop::collection::vec("[a-z ]{0,12}", 0..8),
+                ) {
+                    let command = ExternalCommand::new(program, arguments);
+                    let observed = if attached {
+                        Observation::blank().with_command(command.clone())
+                    } else {
+                        Observation::blank()
+                    };
+                    let expected = attached.then_some(&command);
+                    prop_assert_eq!(observed.command(), expected);
+                }
+            }
+        }
+
         mod blank {
             use crate::model::task::{Capture, ExternalCommand, Observation};
             use proptest::prelude::*;
