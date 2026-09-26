@@ -1897,6 +1897,32 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod external_command {
+        mod new {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn retains_the_executable_and_exact_ordered_arguments() {
+                for (program, arguments) in [
+                    ("cargo", Vec::new()),
+                    (
+                        "./tools/command name",
+                        vec![
+                            "-x".to_owned(),
+                            "-x".to_owned(),
+                            String::new(),
+                            "two words".to_owned(),
+                            "\u{3bb}".to_owned(),
+                        ],
+                    ),
+                ] {
+                    let command = ExternalCommand::new(program.to_owned(), arguments.clone());
+
+                    assert_eq!(command.program(), program);
+                    assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+
         mod arguments {
             use crate::model::task::ExternalCommand;
 
@@ -4317,6 +4343,25 @@ mod tests {
 )]
 mod proptests {
     mod external_command {
+        mod new {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_executable_and_argument_vector(
+                    program in "[a-z][a-z0-9_/ .-]{0,32}",
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program.clone(), arguments.clone());
+
+                    prop_assert_eq!(command.program(), program.as_str());
+                    prop_assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+
         mod arguments {
             use crate::model::task::ExternalCommand;
             use proptest::collection::vec;
