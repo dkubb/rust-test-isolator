@@ -1900,6 +1900,44 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod task_scope {
+        mod mode {
+            use super::super::{contracts, key};
+            use crate::cli::Mode;
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::TaskScope;
+
+            #[test]
+            fn maps_every_scope_to_its_exact_mode() {
+                let function = key("scope_mapping");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, Mode::Test),
+                    (
+                        TaskScope::TestUnitAndProperty {
+                            unit: unit.clone(),
+                            property: property.clone(),
+                        },
+                        Mode::Test,
+                    ),
+                    (
+                        TaskScope::CoverageUnit { unit: unit.clone() },
+                        Mode::Coverage,
+                    ),
+                    (
+                        TaskScope::CoverageProperty {
+                            property: property.clone(),
+                        },
+                        Mode::Coverage,
+                    ),
+                    (TaskScope::MutationUnit { unit }, Mode::Mutation),
+                    (TaskScope::MutationProperty { property }, Mode::Mutation),
+                ] {
+                    assert_eq!(scope.mode(), expected);
+                }
+            }
+        }
+
         mod discriminator {
             use super::super::{contracts, key};
             use crate::model::contract::{Property, Unit};
@@ -5167,6 +5205,91 @@ mod tests {
 )]
 mod proptests {
     mod task_scope {
+        mod mode {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
+                TestBinaryId, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use crate::model::task::TaskScope;
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated target key"
+            )]
+            fn key(name: &str) -> FunctionKey {
+                FunctionKey {
+                    target: CargoTarget {
+                        package: PackageName::parse("rust-test-isolator")
+                            .expect("the fixture package parses"),
+                        name: TargetName::parse("rust-test-isolator")
+                            .expect("the fixture target parses"),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: ModulePath::parse("model").expect("the fixture module must parse"),
+                    owner: Owner::Free,
+                    name: Identifier::parse(name).expect("the fixture name must parse"),
+                }
+            }
+
+            fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
+            where
+                Class: ClassTag,
+            {
+                let contract =
+                    Identifier::parse(function.name.text()).expect("the fixture name parses");
+                let name = format!(
+                    "model::{}::{}::covers_the_contract",
+                    Class::CLASS.module_name(),
+                    function.name
+                );
+                ContractSet::new(
+                    function.clone(),
+                    ContractPrefix::<Class>::new(
+                        ModulePath::parse("model").expect("the fixture module must parse"),
+                        contract,
+                    ),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package: PackageName::parse("rust-test-isolator")
+                                .expect("the fixture package must parse"),
+                            target: TargetName::parse("rust-test-isolator")
+                                .expect("the fixture target parses"),
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the fixture binary ID parses"),
+                        },
+                        name: TestName::parse(&name).expect("the fixture test name must parse"),
+                    }],
+                )
+                .expect("one covered test builds a contract set")
+            }
+
+            proptest! {
+                #[test]
+                fn maps_every_generated_contract_scope_to_its_mode(name in "[a-z]{1,16}") {
+                    let function = key(&name);
+                    let unit = contracts::<Unit>(&function);
+                    let property = contracts::<Property>(&function);
+                    for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, Mode::Test),
+                    (TaskScope::TestUnitAndProperty { unit: unit.clone(), property: property.clone() }, Mode::Test),
+                    (TaskScope::CoverageUnit { unit: unit.clone() }, Mode::Coverage),
+                    (TaskScope::CoverageProperty { property: property.clone() }, Mode::Coverage),
+                    (TaskScope::MutationUnit { unit }, Mode::Mutation),
+                    (TaskScope::MutationProperty { property }, Mode::Mutation),
+                ] {
+                        prop_assert_eq!(scope.mode(), expected);
+                    }
+                }
+            }
+        }
+
         mod discriminator {
             use crate::model::contract::{
                 BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
