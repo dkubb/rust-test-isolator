@@ -1899,6 +1899,25 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod task_discriminator {
+        mod name {
+            use crate::model::task::TaskDiscriminator;
+
+            #[test]
+            fn names_every_discriminator_exactly() {
+                for (discriminator, expected) in [
+                    (TaskDiscriminator::Test, "test"),
+                    (TaskDiscriminator::CoverageUnit, "coverage-unit"),
+                    (TaskDiscriminator::CoverageProperty, "coverage-property"),
+                    (TaskDiscriminator::MutationUnit, "mutation-unit"),
+                    (TaskDiscriminator::MutationProperty, "mutation-property"),
+                ] {
+                    assert_eq!(discriminator.name(), expected);
+                }
+            }
+        }
+    }
+
     mod task {
         mod target {
             use super::super::{key, target as fixture_target, test_scope};
@@ -5018,6 +5037,28 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod task_discriminator {
+        mod name {
+            use crate::model::task::TaskDiscriminator;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_discriminator_name_mappings(
+                    (discriminator, expected) in prop_oneof![
+                        Just((TaskDiscriminator::Test, "test")),
+                        Just((TaskDiscriminator::CoverageUnit, "coverage-unit")),
+                        Just((TaskDiscriminator::CoverageProperty, "coverage-property")),
+                        Just((TaskDiscriminator::MutationUnit, "mutation-unit")),
+                        Just((TaskDiscriminator::MutationProperty, "mutation-property")),
+                    ],
+                ) {
+                    prop_assert_eq!(discriminator.name(), expected);
+                }
+            }
+        }
+    }
+
     mod task {
         mod target {
             use crate::model::contract::{
