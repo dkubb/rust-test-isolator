@@ -2549,6 +2549,20 @@ mod tests {
     }
 
     mod observation {
+        mod blank {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn creates_empty_captures_without_optional_evidence() {
+                let observed = Observation::blank();
+                assert_eq!(observed.stdout(), &Capture::empty());
+                assert_eq!(observed.stderr(), &Capture::empty());
+                assert!(observed.command().is_none());
+                assert!(observed.coverage_claim().is_none());
+                assert!(observed.mutation_evidence().is_none());
+            }
+        }
+
         mod captured {
             use crate::model::task::{Capture, Observation};
 
@@ -4527,6 +4541,37 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod blank {
+            use crate::model::task::{Capture, ExternalCommand, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn creates_fresh_empty_observations_after_generated_process_evidence(
+                    output in "[a-z]{0,32}",
+                    program in "[a-z]{1,16}",
+                ) {
+                    let total = u64::try_from(output.len())
+                        .expect("the generated capture length fits");
+                    let capture = Capture::new(&output, total)
+                        .expect("the generated capture is valid");
+                    let command = ExternalCommand::new(program, Vec::new());
+                    let previous = Observation::captured(capture.clone(), capture.clone())
+                        .with_command(command.clone());
+                    let blank = Observation::blank();
+
+                    prop_assert_eq!(blank.stdout(), &Capture::empty());
+                    prop_assert_eq!(blank.stderr(), &Capture::empty());
+                    prop_assert!(blank.command().is_none());
+                    prop_assert!(blank.coverage_claim().is_none());
+                    prop_assert!(blank.mutation_evidence().is_none());
+                    prop_assert_eq!(previous.stdout(), &capture);
+                    prop_assert_eq!(previous.stderr(), &capture);
+                    prop_assert_eq!(previous.command(), Some(&command));
+                }
+            }
+        }
+
         mod captured {
             use crate::model::task::{Capture, Observation};
             use proptest::prelude::*;
