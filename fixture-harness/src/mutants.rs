@@ -768,6 +768,7 @@ mod tests {
 
     mod exact_selection_regex {
         use super::{Workspace, exact_selection_regex, list};
+        use crate::mutants::Error;
 
         #[test]
         fn escapes_every_reserved_character_through_the_public_projection() {
@@ -802,7 +803,7 @@ mod tests {
         #[test]
         fn rejects_an_empty_selection() {
             assert!(
-                exact_selection_regex(&[]).is_err(),
+                matches!(exact_selection_regex(&[]), Err(Error::EmptySelection)),
                 "an exact selection requires at least one mutant name"
             );
         }
@@ -1347,10 +1348,29 @@ mod proptests {
 
     mod exact_selection_regex {
         use super::{META, exact_selection_regex};
+        use crate::mutants::Error;
         use proptest::prelude::*;
         use proptest::{collection, sample};
 
         proptest! {
+            #[test]
+            fn projects_generated_name_lists_or_refuses_empty_selections(
+                names in collection::vec("[a-z]{0,16}", 0..16),
+            ) {
+                let references: Vec<_> = names.iter().map(String::as_str).collect();
+                if names.is_empty() {
+                    prop_assert!(
+                        matches!(exact_selection_regex(&references), Err(Error::EmptySelection)),
+                        "an empty selection must fail with its exact error"
+                    );
+                } else {
+                    prop_assert_eq!(
+                        exact_selection_regex(&references).expect("a nonempty selection must render"),
+                        format!("^(?:{})$", names.join("|"))
+                    );
+                }
+            }
+
             #[test]
             fn preserves_generated_mixed_literal_and_reserved_fragments(
                 fragments in collection::vec(sample::select(vec![
