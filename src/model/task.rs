@@ -1900,6 +1900,124 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod task {
+        /// The `Task::new` contract.
+        mod new {
+            use super::super::{contracts, key, target, test_scope};
+            use crate::cli::Mode;
+            use crate::model::contract::{Property, TestClass, Unit};
+            use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
+
+            #[test]
+            fn derives_the_identity_from_the_target_and_the_scope() {
+                let function = key("double");
+                let built = Task::new(target(function.clone()), test_scope(&function))
+                    .expect("a scope naming its own target builds a task");
+                assert_eq!(built.id().target, function);
+                assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+                assert_eq!(built.target().key(), &function);
+                assert_eq!(built.scope().discriminator(), TaskDiscriminator::Test);
+            }
+
+            #[test]
+            fn accepts_a_unit_only_default_contract_for_its_target() {
+                let function = key("version");
+                let scope = TaskScope::TestUnit {
+                    unit: contracts::<Unit>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a unit-only contract naming its target must build");
+
+                assert_eq!(built.mode(), Mode::Test);
+                assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+            }
+
+            #[test]
+            fn accepts_a_unit_coverage_contract_for_its_target() {
+                let function = key("double");
+                let scope = TaskScope::CoverageUnit {
+                    unit: contracts::<Unit>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a unit coverage contract naming its target must build");
+                assert_eq!(built.id().discriminator, TaskDiscriminator::CoverageUnit);
+            }
+
+            #[test]
+            fn accepts_a_property_coverage_contract_for_its_target() {
+                let function = key("double");
+                let scope = TaskScope::CoverageProperty {
+                    property: contracts::<Property>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a property coverage contract naming its target must build");
+                assert_eq!(
+                    built.id().discriminator,
+                    TaskDiscriminator::CoverageProperty
+                );
+            }
+
+            #[test]
+            fn renders_the_identity_with_its_discriminator() {
+                let function = key("double");
+                let built = Task::new(target(function.clone()), test_scope(&function))
+                    .expect("a scope naming its own target builds a task");
+                assert_eq!(built.id().to_string(), "model::double#test");
+            }
+
+            #[test]
+            fn rejects_a_unit_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::TestUnitAndProperty {
+                    unit: contracts::<Unit>(&key("triple")),
+                    property: contracts::<Property>(&function),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Unit,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_property_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::TestUnitAndProperty {
+                    unit: contracts::<Unit>(&function),
+                    property: contracts::<Property>(&key("triple")),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Property,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_mutation_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::MutationUnit {
+                    unit: contracts::<Unit>(&key("triple")),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Unit,
+                    })
+                );
+            }
+        }
+
         mod mode {
             use super::super::{contracts, key, target};
             use crate::cli::Mode;
@@ -3707,124 +3825,6 @@ mod tests {
         }
     }
 
-    /// The `Task::new` contract.
-    mod task_new {
-        use super::{contracts, key, target, test_scope};
-        use crate::cli::Mode;
-        use crate::model::contract::{Property, TestClass, Unit};
-        use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
-
-        #[test]
-        fn derives_the_identity_from_the_target_and_the_scope() {
-            let function = key("double");
-            let built = Task::new(target(function.clone()), test_scope(&function))
-                .expect("a scope naming its own target builds a task");
-            assert_eq!(built.id().target, function);
-            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
-            assert_eq!(built.target().key(), &function);
-            assert_eq!(built.scope().discriminator(), TaskDiscriminator::Test);
-        }
-
-        #[test]
-        fn accepts_a_unit_only_default_contract_for_its_target() {
-            let function = key("version");
-            let scope = TaskScope::TestUnit {
-                unit: contracts::<Unit>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a unit-only contract naming its target must build");
-
-            assert_eq!(built.mode(), Mode::Test);
-            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
-        }
-
-        #[test]
-        fn accepts_a_unit_coverage_contract_for_its_target() {
-            let function = key("double");
-            let scope = TaskScope::CoverageUnit {
-                unit: contracts::<Unit>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a unit coverage contract naming its target must build");
-            assert_eq!(built.id().discriminator, TaskDiscriminator::CoverageUnit);
-        }
-
-        #[test]
-        fn accepts_a_property_coverage_contract_for_its_target() {
-            let function = key("double");
-            let scope = TaskScope::CoverageProperty {
-                property: contracts::<Property>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a property coverage contract naming its target must build");
-            assert_eq!(
-                built.id().discriminator,
-                TaskDiscriminator::CoverageProperty
-            );
-        }
-
-        #[test]
-        fn renders_the_identity_with_its_discriminator() {
-            let function = key("double");
-            let built = Task::new(target(function.clone()), test_scope(&function))
-                .expect("a scope naming its own target builds a task");
-            assert_eq!(built.id().to_string(), "model::double#test");
-        }
-
-        #[test]
-        fn rejects_a_unit_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::TestUnitAndProperty {
-                unit: contracts::<Unit>(&key("triple")),
-                property: contracts::<Property>(&function),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_property_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::TestUnitAndProperty {
-                unit: contracts::<Unit>(&function),
-                property: contracts::<Property>(&key("triple")),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Property,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_mutation_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::MutationUnit {
-                unit: contracts::<Unit>(&key("triple")),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                })
-            );
-        }
-    }
-
     mod source_position {
         /// The `SourcePosition::new` contract.
         mod new {
@@ -4973,6 +4973,94 @@ mod tests {
 )]
 mod proptests {
     mod task {
+        mod new {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestClass,
+                TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Error, Task, TaskDiscriminator, TaskId, TaskScope};
+            use proptest::prelude::*;
+
+            fn inputs(name: &str) -> (TargetFunction, TaskScope) {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                (target, TaskScope::TestUnit { unit })
+            }
+
+            proptest! {
+                #[test]
+                fn admits_only_contracts_naming_the_generated_target(
+                    name in "[a-z]{1,16}", foreign in any::<bool>(),
+                ) {
+                    let (target, own_scope) = inputs(&name);
+                    let (other, other_scope) = inputs(&format!("foreign_{name}"));
+                    let scope = if foreign { other_scope } else { own_scope };
+                    let result = Task::new(target.clone(), scope.clone());
+                    if foreign {
+                        prop_assert_eq!(result, Err(Error::ForeignContract {
+                            target: target.key().qualified(),
+                            contract: other.key().qualified(), class: TestClass::Unit,
+                        }));
+                    } else {
+                        let request = result.expect("the matching contract is admitted");
+                        prop_assert_eq!(request.id(), &TaskId {
+                            target: target.key().clone(), discriminator: TaskDiscriminator::Test,
+                        });
+                        prop_assert_eq!(request.target(), &target);
+                        prop_assert_eq!(request.scope(), &scope);
+                    }
+                }
+            }
+        }
+
         mod mode {
             use crate::cli::Mode;
             use crate::model::contract::{
