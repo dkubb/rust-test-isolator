@@ -2549,6 +2549,24 @@ mod tests {
     }
 
     mod mutation_evidence {
+        mod unviable {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn preserves_order_duplicates_and_empty_unviable_sets() {
+                let first = mutation_candidate("first", 2);
+                let second = mutation_candidate("second", 3);
+                let unviable = vec![second, first.clone(), first];
+                let evidence =
+                    MutationEvidence::new(vec![mutation_candidate("caught", 4)], unviable.clone());
+                assert_eq!(evidence.unviable(), unviable);
+                let empty =
+                    MutationEvidence::new(vec![mutation_candidate("caught", 4)], Vec::new());
+                assert!(empty.unviable().is_empty());
+            }
+        }
+
         mod new {
             use super::super::mutation_candidate;
             use crate::model::task::MutationEvidence;
@@ -4409,6 +4427,25 @@ mod tests {
 )]
 mod proptests {
     mod mutation_evidence {
+        mod unviable {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_unviable_candidates_without_projection(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let unviable = names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(
+                        vec![mutation_candidate("caught", 4)], unviable.clone(),
+                    );
+                    prop_assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
         mod new {
             use crate::model::task::{MutationEvidence, tests::mutation_candidate};
             use proptest::prelude::*;
