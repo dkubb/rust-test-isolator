@@ -874,6 +874,31 @@ mod tests {
 
     mod account {
         use super::{LIST, OUTCOMES, Summary, account, parse_list, parse_outcomes};
+        use crate::mutants::{Outcome, Scenario};
+
+        #[test]
+        fn rejects_duplicate_outcomes_instead_of_overwriting_a_verdict() {
+            let planned: Vec<_> = parse_list(LIST)
+                .expect("the capture must parse")
+                .into_iter()
+                .filter(|mutant| mutant.package == "alpha")
+                .collect();
+            let mut outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            let first = planned.first().expect("the capture plans mutants");
+            outcomes.outcomes.push(Outcome {
+                scenario: Scenario::Mutant(first.clone()),
+                summary: Summary::CaughtMutant,
+            });
+            let failure =
+                account(&planned, &outcomes).expect_err("a second outcome for one name must fail");
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "mutant accounting failed: mutant {:?} has more than one outcome",
+                    first.name
+                )
+            );
+        }
 
         #[test]
         fn maps_every_planned_alpha_mutant_to_exactly_one_verdict() {
@@ -1046,6 +1071,112 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    mod account {
+        use crate::mutants::{Mutant, Outcome, Outcomes, Scenario, Summary, account, parse_list};
+        use proptest::collection;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        fn document(planned: &[Mutant], summaries: &[Summary]) -> Outcomes {
+            let count = |summary| {
+                u64::try_from(
+                    summaries
+                        .iter()
+                        .filter(|&&actual| actual == summary)
+                        .count(),
+                )
+                .expect("the fixture count fits u64")
+            };
+            let mut outcomes = vec![Outcome {
+                scenario: Scenario::Baseline,
+                summary: Summary::Success,
+            }];
+            outcomes.extend(
+                planned
+                    .iter()
+                    .zip(summaries)
+                    .map(|(mutant, &summary)| Outcome {
+                        scenario: Scenario::Mutant(mutant.clone()),
+                        summary,
+                    }),
+            );
+            Outcomes {
+                outcomes,
+                total_mutants: u64::try_from(planned.len()).expect("the fixture count fits u64"),
+                missed: count(Summary::MissedMutant),
+                caught: count(Summary::CaughtMutant),
+                timeout: count(Summary::Timeout),
+                unviable: count(Summary::Unviable),
+                cargo_mutants_version: "27.1.0".to_owned(),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn accounts_generated_names_and_rejects_invalid_inventories(
+                prefix in "[a-z|.]{0,12}",
+                summaries in collection::vec(prop_oneof![
+                    Just(Summary::CaughtMutant),
+                    Just(Summary::MissedMutant),
+                    Just(Summary::Timeout),
+                    Just(Summary::Unviable),
+                ], 1..12),
+            ) {
+                let template = parse_list(include_str!("../fixtures/mutants/list.json"))
+                    .expect("the captured listing must parse")
+                    .into_iter().next().expect("the capture contains mutants");
+                let planned: Vec<_> = summaries.iter().enumerate().map(|(index, _summary)| {
+                    let mut mutant = template.clone();
+                    mutant.name = format!("{prefix}-{index}");
+                    mutant
+                }).collect();
+                let expected: BTreeMap<_, _> = planned.iter().zip(&summaries)
+                    .map(|(mutant, &summary)| (mutant.name.clone(), summary)).collect();
+                prop_assert_eq!(
+                    account(&planned, &document(&planned, &summaries))
+                        .expect("every planned name has exactly one outcome"),
+                    expected
+                );
+                prop_assert_eq!(
+                    account(&[], &document(&[], &[])).expect("the baseline is not a mutant"),
+                    BTreeMap::new()
+                );
+
+                let mut missing = document(&planned, &summaries);
+                let _removed = missing.outcomes.pop().expect("the generated inventory is nonempty");
+                let last = planned.last().expect("the generated plan is nonempty");
+                prop_assert_eq!(
+                    account(&planned, &missing).expect_err("a missing outcome must fail").to_string(),
+                    format!("mutant accounting failed: planned mutant {:?} has no outcome", last.name)
+                );
+
+                let first = planned.first().expect("the generated plan is nonempty");
+                let mut duplicate = document(&planned, &summaries);
+                duplicate.outcomes.push(Outcome {
+                    scenario: Scenario::Mutant(first.clone()),
+                    summary: Summary::CaughtMutant,
+                });
+                prop_assert_eq!(
+                    account(&planned, &duplicate).expect_err("a duplicate outcome must fail").to_string(),
+                    format!("mutant accounting failed: mutant {:?} has more than one outcome", first.name)
+                );
+
+                let mut extra_mutant = template;
+                extra_mutant.name = format!("{prefix}-unplanned");
+                let mut extra = document(&planned, &summaries);
+                extra.outcomes.push(Outcome {
+                    scenario: Scenario::Mutant(extra_mutant),
+                    summary: Summary::CaughtMutant,
+                });
+                let extra_count = planned.len().checked_add(1).expect("the bounded count fits usize");
+                prop_assert_eq!(
+                    account(&planned, &extra).expect_err("an unplanned outcome must fail").to_string(),
+                    format!("mutant accounting failed: {extra_count} outcomes for {} planned mutants", planned.len())
+                );
+            }
+        }
+    }
+
     mod span {
         mod contains {
             use crate::mutants::{Position, Span};
