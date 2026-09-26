@@ -3830,6 +3830,40 @@ mod tests {
     }
 
     mod source_location {
+        mod clipped {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            fn position(line: u64, column: u64) -> SourcePosition {
+                SourcePosition::new(line, column).expect("the fixture position must build")
+            }
+
+            fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+                SourceLocation::new(position(start.0, start.1), position(end.0, end.1))
+                    .expect("the fixture location must build")
+            }
+
+            #[test]
+            fn retains_the_exact_overlap() {
+                let source = location((2, 1), (5, 1));
+                let clipped = source.clipped(position(3, 1), position(6, 1));
+                assert_eq!(clipped, Some(location((3, 1), (5, 1))));
+            }
+
+            #[test]
+            fn retains_the_source_start_inside_wider_bounds() {
+                let source = location((2, 1), (5, 1));
+                let clipped = source.clipped(position(1, 1), position(4, 1));
+                assert_eq!(clipped, Some(location((2, 1), (4, 1))));
+            }
+
+            #[test]
+            fn rejects_disjoint_bounds() {
+                let source = location((2, 1), (3, 1));
+                let clipped = source.clipped(position(3, 1), position(4, 1));
+                assert_eq!(clipped, None);
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -3899,47 +3933,6 @@ mod tests {
                 ],
                 "each refusal must retain its exact invalid bounds"
             );
-        }
-    }
-
-    /// The `SourceLocation::clipped` contract.
-    mod source_location_clipped {
-        use crate::model::task::{SourceLocation, SourcePosition};
-
-        fn position(line: u64, column: u64) -> SourcePosition {
-            SourcePosition::new(line, column).expect("the fixture position must build")
-        }
-
-        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
-            SourceLocation::new(position(start.0, start.1), position(end.0, end.1))
-                .expect("the fixture location must build")
-        }
-
-        #[test]
-        fn retains_the_exact_overlap() {
-            let source = location((2, 1), (5, 1));
-
-            let clipped = source.clipped(position(3, 1), position(6, 1));
-
-            assert_eq!(clipped, Some(location((3, 1), (5, 1))));
-        }
-
-        #[test]
-        fn retains_the_source_start_inside_wider_bounds() {
-            let source = location((2, 1), (5, 1));
-
-            let clipped = source.clipped(position(1, 1), position(4, 1));
-
-            assert_eq!(clipped, Some(location((2, 1), (4, 1))));
-        }
-
-        #[test]
-        fn rejects_disjoint_bounds() {
-            let source = location((2, 1), (3, 1));
-
-            let clipped = source.clipped(position(3, 1), position(4, 1));
-
-            assert_eq!(clipped, None);
         }
     }
 
@@ -6656,6 +6649,36 @@ mod proptests {
     }
 
     mod source_location {
+        mod clipped {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_the_exact_generated_half_open_intersection(
+                    source_line in 1..=u32::from(u16::MAX),
+                    source_width in 1..=u32::from(u16::MAX),
+                    bound_start_line in 1..=u32::from(u16::MAX),
+                    bound_end_line in 1..=u32::from(u16::MAX),
+                ) {
+                    let start = SourcePosition::new(u64::from(source_line), 1)
+                        .expect("the generated source start builds");
+                    let end = SourcePosition::new(u64::from(source_line.wrapping_add(source_width)), 1)
+                        .expect("the generated source end builds");
+                    let bound_start = SourcePosition::new(u64::from(bound_start_line), 1)
+                        .expect("the generated bound start builds");
+                    let bound_end = SourcePosition::new(u64::from(bound_end_line), 1)
+                        .expect("the generated bound end builds");
+                    let source = SourceLocation::new(start, end).expect("the source is nonempty");
+                    let expected_start = start.max(bound_start);
+                    let expected_end = end.min(bound_end);
+                    let expected = SourceLocation::new(expected_start, expected_end).ok();
+
+                    prop_assert_eq!(source.clipped(bound_start, bound_end), expected);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
