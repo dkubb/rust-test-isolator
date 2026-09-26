@@ -2549,6 +2549,40 @@ mod tests {
     }
 
     mod observation {
+        mod with_coverage_claim {
+            use super::super::{claim, mutation_candidate};
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+            };
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn attaches_and_replaces_claims_without_changing_other_evidence() {
+                let populated = Observation::captured(
+                    Capture::new("output", 12).expect("the output fixture is valid"),
+                    Capture::new("error", 5).expect("the error fixture is valid"),
+                )
+                .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                .with_mutation_evidence(MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    Vec::new(),
+                ));
+                let replacement = CoverageClaim::source_level_union(
+                    NonZeroUsize::new(usize::MAX).expect("the count is positive"),
+                );
+                for original in [Observation::blank(), populated] {
+                    let attached = original.clone().with_coverage_claim(claim());
+                    assert_eq!(attached.coverage_claim(), Some(&claim()));
+                    let replaced = attached.with_coverage_claim(replacement);
+                    assert_eq!(replaced.coverage_claim(), Some(&replacement));
+                    assert_eq!(replaced.command(), original.command());
+                    assert_eq!(replaced.stdout(), original.stdout());
+                    assert_eq!(replaced.stderr(), original.stderr());
+                    assert_eq!(replaced.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
         mod with_command {
             use super::super::{claim, mutation_candidate};
             use crate::model::task::{Capture, ExternalCommand, MutationEvidence, Observation};
@@ -4657,6 +4691,42 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod with_coverage_claim {
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+            };
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn replaces_generated_claims_while_preserving_unrelated_fields(
+                    previous_count in 1..=usize::MAX,
+                    replacement_count in 1..=usize::MAX,
+                    retained in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the generated length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture is valid");
+                    let previous = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(previous_count).expect("the previous count is positive"),
+                    );
+                    let replacement = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(replacement_count).expect("the replacement count is positive"),
+                    );
+                    let original = Observation::captured(capture, Capture::empty())
+                        .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new()))
+                        .with_coverage_claim(previous);
+                    let observed = original.clone().with_coverage_claim(replacement);
+                    prop_assert_eq!(observed.coverage_claim(), Some(&replacement));
+                    prop_assert_eq!(observed.command(), original.command());
+                    prop_assert_eq!(observed.stdout(), original.stdout());
+                    prop_assert_eq!(observed.stderr(), original.stderr());
+                    prop_assert_eq!(observed.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
         mod with_command {
             use crate::model::task::{
                 Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
