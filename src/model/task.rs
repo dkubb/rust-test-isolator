@@ -2548,6 +2548,30 @@ mod tests {
         assert_eq!(claim.generated_function_count().get(), 2);
     }
 
+    mod observation {
+        mod captured {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn retains_distinct_captures_without_attaching_metadata() {
+                for (stdout, stderr) in [
+                    (Capture::empty(), Capture::empty()),
+                    (
+                        Capture::new("output", 12).expect("the stdout capture is valid"),
+                        Capture::new("error", 5).expect("the stderr capture is valid"),
+                    ),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stdout(), &stdout);
+                    assert_eq!(observed.stderr(), &stderr);
+                    assert!(observed.command().is_none());
+                    assert!(observed.coverage_claim().is_none());
+                    assert!(observed.mutation_evidence().is_none());
+                }
+            }
+        }
+    }
+
     mod mutation_failures {
         mod new {
             use super::super::mutation_candidate;
@@ -4502,6 +4526,38 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod observation {
+        mod captured {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_independently_generated_capture_values(
+                    stdout in "[a-z]{0,32}",
+                    stderr in "[A-Z]{0,32}",
+                    extra_stdout in u64::MIN..32,
+                    extra_stderr in u64::MIN..32,
+                ) {
+                    let stdout_total = u64::try_from(stdout.len())
+                        .expect("the generated stdout length fits").wrapping_add(extra_stdout);
+                    let stderr_total = u64::try_from(stderr.len())
+                        .expect("the generated stderr length fits").wrapping_add(extra_stderr);
+                    let output = Capture::new(&stdout, stdout_total)
+                        .expect("the generated stdout capture is valid");
+                    let error = Capture::new(&stderr, stderr_total)
+                        .expect("the generated stderr capture is valid");
+                    let observed = Observation::captured(output.clone(), error.clone());
+                    prop_assert_eq!(observed.stdout(), &output);
+                    prop_assert_eq!(observed.stderr(), &error);
+                    prop_assert!(observed.command().is_none());
+                    prop_assert!(observed.coverage_claim().is_none());
+                    prop_assert!(observed.mutation_evidence().is_none());
+                }
+            }
+        }
+    }
+
     mod mutation_failures {
         mod new {
             use crate::model::task::{
