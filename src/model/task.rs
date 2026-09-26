@@ -4046,6 +4046,42 @@ mod tests {
     }
 
     pub(super) mod run_summary {
+        mod outcomes {
+            use super::super::{passed, snapshot, task};
+            use crate::cli::Mode;
+            use crate::model::task::{
+                Observation, RunSummary, TaskFailure, TaskOutcome, TerminalState,
+            };
+
+            #[test]
+            fn returns_exact_outcomes_in_canonical_task_order() {
+                let empty = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
+                    .expect("the empty summary is valid");
+                assert_eq!(empty.outcomes().count(), 0);
+                let first = TaskOutcome {
+                    task: task("alpha"),
+                    state: passed(),
+                };
+                let second = TaskOutcome {
+                    task: task("zeta"),
+                    state: TerminalState::Failed {
+                        observation: Observation::blank(),
+                        failure: TaskFailure::ZeroTestsSelected,
+                    },
+                };
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![second.clone(), first.clone()],
+                )
+                .expect("the reversed input is valid");
+                assert_eq!(
+                    summary.outcomes().cloned().collect::<Vec<_>>(),
+                    vec![first, second]
+                );
+            }
+        }
+
         mod mode {
             use super::super::snapshot;
             use crate::cli::Mode;
@@ -6181,6 +6217,134 @@ mod proptests {
     }
 
     mod run_summary {
+        mod outcomes {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName,
+                ToolVersions, Version, fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::{
+                Observation, RunSummary, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            };
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            /// One private unit-only task fixture with a distinct identity.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated task setup"
+            )]
+            fn task(name: &str) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                Task::new(target, TaskScope::TestUnit { unit }).expect("the task is admitted")
+            }
+
+            /// One private repository snapshot fixture for outcome summaries.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the summary snapshot setup"
+            )]
+            fn snapshot() -> RepositorySnapshot {
+                let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                    .expect("the object ID parses");
+                RepositorySnapshot::new(
+                    AbsolutePath::parse("/home/user/repo").expect("the root parses"),
+                    object,
+                    object,
+                    Subdirectory::Root,
+                    BuildConfiguration {
+                        target: TargetTriple::parse("aarch64-apple-darwin")
+                            .expect("the triple parses"),
+                        profile: Profile::Test,
+                        features: FeatureSelection::Default,
+                    },
+                    fixture_cargo_execution_inputs(),
+                    BTreeSet::new(),
+                    ToolVersions::new(vec![(
+                        ToolName::Rustc,
+                        Version::parse("1.97.0").expect("the compiler version parses"),
+                    )])
+                    .expect("the compiler pin is admitted"),
+                )
+                .expect("the snapshot is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn returns_generated_outcomes_in_canonical_order(
+                    passing in prop::collection::vec(any::<bool>(), 0..32),
+                ) {
+                    let mut expected = passing.iter().enumerate().map(|(index, success)| {
+                        let state = if *success {
+                            TerminalState::Passed { observation: Observation::blank() }
+                        } else {
+                            TerminalState::Failed { observation: Observation::blank(), failure: TaskFailure::ZeroTestsSelected }
+                        };
+                        TaskOutcome { task: task(&format!("function_{index}")), state }
+                    }).collect::<Vec<_>>();
+                    expected.sort_by_key(|outcome| outcome.task.id().clone());
+                    let mut reversed = expected.clone();
+                    reversed.reverse();
+                    let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, reversed)
+                        .expect("the generated summary is admitted");
+                    prop_assert_eq!(summary.outcomes().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
         mod mode {
             use crate::cli::Mode;
             use crate::model::repository::{
