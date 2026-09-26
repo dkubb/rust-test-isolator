@@ -2549,6 +2549,33 @@ mod tests {
     }
 
     mod mutation_failures {
+        mod new {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+            use core::iter::once;
+
+            #[test]
+            fn retains_the_required_finding_and_every_tail_identity() {
+                let first = MutationFailure {
+                    candidate: mutation_candidate("required", 2),
+                    kind: MutationFailureKind::Unaccounted,
+                };
+                let surviving = MutationFailure {
+                    candidate: mutation_candidate("surviving", 3),
+                    kind: MutationFailureKind::Surviving,
+                };
+                let timed_out = MutationFailure {
+                    candidate: mutation_candidate("timed-out", 4),
+                    kind: MutationFailureKind::TimedOut,
+                };
+                for rest in [Vec::new(), vec![timed_out, surviving, first.clone()]] {
+                    let expected = once(first.clone()).chain(rest.clone()).collect::<Vec<_>>();
+                    let failures = MutationFailures::new(first.clone(), rest);
+                    assert_eq!(failures.iter().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
         mod iter {
             use super::super::mutation_candidate;
             use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
@@ -4476,6 +4503,35 @@ mod tests {
 )]
 mod proptests {
     mod mutation_failures {
+        mod new {
+            use crate::model::task::{
+                MutationFailure, MutationFailureKind, MutationFailures, tests::mutation_candidate,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_candidate_identities_and_failure_kinds(
+                    names in prop::collection::vec(
+                        ("[a-z]{1,8}", prop_oneof![
+                            Just(MutationFailureKind::Surviving),
+                            Just(MutationFailureKind::TimedOut),
+                            Just(MutationFailureKind::Unaccounted),
+                        ]), 1..8,
+                    ),
+                ) {
+                    let expected = names.iter().map(|(name, kind)| MutationFailure {
+                        candidate: mutation_candidate(name, 2),
+                        kind: *kind,
+                    }).collect::<Vec<_>>();
+                    let (first, rest) = expected.split_first()
+                        .expect("the generated findings are nonempty");
+                    let failures = MutationFailures::new(first.clone(), rest.to_vec());
+                    prop_assert_eq!(failures.iter().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
         mod iter {
             use crate::model::task::{
                 MutationFailure, MutationFailureKind, MutationFailures, tests::mutation_candidate,
