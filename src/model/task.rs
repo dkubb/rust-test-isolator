@@ -2548,6 +2548,38 @@ mod tests {
         assert_eq!(claim.generated_function_count().get(), 2);
     }
 
+    mod mutation_failures {
+        mod iter {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+            use core::iter::once;
+
+            #[test]
+            fn yields_the_required_first_item_before_the_ordered_tail() {
+                let first = MutationFailure {
+                    candidate: mutation_candidate("first", 2),
+                    kind: MutationFailureKind::Surviving,
+                };
+                let second = MutationFailure {
+                    candidate: mutation_candidate("second", 3),
+                    kind: MutationFailureKind::TimedOut,
+                };
+                for rest in [Vec::new(), vec![second, first.clone()]] {
+                    let expected = once(first.clone()).chain(rest.clone()).collect::<Vec<_>>();
+                    let failures = MutationFailures::new(first.clone(), rest);
+                    assert_eq!(
+                        failures.iter().collect::<Vec<_>>(),
+                        expected.iter().collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        failures.iter().collect::<Vec<_>>(),
+                        expected.iter().collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
     mod mutation_failure_kind {
         mod name {
             use crate::model::task::MutationFailureKind;
@@ -4443,6 +4475,31 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod mutation_failures {
+        mod iter {
+            use crate::model::task::{
+                MutationFailure, MutationFailureKind, MutationFailures, tests::mutation_candidate,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn traverses_generated_findings_in_their_original_order(
+                    names in prop::collection::vec("[a-z]{1,8}", 1..8),
+                ) {
+                    let expected = names.iter().map(|name| MutationFailure {
+                        candidate: mutation_candidate(name, 2),
+                        kind: MutationFailureKind::Unaccounted,
+                    }).collect::<Vec<_>>();
+                    let (first, rest) = expected.split_first()
+                        .expect("the generated findings are nonempty");
+                    let failures = MutationFailures::new(first.clone(), rest.to_vec());
+                    prop_assert_eq!(failures.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
     mod mutation_failure_kind {
         mod name {
             use crate::model::task::MutationFailureKind;
