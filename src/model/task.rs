@@ -3830,6 +3830,59 @@ mod tests {
     }
 
     mod source_location {
+        /// The `SourceLocation::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourceLocation, SourcePosition};
+
+            /// One valid fixture position.
+            fn position(line: u64, column: u64) -> SourcePosition {
+                SourcePosition::new(line, column).expect("the fixture position must build")
+            }
+
+            #[test]
+            fn accepts_and_retains_same_line_and_multiple_line_locations() {
+                let same_line = (position(7, 3), position(7, 9));
+                let multiple_line = (position(7, 9), position(8, 1));
+                let inputs = [same_line, multiple_line];
+
+                let observed = inputs.map(|(start, end)| {
+                    SourceLocation::new(start, end)
+                        .map(|location| (location.start(), location.end()))
+                });
+
+                assert_eq!(
+                    observed,
+                    [Ok(same_line), Ok(multiple_line)],
+                    "each location must retain both exact positions"
+                );
+            }
+
+            #[test]
+            fn rejects_and_retains_empty_and_reversed_locations() {
+                let point = position(7, 3);
+                let empty = (point, point);
+                let reversed = (position(8, 1), position(7, 9));
+                let inputs = [empty, reversed];
+
+                let observed = inputs.map(|(start, end)| SourceLocation::new(start, end));
+
+                assert_eq!(
+                    observed,
+                    [
+                        Err(Error::InvalidSourceLocation {
+                            start: empty.0,
+                            end: empty.1,
+                        }),
+                        Err(Error::InvalidSourceLocation {
+                            start: reversed.0,
+                            end: reversed.1,
+                        }),
+                    ],
+                    "each refusal must retain its exact invalid bounds"
+                );
+            }
+        }
+
         mod clipped {
             use crate::model::task::{SourceLocation, SourcePosition};
 
@@ -3901,58 +3954,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// The `SourceLocation::new` contract.
-    mod source_location_new {
-        use crate::model::task::{Error, SourceLocation, SourcePosition};
-
-        /// One valid fixture position.
-        fn position(line: u64, column: u64) -> SourcePosition {
-            SourcePosition::new(line, column).expect("the fixture position must build")
-        }
-
-        #[test]
-        fn accepts_and_retains_same_line_and_multiple_line_locations() {
-            let same_line = (position(7, 3), position(7, 9));
-            let multiple_line = (position(7, 9), position(8, 1));
-            let inputs = [same_line, multiple_line];
-
-            let observed = inputs.map(|(start, end)| {
-                SourceLocation::new(start, end).map(|location| (location.start(), location.end()))
-            });
-
-            assert_eq!(
-                observed,
-                [Ok(same_line), Ok(multiple_line)],
-                "each location must retain both exact positions"
-            );
-        }
-
-        #[test]
-        fn rejects_and_retains_empty_and_reversed_locations() {
-            let point = position(7, 3);
-            let empty = (point, point);
-            let reversed = (position(8, 1), position(7, 9));
-            let inputs = [empty, reversed];
-
-            let observed = inputs.map(|(start, end)| SourceLocation::new(start, end));
-
-            assert_eq!(
-                observed,
-                [
-                    Err(Error::InvalidSourceLocation {
-                        start: empty.0,
-                        end: empty.1,
-                    }),
-                    Err(Error::InvalidSourceLocation {
-                        start: reversed.0,
-                        end: reversed.1,
-                    }),
-                ],
-                "each refusal must retain its exact invalid bounds"
-            );
         }
     }
 
@@ -6669,6 +6670,50 @@ mod proptests {
     }
 
     mod source_location {
+        /// The `SourceLocation::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourceLocation, SourcePosition};
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn accepts_every_generated_forward_location(
+                    line in 1..=u32::from(u16::MAX),
+                    start_column in 1..=u32::from(u16::MAX),
+                    width in 1..=u32::from(u16::MAX),
+                ) {
+                    let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                        .expect("the generated start must build");
+                    let end_column = start_column.wrapping_add(width);
+                    let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                        .expect("the generated end must build");
+
+                    let location = SourceLocation::new(start, end)
+                        .expect("every generated forward location must build");
+
+                    prop_assert_eq!((location.start(), location.end()), (start, end));
+                }
+
+                #[test]
+                fn rejects_every_generated_non_forward_location(
+                    line in 1..=u32::from(u16::MAX),
+                    end_column in 1..=u32::from(u16::MAX),
+                    width in 0..=u32::from(u16::MAX),
+                ) {
+                    let start_column = end_column.wrapping_add(width);
+                    let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                        .expect("the generated start must build");
+                    let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                        .expect("the generated end must build");
+
+                    let error = SourceLocation::new(start, end)
+                        .expect_err("every generated non-forward location must be refused");
+
+                    prop_assert_eq!(error, Error::InvalidSourceLocation { start, end });
+                }
+            }
+        }
+
         mod clipped {
             use crate::model::task::{SourceLocation, SourcePosition};
             use proptest::prelude::*;
@@ -6750,50 +6795,6 @@ mod proptests {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// The `SourceLocation::new` contract.
-    mod source_location_new {
-        use crate::model::task::{Error, SourceLocation, SourcePosition};
-        use proptest::prelude::{prop_assert_eq, proptest};
-
-        proptest! {
-            #[test]
-            fn accepts_every_generated_forward_location(
-                line in 1..=u32::from(u16::MAX),
-                start_column in 1..=u32::from(u16::MAX),
-                width in 1..=u32::from(u16::MAX),
-            ) {
-                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
-                    .expect("the generated start must build");
-                let end_column = start_column.wrapping_add(width);
-                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
-                    .expect("the generated end must build");
-
-                let location = SourceLocation::new(start, end)
-                    .expect("every generated forward location must build");
-
-                prop_assert_eq!((location.start(), location.end()), (start, end));
-            }
-
-            #[test]
-            fn rejects_every_generated_non_forward_location(
-                line in 1..=u32::from(u16::MAX),
-                end_column in 1..=u32::from(u16::MAX),
-                width in 0..=u32::from(u16::MAX),
-            ) {
-                let start_column = end_column.wrapping_add(width);
-                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
-                    .expect("the generated start must build");
-                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
-                    .expect("the generated end must build");
-
-                let error = SourceLocation::new(start, end)
-                    .expect_err("every generated non-forward location must be refused");
-
-                prop_assert_eq!(error, Error::InvalidSourceLocation { start, end });
             }
         }
     }
