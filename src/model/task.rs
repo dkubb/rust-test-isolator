@@ -2196,6 +2196,49 @@ mod tests {
     }
 
     mod diagnostic {
+        mod bounded {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn normalizes_empty_text_and_truncates_at_a_character_boundary() {
+                let empty = Diagnostic::bounded("");
+                let oversized = "\u{20ac}".repeat(MAX_DIAGNOSTIC_BYTES);
+                let bounded = Diagnostic::bounded(&oversized);
+
+                assert_eq!(
+                    (
+                        empty.text(),
+                        bounded.text().len(),
+                        bounded.text().chars().count()
+                    ),
+                    ("the runner returned no diagnostic", 1023, 341),
+                    "every runner diagnosis must become non-empty bounded UTF-8"
+                );
+            }
+
+            #[test]
+            fn retains_nonempty_text_through_the_byte_limit() {
+                for text in [
+                    "a".to_owned(),
+                    "\u{3bb}".to_owned(),
+                    "a".repeat(MAX_DIAGNOSTIC_BYTES),
+                ] {
+                    let diagnostic = Diagnostic::bounded(&text);
+
+                    assert_eq!(diagnostic.text(), text);
+                }
+            }
+
+            #[test]
+            fn stops_before_the_first_character_that_exceeds_the_byte_limit() {
+                let prefix = "a".repeat(MAX_DIAGNOSTIC_BYTES.wrapping_sub(1));
+                let text = format!("{prefix}\u{20ac}tail");
+                let diagnostic = Diagnostic::bounded(&text);
+
+                assert_eq!(diagnostic.text(), prefix);
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -3236,28 +3279,6 @@ mod tests {
                     contract: "model::triple".to_owned(),
                     class: TestClass::Unit,
                 })
-            );
-        }
-    }
-
-    /// The `Diagnostic::bounded` contract.
-    mod diagnostic_bounded {
-        use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
-
-        #[test]
-        fn normalizes_empty_text_and_truncates_at_a_character_boundary() {
-            let empty = Diagnostic::bounded("");
-            let oversized = "\u{20ac}".repeat(MAX_DIAGNOSTIC_BYTES);
-            let bounded = Diagnostic::bounded(&oversized);
-
-            assert_eq!(
-                (
-                    empty.text(),
-                    bounded.text().len(),
-                    bounded.text().chars().count()
-                ),
-                ("the runner returned no diagnostic", 1023, 341),
-                "every runner diagnosis must become non-empty bounded UTF-8"
             );
         }
     }
@@ -4864,6 +4885,46 @@ mod proptests {
     }
 
     mod diagnostic {
+        mod bounded {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+            use core::iter::once;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_the_longest_complete_utf8_prefix(
+                    text in prop_oneof![
+                        Just(String::new()),
+                        any::<String>(),
+                        vec(
+                            any::<char>(),
+                            MAX_DIAGNOSTIC_BYTES..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1),
+                        ).prop_map(|characters| characters.into_iter().collect::<String>()),
+                    ],
+                ) {
+                    let content = if text.is_empty() {
+                        "the runner returned no diagnostic"
+                    } else {
+                        text.as_str()
+                    };
+                    let end = content.char_indices()
+                        .map(|(offset, _)| offset)
+                        .chain(once(content.len()))
+                        .filter(|offset| *offset <= MAX_DIAGNOSTIC_BYTES)
+                        .max()
+                        .expect("the first character always starts at byte zero");
+                    let expected = content.get(..end)
+                        .expect("the selected prefix ends at a character boundary");
+                    let diagnostic = Diagnostic::bounded(&text);
+
+                    prop_assert_eq!(diagnostic.text(), expected);
+                    prop_assert!(!diagnostic.text().is_empty());
+                    prop_assert!(diagnostic.text().len() <= MAX_DIAGNOSTIC_BYTES);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
