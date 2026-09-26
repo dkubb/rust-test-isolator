@@ -3830,6 +3830,29 @@ mod tests {
     }
 
     mod source_location {
+        mod start {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            fn returns_the_exact_included_endpoint() {
+                for (line, column, end_line, end_column) in [
+                    (1, 1, 1, 2),
+                    (2, 9, 3, 1),
+                    (
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX) - 1,
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX),
+                    ),
+                ] {
+                    let start = SourcePosition::new(line, column).expect("the start builds");
+                    let end = SourcePosition::new(end_line, end_column).expect("the end builds");
+                    let location = SourceLocation::new(start, end).expect("the location builds");
+                    assert_eq!(location.start(), start);
+                }
+            }
+        }
+
         /// The `SourceLocation::spanning` contract.
         mod spanning {
             use crate::model::task::{SourceLocation, SourcePosition};
@@ -6670,6 +6693,27 @@ mod proptests {
     }
 
     mod source_location {
+        mod start {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_included_endpoints(
+                    line in 1..=u32::MAX,
+                    column in 1..u32::MAX,
+                ) {
+                    let start = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated start builds");
+                    let end = SourcePosition::new(u64::from(line), u64::from(column.wrapping_add(1)))
+                        .expect("the generated end builds");
+                    let location = SourceLocation::new(start, end)
+                        .expect("the generated location builds");
+                    prop_assert_eq!(location.start(), start);
+                }
+            }
+        }
+
         mod spanning {
             use crate::model::task::{SourceLocation, SourcePosition};
             use proptest::prelude::*;
