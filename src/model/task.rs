@@ -2549,6 +2549,22 @@ mod tests {
     }
 
     mod observation {
+        mod coverage_claim {
+            use crate::model::task::{CoverageClaim, Observation};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn distinguishes_absence_from_both_claim_count_bounds() {
+                assert_eq!(Observation::blank().coverage_claim(), None);
+                for count in [1, usize::MAX] {
+                    let nonzero = NonZeroUsize::new(count).expect("the fixture count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+                    let observed = Observation::blank().with_coverage_claim(claim);
+                    assert_eq!(observed.coverage_claim(), Some(&claim));
+                }
+            }
+        }
+
         mod command {
             use crate::model::task::{ExternalCommand, Observation};
 
@@ -4557,6 +4573,30 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod coverage_claim {
+            use crate::model::task::{CoverageClaim, Observation};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_claim_identity(
+                    attached in any::<bool>(),
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+                    let observed = if attached {
+                        Observation::blank().with_coverage_claim(claim)
+                    } else {
+                        Observation::blank()
+                    };
+                    prop_assert_eq!(observed.coverage_claim(), attached.then_some(&claim));
+                }
+            }
+        }
+
         mod command {
             use crate::model::task::{ExternalCommand, Observation};
             use proptest::prelude::*;
