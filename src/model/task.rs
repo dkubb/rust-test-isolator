@@ -3765,6 +3765,53 @@ mod tests {
     }
 
     mod source_position {
+        /// The `SourcePosition::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourcePosition};
+
+            #[test]
+            fn accepts_and_retains_both_coordinate_bounds() {
+                let greatest = u64::from(u32::MAX);
+                let inputs = [(1, 1), (greatest, greatest)];
+
+                let observed = inputs.map(|(line, column)| {
+                    SourcePosition::new(line, column)
+                        .map(|position| (position.line().get(), position.column().get()))
+                });
+
+                assert_eq!(
+                    observed,
+                    [Ok((1, 1)), Ok((u32::MAX, u32::MAX))],
+                    "the position must retain both accepted boundary coordinates"
+                );
+            }
+
+            #[test]
+            fn rejects_and_retains_every_coordinate_boundary_violation() {
+                let over = u64::from(u32::MAX).wrapping_add(1);
+                let inputs = [(0, 1), (1, 0), (over, 1), (1, over)];
+
+                let observed = inputs.map(|(line, column)| SourcePosition::new(line, column));
+
+                assert_eq!(
+                    observed,
+                    [
+                        Err(Error::InvalidSourcePosition { line: 0, column: 1 }),
+                        Err(Error::InvalidSourcePosition { line: 1, column: 0 }),
+                        Err(Error::InvalidSourcePosition {
+                            line: over,
+                            column: 1,
+                        }),
+                        Err(Error::InvalidSourcePosition {
+                            line: 1,
+                            column: over,
+                        }),
+                    ],
+                    "each refusal must retain its exact invalid coordinates"
+                );
+            }
+        }
+
         mod column {
             use crate::model::task::SourcePosition;
 
@@ -3822,53 +3869,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// The `SourcePosition::new` contract.
-    mod source_position_new {
-        use crate::model::task::{Error, SourcePosition};
-
-        #[test]
-        fn accepts_and_retains_both_coordinate_bounds() {
-            let greatest = u64::from(u32::MAX);
-            let inputs = [(1, 1), (greatest, greatest)];
-
-            let observed = inputs.map(|(line, column)| {
-                SourcePosition::new(line, column)
-                    .map(|position| (position.line().get(), position.column().get()))
-            });
-
-            assert_eq!(
-                observed,
-                [Ok((1, 1)), Ok((u32::MAX, u32::MAX))],
-                "the position must retain both accepted boundary coordinates"
-            );
-        }
-
-        #[test]
-        fn rejects_and_retains_every_coordinate_boundary_violation() {
-            let over = u64::from(u32::MAX).wrapping_add(1);
-            let inputs = [(0, 1), (1, 0), (over, 1), (1, over)];
-
-            let observed = inputs.map(|(line, column)| SourcePosition::new(line, column));
-
-            assert_eq!(
-                observed,
-                [
-                    Err(Error::InvalidSourcePosition { line: 0, column: 1 }),
-                    Err(Error::InvalidSourcePosition { line: 1, column: 0 }),
-                    Err(Error::InvalidSourcePosition {
-                        line: over,
-                        column: 1,
-                    }),
-                    Err(Error::InvalidSourcePosition {
-                        line: 1,
-                        column: over,
-                    }),
-                ],
-                "each refusal must retain its exact invalid coordinates"
-            );
         }
     }
 
@@ -6675,6 +6675,39 @@ mod proptests {
     }
 
     mod source_position {
+        /// The `SourcePosition::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourcePosition};
+            use proptest::prelude::{prop_assert_eq, prop_oneof, proptest};
+
+            proptest! {
+                #[test]
+                fn preserves_every_positive_coordinate(line in 1..=u32::MAX, column in 1..=u32::MAX) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("every positive u32 coordinate must build");
+
+                    let observed = (position.line().get(), position.column().get());
+
+                    prop_assert_eq!(observed, (line, column));
+                }
+
+                #[test]
+                fn rejects_every_coordinate_outside_the_carrier(
+                    (line, column) in prop_oneof![
+                        (u64::MIN..=u64::MIN, 1..=u64::from(u32::MAX)),
+                        (1..=u64::from(u32::MAX), u64::MIN..=u64::MIN),
+                        ((u64::from(u32::MAX) + 1)..=u64::MAX, 1..=u64::from(u32::MAX)),
+                        (1..=u64::from(u32::MAX), (u64::from(u32::MAX) + 1)..=u64::MAX),
+                    ]
+                ) {
+                    let error = SourcePosition::new(line, column)
+                        .expect_err("every coordinate outside non-zero u32 must be refused");
+
+                    prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
+                }
+            }
+        }
+
         mod column {
             use crate::model::task::SourcePosition;
             use proptest::prelude::*;
@@ -6750,39 +6783,6 @@ mod proptests {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// The `SourcePosition::new` contract.
-    mod source_position_new {
-        use crate::model::task::{Error, SourcePosition};
-        use proptest::prelude::{prop_assert_eq, prop_oneof, proptest};
-
-        proptest! {
-            #[test]
-            fn preserves_every_positive_coordinate(line in 1..=u32::MAX, column in 1..=u32::MAX) {
-                let position = SourcePosition::new(u64::from(line), u64::from(column))
-                    .expect("every positive u32 coordinate must build");
-
-                let observed = (position.line().get(), position.column().get());
-
-                prop_assert_eq!(observed, (line, column));
-            }
-
-            #[test]
-            fn rejects_every_coordinate_outside_the_carrier(
-                (line, column) in prop_oneof![
-                    (u64::MIN..=u64::MIN, 1..=u64::from(u32::MAX)),
-                    (1..=u64::from(u32::MAX), u64::MIN..=u64::MIN),
-                    ((u64::from(u32::MAX) + 1)..=u64::MAX, 1..=u64::from(u32::MAX)),
-                    (1..=u64::from(u32::MAX), (u64::from(u32::MAX) + 1)..=u64::MAX),
-                ]
-            ) {
-                let error = SourcePosition::new(line, column)
-                    .expect_err("every coordinate outside non-zero u32 must be refused");
-
-                prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
             }
         }
     }
