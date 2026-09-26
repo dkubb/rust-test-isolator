@@ -1897,6 +1897,53 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod capture {
+        mod structured {
+            use crate::model::task::{
+                Capture, Error, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES,
+            };
+
+            #[test]
+            fn admits_documents_larger_than_the_ordinary_capture_bound() {
+                let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+                let document = "a".repeat(length);
+                let total = u64::try_from(length).expect("the length must convert");
+                let capture = Capture::structured(&document, total)
+                    .expect("the document fits the structured bound");
+
+                assert_eq!(capture.retained(), document);
+                assert_eq!(capture.total_bytes(), total);
+            }
+
+            #[test]
+            fn admits_the_structured_bound_and_refuses_one_byte_beyond_it() {
+                let longest = "a".repeat(MAX_STRUCTURED_CAPTURE_BYTES);
+                let capture = Capture::structured(&longest, u64::MAX)
+                    .expect("the structured bound must be admitted");
+                assert_eq!(capture.retained().len(), MAX_STRUCTURED_CAPTURE_BYTES);
+
+                let length = MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Capture::structured(&"a".repeat(length), u64::MAX),
+                    Err(Error::TooLong {
+                        domain: "capture length",
+                        limit: MAX_STRUCTURED_CAPTURE_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn refuses_a_total_below_the_retained_document() {
+                assert_eq!(
+                    Capture::structured("document", 3),
+                    Err(Error::CaptureShrank {
+                        retained: 8,
+                        total: 3
+                    })
+                );
+            }
+        }
+
         mod retained {
             use crate::model::task::Capture;
 
@@ -3122,23 +3169,6 @@ mod tests {
         }
     }
 
-    /// The `Capture::structured` contract.
-    mod capture_new {
-        use crate::model::task::{Capture, MAX_CAPTURE_BYTES};
-
-        #[test]
-        fn gives_structured_documents_a_separate_larger_bound() {
-            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
-            let document = "a".repeat(length);
-            let total = u64::try_from(length).expect("the length must convert");
-
-            let capture = Capture::structured(&document, total)
-                .expect("the document fits the structured bound");
-
-            assert_eq!(capture.retained().len(), length);
-        }
-    }
-
     /// The `Diagnostic::bounded` contract.
     mod diagnostic_bounded {
         use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
@@ -4133,6 +4163,37 @@ mod tests {
 )]
 mod proptests {
     mod capture {
+        mod structured {
+            use crate::model::task::{Capture, Error};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_generated_documents_and_refuses_shrinking_totals(
+                    text in "[a-z]{1,64}",
+                    tail in "[a-z]{0,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(tail.len())
+                        .expect("the generated tail length must fit");
+                    let total = retained.wrapping_add(extra);
+                    let capture = Capture::structured(&text, total)
+                        .expect("the generated document must build");
+
+                    prop_assert_eq!(capture.retained(), text.as_str());
+                    prop_assert_eq!(capture.total_bytes(), total);
+                    prop_assert_eq!(
+                        Capture::structured(&text, retained.wrapping_sub(1)),
+                        Err(Error::CaptureShrank {
+                            retained: text.len(),
+                            total: retained.wrapping_sub(1),
+                        })
+                    );
+                }
+            }
+        }
+
         mod retained {
             use crate::model::task::Capture;
             use proptest::prelude::*;
