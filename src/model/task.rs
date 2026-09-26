@@ -2549,6 +2549,23 @@ mod tests {
     }
 
     mod observation {
+        mod stderr {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn returns_exact_empty_complete_and_truncated_error_captures() {
+                let stdout = Capture::new("output", 6).expect("the stdout fixture is valid");
+                for stderr in [
+                    Capture::empty(),
+                    Capture::new("error", 5).expect("the complete stderr fixture is valid"),
+                    Capture::new("error", 12).expect("the truncated stderr fixture is valid"),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stderr(), &stderr);
+                }
+            }
+        }
+
         mod mutation_evidence {
             use super::super::mutation_candidate;
             use crate::model::task::{MutationEvidence, Observation};
@@ -4593,6 +4610,28 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod stderr {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_error_capture_without_substituting_stdout(
+                    retained in "[a-z]{0,32}",
+                    extra in u64::MIN..32,
+                ) {
+                    let total = u64::try_from(retained.len())
+                        .expect("the generated length fits").wrapping_add(extra);
+                    let stderr = Capture::new(&retained, total)
+                        .expect("the generated stderr capture is valid");
+                    let stdout = Capture::new("OUTPUT", 6)
+                        .expect("the distinct stdout fixture is valid");
+                    let observed = Observation::captured(stdout, stderr.clone());
+                    prop_assert_eq!(observed.stderr(), &stderr);
+                }
+            }
+        }
+
         mod mutation_evidence {
             use crate::model::task::{MutationEvidence, Observation, tests::mutation_candidate};
             use proptest::prelude::*;
