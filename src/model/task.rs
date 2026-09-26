@@ -2196,6 +2196,74 @@ mod tests {
     }
 
     mod diagnostic {
+        mod new {
+            use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn records_a_rendered_diagnostic() {
+                let diagnostic =
+                    Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+                assert_eq!(diagnostic.text(), "unexpected end of JSON");
+            }
+
+            #[test]
+            fn renders_back_to_the_recorded_text() {
+                let diagnostic =
+                    Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+                assert_eq!(diagnostic.to_string(), "unexpected end of JSON");
+            }
+
+            #[test]
+            fn records_the_longest_diagnostic() {
+                let longest = "a".repeat(MAX_DIAGNOSTIC_BYTES);
+                let diagnostic = Diagnostic::new(&longest).expect("the longest records");
+                assert_eq!(diagnostic.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_diagnostic() {
+                let length = MAX_DIAGNOSTIC_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Diagnostic::new(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "diagnostic length",
+                        limit: MAX_DIAGNOSTIC_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_diagnostic() {
+                assert_eq!(
+                    Diagnostic::new(""),
+                    Err(Error::Empty {
+                        domain: "diagnostic"
+                    })
+                );
+            }
+
+            #[test]
+            fn measures_unicode_text_in_bytes_instead_of_characters() {
+                let text = "\u{3bb}".repeat(MAX_DIAGNOSTIC_BYTES);
+
+                assert_eq!(
+                    Diagnostic::new(&text),
+                    Err(Error::TooLong {
+                        domain: "diagnostic length",
+                        limit: MAX_DIAGNOSTIC_BYTES,
+                        length: MAX_DIAGNOSTIC_BYTES.wrapping_mul(2),
+                    })
+                );
+                assert_eq!(
+                    Diagnostic::new("\u{3bb}")
+                        .expect("a single Unicode character fits")
+                        .text(),
+                    "\u{3bb}"
+                );
+            }
+        }
+
         mod bounded {
             use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
 
@@ -2724,55 +2792,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// The `Diagnostic::new` contract.
-    mod diagnostic_new {
-        use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
-
-        #[test]
-        fn records_a_rendered_diagnostic() {
-            let diagnostic =
-                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
-            assert_eq!(diagnostic.text(), "unexpected end of JSON");
-        }
-
-        #[test]
-        fn renders_back_to_the_recorded_text() {
-            let diagnostic =
-                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
-            assert_eq!(diagnostic.to_string(), "unexpected end of JSON");
-        }
-
-        #[test]
-        fn records_the_longest_diagnostic() {
-            let longest = "a".repeat(MAX_DIAGNOSTIC_BYTES);
-            let diagnostic = Diagnostic::new(&longest).expect("the longest records");
-            assert_eq!(diagnostic.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_diagnostic() {
-            let length = MAX_DIAGNOSTIC_BYTES.wrapping_add(1);
-            assert_eq!(
-                Diagnostic::new(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "diagnostic length",
-                    limit: MAX_DIAGNOSTIC_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_diagnostic() {
-            assert_eq!(
-                Diagnostic::new(""),
-                Err(Error::Empty {
-                    domain: "diagnostic"
-                })
-            );
         }
     }
 
@@ -4885,6 +4904,44 @@ mod proptests {
     }
 
     mod diagnostic {
+        mod new {
+            use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_exactly_nonempty_text_within_the_utf8_byte_limit(
+                    text in prop_oneof![
+                        Just(String::new()),
+                        any::<String>(),
+                        (MAX_DIAGNOSTIC_BYTES.wrapping_sub(1)
+                            ..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1))
+                            .prop_map(|length| "a".repeat(length)),
+                        vec(
+                            any::<char>(),
+                            MAX_DIAGNOSTIC_BYTES..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1),
+                        ).prop_map(|characters| characters.into_iter().collect::<String>()),
+                    ],
+                ) {
+                    let result = Diagnostic::new(&text);
+
+                    if text.is_empty() {
+                        prop_assert_eq!(result, Err(Error::Empty { domain: "diagnostic" }));
+                    } else if text.len() > MAX_DIAGNOSTIC_BYTES {
+                        prop_assert_eq!(result, Err(Error::TooLong {
+                            domain: "diagnostic length",
+                            limit: MAX_DIAGNOSTIC_BYTES,
+                            length: text.len(),
+                        }));
+                    } else {
+                        let diagnostic = result.expect("the generated text fits the byte limit");
+                        prop_assert_eq!(diagnostic.text(), text.as_str());
+                    }
+                }
+            }
+        }
+
         mod bounded {
             use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
             use core::iter::once;
