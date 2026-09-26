@@ -1899,6 +1899,21 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod withheld {
+        /// The `Withheld::name` contract.
+        mod name {
+            use crate::model::task::Withheld;
+
+            #[test]
+            fn names_every_withholding_reason() {
+                assert_eq!(
+                    [Withheld::Cancelled, Withheld::Unstarted].map(Withheld::name),
+                    ["cancelled", "unstarted"]
+                );
+            }
+        }
+    }
+
     mod uncovered_items {
         /// The `UncoveredItems::new` contract.
         mod new {
@@ -3839,19 +3854,6 @@ mod tests {
         }
     }
 
-    /// The `Withheld::name` contract.
-    mod withheld_name {
-        use crate::model::task::Withheld;
-
-        #[test]
-        fn names_every_withholding_reason() {
-            assert_eq!(
-                [Withheld::Cancelled, Withheld::Unstarted].map(Withheld::name),
-                ["cancelled", "unstarted"]
-            );
-        }
-    }
-
     pub(super) mod terminal_state {
         mod is_passed {
             use crate::failure::FailureClass;
@@ -5300,6 +5302,25 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod withheld {
+        mod name {
+            use crate::model::task::Withheld;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_withholding_name_mappings(
+                    (reason, expected) in prop_oneof![
+                        Just((Withheld::Cancelled, "cancelled")),
+                        Just((Withheld::Unstarted, "unstarted")),
+                    ],
+                ) {
+                    prop_assert_eq!(reason.name(), expected);
+                }
+            }
+        }
+    }
+
     mod uncovered_items {
         /// The `UncoveredItems::new` contract.
         mod new {
