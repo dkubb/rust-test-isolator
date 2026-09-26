@@ -2810,6 +2810,22 @@ mod tests {
     }
 
     mod job_limit {
+        mod get {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn returns_both_admitted_count_bounds() {
+                for jobs in [1, MAX_JOBS] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+
+                    assert_eq!(limit.get(), jobs);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -4767,6 +4783,23 @@ mod proptests {
     }
 
     mod job_limit {
+        mod get {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_admitted_count(jobs in 1..=MAX_JOBS) {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the generated count is positive");
+                    let limit = JobLimit::new(count).expect("the generated limit is admitted");
+
+                    prop_assert_eq!(limit.get(), jobs);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
