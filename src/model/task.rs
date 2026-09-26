@@ -3762,6 +3762,19 @@ mod tests {
     }
 
     mod source_position {
+        mod column {
+            use crate::model::task::SourcePosition;
+
+            #[test]
+            fn returns_minimum_and_maximum_columns_exactly() {
+                for column in [1, u32::MAX] {
+                    let position =
+                        SourcePosition::new(7, u64::from(column)).expect("the position builds");
+                    assert_eq!(position.column().get(), column);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -6632,6 +6645,23 @@ mod proptests {
     }
 
     mod source_position {
+        mod column {
+            use crate::model::task::SourcePosition;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_columns_independently_of_the_line(
+                    line in 1..=u32::MAX,
+                    column in 1..=u32::MAX,
+                ) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated position builds");
+                    prop_assert_eq!(position.column().get(), column);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
