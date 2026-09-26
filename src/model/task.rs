@@ -2810,6 +2810,35 @@ mod tests {
     }
 
     mod job_limit {
+        mod new {
+            use crate::model::task::{Error, JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn admits_serial_parallel_and_ceiling_counts() {
+                for jobs in [1, 8, MAX_JOBS] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+                    assert_eq!(limit.get(), jobs);
+                    assert_eq!(limit.is_serial(), jobs == 1);
+                }
+            }
+
+            #[test]
+            fn preserves_refused_counts_across_both_overflow_boundaries() {
+                for jobs in [
+                    usize::from(MAX_JOBS).wrapping_add(1),
+                    usize::from(u16::MAX),
+                    usize::from(u16::MAX).wrapping_add(1),
+                    usize::MAX,
+                ] {
+                    let count = NonZeroUsize::new(jobs).expect("the fixture count is positive");
+                    assert_eq!(JobLimit::new(count), Err(Error::JobLimit { limit: jobs }));
+                }
+            }
+        }
+
         mod is_serial {
             use crate::model::task::{JobLimit, MAX_JOBS};
             use core::num::NonZeroUsize;
@@ -3180,52 +3209,6 @@ mod tests {
     }
 
     /// The `JobLimit::new` contract.
-    mod job_limit_new {
-        use crate::model::task::{Error, JobLimit, MAX_JOBS};
-        use core::num::NonZeroUsize;
-
-        /// A non-zero count the fixtures require to be valid.
-        fn jobs(count: usize) -> NonZeroUsize {
-            NonZeroUsize::new(count).expect("the fixture count must be positive")
-        }
-
-        #[test]
-        fn accepts_the_serial_limit() {
-            let limit = JobLimit::new(jobs(1)).expect("a serial limit builds");
-            assert!(limit.is_serial());
-        }
-
-        #[test]
-        fn reports_a_higher_limit_as_parallel() {
-            let limit = JobLimit::new(jobs(8)).expect("a parallel limit builds");
-            assert!(!limit.is_serial());
-        }
-
-        #[test]
-        fn accepts_the_greatest_limit() {
-            let limit = JobLimit::new(jobs(usize::from(MAX_JOBS))).expect("the ceiling builds");
-            assert_eq!(limit.get(), MAX_JOBS);
-        }
-
-        #[test]
-        fn rejects_one_past_the_greatest_limit() {
-            let over = usize::from(MAX_JOBS).wrapping_add(1);
-            assert_eq!(
-                JobLimit::new(jobs(over)),
-                Err(Error::JobLimit { limit: over })
-            );
-        }
-
-        #[test]
-        fn rejects_a_limit_above_the_narrow_carrier() {
-            let over = usize::from(u16::MAX).wrapping_add(1);
-            assert_eq!(
-                JobLimit::new(jobs(over)),
-                Err(Error::JobLimit { limit: over })
-            );
-        }
-    }
-
     /// The `TaskScope::mode` and `TaskScope::discriminator` contracts.
     mod task_scope_mode {
         use super::{contracts, key, test_scope};
@@ -4817,6 +4800,36 @@ mod proptests {
                     let limit = JobLimit::new(count).expect("the generated limit is admitted");
 
                     prop_assert_eq!(limit.is_serial(), expected);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Error, JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_only_generated_counts_within_the_operational_ceiling(
+                    jobs in prop_oneof![
+                        1..=usize::from(MAX_JOBS),
+                        usize::from(MAX_JOBS).wrapping_add(1)..=usize::from(u16::MAX),
+                        usize::from(u16::MAX).wrapping_add(1)..=usize::MAX,
+                    ],
+                ) {
+                    let count = NonZeroUsize::new(jobs)
+                        .expect("the generated count is positive");
+                    let result = JobLimit::new(count);
+
+                    if jobs <= usize::from(MAX_JOBS) {
+                        let expected = u16::try_from(jobs)
+                            .expect("an admitted count fits the carrier");
+                        let limit = result.expect("a count within the ceiling is admitted");
+                        prop_assert_eq!(limit.get(), expected);
+                    } else {
+                        prop_assert_eq!(result, Err(Error::JobLimit { limit: jobs }));
+                    }
                 }
             }
         }
