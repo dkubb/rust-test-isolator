@@ -1896,6 +1896,31 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod external_command {
+        mod arguments {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn returns_empty_and_ordered_argument_vectors_without_changes() {
+                for arguments in [
+                    Vec::new(),
+                    vec![
+                        "second".to_owned(),
+                        "first".to_owned(),
+                        "first".to_owned(),
+                        String::new(),
+                        "two words".to_owned(),
+                        "\u{3bb}".to_owned(),
+                    ],
+                ] {
+                    let command = ExternalCommand::new("cargo".to_owned(), arguments.clone());
+
+                    assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+    }
+
     mod coverage_claim {
         mod source_level_union {
             use crate::model::task::CoverageClaim;
@@ -4291,6 +4316,26 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod external_command {
+        mod arguments {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_argument_vector_without_changes(
+                    program in "[a-z]{1,8}",
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program, arguments.clone());
+
+                    prop_assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+    }
+
     mod coverage_claim {
         mod source_level_union {
             use crate::model::task::CoverageClaim;
