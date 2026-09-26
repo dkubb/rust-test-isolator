@@ -1900,6 +1900,79 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod task_failure {
+        /// The `TaskFailure::name` contract.
+        mod name {
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, SourceLocation, SourcePosition,
+                TaskFailure, UncoveredItem, UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+
+            /// A positive count the fixtures require to be valid.
+            fn count() -> NonZeroU32 {
+                NonZeroU32::new(3).expect("three is positive")
+            }
+
+            #[test]
+            fn names_every_task_failure() {
+                let child_exit = TaskFailure::ChildExit {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(101).expect("one hundred one is positive"),
+                    },
+                };
+                let runner = TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::new("unexpected end of JSON")
+                        .expect("the fixture diagnostic records"),
+                };
+                let start = SourcePosition::new(3, 1).expect("the fixture start must build");
+                let end = SourcePosition::new(4, 1).expect("the fixture end must build");
+                let location =
+                    SourceLocation::new(start, end).expect("the fixture location must build");
+                let findings = UncoveredItems::new(
+                    UncoveredItem {
+                        dimension: CoverageDimension::Function,
+                        location,
+                    },
+                    Vec::new(),
+                );
+                assert_eq!(
+                    [
+                        child_exit.name(),
+                        TaskFailure::ZeroTestsSelected.name(),
+                        TaskFailure::SkippedRequiredTests { count: count() }.name(),
+                        runner.name(),
+                        TaskFailure::UncoveredItems { findings }.name(),
+                    ],
+                    [
+                        "child-exit",
+                        "zero-tests-selected",
+                        "skipped-required-tests",
+                        "runner-failure",
+                        "uncovered-items",
+                    ]
+                );
+                assert_eq!(runner.class(), FailureClass::Tooling);
+                assert_eq!(child_exit.class(), FailureClass::Verification);
+            }
+            #[test]
+            fn names_mutation_failures_exactly() {
+                use super::super::mutation_candidate;
+                use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+                let failure = TaskFailure::MutationFailures {
+                    findings: Box::new(MutationFailures::new(
+                        MutationFailure {
+                            candidate: mutation_candidate("surviving", 2),
+                            kind: MutationFailureKind::Surviving,
+                        },
+                        Vec::new(),
+                    )),
+                };
+                assert_eq!(failure.name(), "mutation-failures");
+            }
+        }
+
         mod class {
             use super::super::mutation_candidate;
             use crate::failure::FailureClass;
@@ -3613,64 +3686,6 @@ mod tests {
         }
     }
 
-    /// The `TaskFailure::name` contract.
-    mod task_failure_name {
-        use crate::failure::FailureClass;
-        use crate::model::task::{
-            CoverageDimension, Diagnostic, FailedExit, SourceLocation, SourcePosition, TaskFailure,
-            UncoveredItem, UncoveredItems,
-        };
-        use core::num::{NonZeroU8, NonZeroU32};
-
-        /// A positive count the fixtures require to be valid.
-        fn count() -> NonZeroU32 {
-            NonZeroU32::new(3).expect("three is positive")
-        }
-
-        #[test]
-        fn names_every_task_failure() {
-            let child_exit = TaskFailure::ChildExit {
-                exit: FailedExit::Code {
-                    code: NonZeroU8::new(101).expect("one hundred one is positive"),
-                },
-            };
-            let runner = TaskFailure::RunnerFailure {
-                class: FailureClass::Tooling,
-                detail: Diagnostic::new("unexpected end of JSON")
-                    .expect("the fixture diagnostic records"),
-            };
-            let start = SourcePosition::new(3, 1).expect("the fixture start must build");
-            let end = SourcePosition::new(4, 1).expect("the fixture end must build");
-            let location =
-                SourceLocation::new(start, end).expect("the fixture location must build");
-            let findings = UncoveredItems::new(
-                UncoveredItem {
-                    dimension: CoverageDimension::Function,
-                    location,
-                },
-                Vec::new(),
-            );
-            assert_eq!(
-                [
-                    child_exit.name(),
-                    TaskFailure::ZeroTestsSelected.name(),
-                    TaskFailure::SkippedRequiredTests { count: count() }.name(),
-                    runner.name(),
-                    TaskFailure::UncoveredItems { findings }.name(),
-                ],
-                [
-                    "child-exit",
-                    "zero-tests-selected",
-                    "skipped-required-tests",
-                    "runner-failure",
-                    "uncovered-items",
-                ]
-            );
-            assert_eq!(runner.class(), FailureClass::Tooling);
-            assert_eq!(child_exit.class(), FailureClass::Verification);
-        }
-    }
-
     /// The `Withheld::name` contract.
     mod withheld_name {
         use crate::model::task::Withheld;
@@ -5104,6 +5119,108 @@ mod tests {
 )]
 mod proptests {
     mod task_failure {
+        mod name {
+            use crate::failure::FailureClass;
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the exact mutant"
+            )]
+            fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+                let function_start =
+                    SourcePosition::new(1, 1).expect("the function start must build");
+                let function_end = SourcePosition::new(8, 1).expect("the function end must build");
+                let mutation_start =
+                    SourcePosition::new(line, 5).expect("the mutation start must build");
+                let mutation_end =
+                    SourcePosition::new(line, 6).expect("the mutation end must build");
+                MutationCandidate::new(
+                    RepositoryPath::parse("src/lib.rs").expect("the candidate path must parse"),
+                    Identifier::parse("double").expect("the candidate function must parse"),
+                    SourceLocation::new(function_start, function_end)
+                        .expect("the function location must build"),
+                    "FnValue".to_owned(),
+                    SourceLocation::new(mutation_start, mutation_end)
+                        .expect("the mutation location must build"),
+                    name.to_owned(),
+                    PackageName::parse("rust-test-isolator")
+                        .expect("the candidate package must parse"),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                )
+            }
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn names_generated_failure_payloads_exactly(
+                    class in prop::sample::select(FailureClass::every().to_vec()),
+                    count in 1..=u32::MAX,
+                    detail in "[a-z]{1,16}",
+                ) {
+                    let runner = TaskFailure::RunnerFailure {
+                        class, detail: Diagnostic::new(&detail).expect("the diagnostic builds"),
+                    };
+                    prop_assert_eq!(runner.name(), "runner-failure");
+                    let nonzero_count = NonZeroU32::new(count).expect("the generated count is positive");
+                    for (failure, expected) in verification_failures(nonzero_count).into_iter().zip([
+                        "child-exit", "zero-tests-selected", "skipped-required-tests",
+                        "uncovered-items", "mutation-failures",
+                    ]) {
+                        prop_assert_eq!(failure.name(), expected);
+                    }
+                }
+            }
+        }
+
         mod class {
             use crate::failure::FailureClass;
             use crate::model::function::{Identifier, PackageName};
