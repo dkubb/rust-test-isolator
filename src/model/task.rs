@@ -2549,6 +2549,26 @@ mod tests {
     }
 
     mod observation {
+        mod mutation_evidence {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationEvidence, Observation};
+
+            #[test]
+            fn distinguishes_absence_empty_evidence_and_populated_evidence() {
+                assert_eq!(Observation::blank().mutation_evidence(), None);
+                for evidence in [
+                    MutationEvidence::new(Vec::new(), Vec::new()),
+                    MutationEvidence::new(
+                        vec![mutation_candidate("caught", 2)],
+                        vec![mutation_candidate("unviable", 3)],
+                    ),
+                ] {
+                    let observed = Observation::blank().with_mutation_evidence(evidence.clone());
+                    assert_eq!(observed.mutation_evidence(), Some(&evidence));
+                }
+            }
+        }
+
         mod coverage_claim {
             use crate::model::task::{CoverageClaim, Observation};
             use core::num::NonZeroUsize;
@@ -4573,6 +4593,32 @@ mod tests {
 )]
 mod proptests {
     mod observation {
+        mod mutation_evidence {
+            use crate::model::task::{MutationEvidence, Observation, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_evidence_without_losing_candidates(
+                    attached in any::<bool>(),
+                    caught_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    unviable_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = caught_names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let unviable = unviable_names.iter()
+                        .map(|name| mutation_candidate(name, 3)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(caught, unviable);
+                    let observed = if attached {
+                        Observation::blank().with_mutation_evidence(evidence.clone())
+                    } else {
+                        Observation::blank()
+                    };
+                    prop_assert_eq!(observed.mutation_evidence(), attached.then_some(&evidence));
+                }
+            }
+        }
+
         mod coverage_claim {
             use crate::model::task::{CoverageClaim, Observation};
             use core::num::NonZeroUsize;
