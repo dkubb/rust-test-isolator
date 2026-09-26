@@ -2548,6 +2548,18 @@ mod tests {
         assert_eq!(claim.generated_function_count().get(), 2);
     }
 
+    mod pending_state {
+        mod name {
+            use crate::model::task::PendingState;
+
+            #[test]
+            fn reports_each_stable_pending_state_name() {
+                assert_eq!(PendingState::Planned.name(), "planned");
+                assert_eq!(PendingState::Running.name(), "running");
+            }
+        }
+    }
+
     mod observation {
         mod with_mutation_evidence {
             use super::super::{claim, mutation_candidate};
@@ -4720,6 +4732,25 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod pending_state {
+        mod name {
+            use crate::model::task::PendingState;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_pending_state_name_mappings(
+                    (state, expected) in prop_oneof![
+                        Just((PendingState::Planned, "planned")),
+                        Just((PendingState::Running, "running")),
+                    ],
+                ) {
+                    prop_assert_eq!(state.name(), expected);
+                }
+            }
+        }
+    }
+
     mod observation {
         mod with_mutation_evidence {
             use crate::model::task::{
