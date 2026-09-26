@@ -770,6 +770,29 @@ mod tests {
         use super::{Workspace, exact_selection_regex, list};
 
         #[test]
+        fn escapes_every_reserved_character_through_the_public_projection() {
+            for character in [
+                '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#', '&',
+                '-', '~',
+            ] {
+                let name = format!("x{character}y");
+                assert_eq!(
+                    exact_selection_regex(&[name.as_str()]).expect("one name must render"),
+                    format!("^(?:x\\{character}y)$")
+                );
+            }
+            let literal = "<\u{3bb}>\n";
+            assert_eq!(
+                exact_selection_regex(&[literal]).expect("one name must render"),
+                format!("^(?:{literal})$")
+            );
+            assert_eq!(
+                exact_selection_regex(&[""]).expect("one empty name must render"),
+                "^(?:)$"
+            );
+        }
+
+        #[test]
         fn anchors_the_alternation_and_escapes_only_metacharacters() {
             let regex = exact_selection_regex(&["a/b.rs:1:2: replace * with -> in f"])
                 .expect("one name must render");
@@ -1322,8 +1345,31 @@ mod proptests {
         '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#', '&', '-', '~',
     ];
 
-    mod exact_selection_regex_properties {
+    mod exact_selection_regex {
         use super::{META, exact_selection_regex};
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+
+        proptest! {
+            #[test]
+            fn preserves_generated_mixed_literal_and_reserved_fragments(
+                fragments in collection::vec(sample::select(vec![
+                    ("\\", "\\\\"), (".", "\\."), ("+", "\\+"), ("*", "\\*"),
+                    ("?", "\\?"), ("(", "\\("), (")", "\\)"), ("|", "\\|"),
+                    ("[", "\\["), ("]", "\\]"), ("{", "\\{"), ("}", "\\}"),
+                    ("^", "\\^"), ("$", "\\$"), ("#", "\\#"), ("&", "\\&"),
+                    ("-", "\\-"), ("~", "\\~"), ("<", "<"), (">", ">"),
+                    ("\u{3bb}", "\u{3bb}"), ("\n", "\n"), ("a", "a"),
+                ]), 0..32),
+            ) {
+                let name: String = fragments.iter().map(|&(literal, _encoded)| literal).collect();
+                let encoded: String = fragments.iter().map(|&(_literal, encoded)| encoded).collect();
+                prop_assert_eq!(
+                    exact_selection_regex(&[name.as_str()]).expect("one name must render"),
+                    format!("^(?:{encoded})$")
+                );
+            }
+        }
 
         #[test]
         fn every_metacharacter_is_backslash_escaped() {
