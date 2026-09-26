@@ -4046,6 +4046,20 @@ mod tests {
     }
 
     pub(super) mod run_summary {
+        mod snapshot {
+            use super::super::snapshot as repository_snapshot;
+            use crate::cli::Mode;
+            use crate::model::task::RunSummary;
+
+            #[test]
+            fn retains_the_complete_repository_snapshot() {
+                let expected = repository_snapshot();
+                let summary = RunSummary::from_outcomes(expected.clone(), Mode::Test, Vec::new())
+                    .expect("the empty summary is valid");
+                assert_eq!(summary.snapshot(), &expected);
+            }
+        }
+
         mod outcomes {
             use super::super::{passed, snapshot, task};
             use crate::cli::Mode;
@@ -6217,6 +6231,43 @@ mod proptests {
     }
 
     mod run_summary {
+        mod snapshot {
+            use crate::cli::Mode;
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+                fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::RunSummary;
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            proptest! {
+                #[test]
+                fn retains_generated_repository_snapshots(
+                    directory in "[a-z]{1,16}",
+                    object_text in "[0-9a-f]{40}",
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let object = ObjectId::parse(&object_text).expect("the generated object parses");
+                    let expected = RepositorySnapshot::new(
+                        AbsolutePath::parse(&format!("/home/user/{directory}")).expect("the root parses"),
+                        object, object, Subdirectory::Root,
+                        BuildConfiguration {
+                            target: TargetTriple::parse("aarch64-apple-darwin").expect("the triple parses"),
+                            profile: Profile::Test, features: FeatureSelection::Default,
+                        }, fixture_cargo_execution_inputs(), BTreeSet::new(),
+                        ToolVersions::new(vec![(ToolName::Rustc,
+                            Version::parse("1.97.0").expect("the compiler version parses"))])
+                            .expect("the compiler pin is admitted"),
+                    ).expect("the generated snapshot is admitted");
+                    let summary = RunSummary::from_outcomes(expected.clone(), mode, Vec::new())
+                        .expect("the empty summary is valid");
+                    prop_assert_eq!(summary.snapshot(), &expected);
+                }
+            }
+        }
+
         mod outcomes {
             use crate::cli::Mode;
             use crate::model::contract::{
