@@ -3786,6 +3786,69 @@ mod tests {
     }
 
     pub(super) mod terminal_state {
+        mod is_passed {
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, Observation, TaskFailure, TerminalState,
+                Withheld,
+            };
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates terminal outcomes"
+            )]
+            fn cases(observation: Observation) -> [(TerminalState, bool); 6] {
+                [
+                    (
+                        TerminalState::Passed {
+                            observation: observation.clone(),
+                        },
+                        true,
+                    ),
+                    (
+                        TerminalState::Failed {
+                            observation,
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Refused {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::new("runner refusal")
+                                .expect("the diagnostic builds"),
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        false,
+                    ),
+                ]
+            }
+
+            #[test]
+            fn only_the_passed_variant_satisfies_the_requirement() {
+                for (state, expected) in cases(Observation::blank()) {
+                    assert_eq!(state.is_passed(), expected);
+                }
+            }
+        }
+
         /// The `TerminalState::name` contract.
         pub(in crate::model::task) mod state_name {
             use super::super::{observation, passed};
@@ -7348,6 +7411,78 @@ mod proptests {
     }
 
     mod terminal_state {
+        mod is_passed {
+            use crate::failure::FailureClass;
+            use crate::model::task::Capture;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, Observation, TaskFailure, TerminalState,
+                Withheld,
+            };
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates terminal outcomes"
+            )]
+            fn cases(observation: Observation) -> [(TerminalState, bool); 6] {
+                [
+                    (
+                        TerminalState::Passed {
+                            observation: observation.clone(),
+                        },
+                        true,
+                    ),
+                    (
+                        TerminalState::Failed {
+                            observation,
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Refused {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::new("runner refusal")
+                                .expect("the diagnostic builds"),
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        false,
+                    ),
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn classifies_all_variants_with_generated_observations(
+                    retained in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the capture length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture builds");
+                    let observation = Observation::captured(capture.clone(), capture);
+                    for (state, expected) in cases(observation) {
+                        prop_assert_eq!(state.is_passed(), expected);
+                    }
+                }
+            }
+        }
+
         mod state_name {
             use crate::model::task::tests::terminal_state::state_name::exercise;
             use proptest::prelude::*;
