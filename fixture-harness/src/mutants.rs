@@ -837,6 +837,7 @@ mod tests {
 
     mod parse_outcomes {
         use super::{OUTCOMES, Summary, mutant_verdicts, parse_outcomes};
+        use crate::mutants::Error;
 
         #[test]
         fn parses_the_captured_outcome_document() {
@@ -891,7 +892,7 @@ mod tests {
         fn rejects_an_unproven_summary_verdict() {
             let doctored = OUTCOMES.replace("\"MissedMutant\"", "\"Quarantined\"");
             assert!(
-                parse_outcomes(&doctored).is_err(),
+                matches!(parse_outcomes(&doctored), Err(Error::Parse { .. })),
                 "an unproven summary verdict must fail parsing"
             );
         }
@@ -1096,6 +1097,101 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_outcomes {
+        use crate::mutants::{Scenario, Summary, parse_list, parse_outcomes};
+        use core::error::Error as _;
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+        use serde_json::{Value, json};
+
+        proptest! {
+            #[test]
+            fn preserves_generated_scenarios_summaries_and_metadata(
+                states in collection::vec((any::<bool>(), sample::select(vec![
+                    (Summary::Success, "Success"),
+                    (Summary::CaughtMutant, "CaughtMutant"),
+                    (Summary::MissedMutant, "MissedMutant"),
+                    (Summary::Timeout, "Timeout"),
+                    (Summary::Unviable, "Unviable"),
+                ])), 0..12),
+                counts in any::<[u64; 5]>(),
+                version in ".{0,24}",
+                name in ".{0,24}",
+            ) {
+                let listing = include_str!("../fixtures/mutants/list.json");
+                let mut template = parse_list(listing).expect("the capture must parse")
+                    .into_iter().next().expect("the capture contains mutants");
+                template.name.clone_from(&name);
+                let mut mutant_document = serde_json::from_str::<Vec<Value>>(listing)
+                    .expect("the captured JSON must parse").into_iter().next()
+                    .expect("the capture contains mutants");
+                let _previous = mutant_document.as_object_mut().expect("a mutant is an object")
+                    .insert("name".to_owned(), Value::from(name))
+                    .expect("the captured mutant has a name");
+                let records: Vec<_> = states.iter().map(|&(baseline, (_summary, wire))| {
+                    let scenario = if baseline {
+                        Value::from("Baseline")
+                    } else {
+                        json!({"Mutant": mutant_document})
+                    };
+                    json!({"scenario": scenario, "summary": wire})
+                }).collect();
+                let [total, missed, caught, timeout, unviable] = counts;
+                let document = json!({
+                    "outcomes": records,
+                    "total_mutants": total,
+                    "missed": missed,
+                    "caught": caught,
+                    "timeout": timeout,
+                    "unviable": unviable,
+                    "cargo_mutants_version": version,
+                }).to_string();
+                let parsed = parse_outcomes(&document).expect("the complete schema must parse");
+                prop_assert_eq!(
+                    (parsed.total_mutants, parsed.missed, parsed.caught, parsed.timeout,
+                        parsed.unviable, parsed.cargo_mutants_version),
+                    (total, missed, caught, timeout, unviable, version)
+                );
+                let expected: Vec<_> = states.iter().map(|&(baseline, (summary, _wire))| {
+                    let scenario = if baseline {
+                        Scenario::Baseline
+                    } else {
+                        Scenario::Mutant(template.clone())
+                    };
+                    (scenario, summary)
+                }).collect();
+                let actual: Vec<_> = parsed.outcomes.into_iter()
+                    .map(|outcome| (outcome.scenario, outcome.summary)).collect();
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn retains_schema_errors_for_unknown_summaries_and_missing_fields(
+                suffix in "[a-z]{0,16}",
+            ) {
+                let zero: u64 = 0;
+                let unknown = json!({
+                    "outcomes": [{"scenario": "Baseline", "summary": format!("Unproven{suffix}")}],
+                    "total_mutants": zero, "missed": zero, "caught": zero,
+                    "timeout": zero, "unviable": zero,
+                    "cargo_mutants_version": "27.1.0",
+                }).to_string();
+                let incomplete = json!({"cargo_mutants_version": suffix}).to_string();
+                for document in [unknown, incomplete] {
+                    let failure = parse_outcomes(&document).expect_err("the schema is invalid");
+                    let source = failure.source().expect("the JSON cause must be retained")
+                        .downcast_ref::<serde_json::Error>()
+                        .expect("the cause must retain its JSON error type");
+                    prop_assert!(source.is_data());
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
