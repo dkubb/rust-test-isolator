@@ -338,6 +338,35 @@ mod tests {
         reason = "RTI's Error trait contract repeats the trait and type names"
     )]
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::nextest::Error;
+
+                    #[test]
+                    fn renders_each_failure_with_its_context() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let expected = format!(
+                            "nextest list output did not match the proven schema: {source}"
+                        );
+                        assert_eq!(Error::Parse { source }.to_string(), expected);
+                        assert_eq!(
+                            Error::UnsafeName {
+                                name: "bad\n\"name)".to_owned()
+                            }
+                            .to_string(),
+                            r#"name "bad\n\"name)" is outside the proven-safe filterset alphabet"#
+                        );
+                        assert_eq!(
+                            Error::EmptySelection.to_string(),
+                            "an exact filterset requires at least one test name"
+                        );
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
@@ -736,6 +765,39 @@ mod proptests {
         reason = "RTI's Error trait contract repeats the trait and type names"
     )]
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::nextest::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_details_and_escaped_names(
+                            detail in "[a-z]{0,32}",
+                            name in ".{0,32}",
+                        ) {
+                            let document = format!("\"{detail}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let parse_message = format!(
+                                "nextest list output did not match the proven schema: {source}"
+                            );
+                            prop_assert_eq!(Error::Parse { source }.to_string(), parse_message);
+                            let name_message = format!(
+                                "name {name:?} is outside the proven-safe filterset alphabet"
+                            );
+                            prop_assert_eq!(Error::UnsafeName { name }.to_string(), name_message);
+                            prop_assert_eq!(
+                                Error::EmptySelection.to_string(),
+                                "an exact filterset requires at least one test name"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
