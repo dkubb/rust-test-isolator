@@ -553,6 +553,15 @@ mod tests {
             FilterMatch, LIST_ALL, LIST_DEFAULT_FILTER, MismatchReason, Workspace, list,
             parse_list, workspace,
         };
+        use crate::nextest::Error;
+
+        #[test]
+        fn parses_an_empty_inventory_without_inventing_suites() {
+            let parsed = parse_list(r#"{"test-count":0,"rust-suites":{}}"#)
+                .expect("an empty inventory satisfies the schema");
+            assert_eq!(parsed.test_count, 0);
+            assert!(parsed.rust_suites.is_empty());
+        }
 
         #[test]
         fn parses_the_captured_inventory() {
@@ -613,7 +622,7 @@ mod tests {
         fn rejects_an_unproven_mismatch_reason() {
             let doctored = LIST_ALL.replace("\"reason\":\"ignored\"", "\"reason\":\"planet\"");
             assert!(
-                parse_list(&doctored).is_err(),
+                matches!(parse_list(&doctored), Err(Error::Parse { .. })),
                 "an unproven exclusion cause must fail parsing"
             );
         }
@@ -621,7 +630,7 @@ mod tests {
         #[test]
         fn rejects_a_document_outside_the_schema() {
             assert!(
-                parse_list("{\"test-count\":1}").is_err(),
+                matches!(parse_list("{\"test-count\":1}"), Err(Error::Parse { .. })),
                 "a document without the proven fields must fail parsing"
             );
         }
@@ -865,6 +874,102 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_list {
+        use crate::nextest::{FilterMatch, MismatchReason, parse_list};
+        use core::error::Error as _;
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+        use serde_json::{Map, json};
+        use std::collections::BTreeMap;
+
+        proptest! {
+            #[test]
+            fn preserves_generated_suite_and_case_fields(
+                cases in collection::vec((any::<bool>(), sample::select(vec![
+                    (FilterMatch::Matches, None),
+                    (FilterMatch::Mismatch { reason: MismatchReason::Ignored }, Some("ignored")),
+                    (FilterMatch::Mismatch { reason: MismatchReason::Expression }, Some("expression")),
+                    (FilterMatch::Mismatch { reason: MismatchReason::DefaultFilter }, Some("default-filter")),
+                ])), 0..12),
+                test_count in any::<u64>(),
+                suite_id in ".{0,16}",
+                package in ".{0,16}",
+                binary_id in ".{0,16}",
+                binary_name in ".{0,16}",
+                kind in ".{0,16}",
+                status in ".{0,16}",
+                prefix in ".{0,16}",
+            ) {
+                let mut case_documents = Map::new();
+                let mut expected = BTreeMap::new();
+                for (index, (ignored, (filter_match, reason))) in cases.into_iter().enumerate() {
+                    let name = format!("{prefix}-{index}");
+                    let filter = reason.map_or_else(
+                        || json!({"status": "matches"}),
+                        |wire_reason| json!({"status": "mismatch", "reason": wire_reason}),
+                    );
+                    case_documents.insert(name.clone(), json!({
+                        "ignored": ignored, "filter-match": filter,
+                    }));
+                    expected.insert(name, (ignored, filter_match));
+                }
+                let mut suites = Map::new();
+                suites.insert(suite_id.clone(), json!({
+                    "package-name": package,
+                    "binary-id": binary_id,
+                    "binary-name": binary_name,
+                    "kind": kind,
+                    "status": status,
+                    "testcases": case_documents,
+                }));
+                let document = json!({"test-count": test_count, "rust-suites": suites}).to_string();
+                let parsed = parse_list(&document).expect("the complete schema must parse");
+                prop_assert_eq!(parsed.test_count, test_count);
+                prop_assert_eq!(parsed.rust_suites.len(), 1);
+                let suite = parsed.rust_suites.get(&suite_id).expect("the exact suite key must remain");
+                prop_assert_eq!(
+                    (suite.package_name.as_str(), suite.binary_id.as_str(),
+                        suite.binary_name.as_str(), suite.kind.as_str(), suite.status.as_str()),
+                    (package.as_str(), binary_id.as_str(), binary_name.as_str(), kind.as_str(), status.as_str())
+                );
+                let actual: BTreeMap<_, _> = suite.testcases.iter()
+                    .map(|(name, case)| (name.clone(), (case.ignored, case.filter_match))).collect();
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn retains_errors_for_unknown_filters_and_missing_fields(suffix in "[a-z]{0,16}") {
+                let count: u64 = 1;
+                let filters = [
+                    json!({"status": format!("unproven{suffix}")}),
+                    json!({"status": "mismatch", "reason": format!("unproven{suffix}")}),
+                ];
+                let mut documents = vec![json!({"test-count": count}).to_string()];
+                for filter in filters {
+                    documents.push(json!({
+                        "test-count": count,
+                        "rust-suites": {"fixture": {
+                            "package-name": "fixture", "binary-id": "fixture",
+                            "binary-name": "fixture", "kind": "lib", "status": "listed",
+                            "testcases": {"test": {"ignored": false, "filter-match": filter}},
+                        }},
+                    }).to_string());
+                }
+                for document in documents {
+                    let failure = parse_list(&document).expect_err("the schema is invalid");
+                    let source = failure.source().expect("the JSON cause must be retained")
+                        .downcast_ref::<serde_json::Error>()
+                        .expect("the cause must retain its JSON error type");
+                    prop_assert!(source.is_data());
+                }
+            }
+        }
+    }
+
     mod list {
         mod matched {
             use crate::nextest::{FilterMatch, List, MismatchReason, Suite, TestCase, TestId};
