@@ -986,9 +986,12 @@ impl SourcePosition {
     /// Builds the first position on an already validated source line.
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the coverage line walker needs an infallible constructor for its validated bounds"
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the coverage line walker needs an infallible constructor for its validated bounds"
+        )
     )]
     pub(crate) const fn line_start(line: NonZeroU32) -> Self {
         Self {
@@ -1890,11 +1893,1075 @@ mod tests {
         fixture_cargo_execution_inputs,
     };
     use crate::model::task::{
-        Capture, CoverageClaim, MutationEvidence, Observation, SourceLocation, SourcePosition,
-        Task, TaskScope, TerminalState,
+        Capture, CoverageClaim, Observation, SourceLocation, SourcePosition, Task, TaskScope,
+        TerminalState,
     };
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
+
+    mod withheld {
+        /// The `Withheld::name` contract.
+        mod name {
+            use crate::model::task::Withheld;
+
+            #[test]
+            fn names_every_withholding_reason() {
+                assert_eq!(
+                    [Withheld::Cancelled, Withheld::Unstarted].map(Withheld::name),
+                    ["cancelled", "unstarted"]
+                );
+            }
+        }
+    }
+
+    mod uncovered_items {
+        /// The `UncoveredItems::new` contract.
+        mod new {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+
+            /// One uncovered line fixture.
+            fn item(line: u64) -> UncoveredItem {
+                let start = SourcePosition::new(line, 1).expect("the fixture start must build");
+                let end = SourcePosition::new(line, 2).expect("the fixture end must build");
+                UncoveredItem {
+                    dimension: CoverageDimension::Line,
+                    location: SourceLocation::new(start, end)
+                        .expect("the fixture location must build"),
+                }
+            }
+
+            #[test]
+            fn retains_the_required_first_item_and_every_remaining_item() {
+                let first = item(7);
+                let rest = vec![item(8), item(9)];
+
+                let findings = UncoveredItems::new(first, rest.clone());
+
+                assert_eq!(
+                    (
+                        findings.iter().count(),
+                        findings.iter().copied().collect::<Vec<_>>()
+                    ),
+                    (3, [vec![first], rest].concat()),
+                    "the collection must retain every exact finding"
+                );
+            }
+        }
+
+        mod iter {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+
+            fn item(line: u32, dimension: CoverageDimension) -> UncoveredItem {
+                UncoveredItem {
+                    dimension,
+                    location: SourceLocation::new(
+                        SourcePosition::new(u64::from(line), 1).expect("the start builds"),
+                        SourcePosition::new(u64::from(line), 2).expect("the end builds"),
+                    )
+                    .expect("the location builds"),
+                }
+            }
+
+            #[test]
+            fn retains_the_first_item_order_and_duplicates() {
+                let first = item(2, CoverageDimension::Function);
+                let second = item(1, CoverageDimension::Region);
+                let singleton = UncoveredItems::new(first, Vec::new());
+                assert_eq!(singleton.iter().copied().collect::<Vec<_>>(), vec![first]);
+                let rest = vec![second, first, second];
+                let mut expected = vec![first];
+                expected.extend(rest.clone());
+                let findings = UncoveredItems::new(first, rest);
+                assert_eq!(findings.iter().copied().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    mod task_scope {
+        mod mode {
+            use super::super::{contracts, key};
+            use crate::cli::Mode;
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::TaskScope;
+
+            #[test]
+            fn maps_every_scope_to_its_exact_mode() {
+                let function = key("scope_mapping");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, Mode::Test),
+                    (
+                        TaskScope::TestUnitAndProperty {
+                            unit: unit.clone(),
+                            property: property.clone(),
+                        },
+                        Mode::Test,
+                    ),
+                    (
+                        TaskScope::CoverageUnit { unit: unit.clone() },
+                        Mode::Coverage,
+                    ),
+                    (
+                        TaskScope::CoverageProperty {
+                            property: property.clone(),
+                        },
+                        Mode::Coverage,
+                    ),
+                    (TaskScope::MutationUnit { unit }, Mode::Mutation),
+                    (TaskScope::MutationProperty { property }, Mode::Mutation),
+                ] {
+                    assert_eq!(scope.mode(), expected);
+                }
+            }
+        }
+
+        mod discriminator {
+            use super::super::{contracts, key};
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::{TaskDiscriminator, TaskScope};
+
+            #[test]
+            fn maps_every_scope_to_its_exact_discriminator() {
+                let function = key("scope_mapping");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for (scope, expected) in [
+                    (
+                        TaskScope::TestUnit { unit: unit.clone() },
+                        TaskDiscriminator::Test,
+                    ),
+                    (
+                        TaskScope::TestUnitAndProperty {
+                            unit: unit.clone(),
+                            property: property.clone(),
+                        },
+                        TaskDiscriminator::Test,
+                    ),
+                    (
+                        TaskScope::CoverageUnit { unit: unit.clone() },
+                        TaskDiscriminator::CoverageUnit,
+                    ),
+                    (
+                        TaskScope::CoverageProperty {
+                            property: property.clone(),
+                        },
+                        TaskDiscriminator::CoverageProperty,
+                    ),
+                    (
+                        TaskScope::MutationUnit { unit },
+                        TaskDiscriminator::MutationUnit,
+                    ),
+                    (
+                        TaskScope::MutationProperty { property },
+                        TaskDiscriminator::MutationProperty,
+                    ),
+                ] {
+                    assert_eq!(scope.discriminator(), expected);
+                }
+            }
+        }
+    }
+
+    mod task_failure {
+        /// The `TaskFailure::name` contract.
+        mod name {
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, SourceLocation, SourcePosition,
+                TaskFailure, UncoveredItem, UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+
+            /// A positive count the fixtures require to be valid.
+            fn count() -> NonZeroU32 {
+                NonZeroU32::new(3).expect("three is positive")
+            }
+
+            #[test]
+            fn names_every_task_failure() {
+                let child_exit = TaskFailure::ChildExit {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(101).expect("one hundred one is positive"),
+                    },
+                };
+                let runner = TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::new("unexpected end of JSON")
+                        .expect("the fixture diagnostic records"),
+                };
+                let start = SourcePosition::new(3, 1).expect("the fixture start must build");
+                let end = SourcePosition::new(4, 1).expect("the fixture end must build");
+                let location =
+                    SourceLocation::new(start, end).expect("the fixture location must build");
+                let findings = UncoveredItems::new(
+                    UncoveredItem {
+                        dimension: CoverageDimension::Function,
+                        location,
+                    },
+                    Vec::new(),
+                );
+                assert_eq!(
+                    [
+                        child_exit.name(),
+                        TaskFailure::ZeroTestsSelected.name(),
+                        TaskFailure::SkippedRequiredTests { count: count() }.name(),
+                        runner.name(),
+                        TaskFailure::UncoveredItems { findings }.name(),
+                    ],
+                    [
+                        "child-exit",
+                        "zero-tests-selected",
+                        "skipped-required-tests",
+                        "runner-failure",
+                        "uncovered-items",
+                    ]
+                );
+                assert_eq!(runner.class(), FailureClass::Tooling);
+                assert_eq!(child_exit.class(), FailureClass::Verification);
+            }
+            #[test]
+            fn names_mutation_failures_exactly() {
+                use super::super::mutation_candidate;
+                use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+                let failure = TaskFailure::MutationFailures {
+                    findings: Box::new(MutationFailures::new(
+                        MutationFailure {
+                            candidate: mutation_candidate("surviving", 2),
+                            kind: MutationFailureKind::Surviving,
+                        },
+                        Vec::new(),
+                    )),
+                };
+                assert_eq!(failure.name(), "mutation-failures");
+            }
+        }
+
+        mod class {
+            use super::super::mutation_candidate;
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            #[test]
+            fn preserves_every_runner_class_and_classifies_all_other_variants() {
+                for failure in verification_failures(NonZeroU32::MIN) {
+                    assert_eq!(failure.class(), FailureClass::Verification);
+                }
+                for class in FailureClass::every() {
+                    let failure = TaskFailure::RunnerFailure {
+                        class,
+                        detail: Diagnostic::new("runner refusal").expect("the diagnostic builds"),
+                    };
+                    assert_eq!(failure.class(), class);
+                }
+            }
+        }
+    }
+
+    mod task_discriminator {
+        mod name {
+            use crate::model::task::TaskDiscriminator;
+
+            #[test]
+            fn names_every_discriminator_exactly() {
+                for (discriminator, expected) in [
+                    (TaskDiscriminator::Test, "test"),
+                    (TaskDiscriminator::CoverageUnit, "coverage-unit"),
+                    (TaskDiscriminator::CoverageProperty, "coverage-property"),
+                    (TaskDiscriminator::MutationUnit, "mutation-unit"),
+                    (TaskDiscriminator::MutationProperty, "mutation-property"),
+                ] {
+                    assert_eq!(discriminator.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod task {
+        mod target {
+            use super::super::{key, target as fixture_target, test_scope};
+            use crate::model::task::Task;
+
+            #[test]
+            fn retains_the_complete_target_for_distinct_functions() {
+                for name in ["first", "second"] {
+                    let function = key(name);
+                    let expected = fixture_target(function.clone());
+                    let request = Task::new(expected.clone(), test_scope(&function))
+                        .expect("the scope names its target");
+                    assert_eq!(request.target(), &expected);
+                }
+            }
+        }
+
+        mod scope {
+            use super::super::{contracts, key, target};
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::{Task, TaskScope};
+
+            #[test]
+            fn retains_every_complete_scope_variant() {
+                let function = key("verify_scope");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for scope in [
+                    TaskScope::TestUnit { unit: unit.clone() },
+                    TaskScope::TestUnitAndProperty {
+                        unit: unit.clone(),
+                        property: property.clone(),
+                    },
+                    TaskScope::CoverageUnit { unit: unit.clone() },
+                    TaskScope::CoverageProperty {
+                        property: property.clone(),
+                    },
+                    TaskScope::MutationUnit { unit },
+                    TaskScope::MutationProperty { property },
+                ] {
+                    let request = Task::new(target(function.clone()), scope.clone())
+                        .expect("the scope names its target");
+                    assert_eq!(request.scope(), &scope);
+                }
+            }
+        }
+
+        /// The `Task::new` contract.
+        mod new {
+            use super::super::{contracts, key, target, test_scope};
+            use crate::cli::Mode;
+            use crate::model::contract::{Property, TestClass, Unit};
+            use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
+
+            #[test]
+            fn derives_the_identity_from_the_target_and_the_scope() {
+                let function = key("double");
+                let built = Task::new(target(function.clone()), test_scope(&function))
+                    .expect("a scope naming its own target builds a task");
+                assert_eq!(built.id().target, function);
+                assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+                assert_eq!(built.target().key(), &function);
+                assert_eq!(built.scope().discriminator(), TaskDiscriminator::Test);
+            }
+
+            #[test]
+            fn accepts_a_unit_only_default_contract_for_its_target() {
+                let function = key("version");
+                let scope = TaskScope::TestUnit {
+                    unit: contracts::<Unit>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a unit-only contract naming its target must build");
+
+                assert_eq!(built.mode(), Mode::Test);
+                assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+            }
+
+            #[test]
+            fn accepts_a_unit_coverage_contract_for_its_target() {
+                let function = key("double");
+                let scope = TaskScope::CoverageUnit {
+                    unit: contracts::<Unit>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a unit coverage contract naming its target must build");
+                assert_eq!(built.id().discriminator, TaskDiscriminator::CoverageUnit);
+            }
+
+            #[test]
+            fn accepts_a_property_coverage_contract_for_its_target() {
+                let function = key("double");
+                let scope = TaskScope::CoverageProperty {
+                    property: contracts::<Property>(&function),
+                };
+
+                let built = Task::new(target(function), scope)
+                    .expect("a property coverage contract naming its target must build");
+                assert_eq!(
+                    built.id().discriminator,
+                    TaskDiscriminator::CoverageProperty
+                );
+            }
+
+            #[test]
+            fn renders_the_identity_with_its_discriminator() {
+                let function = key("double");
+                let built = Task::new(target(function.clone()), test_scope(&function))
+                    .expect("a scope naming its own target builds a task");
+                assert_eq!(built.id().to_string(), "model::double#test");
+            }
+
+            #[test]
+            fn rejects_a_unit_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::TestUnitAndProperty {
+                    unit: contracts::<Unit>(&key("triple")),
+                    property: contracts::<Property>(&function),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Unit,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_property_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::TestUnitAndProperty {
+                    unit: contracts::<Unit>(&function),
+                    property: contracts::<Property>(&key("triple")),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Property,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_mutation_contract_naming_another_function() {
+                let function = key("double");
+                let scope = TaskScope::MutationUnit {
+                    unit: contracts::<Unit>(&key("triple")),
+                };
+                assert_eq!(
+                    Task::new(target(function), scope),
+                    Err(Error::ForeignContract {
+                        target: "model::double".to_owned(),
+                        contract: "model::triple".to_owned(),
+                        class: TestClass::Unit,
+                    })
+                );
+            }
+        }
+
+        mod mode {
+            use super::super::{contracts, key, target};
+            use crate::cli::Mode;
+            use crate::model::contract::{Property, Unit};
+            use crate::model::task::{Task, TaskScope};
+
+            #[test]
+            fn returns_the_mode_for_every_scope_variant() {
+                let function = key("verify_mode");
+                let unit = contracts::<Unit>(&function);
+                let property = contracts::<Property>(&function);
+                for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, Mode::Test),
+                    (
+                        TaskScope::TestUnitAndProperty {
+                            unit: unit.clone(),
+                            property: property.clone(),
+                        },
+                        Mode::Test,
+                    ),
+                    (
+                        TaskScope::CoverageUnit { unit: unit.clone() },
+                        Mode::Coverage,
+                    ),
+                    (
+                        TaskScope::CoverageProperty {
+                            property: property.clone(),
+                        },
+                        Mode::Coverage,
+                    ),
+                    (TaskScope::MutationUnit { unit }, Mode::Mutation),
+                    (TaskScope::MutationProperty { property }, Mode::Mutation),
+                ] {
+                    let request = Task::new(target(function.clone()), scope)
+                        .expect("the scope names its target");
+                    assert_eq!(request.mode(), expected);
+                }
+            }
+        }
+
+        mod id {
+            use super::super::{key, task as fixture_task};
+            use crate::model::task::{TaskDiscriminator, TaskId};
+
+            #[test]
+            fn returns_the_complete_identity_for_distinct_targets() {
+                for name in ["first", "second"] {
+                    let task = fixture_task(name);
+                    assert_eq!(
+                        task.id(),
+                        &TaskId {
+                            target: key(name),
+                            discriminator: TaskDiscriminator::Test,
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    mod external_command {
+        mod program {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn returns_plain_spaced_and_unicode_executable_spellings_unchanged() {
+                for program in ["cargo", "./tools/Command name", "./tools/\u{39b}"] {
+                    let command = ExternalCommand::new(
+                        program.to_owned(),
+                        vec!["unrelated argument".to_owned()],
+                    );
+
+                    assert_eq!(command.program(), program);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn retains_the_executable_and_exact_ordered_arguments() {
+                for (program, arguments) in [
+                    ("cargo", Vec::new()),
+                    (
+                        "./tools/command name",
+                        vec![
+                            "-x".to_owned(),
+                            "-x".to_owned(),
+                            String::new(),
+                            "two words".to_owned(),
+                            "\u{3bb}".to_owned(),
+                        ],
+                    ),
+                ] {
+                    let command = ExternalCommand::new(program.to_owned(), arguments.clone());
+
+                    assert_eq!(command.program(), program);
+                    assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+
+        mod arguments {
+            use crate::model::task::ExternalCommand;
+
+            #[test]
+            fn returns_empty_and_ordered_argument_vectors_without_changes() {
+                for arguments in [
+                    Vec::new(),
+                    vec![
+                        "second".to_owned(),
+                        "first".to_owned(),
+                        "first".to_owned(),
+                        String::new(),
+                        "two words".to_owned(),
+                        "\u{3bb}".to_owned(),
+                    ],
+                ] {
+                    let command = ExternalCommand::new("cargo".to_owned(), arguments.clone());
+
+                    assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+    }
+
+    mod coverage_claim {
+        mod source_level_union {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn retains_each_nonzero_count_bound() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.generated_function_count(), count);
+                }
+            }
+        }
+
+        mod kind {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn names_the_source_level_union_at_both_count_bounds() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.kind(), "source-level-union");
+                }
+            }
+        }
+
+        mod generated_function_count {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn returns_the_supplied_count_at_both_bounds() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.generated_function_count(), count);
+                }
+            }
+        }
+
+        mod boundary {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn names_the_task_owned_span_for_both_count_bounds() {
+                for count in [NonZeroUsize::MIN, NonZeroUsize::MAX] {
+                    let claim = CoverageClaim::source_level_union(count);
+
+                    assert_eq!(claim.boundary(), "task-target-owned-source-span");
+                }
+            }
+        }
+    }
+
+    mod capture {
+        mod total_bytes {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn returns_zero_and_the_greatest_produced_byte_count() {
+                let greatest =
+                    Capture::new("out", u64::MAX).expect("the truncated fixture must build");
+
+                assert_eq!(Capture::empty().total_bytes(), 0);
+                assert_eq!(greatest.total_bytes(), u64::MAX);
+            }
+        }
+
+        mod structured {
+            use crate::model::task::{
+                Capture, Error, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES,
+            };
+
+            #[test]
+            fn admits_documents_larger_than_the_ordinary_capture_bound() {
+                let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+                let document = "a".repeat(length);
+                let total = u64::try_from(length).expect("the length must convert");
+                let capture = Capture::structured(&document, total)
+                    .expect("the document fits the structured bound");
+
+                assert_eq!(capture.retained(), document);
+                assert_eq!(capture.total_bytes(), total);
+            }
+
+            #[test]
+            fn admits_the_structured_bound_and_refuses_one_byte_beyond_it() {
+                let longest = "a".repeat(MAX_STRUCTURED_CAPTURE_BYTES);
+                let capture = Capture::structured(&longest, u64::MAX)
+                    .expect("the structured bound must be admitted");
+                assert_eq!(capture.retained().len(), MAX_STRUCTURED_CAPTURE_BYTES);
+
+                let length = MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Capture::structured(&"a".repeat(length), u64::MAX),
+                    Err(Error::TooLong {
+                        domain: "capture length",
+                        limit: MAX_STRUCTURED_CAPTURE_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn refuses_a_total_below_the_retained_document() {
+                assert_eq!(
+                    Capture::structured("document", 3),
+                    Err(Error::CaptureShrank {
+                        retained: 8,
+                        total: 3
+                    })
+                );
+            }
+        }
+
+        mod retained {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn returns_retained_text_for_complete_truncated_and_empty_captures() {
+                let complete = Capture::new("output", 6).expect("the complete fixture must build");
+                let truncated =
+                    Capture::new("out", 4096).expect("the truncated fixture must build");
+
+                assert_eq!(complete.retained(), "output");
+                assert_eq!(truncated.retained(), "out");
+                assert_eq!(Capture::empty().retained(), "");
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
+
+            #[test]
+            fn records_complete_truncated_and_empty_streams() {
+                let complete = Capture::new("output", 6).expect("a complete capture records");
+                let truncated = Capture::new("out", 4096).expect("a truncated capture records");
+                let empty = Capture::new("", 0).expect("an empty capture records");
+
+                assert_eq!(
+                    (complete.retained(), complete.is_truncated()),
+                    ("output", false)
+                );
+                assert_eq!(
+                    (truncated.total_bytes(), truncated.is_truncated()),
+                    (4096, true)
+                );
+                assert_eq!((empty.retained(), empty.is_truncated()), ("", false));
+            }
+
+            #[test]
+            fn refuses_claimed_totals_smaller_than_retained_text() {
+                assert_eq!(
+                    Capture::new("output", 3),
+                    Err(Error::CaptureShrank {
+                        retained: 6,
+                        total: 3,
+                    })
+                );
+            }
+
+            #[test]
+            fn refuses_text_past_the_retention_bound() {
+                let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Capture::new(&"a".repeat(length), u64::MAX),
+                    Err(Error::TooLong {
+                        domain: "capture length",
+                        limit: MAX_CAPTURE_BYTES,
+                        length,
+                    })
+                );
+            }
+        }
+
+        mod is_truncated {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn distinguishes_complete_empty_and_dropped_tail_captures() {
+                let complete = Capture::new("output", 6).expect("the complete fixture must build");
+                let empty = Capture::empty();
+                let truncated =
+                    Capture::new("out", 4096).expect("the truncated fixture must build");
+
+                assert!(!complete.is_truncated());
+                assert!(!empty.is_truncated());
+                assert!(truncated.is_truncated());
+            }
+        }
+
+        mod empty {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn records_no_retained_or_produced_bytes() {
+                let empty = Capture::empty();
+
+                assert_eq!(empty.retained(), "");
+                assert_eq!(empty.total_bytes(), 0);
+                assert!(!empty.is_truncated());
+                assert_eq!(
+                    empty,
+                    Capture::new("", 0).expect("zero bytes must be valid")
+                );
+            }
+        }
+    }
+
+    mod uncovered_item {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{
+                        CoverageDimension, SourceLocation, SourcePosition, UncoveredItem,
+                    };
+
+                    #[test]
+                    fn renders_the_exact_location_and_dimension() {
+                        let start =
+                            SourcePosition::new(7, 2).expect("the fixture start must build");
+                        let end = SourcePosition::new(7, 3).expect("the fixture end must build");
+                        let location = SourceLocation::new(start, end)
+                            .expect("the fixture location must build");
+                        let item = UncoveredItem {
+                            dimension: CoverageDimension::Line,
+                            location,
+                        };
+
+                        assert_eq!(item.to_string(), "7:2-7:3 uncovered line count=0");
+                    }
+                }
+            }
+        }
+    }
+
+    mod task_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::tests::key;
+                    use crate::model::task::{TaskDiscriminator, TaskId};
+
+                    #[test]
+                    fn renders_the_target_and_every_discriminator() {
+                        let target = key("double");
+                        let cases = [
+                            (TaskDiscriminator::Test, "model::double#test"),
+                            (
+                                TaskDiscriminator::CoverageUnit,
+                                "model::double#coverage-unit",
+                            ),
+                            (
+                                TaskDiscriminator::CoverageProperty,
+                                "model::double#coverage-property",
+                            ),
+                            (
+                                TaskDiscriminator::MutationUnit,
+                                "model::double#mutation-unit",
+                            ),
+                            (
+                                TaskDiscriminator::MutationProperty,
+                                "model::double#mutation-property",
+                            ),
+                        ];
+
+                        for (discriminator, expected) in cases {
+                            let id = TaskId {
+                                target: target.clone(),
+                                discriminator,
+                            };
+                            assert_eq!(id.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod branch_side {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::BranchSide;
+
+                    #[test]
+                    fn renders_both_branch_sides() {
+                        assert_eq!(BranchSide::Taken.to_string(), "taken");
+                        assert_eq!(BranchSide::NotTaken.to_string(), "not-taken");
+                    }
+                }
+            }
+        }
+    }
+
+    mod diagnostic {
+        mod text {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn returns_short_unicode_and_maximum_length_text_unchanged() {
+                for text in [
+                    "a".to_owned(),
+                    "\u{3bb}\0".to_owned(),
+                    "a".repeat(MAX_DIAGNOSTIC_BYTES),
+                ] {
+                    let diagnostic = Diagnostic::new(&text)
+                        .expect("the fixture text is nonempty and within the byte limit");
+
+                    assert_eq!(diagnostic.text(), text);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn records_a_rendered_diagnostic() {
+                let diagnostic =
+                    Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+                assert_eq!(diagnostic.text(), "unexpected end of JSON");
+            }
+
+            #[test]
+            fn renders_back_to_the_recorded_text() {
+                let diagnostic =
+                    Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+                assert_eq!(diagnostic.to_string(), "unexpected end of JSON");
+            }
+
+            #[test]
+            fn records_the_longest_diagnostic() {
+                let longest = "a".repeat(MAX_DIAGNOSTIC_BYTES);
+                let diagnostic = Diagnostic::new(&longest).expect("the longest records");
+                assert_eq!(diagnostic.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_diagnostic() {
+                let length = MAX_DIAGNOSTIC_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Diagnostic::new(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "diagnostic length",
+                        limit: MAX_DIAGNOSTIC_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_diagnostic() {
+                assert_eq!(
+                    Diagnostic::new(""),
+                    Err(Error::Empty {
+                        domain: "diagnostic"
+                    })
+                );
+            }
+
+            #[test]
+            fn measures_unicode_text_in_bytes_instead_of_characters() {
+                let text = "\u{3bb}".repeat(MAX_DIAGNOSTIC_BYTES);
+
+                assert_eq!(
+                    Diagnostic::new(&text),
+                    Err(Error::TooLong {
+                        domain: "diagnostic length",
+                        limit: MAX_DIAGNOSTIC_BYTES,
+                        length: MAX_DIAGNOSTIC_BYTES.wrapping_mul(2),
+                    })
+                );
+                assert_eq!(
+                    Diagnostic::new("\u{3bb}")
+                        .expect("a single Unicode character fits")
+                        .text(),
+                    "\u{3bb}"
+                );
+            }
+        }
+
+        mod bounded {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+
+            #[test]
+            fn normalizes_empty_text_and_truncates_at_a_character_boundary() {
+                let empty = Diagnostic::bounded("");
+                let oversized = "\u{20ac}".repeat(MAX_DIAGNOSTIC_BYTES);
+                let bounded = Diagnostic::bounded(&oversized);
+
+                assert_eq!(
+                    (
+                        empty.text(),
+                        bounded.text().len(),
+                        bounded.text().chars().count()
+                    ),
+                    ("the runner returned no diagnostic", 1023, 341),
+                    "every runner diagnosis must become non-empty bounded UTF-8"
+                );
+            }
+
+            #[test]
+            fn retains_nonempty_text_through_the_byte_limit() {
+                for text in [
+                    "a".to_owned(),
+                    "\u{3bb}".to_owned(),
+                    "a".repeat(MAX_DIAGNOSTIC_BYTES),
+                ] {
+                    let diagnostic = Diagnostic::bounded(&text);
+
+                    assert_eq!(diagnostic.text(), text);
+                }
+            }
+
+            #[test]
+            fn stops_before_the_first_character_that_exceeds_the_byte_limit() {
+                let prefix = "a".repeat(MAX_DIAGNOSTIC_BYTES.wrapping_sub(1));
+                let text = format!("{prefix}\u{20ac}tail");
+                let diagnostic = Diagnostic::bounded(&text);
+
+                assert_eq!(diagnostic.text(), prefix);
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::Diagnostic;
+
+                    #[test]
+                    fn renders_the_recorded_text_without_changes() {
+                        let diagnostic = Diagnostic::new("unexpected end of JSON: \u{3bb}")
+                            .expect("the fixture diagnostic must build");
+
+                        assert_eq!(diagnostic.to_string(), "unexpected end of JSON: \u{3bb}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The fixture Cargo target.
     fn cargo_target() -> CargoTarget {
@@ -1995,7 +3062,7 @@ mod tests {
     }
 
     /// One exact structured mutation candidate with the given checked name.
-    fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+    pub(super) fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
         let function_start = SourcePosition::new(1, 1).expect("the function start must build");
         let function_end = SourcePosition::new(8, 1).expect("the function end must build");
         let mutation_start = SourcePosition::new(line, 5).expect("the mutation start must build");
@@ -2035,21 +3102,380 @@ mod tests {
         assert_eq!(claim.generated_function_count().get(), 2);
     }
 
-    #[test]
-    fn mutation_evidence_retains_each_candidate_identity_and_order() {
-        let caught = vec![
-            mutation_candidate("caught-second", 3),
-            mutation_candidate("caught-first", 2),
-        ];
-        let unviable = vec![
-            mutation_candidate("unviable-second", 5),
-            mutation_candidate("unviable-first", 4),
-        ];
+    mod pending_state {
+        mod name {
+            use crate::model::task::PendingState;
 
-        let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+            #[test]
+            fn reports_each_stable_pending_state_name() {
+                assert_eq!(PendingState::Planned.name(), "planned");
+                assert_eq!(PendingState::Running.name(), "running");
+            }
+        }
+    }
 
-        assert_eq!(evidence.caught(), caught);
-        assert_eq!(evidence.unviable(), unviable);
+    mod observation {
+        mod with_mutation_evidence {
+            use super::super::{claim, mutation_candidate};
+            use crate::model::task::{Capture, ExternalCommand, MutationEvidence, Observation};
+
+            #[test]
+            fn attaches_and_replaces_outcomes_without_changing_other_evidence() {
+                let populated = Observation::captured(
+                    Capture::new("output", 12).expect("the output fixture is valid"),
+                    Capture::new("error", 5).expect("the error fixture is valid"),
+                )
+                .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                .with_coverage_claim(claim());
+                let first = MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    vec![mutation_candidate("unviable", 3)],
+                );
+                let empty = MutationEvidence::new(Vec::new(), Vec::new());
+                for original in [Observation::blank(), populated] {
+                    let attached = original.clone().with_mutation_evidence(first.clone());
+                    assert_eq!(attached.mutation_evidence(), Some(&first));
+                    let replaced = attached.with_mutation_evidence(empty.clone());
+                    assert_eq!(replaced.mutation_evidence(), Some(&empty));
+                    assert_eq!(replaced.command(), original.command());
+                    assert_eq!(replaced.stdout(), original.stdout());
+                    assert_eq!(replaced.stderr(), original.stderr());
+                    assert_eq!(replaced.coverage_claim(), original.coverage_claim());
+                }
+            }
+        }
+
+        mod with_coverage_claim {
+            use super::super::{claim, mutation_candidate};
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+            };
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn attaches_and_replaces_claims_without_changing_other_evidence() {
+                let populated = Observation::captured(
+                    Capture::new("output", 12).expect("the output fixture is valid"),
+                    Capture::new("error", 5).expect("the error fixture is valid"),
+                )
+                .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                .with_mutation_evidence(MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    Vec::new(),
+                ));
+                let replacement = CoverageClaim::source_level_union(
+                    NonZeroUsize::new(usize::MAX).expect("the count is positive"),
+                );
+                for original in [Observation::blank(), populated] {
+                    let attached = original.clone().with_coverage_claim(claim());
+                    assert_eq!(attached.coverage_claim(), Some(&claim()));
+                    let replaced = attached.with_coverage_claim(replacement);
+                    assert_eq!(replaced.coverage_claim(), Some(&replacement));
+                    assert_eq!(replaced.command(), original.command());
+                    assert_eq!(replaced.stdout(), original.stdout());
+                    assert_eq!(replaced.stderr(), original.stderr());
+                    assert_eq!(replaced.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
+        mod with_command {
+            use super::super::{claim, mutation_candidate};
+            use crate::model::task::{Capture, ExternalCommand, MutationEvidence, Observation};
+
+            #[test]
+            fn attaches_and_replaces_commands_without_changing_other_evidence() {
+                let populated = Observation::captured(
+                    Capture::new("output", 12).expect("the output fixture is valid"),
+                    Capture::new("error", 5).expect("the error fixture is valid"),
+                )
+                .with_coverage_claim(claim())
+                .with_mutation_evidence(MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    vec![mutation_candidate("unviable", 3)],
+                ));
+                for original in [Observation::blank(), populated] {
+                    let first = ExternalCommand::new("first".to_owned(), Vec::new());
+                    let second = ExternalCommand::new("second".to_owned(), vec!["arg".to_owned()]);
+                    let attached = original.clone().with_command(first.clone());
+                    assert_eq!(attached.command(), Some(&first));
+                    let replaced = attached.with_command(second.clone());
+                    assert_eq!(replaced.command(), Some(&second));
+                    assert_eq!(replaced.stdout(), original.stdout());
+                    assert_eq!(replaced.stderr(), original.stderr());
+                    assert_eq!(replaced.coverage_claim(), original.coverage_claim());
+                    assert_eq!(replaced.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
+        mod stdout {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn returns_exact_empty_complete_and_truncated_output_captures() {
+                let stderr = Capture::new("error", 5).expect("the stderr fixture is valid");
+                for stdout in [
+                    Capture::empty(),
+                    Capture::new("output", 6).expect("the complete stdout fixture is valid"),
+                    Capture::new("output", 12).expect("the truncated stdout fixture is valid"),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stdout(), &stdout);
+                }
+            }
+        }
+
+        mod stderr {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn returns_exact_empty_complete_and_truncated_error_captures() {
+                let stdout = Capture::new("output", 6).expect("the stdout fixture is valid");
+                for stderr in [
+                    Capture::empty(),
+                    Capture::new("error", 5).expect("the complete stderr fixture is valid"),
+                    Capture::new("error", 12).expect("the truncated stderr fixture is valid"),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stderr(), &stderr);
+                }
+            }
+        }
+
+        mod mutation_evidence {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationEvidence, Observation};
+
+            #[test]
+            fn distinguishes_absence_empty_evidence_and_populated_evidence() {
+                assert_eq!(Observation::blank().mutation_evidence(), None);
+                for evidence in [
+                    MutationEvidence::new(Vec::new(), Vec::new()),
+                    MutationEvidence::new(
+                        vec![mutation_candidate("caught", 2)],
+                        vec![mutation_candidate("unviable", 3)],
+                    ),
+                ] {
+                    let observed = Observation::blank().with_mutation_evidence(evidence.clone());
+                    assert_eq!(observed.mutation_evidence(), Some(&evidence));
+                }
+            }
+        }
+
+        mod coverage_claim {
+            use crate::model::task::{CoverageClaim, Observation};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn distinguishes_absence_from_both_claim_count_bounds() {
+                assert_eq!(Observation::blank().coverage_claim(), None);
+                for count in [1, usize::MAX] {
+                    let nonzero = NonZeroUsize::new(count).expect("the fixture count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+                    let observed = Observation::blank().with_coverage_claim(claim);
+                    assert_eq!(observed.coverage_claim(), Some(&claim));
+                }
+            }
+        }
+
+        mod command {
+            use crate::model::task::{ExternalCommand, Observation};
+
+            #[test]
+            fn distinguishes_absence_from_the_exact_attached_command() {
+                let blank = Observation::blank();
+                assert_eq!(blank.command(), None);
+                let command = ExternalCommand::new(
+                    "cargo".to_owned(),
+                    vec!["test".to_owned(), "--exact".to_owned()],
+                );
+                let observed = blank.with_command(command.clone());
+                assert_eq!(observed.command(), Some(&command));
+            }
+        }
+
+        mod blank {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn creates_empty_captures_without_optional_evidence() {
+                let observed = Observation::blank();
+                assert_eq!(observed.stdout(), &Capture::empty());
+                assert_eq!(observed.stderr(), &Capture::empty());
+                assert!(observed.command().is_none());
+                assert!(observed.coverage_claim().is_none());
+                assert!(observed.mutation_evidence().is_none());
+            }
+        }
+
+        mod captured {
+            use crate::model::task::{Capture, Observation};
+
+            #[test]
+            fn retains_distinct_captures_without_attaching_metadata() {
+                for (stdout, stderr) in [
+                    (Capture::empty(), Capture::empty()),
+                    (
+                        Capture::new("output", 12).expect("the stdout capture is valid"),
+                        Capture::new("error", 5).expect("the stderr capture is valid"),
+                    ),
+                ] {
+                    let observed = Observation::captured(stdout.clone(), stderr.clone());
+                    assert_eq!(observed.stdout(), &stdout);
+                    assert_eq!(observed.stderr(), &stderr);
+                    assert!(observed.command().is_none());
+                    assert!(observed.coverage_claim().is_none());
+                    assert!(observed.mutation_evidence().is_none());
+                }
+            }
+        }
+    }
+
+    mod mutation_failures {
+        mod new {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+            use core::iter::once;
+
+            #[test]
+            fn retains_the_required_finding_and_every_tail_identity() {
+                let first = MutationFailure {
+                    candidate: mutation_candidate("required", 2),
+                    kind: MutationFailureKind::Unaccounted,
+                };
+                let surviving = MutationFailure {
+                    candidate: mutation_candidate("surviving", 3),
+                    kind: MutationFailureKind::Surviving,
+                };
+                let timed_out = MutationFailure {
+                    candidate: mutation_candidate("timed-out", 4),
+                    kind: MutationFailureKind::TimedOut,
+                };
+                for rest in [Vec::new(), vec![timed_out, surviving, first.clone()]] {
+                    let expected = once(first.clone()).chain(rest.clone()).collect::<Vec<_>>();
+                    let failures = MutationFailures::new(first.clone(), rest);
+                    assert_eq!(failures.iter().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
+        mod iter {
+            use super::super::mutation_candidate;
+            use crate::model::task::{MutationFailure, MutationFailureKind, MutationFailures};
+            use core::iter::once;
+
+            #[test]
+            fn yields_the_required_first_item_before_the_ordered_tail() {
+                let first = MutationFailure {
+                    candidate: mutation_candidate("first", 2),
+                    kind: MutationFailureKind::Surviving,
+                };
+                let second = MutationFailure {
+                    candidate: mutation_candidate("second", 3),
+                    kind: MutationFailureKind::TimedOut,
+                };
+                for rest in [Vec::new(), vec![second, first.clone()]] {
+                    let expected = once(first.clone()).chain(rest.clone()).collect::<Vec<_>>();
+                    let failures = MutationFailures::new(first.clone(), rest);
+                    assert_eq!(
+                        failures.iter().collect::<Vec<_>>(),
+                        expected.iter().collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        failures.iter().collect::<Vec<_>>(),
+                        expected.iter().collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    mod mutation_failure_kind {
+        mod name {
+            use crate::model::task::MutationFailureKind;
+
+            #[test]
+            fn reports_each_stable_failure_name() {
+                for (kind, expected) in [
+                    (MutationFailureKind::Surviving, "surviving"),
+                    (MutationFailureKind::TimedOut, "timed-out"),
+                    (MutationFailureKind::Unaccounted, "unaccounted"),
+                ] {
+                    assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod mutation_evidence {
+        mod unviable {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn preserves_order_duplicates_and_empty_unviable_sets() {
+                let first = mutation_candidate("first", 2);
+                let second = mutation_candidate("second", 3);
+                let unviable = vec![second, first.clone(), first];
+                let evidence =
+                    MutationEvidence::new(vec![mutation_candidate("caught", 4)], unviable.clone());
+                assert_eq!(evidence.unviable(), unviable);
+                let empty =
+                    MutationEvidence::new(vec![mutation_candidate("caught", 4)], Vec::new());
+                assert!(empty.unviable().is_empty());
+            }
+        }
+
+        mod new {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn retains_both_collections_without_reordering_or_deduplication() {
+                let caught_candidate = mutation_candidate("caught", 2);
+                let unviable_candidate = mutation_candidate("unviable", 4);
+                for (caught, unviable) in [
+                    (Vec::new(), Vec::new()),
+                    (vec![caught_candidate.clone()], Vec::new()),
+                    (Vec::new(), vec![unviable_candidate.clone()]),
+                    (
+                        vec![
+                            mutation_candidate("caught-second", 3),
+                            caught_candidate.clone(),
+                            caught_candidate,
+                        ],
+                        vec![
+                            mutation_candidate("unviable-second", 5),
+                            unviable_candidate.clone(),
+                            unviable_candidate,
+                        ],
+                    ),
+                ] {
+                    let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+                    assert_eq!(evidence.caught(), caught);
+                    assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
+        mod caught {
+            use super::super::mutation_candidate;
+            use crate::model::task::MutationEvidence;
+
+            #[test]
+            fn preserves_order_duplicates_and_empty_caught_sets() {
+                let first = mutation_candidate("first", 2);
+                let second = mutation_candidate("second", 3);
+                let caught = vec![second, first.clone(), first];
+                let evidence =
+                    MutationEvidence::new(caught.clone(), vec![mutation_candidate("unviable", 4)]);
+                assert_eq!(evidence.caught(), caught);
+                let empty =
+                    MutationEvidence::new(Vec::new(), vec![mutation_candidate("unviable", 4)]);
+                assert!(empty.caught().is_empty());
+            }
+        }
     }
 
     /// The fixture repository snapshot.
@@ -2078,141 +3504,178 @@ mod tests {
         .expect("the fixture snapshot must record")
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use crate::cli::Mode;
-        use crate::model::contract::TestClass;
-        use crate::model::task::{CoverageClaimMismatch, Error, SourceLocation, SourcePosition};
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::Mode;
+                    use crate::model::contract::TestClass;
+                    use crate::model::task::{
+                        CoverageClaimMismatch, Error, MutationEvidenceMismatch, SourceLocation,
+                        SourcePosition,
+                    };
 
-        #[test]
-        fn renders_a_job_limit_outside_the_ceiling() {
-            assert_eq!(
-                Error::JobLimit { limit: 2048 }.to_string(),
-                "job limit 2048 is outside 1 through 1024"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "diagnostic length",
-                    limit: 1024,
-                    length: 1025,
-                }
-                .to_string(),
-                "diagnostic length is 1025, above the limit of 1024"
-            );
-        }
-
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "diagnostic",
-                }
-                .to_string(),
-                "diagnostic must not be empty"
-            );
-        }
-
-        #[test]
-        fn renders_invalid_source_coordinates() {
-            let start = SourcePosition::new(2, 1).expect("the start must build");
-            let end = SourcePosition::new(1, 1).expect("the end must build");
-
-            assert_eq!(
-                Error::InvalidSourcePosition { line: 0, column: 1 }.to_string(),
-                "source position 0:1 is outside one through 4294967295"
-            );
-            assert_eq!(
-                SourceLocation::new(start, end)
-                    .expect_err("a reversed location must fail")
-                    .to_string(),
-                "source location 2:1-1:1 must have its start before its end"
-            );
-        }
-
-        #[test]
-        fn renders_each_coverage_claim_mismatch() {
-            let cases = [
-                (
-                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
-                    "the test task model::double#test cannot carry a coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::MissingFromPassed,
-                    "the passing coverage task model::double#test has no coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::MissingFromUncoveredItems,
-                    "the uncovered coverage task model::double#test has no coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::UnexpectedForRefusal,
-                    "the coverage task model::double#test carried a claim without a coverage verdict",
-                ),
-            ];
-
-            for (mismatch, expected) in cases {
-                assert_eq!(
-                    Error::CoverageClaim {
-                        task: "model::double#test".to_owned(),
-                        mismatch,
+                    #[test]
+                    fn renders_a_job_limit_outside_the_ceiling() {
+                        assert_eq!(
+                            Error::JobLimit { limit: 2048 }.to_string(),
+                            "job limit 2048 is outside 1 through 1024"
+                        );
                     }
-                    .to_string(),
-                    expected
-                );
-            }
-        }
 
-        #[test]
-        fn renders_a_capture_that_claims_fewer_bytes_than_it_kept() {
-            assert_eq!(
-                Error::CaptureShrank {
-                    retained: 64,
-                    total: 32,
-                }
-                .to_string(),
-                "a capture retained 64 bytes but claims a total of 32"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "diagnostic length",
+                                limit: 1024,
+                                length: 1025,
+                            }
+                            .to_string(),
+                            "diagnostic length is 1025, above the limit of 1024"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_contract_set_that_names_another_target() {
-            assert_eq!(
-                Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                }
-                .to_string(),
-                "the unit contract set for model::triple cannot scope a task \
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "diagnostic",
+                            }
+                            .to_string(),
+                            "diagnostic must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_invalid_source_coordinates() {
+                        let start = SourcePosition::new(2, 1).expect("the start must build");
+                        let end = SourcePosition::new(1, 1).expect("the end must build");
+
+                        assert_eq!(
+                            Error::InvalidSourcePosition { line: 0, column: 1 }.to_string(),
+                            "source position 0:1 is outside one through 4294967295"
+                        );
+                        assert_eq!(
+                            SourceLocation::new(start, end)
+                                .expect_err("a reversed location must fail")
+                                .to_string(),
+                            "source location 2:1-1:1 must have its start before its end"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_each_coverage_claim_mismatch() {
+                        let cases = [
+                            (
+                                CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                                "the test task model::double#test cannot carry a coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::MissingFromPassed,
+                                "the passing coverage task model::double#test has no coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::MissingFromUncoveredItems,
+                                "the uncovered coverage task model::double#test has no coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::UnexpectedForRefusal,
+                                "the coverage task model::double#test carried a claim without a coverage verdict",
+                            ),
+                        ];
+
+                        for (mismatch, expected) in cases {
+                            assert_eq!(
+                                Error::CoverageClaim {
+                                    task: "model::double#test".to_owned(),
+                                    mismatch,
+                                }
+                                .to_string(),
+                                expected
+                            );
+                        }
+                    }
+
+                    #[test]
+                    fn renders_a_capture_that_claims_fewer_bytes_than_it_kept() {
+                        assert_eq!(
+                            Error::CaptureShrank {
+                                retained: 64,
+                                total: 32,
+                            }
+                            .to_string(),
+                            "a capture retained 64 bytes but claims a total of 32"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_contract_set_that_names_another_target() {
+                        assert_eq!(
+                            Error::ForeignContract {
+                                target: "model::double".to_owned(),
+                                contract: "model::triple".to_owned(),
+                                class: TestClass::Unit,
+                            }
+                            .to_string(),
+                            "the unit contract set for model::triple cannot scope a task \
                  targeting model::double"
-            );
-        }
+                        );
+                    }
 
-        #[test]
-        fn renders_a_repeated_task_identity() {
-            assert_eq!(
-                Error::DuplicateTask {
-                    task: "model::double#test".to_owned(),
-                }
-                .to_string(),
-                "two outcomes claim the task model::double#test"
-            );
-        }
+                    #[test]
+                    fn renders_a_repeated_task_identity() {
+                        assert_eq!(
+                            Error::DuplicateTask {
+                                task: "model::double#test".to_owned(),
+                            }
+                            .to_string(),
+                            "two outcomes claim the task model::double#test"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_task_planned_under_another_mode() {
-            assert_eq!(
-                Error::ForeignMode {
-                    summary: Mode::Coverage,
-                    task: Mode::Mutation,
+                    #[test]
+                    fn renders_a_task_planned_under_another_mode() {
+                        assert_eq!(
+                            Error::ForeignMode {
+                                summary: Mode::Coverage,
+                                task: Mode::Mutation,
+                            }
+                            .to_string(),
+                            "a mutation task cannot appear in a coverage run summary"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_each_mutation_evidence_mismatch() {
+                        let cases = [
+                            (
+                                MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                                "the test task model::double#test cannot carry mutation evidence",
+                            ),
+                            (
+                                MutationEvidenceMismatch::MissingFromVerdict,
+                                "the mutation verdict for task model::double#test has no evidence",
+                            ),
+                            (
+                                MutationEvidenceMismatch::UnexpectedForRefusal,
+                                "the mutation task model::double#test carried evidence without a mutation verdict",
+                            ),
+                        ];
+
+                        for (mismatch, expected) in cases {
+                            assert_eq!(
+                                Error::MutationEvidence {
+                                    task: "model::double#test".to_owned(),
+                                    mismatch,
+                                }
+                                .to_string(),
+                                expected
+                            );
+                        }
+                    }
                 }
-                .to_string(),
-                "a mutation task cannot appear in a coverage run summary"
-            );
+            }
         }
     }
 
@@ -2259,16 +3722,82 @@ mod tests {
         }
     }
 
-    /// The `JobLimit` rendering contract.
-    mod job_limit_display {
-        use crate::model::task::JobLimit;
-        use core::num::NonZeroUsize;
+    mod job_limit {
+        mod new {
+            use crate::model::task::{Error, JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
 
-        #[test]
-        fn renders_the_limit_as_its_number() {
-            let limit = JobLimit::new(NonZeroUsize::new(8).expect("eight is positive"))
-                .expect("a parallel limit builds");
-            assert_eq!(limit.to_string(), "8");
+            #[test]
+            fn admits_serial_parallel_and_ceiling_counts() {
+                for jobs in [1, 8, MAX_JOBS] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+                    assert_eq!(limit.get(), jobs);
+                    assert_eq!(limit.is_serial(), jobs == 1);
+                }
+            }
+
+            #[test]
+            fn preserves_refused_counts_across_both_overflow_boundaries() {
+                for jobs in [
+                    usize::from(MAX_JOBS).wrapping_add(1),
+                    usize::from(u16::MAX),
+                    usize::from(u16::MAX).wrapping_add(1),
+                    usize::MAX,
+                ] {
+                    let count = NonZeroUsize::new(jobs).expect("the fixture count is positive");
+                    assert_eq!(JobLimit::new(count), Err(Error::JobLimit { limit: jobs }));
+                }
+            }
+        }
+
+        mod is_serial {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn distinguishes_one_job_from_both_parallel_bounds() {
+                for (jobs, expected) in [(1, true), (2, false), (MAX_JOBS, false)] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+
+                    assert_eq!(limit.is_serial(), expected);
+                }
+            }
+        }
+
+        mod get {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn returns_both_admitted_count_bounds() {
+                for jobs in [1, MAX_JOBS] {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the fixture count is positive");
+                    let limit = JobLimit::new(count).expect("the fixture limit is admitted");
+
+                    assert_eq!(limit.get(), jobs);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::JobLimit;
+                    use core::num::NonZeroUsize;
+
+                    #[test]
+                    fn renders_the_limit_as_its_number() {
+                        let limit = JobLimit::new(NonZeroUsize::new(8).expect("eight is positive"))
+                            .expect("a parallel limit builds");
+                        assert_eq!(limit.to_string(), "8");
+                    }
+                }
+            }
         }
     }
 
@@ -2298,149 +3827,97 @@ mod tests {
         }
     }
 
-    /// The `FailedExit` rendering contract.
-    mod failed_exit_display {
-        use crate::model::task::FailedExit;
-        use core::num::NonZeroU8;
+    mod failed_exit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::FailedExit;
+                    use core::num::NonZeroU8;
 
-        #[test]
-        fn renders_a_non_zero_status_code() {
-            let exit = FailedExit::Code {
-                code: NonZeroU8::new(101).expect("one hundred one is positive"),
-            };
-            assert_eq!(exit.to_string(), "exit code 101");
-        }
+                    #[test]
+                    fn renders_a_non_zero_status_code() {
+                        let exit = FailedExit::Code {
+                            code: NonZeroU8::new(101).expect("one hundred one is positive"),
+                        };
+                        assert_eq!(exit.to_string(), "exit code 101");
+                    }
 
-        #[test]
-        fn renders_a_terminating_signal() {
-            let exit = FailedExit::Signal {
-                signal: NonZeroU8::new(9).expect("nine is positive"),
-            };
-            assert_eq!(exit.to_string(), "signal 9");
-        }
-    }
-
-    /// The `Diagnostic::new` contract.
-    mod diagnostic_new {
-        use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
-
-        #[test]
-        fn records_a_rendered_diagnostic() {
-            let diagnostic =
-                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
-            assert_eq!(diagnostic.text(), "unexpected end of JSON");
-        }
-
-        #[test]
-        fn renders_back_to_the_recorded_text() {
-            let diagnostic =
-                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
-            assert_eq!(diagnostic.to_string(), "unexpected end of JSON");
-        }
-
-        #[test]
-        fn records_the_longest_diagnostic() {
-            let longest = "a".repeat(MAX_DIAGNOSTIC_BYTES);
-            let diagnostic = Diagnostic::new(&longest).expect("the longest records");
-            assert_eq!(diagnostic.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_diagnostic() {
-            let length = MAX_DIAGNOSTIC_BYTES.wrapping_add(1);
-            assert_eq!(
-                Diagnostic::new(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "diagnostic length",
-                    limit: MAX_DIAGNOSTIC_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_diagnostic() {
-            assert_eq!(
-                Diagnostic::new(""),
-                Err(Error::Empty {
-                    domain: "diagnostic"
-                })
-            );
-        }
-    }
-
-    /// The `TaskFailure::name` contract.
-    mod task_failure_name {
-        use crate::failure::FailureClass;
-        use crate::model::task::{
-            CoverageDimension, Diagnostic, FailedExit, SourceLocation, SourcePosition, TaskFailure,
-            UncoveredItem, UncoveredItems,
-        };
-        use core::num::{NonZeroU8, NonZeroU32};
-
-        /// A positive count the fixtures require to be valid.
-        fn count() -> NonZeroU32 {
-            NonZeroU32::new(3).expect("three is positive")
-        }
-
-        #[test]
-        fn names_every_task_failure() {
-            let child_exit = TaskFailure::ChildExit {
-                exit: FailedExit::Code {
-                    code: NonZeroU8::new(101).expect("one hundred one is positive"),
-                },
-            };
-            let runner = TaskFailure::RunnerFailure {
-                class: FailureClass::Tooling,
-                detail: Diagnostic::new("unexpected end of JSON")
-                    .expect("the fixture diagnostic records"),
-            };
-            let start = SourcePosition::new(3, 1).expect("the fixture start must build");
-            let end = SourcePosition::new(4, 1).expect("the fixture end must build");
-            let location =
-                SourceLocation::new(start, end).expect("the fixture location must build");
-            let findings = UncoveredItems::new(
-                UncoveredItem {
-                    dimension: CoverageDimension::Function,
-                    location,
-                },
-                Vec::new(),
-            );
-            assert_eq!(
-                [
-                    child_exit.name(),
-                    TaskFailure::ZeroTestsSelected.name(),
-                    TaskFailure::SkippedRequiredTests { count: count() }.name(),
-                    runner.name(),
-                    TaskFailure::UncoveredItems { findings }.name(),
-                ],
-                [
-                    "child-exit",
-                    "zero-tests-selected",
-                    "skipped-required-tests",
-                    "runner-failure",
-                    "uncovered-items",
-                ]
-            );
-            assert_eq!(runner.class(), FailureClass::Tooling);
-            assert_eq!(child_exit.class(), FailureClass::Verification);
-        }
-    }
-
-    /// The `Withheld::name` contract.
-    mod withheld_name {
-        use crate::model::task::Withheld;
-
-        #[test]
-        fn names_every_withholding_reason() {
-            assert_eq!(
-                [Withheld::Cancelled, Withheld::Unstarted].map(Withheld::name),
-                ["cancelled", "unstarted"]
-            );
+                    #[test]
+                    fn renders_a_terminating_signal() {
+                        let exit = FailedExit::Signal {
+                            signal: NonZeroU8::new(9).expect("nine is positive"),
+                        };
+                        assert_eq!(exit.to_string(), "signal 9");
+                    }
+                }
+            }
         }
     }
 
     pub(super) mod terminal_state {
+        mod is_passed {
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, Observation, TaskFailure, TerminalState,
+                Withheld,
+            };
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates terminal outcomes"
+            )]
+            fn cases(observation: Observation) -> [(TerminalState, bool); 6] {
+                [
+                    (
+                        TerminalState::Passed {
+                            observation: observation.clone(),
+                        },
+                        true,
+                    ),
+                    (
+                        TerminalState::Failed {
+                            observation,
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Refused {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::new("runner refusal")
+                                .expect("the diagnostic builds"),
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        false,
+                    ),
+                ]
+            }
+
+            #[test]
+            fn only_the_passed_variant_satisfies_the_requirement() {
+                for (state, expected) in cases(Observation::blank()) {
+                    assert_eq!(state.is_passed(), expected);
+                }
+            }
+        }
+
         /// The `TerminalState::name` contract.
         pub(in crate::model::task) mod state_name {
             use super::super::{observation, passed};
@@ -2637,52 +4114,6 @@ mod tests {
     }
 
     /// The `JobLimit::new` contract.
-    mod job_limit_new {
-        use crate::model::task::{Error, JobLimit, MAX_JOBS};
-        use core::num::NonZeroUsize;
-
-        /// A non-zero count the fixtures require to be valid.
-        fn jobs(count: usize) -> NonZeroUsize {
-            NonZeroUsize::new(count).expect("the fixture count must be positive")
-        }
-
-        #[test]
-        fn accepts_the_serial_limit() {
-            let limit = JobLimit::new(jobs(1)).expect("a serial limit builds");
-            assert!(limit.is_serial());
-        }
-
-        #[test]
-        fn reports_a_higher_limit_as_parallel() {
-            let limit = JobLimit::new(jobs(8)).expect("a parallel limit builds");
-            assert!(!limit.is_serial());
-        }
-
-        #[test]
-        fn accepts_the_greatest_limit() {
-            let limit = JobLimit::new(jobs(usize::from(MAX_JOBS))).expect("the ceiling builds");
-            assert_eq!(limit.get(), MAX_JOBS);
-        }
-
-        #[test]
-        fn rejects_one_past_the_greatest_limit() {
-            let over = usize::from(MAX_JOBS).wrapping_add(1);
-            assert_eq!(
-                JobLimit::new(jobs(over)),
-                Err(Error::JobLimit { limit: over })
-            );
-        }
-
-        #[test]
-        fn rejects_a_limit_above_the_narrow_carrier() {
-            let over = usize::from(u16::MAX).wrapping_add(1);
-            assert_eq!(
-                JobLimit::new(jobs(over)),
-                Err(Error::JobLimit { limit: over })
-            );
-        }
-    }
-
     /// The `TaskScope::mode` and `TaskScope::discriminator` contracts.
     mod task_scope_mode {
         use super::{contracts, key, test_scope};
@@ -2758,439 +4189,433 @@ mod tests {
         }
     }
 
-    /// The `Task::new` contract.
-    mod task_new {
-        use super::{contracts, key, target, test_scope};
-        use crate::cli::Mode;
-        use crate::model::contract::{Property, TestClass, Unit};
-        use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
-
-        #[test]
-        fn derives_the_identity_from_the_target_and_the_scope() {
-            let function = key("double");
-            let built = Task::new(target(function.clone()), test_scope(&function))
-                .expect("a scope naming its own target builds a task");
-            assert_eq!(built.id().target, function);
-            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
-            assert_eq!(built.target().key(), &function);
-            assert_eq!(built.scope().discriminator(), TaskDiscriminator::Test);
-        }
-
-        #[test]
-        fn accepts_a_unit_only_default_contract_for_its_target() {
-            let function = key("version");
-            let scope = TaskScope::TestUnit {
-                unit: contracts::<Unit>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a unit-only contract naming its target must build");
-
-            assert_eq!(built.mode(), Mode::Test);
-            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
-        }
-
-        #[test]
-        fn accepts_a_unit_coverage_contract_for_its_target() {
-            let function = key("double");
-            let scope = TaskScope::CoverageUnit {
-                unit: contracts::<Unit>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a unit coverage contract naming its target must build");
-            assert_eq!(built.id().discriminator, TaskDiscriminator::CoverageUnit);
-        }
-
-        #[test]
-        fn accepts_a_property_coverage_contract_for_its_target() {
-            let function = key("double");
-            let scope = TaskScope::CoverageProperty {
-                property: contracts::<Property>(&function),
-            };
-
-            let built = Task::new(target(function), scope)
-                .expect("a property coverage contract naming its target must build");
-            assert_eq!(
-                built.id().discriminator,
-                TaskDiscriminator::CoverageProperty
-            );
-        }
-
-        #[test]
-        fn renders_the_identity_with_its_discriminator() {
-            let function = key("double");
-            let built = Task::new(target(function.clone()), test_scope(&function))
-                .expect("a scope naming its own target builds a task");
-            assert_eq!(built.id().to_string(), "model::double#test");
-        }
-
-        #[test]
-        fn rejects_a_unit_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::TestUnitAndProperty {
-                unit: contracts::<Unit>(&key("triple")),
-                property: contracts::<Property>(&function),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_property_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::TestUnitAndProperty {
-                unit: contracts::<Unit>(&function),
-                property: contracts::<Property>(&key("triple")),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Property,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_mutation_contract_naming_another_function() {
-            let function = key("double");
-            let scope = TaskScope::MutationUnit {
-                unit: contracts::<Unit>(&key("triple")),
-            };
-            assert_eq!(
-                Task::new(target(function), scope),
-                Err(Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                })
-            );
-        }
-    }
-
-    /// The `Capture::new` contract.
-    mod capture_new {
-        use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
-
-        #[test]
-        fn records_a_complete_capture_as_untruncated() {
-            let capture = Capture::new("output", 6).expect("a complete capture records");
-            assert!(!capture.is_truncated());
-            assert_eq!(capture.retained(), "output");
-        }
-
-        #[test]
-        fn records_a_dropped_tail_as_truncated() {
-            let capture = Capture::new("out", 4096).expect("a truncated capture records");
-            assert!(capture.is_truncated());
-            assert_eq!(capture.total_bytes(), 4096);
-        }
-
-        #[test]
-        fn records_an_empty_stream() {
-            let capture = Capture::new("", 0).expect("an empty capture records");
-            assert!(!capture.is_truncated());
-        }
-
-        #[test]
-        fn rejects_a_total_below_what_was_retained() {
-            assert_eq!(
-                Capture::new("output", 3),
-                Err(Error::CaptureShrank {
-                    retained: 6,
-                    total: 3
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_retention_bound() {
-            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
-            let over = "a".repeat(length);
-            assert_eq!(
-                Capture::new(&over, u64::MAX),
-                Err(Error::TooLong {
-                    domain: "capture length",
-                    limit: MAX_CAPTURE_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn gives_structured_documents_a_separate_larger_bound() {
-            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
-            let document = "a".repeat(length);
-            let total = u64::try_from(length).expect("the length must convert");
-
-            let capture = Capture::structured(&document, total)
-                .expect("the document fits the structured bound");
-
-            assert_eq!(capture.retained().len(), length);
-        }
-    }
-
-    /// The `Diagnostic::bounded` contract.
-    mod diagnostic_bounded {
-        use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
-
-        #[test]
-        fn normalizes_empty_text_and_truncates_at_a_character_boundary() {
-            let empty = Diagnostic::bounded("");
-            let oversized = "\u{20ac}".repeat(MAX_DIAGNOSTIC_BYTES);
-            let bounded = Diagnostic::bounded(&oversized);
-
-            assert_eq!(
-                (
-                    empty.text(),
-                    bounded.text().len(),
-                    bounded.text().chars().count()
-                ),
-                ("the runner returned no diagnostic", 1023, 341),
-                "every runner diagnosis must become non-empty bounded UTF-8"
-            );
-        }
-    }
-
-    /// The `SourcePosition::new` contract.
-    mod source_position_new {
-        use crate::model::task::{Error, SourcePosition};
-
-        #[test]
-        fn accepts_and_retains_both_coordinate_bounds() {
-            let greatest = u64::from(u32::MAX);
-            let inputs = [(1, 1), (greatest, greatest)];
-
-            let observed = inputs.map(|(line, column)| {
-                SourcePosition::new(line, column)
-                    .map(|position| (position.line().get(), position.column().get()))
-            });
-
-            assert_eq!(
-                observed,
-                [Ok((1, 1)), Ok((u32::MAX, u32::MAX))],
-                "the position must retain both accepted boundary coordinates"
-            );
-        }
-
-        #[test]
-        fn rejects_and_retains_every_coordinate_boundary_violation() {
-            let over = u64::from(u32::MAX).wrapping_add(1);
-            let inputs = [(0, 1), (1, 0), (over, 1), (1, over)];
-
-            let observed = inputs.map(|(line, column)| SourcePosition::new(line, column));
-
-            assert_eq!(
-                observed,
-                [
-                    Err(Error::InvalidSourcePosition { line: 0, column: 1 }),
-                    Err(Error::InvalidSourcePosition { line: 1, column: 0 }),
-                    Err(Error::InvalidSourcePosition {
-                        line: over,
-                        column: 1,
-                    }),
-                    Err(Error::InvalidSourcePosition {
-                        line: 1,
-                        column: over,
-                    }),
-                ],
-                "each refusal must retain its exact invalid coordinates"
-            );
-        }
-    }
-
-    /// The `SourceLocation::new` contract.
-    mod source_location_new {
-        use crate::model::task::{Error, SourceLocation, SourcePosition};
-
-        /// One valid fixture position.
-        fn position(line: u64, column: u64) -> SourcePosition {
-            SourcePosition::new(line, column).expect("the fixture position must build")
-        }
-
-        #[test]
-        fn accepts_and_retains_same_line_and_multiple_line_locations() {
-            let same_line = (position(7, 3), position(7, 9));
-            let multiple_line = (position(7, 9), position(8, 1));
-            let inputs = [same_line, multiple_line];
-
-            let observed = inputs.map(|(start, end)| {
-                SourceLocation::new(start, end).map(|location| (location.start(), location.end()))
-            });
-
-            assert_eq!(
-                observed,
-                [Ok(same_line), Ok(multiple_line)],
-                "each location must retain both exact positions"
-            );
-        }
-
-        #[test]
-        fn rejects_and_retains_empty_and_reversed_locations() {
-            let point = position(7, 3);
-            let empty = (point, point);
-            let reversed = (position(8, 1), position(7, 9));
-            let inputs = [empty, reversed];
-
-            let observed = inputs.map(|(start, end)| SourceLocation::new(start, end));
-
-            assert_eq!(
-                observed,
-                [
-                    Err(Error::InvalidSourceLocation {
-                        start: empty.0,
-                        end: empty.1,
-                    }),
-                    Err(Error::InvalidSourceLocation {
-                        start: reversed.0,
-                        end: reversed.1,
-                    }),
-                ],
-                "each refusal must retain its exact invalid bounds"
-            );
-        }
-    }
-
-    /// The `SourceLocation::clipped` contract.
-    mod source_location_clipped {
-        use crate::model::task::{SourceLocation, SourcePosition};
-
-        fn position(line: u64, column: u64) -> SourcePosition {
-            SourcePosition::new(line, column).expect("the fixture position must build")
-        }
-
-        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
-            SourceLocation::new(position(start.0, start.1), position(end.0, end.1))
-                .expect("the fixture location must build")
-        }
-
-        #[test]
-        fn retains_the_exact_overlap() {
-            let source = location((2, 1), (5, 1));
-
-            let clipped = source.clipped(position(3, 1), position(6, 1));
-
-            assert_eq!(clipped, Some(location((3, 1), (5, 1))));
-        }
-
-        #[test]
-        fn retains_the_source_start_inside_wider_bounds() {
-            let source = location((2, 1), (5, 1));
-
-            let clipped = source.clipped(position(1, 1), position(4, 1));
-
-            assert_eq!(clipped, Some(location((2, 1), (4, 1))));
-        }
-
-        #[test]
-        fn rejects_disjoint_bounds() {
-            let source = location((2, 1), (3, 1));
-
-            let clipped = source.clipped(position(3, 1), position(4, 1));
-
-            assert_eq!(clipped, None);
-        }
-    }
-
-    /// The `SourceLocation::spanning` contract.
-    mod source_location_spanning {
-        use crate::model::task::{SourceLocation, SourcePosition};
-
-        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
-            SourceLocation::new(
-                SourcePosition::new(start.0, start.1).expect("the start must build"),
-                SourcePosition::new(end.0, end.1).expect("the end must build"),
-            )
-            .expect("the fixture location must build")
-        }
-
-        #[test]
-        fn covers_both_locations() {
-            let first = location((3, 1), (4, 1));
-            let second = location((2, 1), (5, 1));
-
-            let spanning = first.spanning(second);
-
-            assert_eq!(spanning, location((2, 1), (5, 1)));
-        }
-
-        #[test]
-        fn retains_an_outer_first_location() {
-            let first = location((2, 1), (5, 1));
-            let second = location((3, 1), (4, 1));
-
-            let spanning = first.spanning(second);
-
-            assert_eq!(spanning, first);
-        }
-    }
-
-    /// The `CoverageDimension` branch-side contract.
-    mod coverage_dimension {
-        use crate::model::task::{BranchSide, CoverageDimension};
-
-        #[test]
-        fn renders_each_branch_side_exactly() {
-            let taken = CoverageDimension::Branch {
-                side: BranchSide::Taken,
-            };
-            let not_taken = CoverageDimension::Branch {
-                side: BranchSide::NotTaken,
-            };
-
-            let rendered = (taken.to_string(), not_taken.to_string());
-
-            assert_eq!(
-                rendered,
-                ("branch taken".to_owned(), "branch not-taken".to_owned()),
-                "each branch finding must name its exact side"
-            );
-        }
-    }
-
-    /// The `UncoveredItems::new` contract.
-    mod uncovered_items_new {
-        use crate::model::task::{
-            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
-        };
-
-        /// One uncovered line fixture.
-        fn item(line: u64) -> UncoveredItem {
-            let start = SourcePosition::new(line, 1).expect("the fixture start must build");
-            let end = SourcePosition::new(line, 2).expect("the fixture end must build");
-            UncoveredItem {
-                dimension: CoverageDimension::Line,
-                location: SourceLocation::new(start, end).expect("the fixture location must build"),
+    mod source_position {
+        /// The `SourcePosition::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourcePosition};
+
+            #[test]
+            fn accepts_and_retains_both_coordinate_bounds() {
+                let greatest = u64::from(u32::MAX);
+                let inputs = [(1, 1), (greatest, greatest)];
+
+                let observed = inputs.map(|(line, column)| {
+                    SourcePosition::new(line, column)
+                        .map(|position| (position.line().get(), position.column().get()))
+                });
+
+                assert_eq!(
+                    observed,
+                    [Ok((1, 1)), Ok((u32::MAX, u32::MAX))],
+                    "the position must retain both accepted boundary coordinates"
+                );
+            }
+
+            #[test]
+            fn rejects_and_retains_every_coordinate_boundary_violation() {
+                let over = u64::from(u32::MAX).wrapping_add(1);
+                let inputs = [(0, 1), (1, 0), (over, 1), (1, over)];
+
+                let observed = inputs.map(|(line, column)| SourcePosition::new(line, column));
+
+                assert_eq!(
+                    observed,
+                    [
+                        Err(Error::InvalidSourcePosition { line: 0, column: 1 }),
+                        Err(Error::InvalidSourcePosition { line: 1, column: 0 }),
+                        Err(Error::InvalidSourcePosition {
+                            line: over,
+                            column: 1,
+                        }),
+                        Err(Error::InvalidSourcePosition {
+                            line: 1,
+                            column: over,
+                        }),
+                    ],
+                    "each refusal must retain its exact invalid coordinates"
+                );
             }
         }
 
-        #[test]
-        fn retains_the_required_first_item_and_every_remaining_item() {
-            let first = item(7);
-            let rest = vec![item(8), item(9)];
+        mod column {
+            use crate::model::task::SourcePosition;
 
-            let findings = UncoveredItems::new(first, rest.clone());
+            #[test]
+            fn returns_minimum_and_maximum_columns_exactly() {
+                for column in [1, u32::MAX] {
+                    let position =
+                        SourcePosition::new(7, u64::from(column)).expect("the position builds");
+                    assert_eq!(position.column().get(), column);
+                }
+            }
+        }
 
-            assert_eq!(
-                (
-                    findings.iter().count(),
-                    findings.iter().copied().collect::<Vec<_>>()
-                ),
-                (3, [vec![first], rest].concat()),
-                "the collection must retain every exact finding"
-            );
+        mod line {
+            use crate::model::task::SourcePosition;
+
+            #[test]
+            fn returns_minimum_and_maximum_lines_exactly() {
+                for line in [1, u32::MAX] {
+                    let position =
+                        SourcePosition::new(u64::from(line), 7).expect("the position builds");
+                    assert_eq!(position.line().get(), line);
+                }
+            }
+        }
+
+        mod line_start {
+            use crate::model::task::SourcePosition;
+            use core::num::NonZeroU32;
+
+            #[test]
+            fn retains_line_bounds_at_the_first_column() {
+                for line in [NonZeroU32::MIN, NonZeroU32::MAX] {
+                    let position = SourcePosition::line_start(line);
+                    assert_eq!(position.line(), line);
+                    assert_eq!(position.column(), NonZeroU32::MIN);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::SourcePosition;
+
+                    #[test]
+                    fn renders_both_one_based_coordinates() {
+                        let first =
+                            SourcePosition::new(1, 1).expect("the first position must build");
+                        let largest = SourcePosition::new(u64::from(u32::MAX), u64::from(u32::MAX))
+                            .expect("the largest position must build");
+
+                        assert_eq!(first.to_string(), "1:1");
+                        assert_eq!(largest.to_string(), "4294967295:4294967295");
+                    }
+                }
+            }
+        }
+    }
+
+    mod source_location {
+        mod start {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            fn returns_the_exact_included_endpoint() {
+                for (line, column, end_line, end_column) in [
+                    (1, 1, 1, 2),
+                    (2, 9, 3, 1),
+                    (
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX) - 1,
+                        u64::from(u32::MAX),
+                        u64::from(u32::MAX),
+                    ),
+                ] {
+                    let start = SourcePosition::new(line, column).expect("the start builds");
+                    let end = SourcePosition::new(end_line, end_column).expect("the end builds");
+                    let location = SourceLocation::new(start, end).expect("the location builds");
+                    assert_eq!(location.start(), start);
+                }
+            }
+        }
+
+        /// The `SourceLocation::spanning` contract.
+        mod spanning {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+                SourceLocation::new(
+                    SourcePosition::new(start.0, start.1).expect("the start must build"),
+                    SourcePosition::new(end.0, end.1).expect("the end must build"),
+                )
+                .expect("the fixture location must build")
+            }
+
+            #[test]
+            fn covers_both_locations() {
+                let first = location((3, 1), (4, 1));
+                let second = location((2, 1), (5, 1));
+
+                let spanning = first.spanning(second);
+
+                assert_eq!(spanning, location((2, 1), (5, 1)));
+            }
+
+            #[test]
+            fn retains_an_outer_first_location() {
+                let first = location((2, 1), (5, 1));
+                let second = location((3, 1), (4, 1));
+
+                let spanning = first.spanning(second);
+
+                assert_eq!(spanning, first);
+            }
+        }
+
+        /// The `SourceLocation::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourceLocation, SourcePosition};
+
+            /// One valid fixture position.
+            fn position(line: u64, column: u64) -> SourcePosition {
+                SourcePosition::new(line, column).expect("the fixture position must build")
+            }
+
+            #[test]
+            fn accepts_and_retains_same_line_and_multiple_line_locations() {
+                let same_line = (position(7, 3), position(7, 9));
+                let multiple_line = (position(7, 9), position(8, 1));
+                let inputs = [same_line, multiple_line];
+
+                let observed = inputs.map(|(start, end)| {
+                    SourceLocation::new(start, end)
+                        .map(|location| (location.start(), location.end()))
+                });
+
+                assert_eq!(
+                    observed,
+                    [Ok(same_line), Ok(multiple_line)],
+                    "each location must retain both exact positions"
+                );
+            }
+
+            #[test]
+            fn rejects_and_retains_empty_and_reversed_locations() {
+                let point = position(7, 3);
+                let empty = (point, point);
+                let reversed = (position(8, 1), position(7, 9));
+                let inputs = [empty, reversed];
+
+                let observed = inputs.map(|(start, end)| SourceLocation::new(start, end));
+
+                assert_eq!(
+                    observed,
+                    [
+                        Err(Error::InvalidSourceLocation {
+                            start: empty.0,
+                            end: empty.1,
+                        }),
+                        Err(Error::InvalidSourceLocation {
+                            start: reversed.0,
+                            end: reversed.1,
+                        }),
+                    ],
+                    "each refusal must retain its exact invalid bounds"
+                );
+            }
+        }
+
+        mod clipped {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            fn position(line: u64, column: u64) -> SourcePosition {
+                SourcePosition::new(line, column).expect("the fixture position must build")
+            }
+
+            fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+                SourceLocation::new(position(start.0, start.1), position(end.0, end.1))
+                    .expect("the fixture location must build")
+            }
+
+            #[test]
+            fn retains_the_exact_overlap() {
+                let source = location((2, 1), (5, 1));
+                let clipped = source.clipped(position(3, 1), position(6, 1));
+                assert_eq!(clipped, Some(location((3, 1), (5, 1))));
+            }
+
+            #[test]
+            fn retains_the_source_start_inside_wider_bounds() {
+                let source = location((2, 1), (5, 1));
+                let clipped = source.clipped(position(1, 1), position(4, 1));
+                assert_eq!(clipped, Some(location((2, 1), (4, 1))));
+            }
+
+            #[test]
+            fn rejects_disjoint_bounds() {
+                let source = location((2, 1), (3, 1));
+                let clipped = source.clipped(position(3, 1), position(4, 1));
+                assert_eq!(clipped, None);
+            }
+        }
+
+        mod end {
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            fn returns_the_exact_excluded_endpoint() {
+                for (start_line, start_column, end_line, end_column) in [
+                    (1, 1, 1, 2),
+                    (2, 9, 3, 1),
+                    (1, 1, u64::from(u32::MAX), u64::from(u32::MAX)),
+                ] {
+                    let start = SourcePosition::new(start_line, start_column)
+                        .expect("the start position builds");
+                    let end =
+                        SourcePosition::new(end_line, end_column).expect("the end position builds");
+                    let location = SourceLocation::new(start, end).expect("the location builds");
+                    assert_eq!(location.end(), end);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{SourceLocation, SourcePosition};
+
+                    #[test]
+                    fn renders_both_half_open_endpoints() {
+                        let start =
+                            SourcePosition::new(2, 3).expect("the fixture start must build");
+                        let end = SourcePosition::new(4, 5).expect("the fixture end must build");
+                        let location = SourceLocation::new(start, end)
+                            .expect("the forward location must build");
+
+                        assert_eq!(location.to_string(), "2:3-4:5");
+                    }
+                }
+            }
+        }
+    }
+
+    mod coverage_dimension {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{BranchSide, CoverageDimension};
+
+                    #[test]
+                    fn renders_each_dimension_and_branch_side() {
+                        let dimensions = [
+                            (CoverageDimension::Function, "function"),
+                            (CoverageDimension::Line, "line"),
+                            (CoverageDimension::Region, "region"),
+                            (
+                                CoverageDimension::Branch {
+                                    side: BranchSide::Taken,
+                                },
+                                "branch taken",
+                            ),
+                            (
+                                CoverageDimension::Branch {
+                                    side: BranchSide::NotTaken,
+                                },
+                                "branch not-taken",
+                            ),
+                        ];
+
+                        for (dimension, expected) in dimensions {
+                            assert_eq!(dimension.to_string(), expected);
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub(super) mod run_summary {
+        mod snapshot {
+            use super::super::snapshot as repository_snapshot;
+            use crate::cli::Mode;
+            use crate::model::task::RunSummary;
+
+            #[test]
+            fn retains_the_complete_repository_snapshot() {
+                let expected = repository_snapshot();
+                let summary = RunSummary::from_outcomes(expected.clone(), Mode::Test, Vec::new())
+                    .expect("the empty summary is valid");
+                assert_eq!(summary.snapshot(), &expected);
+            }
+        }
+
+        mod outcomes {
+            use super::super::{passed, snapshot, task};
+            use crate::cli::Mode;
+            use crate::model::task::{
+                Observation, RunSummary, TaskFailure, TaskOutcome, TerminalState,
+            };
+
+            #[test]
+            fn returns_exact_outcomes_in_canonical_task_order() {
+                let empty = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
+                    .expect("the empty summary is valid");
+                assert_eq!(empty.outcomes().count(), 0);
+                let first = TaskOutcome {
+                    task: task("alpha"),
+                    state: passed(),
+                };
+                let second = TaskOutcome {
+                    task: task("zeta"),
+                    state: TerminalState::Failed {
+                        observation: Observation::blank(),
+                        failure: TaskFailure::ZeroTestsSelected,
+                    },
+                };
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![second.clone(), first.clone()],
+                )
+                .expect("the reversed input is valid");
+                assert_eq!(
+                    summary.outcomes().cloned().collect::<Vec<_>>(),
+                    vec![first, second]
+                );
+            }
+        }
+
+        mod mode {
+            use super::super::snapshot;
+            use crate::cli::Mode;
+            use crate::model::task::RunSummary;
+
+            #[test]
+            fn retains_each_verification_mode() {
+                for mode in [Mode::Test, Mode::Coverage, Mode::Mutation] {
+                    let summary = RunSummary::from_outcomes(snapshot(), mode, Vec::new())
+                        .expect("an empty summary admits each mode");
+                    assert_eq!(summary.mode(), mode);
+                }
+            }
+        }
+
+        mod count {
+            use super::super::{passed, snapshot, task};
+            use crate::cli::Mode;
+            use crate::model::task::{
+                Observation, RunSummary, TaskFailure, TaskOutcome, TerminalState,
+            };
+
+            #[test]
+            fn counts_every_task_including_failed_outcomes() {
+                let empty = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
+                    .expect("the empty summary is valid");
+                assert_eq!(empty.count(), 0);
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![
+                        TaskOutcome {
+                            task: task("first"),
+                            state: passed(),
+                        },
+                        TaskOutcome {
+                            task: task("second"),
+                            state: TerminalState::Failed {
+                                observation: Observation::blank(),
+                                failure: TaskFailure::ZeroTestsSelected,
+                            },
+                        },
+                    ],
+                )
+                .expect("the mixed summary is valid");
+                assert_eq!(summary.count(), 2);
+            }
+        }
+
         /// The `RunSummary::new` and `RunSummary::verdict` contracts.
         pub(in crate::model::task) mod from_outcomes {
             use super::super::{
@@ -3877,7 +5302,2326 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod withheld {
+        mod name {
+            use crate::model::task::Withheld;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_withholding_name_mappings(
+                    (reason, expected) in prop_oneof![
+                        Just((Withheld::Cancelled, "cancelled")),
+                        Just((Withheld::Unstarted, "unstarted")),
+                    ],
+                ) {
+                    prop_assert_eq!(reason.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod uncovered_items {
+        /// The `UncoveredItems::new` contract.
+        mod new {
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+            use proptest::collection::vec;
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            /// One uncovered line fixture.
+            fn item(line: u32) -> UncoveredItem {
+                let start = SourcePosition::new(u64::from(line), 1)
+                    .expect("the generated start must build");
+                let end =
+                    SourcePosition::new(u64::from(line), 2).expect("the generated end must build");
+                UncoveredItem {
+                    dimension: CoverageDimension::Line,
+                    location: SourceLocation::new(start, end)
+                        .expect("the generated location must build"),
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn always_contains_the_required_head_and_every_tail_item(
+                    lines in vec(1..=u32::MAX, 0..16)
+                ) {
+                    let first = item(1);
+                    let rest: Vec<UncoveredItem> = lines.into_iter().map(item).collect();
+
+                    let findings = UncoveredItems::new(first, rest.clone());
+
+                    let expected = [vec![first], rest].concat();
+
+                    prop_assert_eq!(
+                        (
+                            findings.iter().count(),
+                            findings.iter().copied().collect::<Vec<_>>()
+                        ),
+                        (expected.len(), expected),
+                    );
+                }
+            }
+        }
+
+        mod iter {
+            use crate::model::task::BranchSide;
+            use crate::model::task::{
+                CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+            };
+            use proptest::prelude::*;
+
+            fn item(line: u32, dimension: CoverageDimension) -> UncoveredItem {
+                UncoveredItem {
+                    dimension,
+                    location: SourceLocation::new(
+                        SourcePosition::new(u64::from(line), 1).expect("the start builds"),
+                        SourcePosition::new(u64::from(line), 2).expect("the end builds"),
+                    )
+                    .expect("the location builds"),
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn retains_generated_items_in_exact_input_order(
+                    first_line in 1..=u32::MAX,
+                    rest in prop::collection::vec((1..=u32::MAX, prop_oneof![
+                        Just(CoverageDimension::Function), Just(CoverageDimension::Line),
+                        Just(CoverageDimension::Region),
+                        Just(CoverageDimension::Branch { side: BranchSide::Taken }),
+                        Just(CoverageDimension::Branch { side: BranchSide::NotTaken }),
+                    ]), 0..32),
+                ) {
+                    let first = item(first_line, CoverageDimension::Function);
+                    let remaining = rest.into_iter().map(|(line, dimension)| item(line, dimension)).collect::<Vec<_>>();
+                    let mut expected = vec![first];
+                    expected.extend(remaining.clone());
+                    let findings = UncoveredItems::new(first, remaining);
+                    prop_assert_eq!(findings.iter().copied().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    mod task_scope {
+        mod mode {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
+                TestBinaryId, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use crate::model::task::TaskScope;
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated target key"
+            )]
+            fn key(name: &str) -> FunctionKey {
+                FunctionKey {
+                    target: CargoTarget {
+                        package: PackageName::parse("rust-test-isolator")
+                            .expect("the fixture package parses"),
+                        name: TargetName::parse("rust-test-isolator")
+                            .expect("the fixture target parses"),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: ModulePath::parse("model").expect("the fixture module must parse"),
+                    owner: Owner::Free,
+                    name: Identifier::parse(name).expect("the fixture name must parse"),
+                }
+            }
+
+            fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
+            where
+                Class: ClassTag,
+            {
+                let contract =
+                    Identifier::parse(function.name.text()).expect("the fixture name parses");
+                let name = format!(
+                    "model::{}::{}::covers_the_contract",
+                    Class::CLASS.module_name(),
+                    function.name
+                );
+                ContractSet::new(
+                    function.clone(),
+                    ContractPrefix::<Class>::new(
+                        ModulePath::parse("model").expect("the fixture module must parse"),
+                        contract,
+                    ),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package: PackageName::parse("rust-test-isolator")
+                                .expect("the fixture package must parse"),
+                            target: TargetName::parse("rust-test-isolator")
+                                .expect("the fixture target parses"),
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the fixture binary ID parses"),
+                        },
+                        name: TestName::parse(&name).expect("the fixture test name must parse"),
+                    }],
+                )
+                .expect("one covered test builds a contract set")
+            }
+
+            proptest! {
+                #[test]
+                fn maps_every_generated_contract_scope_to_its_mode(name in "[a-z]{1,16}") {
+                    let function = key(&name);
+                    let unit = contracts::<Unit>(&function);
+                    let property = contracts::<Property>(&function);
+                    for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, Mode::Test),
+                    (TaskScope::TestUnitAndProperty { unit: unit.clone(), property: property.clone() }, Mode::Test),
+                    (TaskScope::CoverageUnit { unit: unit.clone() }, Mode::Coverage),
+                    (TaskScope::CoverageProperty { property: property.clone() }, Mode::Coverage),
+                    (TaskScope::MutationUnit { unit }, Mode::Mutation),
+                    (TaskScope::MutationProperty { property }, Mode::Mutation),
+                ] {
+                        prop_assert_eq!(scope.mode(), expected);
+                    }
+                }
+            }
+        }
+
+        mod discriminator {
+            use crate::model::contract::{
+                BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
+                TestBinaryId, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use crate::model::task::{TaskDiscriminator, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated target key"
+            )]
+            fn key(name: &str) -> FunctionKey {
+                FunctionKey {
+                    target: CargoTarget {
+                        package: PackageName::parse("rust-test-isolator")
+                            .expect("the fixture package parses"),
+                        name: TargetName::parse("rust-test-isolator")
+                            .expect("the fixture target parses"),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: ModulePath::parse("model").expect("the fixture module must parse"),
+                    owner: Owner::Free,
+                    name: Identifier::parse(name).expect("the fixture name must parse"),
+                }
+            }
+
+            fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
+            where
+                Class: ClassTag,
+            {
+                let contract =
+                    Identifier::parse(function.name.text()).expect("the fixture name parses");
+                let name = format!(
+                    "model::{}::{}::covers_the_contract",
+                    Class::CLASS.module_name(),
+                    function.name
+                );
+                ContractSet::new(
+                    function.clone(),
+                    ContractPrefix::<Class>::new(
+                        ModulePath::parse("model").expect("the fixture module must parse"),
+                        contract,
+                    ),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package: PackageName::parse("rust-test-isolator")
+                                .expect("the fixture package must parse"),
+                            target: TargetName::parse("rust-test-isolator")
+                                .expect("the fixture target parses"),
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the fixture binary ID parses"),
+                        },
+                        name: TestName::parse(&name).expect("the fixture test name must parse"),
+                    }],
+                )
+                .expect("one covered test builds a contract set")
+            }
+
+            proptest! {
+                #[test]
+                fn maps_every_scope_for_generated_contract_targets(name in "[a-z]{1,16}") {
+                    let function = key(&name);
+                    let unit = contracts::<Unit>(&function);
+                    let property = contracts::<Property>(&function);
+                    for (scope, expected) in [
+                    (TaskScope::TestUnit { unit: unit.clone() }, TaskDiscriminator::Test),
+                    (TaskScope::TestUnitAndProperty { unit: unit.clone(), property: property.clone() }, TaskDiscriminator::Test),
+                    (TaskScope::CoverageUnit { unit: unit.clone() }, TaskDiscriminator::CoverageUnit),
+                    (TaskScope::CoverageProperty { property: property.clone() }, TaskDiscriminator::CoverageProperty),
+                    (TaskScope::MutationUnit { unit }, TaskDiscriminator::MutationUnit),
+                    (TaskScope::MutationProperty { property }, TaskDiscriminator::MutationProperty),
+                ] {
+                        prop_assert_eq!(scope.discriminator(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    mod task_failure {
+        mod name {
+            use crate::failure::FailureClass;
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the exact mutant"
+            )]
+            fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+                let function_start =
+                    SourcePosition::new(1, 1).expect("the function start must build");
+                let function_end = SourcePosition::new(8, 1).expect("the function end must build");
+                let mutation_start =
+                    SourcePosition::new(line, 5).expect("the mutation start must build");
+                let mutation_end =
+                    SourcePosition::new(line, 6).expect("the mutation end must build");
+                MutationCandidate::new(
+                    RepositoryPath::parse("src/lib.rs").expect("the candidate path must parse"),
+                    Identifier::parse("double").expect("the candidate function must parse"),
+                    SourceLocation::new(function_start, function_end)
+                        .expect("the function location must build"),
+                    "FnValue".to_owned(),
+                    SourceLocation::new(mutation_start, mutation_end)
+                        .expect("the mutation location must build"),
+                    name.to_owned(),
+                    PackageName::parse("rust-test-isolator")
+                        .expect("the candidate package must parse"),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                )
+            }
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn names_generated_failure_payloads_exactly(
+                    class in prop::sample::select(FailureClass::every().to_vec()),
+                    count in 1..=u32::MAX,
+                    detail in "[a-z]{1,16}",
+                ) {
+                    let runner = TaskFailure::RunnerFailure {
+                        class, detail: Diagnostic::new(&detail).expect("the diagnostic builds"),
+                    };
+                    prop_assert_eq!(runner.name(), "runner-failure");
+                    let nonzero_count = NonZeroU32::new(count).expect("the generated count is positive");
+                    for (failure, expected) in verification_failures(nonzero_count).into_iter().zip([
+                        "child-exit", "zero-tests-selected", "skipped-required-tests",
+                        "uncovered-items", "mutation-failures",
+                    ]) {
+                        prop_assert_eq!(failure.name(), expected);
+                    }
+                }
+            }
+        }
+
+        mod class {
+            use crate::failure::FailureClass;
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{
+                CoverageDimension, Diagnostic, FailedExit, MutationFailure, MutationFailureKind,
+                MutationFailures, SourceLocation, SourcePosition, TaskFailure, UncoveredItem,
+                UncoveredItems,
+            };
+            use core::num::{NonZeroU8, NonZeroU32};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the exact mutant"
+            )]
+            fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+                let function_start =
+                    SourcePosition::new(1, 1).expect("the function start must build");
+                let function_end = SourcePosition::new(8, 1).expect("the function end must build");
+                let mutation_start =
+                    SourcePosition::new(line, 5).expect("the mutation start must build");
+                let mutation_end =
+                    SourcePosition::new(line, 6).expect("the mutation end must build");
+                MutationCandidate::new(
+                    RepositoryPath::parse("src/lib.rs").expect("the candidate path must parse"),
+                    Identifier::parse("double").expect("the candidate function must parse"),
+                    SourceLocation::new(function_start, function_end)
+                        .expect("the function location must build"),
+                    "FnValue".to_owned(),
+                    SourceLocation::new(mutation_start, mutation_end)
+                        .expect("the mutation location must build"),
+                    name.to_owned(),
+                    PackageName::parse("rust-test-isolator")
+                        .expect("the candidate package must parse"),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                )
+            }
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates verification failures"
+            )]
+            fn verification_failures(count: NonZeroU32) -> [TaskFailure; 5] {
+                let location = SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("the start builds"),
+                    SourcePosition::new(2, 1).expect("the end builds"),
+                )
+                .expect("the location builds");
+                [
+                    TaskFailure::ChildExit {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    TaskFailure::ZeroTestsSelected,
+                    TaskFailure::SkippedRequiredTests { count },
+                    TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location,
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                    TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn preserves_generated_runner_classes_and_verification_counts(
+                    class in prop::sample::select(FailureClass::every().to_vec()),
+                    count in 1..=u32::MAX,
+                    detail in "[a-z]{1,16}",
+                ) {
+                    let runner = TaskFailure::RunnerFailure {
+                        class, detail: Diagnostic::new(&detail).expect("the diagnostic builds"),
+                    };
+                    prop_assert_eq!(runner.class(), class);
+                    let nonzero_count = NonZeroU32::new(count).expect("the generated count is positive");
+                    for failure in verification_failures(nonzero_count) {
+                        prop_assert_eq!(failure.class(), FailureClass::Verification);
+                    }
+                }
+            }
+        }
+    }
+
+    mod task_discriminator {
+        mod name {
+            use crate::model::task::TaskDiscriminator;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_discriminator_name_mappings(
+                    (discriminator, expected) in prop_oneof![
+                        Just((TaskDiscriminator::Test, "test")),
+                        Just((TaskDiscriminator::CoverageUnit, "coverage-unit")),
+                        Just((TaskDiscriminator::CoverageProperty, "coverage-property")),
+                        Just((TaskDiscriminator::MutationUnit, "mutation-unit")),
+                        Just((TaskDiscriminator::MutationProperty, "mutation-property")),
+                    ],
+                ) {
+                    prop_assert_eq!(discriminator.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod task {
+        mod target {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated target inputs"
+            )]
+            fn inputs(name: &str) -> (TargetFunction, TaskScope) {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                (target, TaskScope::TestUnit { unit })
+            }
+
+            proptest! {
+                #[test]
+                fn retains_generated_complete_targets(name in "[a-z]{1,16}") {
+                    let (expected, scope) = inputs(&name);
+                    let request = Task::new(expected.clone(), scope)
+                        .expect("the generated scope names its target");
+                    prop_assert_eq!(request.target(), &expected);
+                }
+            }
+        }
+
+        mod scope {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated scope inputs"
+            )]
+            fn inputs(name: &str) -> (TargetFunction, ContractSet<Unit>) {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                (target, unit)
+            }
+
+            proptest! {
+                #[test]
+                fn retains_generated_complete_scopes(
+                    name in "[a-z]{1,16}",
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let (target, unit) = inputs(&name);
+                    let scope = match mode {
+                        Mode::Test => TaskScope::TestUnit { unit },
+                        Mode::Coverage => TaskScope::CoverageUnit { unit },
+                        Mode::Mutation => TaskScope::MutationUnit { unit },
+                    };
+                    let request = Task::new(target, scope.clone())
+                        .expect("the generated scope names its target");
+                    prop_assert_eq!(request.scope(), &scope);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestClass,
+                TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Error, Task, TaskDiscriminator, TaskId, TaskScope};
+            use proptest::prelude::*;
+
+            fn inputs(name: &str) -> (TargetFunction, TaskScope) {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                (target, TaskScope::TestUnit { unit })
+            }
+
+            proptest! {
+                #[test]
+                fn admits_only_contracts_naming_the_generated_target(
+                    name in "[a-z]{1,16}", foreign in any::<bool>(),
+                ) {
+                    let (target, own_scope) = inputs(&name);
+                    let (other, other_scope) = inputs(&format!("foreign_{name}"));
+                    let scope = if foreign { other_scope } else { own_scope };
+                    let result = Task::new(target.clone(), scope.clone());
+                    if foreign {
+                        prop_assert_eq!(result, Err(Error::ForeignContract {
+                            target: target.key().qualified(),
+                            contract: other.key().qualified(), class: TestClass::Unit,
+                        }));
+                    } else {
+                        let request = result.expect("the matching contract is admitted");
+                        prop_assert_eq!(request.id(), &TaskId {
+                            target: target.key().clone(), discriminator: TaskDiscriminator::Test,
+                        });
+                        prop_assert_eq!(request.target(), &target);
+                        prop_assert_eq!(request.scope(), &scope);
+                    }
+                }
+            }
+        }
+
+        mod mode {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated task setup"
+            )]
+            fn task(name: &str, mode: Mode) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                let scope = match mode {
+                    Mode::Test => TaskScope::TestUnit { unit },
+                    Mode::Coverage => TaskScope::CoverageUnit { unit },
+                    Mode::Mutation => TaskScope::MutationUnit { unit },
+                };
+                Task::new(target, scope).expect("the task is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn returns_generated_scope_modes(
+                    name in "[a-z]{1,16}",
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let request = task(&name, mode);
+                    prop_assert_eq!(request.mode(), mode);
+                }
+            }
+        }
+
+        mod id {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{Task, TaskDiscriminator, TaskId, TaskScope};
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names generated task setup"
+            )]
+            fn task(name: &str) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                Task::new(target, TaskScope::TestUnit { unit }).expect("the task is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn returns_generated_complete_task_identities(name in "[a-z]{1,16}") {
+                    let request = task(&name);
+                    let expected = TaskId {
+                        target: request.target().key().clone(),
+                        discriminator: TaskDiscriminator::Test,
+                    };
+                    prop_assert_eq!(request.id(), &expected);
+                }
+            }
+        }
+    }
+
+    mod pending_state {
+        mod name {
+            use crate::model::task::PendingState;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_pending_state_name_mappings(
+                    (state, expected) in prop_oneof![
+                        Just((PendingState::Planned, "planned")),
+                        Just((PendingState::Running, "running")),
+                    ],
+                ) {
+                    prop_assert_eq!(state.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod observation {
+        mod with_mutation_evidence {
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+                tests::mutation_candidate,
+            };
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn replaces_generated_outcomes_while_preserving_unrelated_fields(
+                    caught_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    unviable_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    retained in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the generated length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture is valid");
+                    let claim = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(1).expect("one is positive"),
+                    );
+                    let original = Observation::captured(capture, Capture::empty())
+                        .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                        .with_coverage_claim(claim)
+                        .with_mutation_evidence(MutationEvidence::new(
+                            vec![mutation_candidate("previous", 4)], Vec::new(),
+                        ));
+                    let caught = caught_names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let unviable = unviable_names.iter()
+                        .map(|name| mutation_candidate(name, 3)).collect::<Vec<_>>();
+                    let replacement = MutationEvidence::new(caught, unviable);
+                    let observed = original.clone().with_mutation_evidence(replacement.clone());
+                    prop_assert_eq!(observed.mutation_evidence(), Some(&replacement));
+                    prop_assert_eq!(observed.command(), original.command());
+                    prop_assert_eq!(observed.stdout(), original.stdout());
+                    prop_assert_eq!(observed.stderr(), original.stderr());
+                    prop_assert_eq!(observed.coverage_claim(), original.coverage_claim());
+                }
+            }
+        }
+
+        mod with_coverage_claim {
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+            };
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn replaces_generated_claims_while_preserving_unrelated_fields(
+                    previous_count in 1..=usize::MAX,
+                    replacement_count in 1..=usize::MAX,
+                    retained in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the generated length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture is valid");
+                    let previous = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(previous_count).expect("the previous count is positive"),
+                    );
+                    let replacement = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(replacement_count).expect("the replacement count is positive"),
+                    );
+                    let original = Observation::captured(capture, Capture::empty())
+                        .with_command(ExternalCommand::new("cargo".to_owned(), Vec::new()))
+                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new()))
+                        .with_coverage_claim(previous);
+                    let observed = original.clone().with_coverage_claim(replacement);
+                    prop_assert_eq!(observed.coverage_claim(), Some(&replacement));
+                    prop_assert_eq!(observed.command(), original.command());
+                    prop_assert_eq!(observed.stdout(), original.stdout());
+                    prop_assert_eq!(observed.stderr(), original.stderr());
+                    prop_assert_eq!(observed.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
+        mod with_command {
+            use crate::model::task::{
+                Capture, CoverageClaim, ExternalCommand, MutationEvidence, Observation,
+            };
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn replaces_generated_commands_while_preserving_unrelated_fields(
+                    program in "[a-z]{0,16}",
+                    arguments in prop::collection::vec("[a-z ]{0,12}", 0..8),
+                    retained in "[a-z]{0,32}",
+                    count in 1..=usize::MAX,
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the generated length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture is valid");
+                    let claim = CoverageClaim::source_level_union(
+                        NonZeroUsize::new(count).expect("the generated count is positive"),
+                    );
+                    let original = Observation::captured(capture, Capture::empty())
+                        .with_coverage_claim(claim)
+                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new()))
+                        .with_command(ExternalCommand::new("previous".to_owned(), Vec::new()));
+                    let command = ExternalCommand::new(program, arguments);
+                    let observed = original.clone().with_command(command.clone());
+                    prop_assert_eq!(observed.command(), Some(&command));
+                    prop_assert_eq!(observed.stdout(), original.stdout());
+                    prop_assert_eq!(observed.stderr(), original.stderr());
+                    prop_assert_eq!(observed.coverage_claim(), original.coverage_claim());
+                    prop_assert_eq!(observed.mutation_evidence(), original.mutation_evidence());
+                }
+            }
+        }
+
+        mod stdout {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_output_capture_without_substituting_stderr(
+                    retained in "[a-z]{0,32}",
+                    extra in u64::MIN..32,
+                ) {
+                    let total = u64::try_from(retained.len())
+                        .expect("the generated length fits").wrapping_add(extra);
+                    let stdout = Capture::new(&retained, total)
+                        .expect("the generated stdout capture is valid");
+                    let stderr = Capture::new("ERROR", 5)
+                        .expect("the distinct stderr fixture is valid");
+                    let observed = Observation::captured(stdout.clone(), stderr);
+                    prop_assert_eq!(observed.stdout(), &stdout);
+                }
+            }
+        }
+
+        mod stderr {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_error_capture_without_substituting_stdout(
+                    retained in "[a-z]{0,32}",
+                    extra in u64::MIN..32,
+                ) {
+                    let total = u64::try_from(retained.len())
+                        .expect("the generated length fits").wrapping_add(extra);
+                    let stderr = Capture::new(&retained, total)
+                        .expect("the generated stderr capture is valid");
+                    let stdout = Capture::new("OUTPUT", 6)
+                        .expect("the distinct stdout fixture is valid");
+                    let observed = Observation::captured(stdout, stderr.clone());
+                    prop_assert_eq!(observed.stderr(), &stderr);
+                }
+            }
+        }
+
+        mod mutation_evidence {
+            use crate::model::task::{MutationEvidence, Observation, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_evidence_without_losing_candidates(
+                    attached in any::<bool>(),
+                    caught_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    unviable_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = caught_names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let unviable = unviable_names.iter()
+                        .map(|name| mutation_candidate(name, 3)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(caught, unviable);
+                    let observed = if attached {
+                        Observation::blank().with_mutation_evidence(evidence.clone())
+                    } else {
+                        Observation::blank()
+                    };
+                    prop_assert_eq!(observed.mutation_evidence(), attached.then_some(&evidence));
+                }
+            }
+        }
+
+        mod coverage_claim {
+            use crate::model::task::{CoverageClaim, Observation};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_claim_identity(
+                    attached in any::<bool>(),
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+                    let observed = if attached {
+                        Observation::blank().with_coverage_claim(claim)
+                    } else {
+                        Observation::blank()
+                    };
+                    prop_assert_eq!(observed.coverage_claim(), attached.then_some(&claim));
+                }
+            }
+        }
+
+        mod command {
+            use crate::model::task::{ExternalCommand, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_optional_command_identity(
+                    attached in any::<bool>(),
+                    program in "[a-z]{0,16}",
+                    arguments in prop::collection::vec("[a-z ]{0,12}", 0..8),
+                ) {
+                    let command = ExternalCommand::new(program, arguments);
+                    let observed = if attached {
+                        Observation::blank().with_command(command.clone())
+                    } else {
+                        Observation::blank()
+                    };
+                    let expected = attached.then_some(&command);
+                    prop_assert_eq!(observed.command(), expected);
+                }
+            }
+        }
+
+        mod blank {
+            use crate::model::task::{Capture, ExternalCommand, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn creates_fresh_empty_observations_after_generated_process_evidence(
+                    output in "[a-z]{0,32}",
+                    program in "[a-z]{1,16}",
+                ) {
+                    let total = u64::try_from(output.len())
+                        .expect("the generated capture length fits");
+                    let capture = Capture::new(&output, total)
+                        .expect("the generated capture is valid");
+                    let command = ExternalCommand::new(program, Vec::new());
+                    let previous = Observation::captured(capture.clone(), capture.clone())
+                        .with_command(command.clone());
+                    let blank = Observation::blank();
+
+                    prop_assert_eq!(blank.stdout(), &Capture::empty());
+                    prop_assert_eq!(blank.stderr(), &Capture::empty());
+                    prop_assert!(blank.command().is_none());
+                    prop_assert!(blank.coverage_claim().is_none());
+                    prop_assert!(blank.mutation_evidence().is_none());
+                    prop_assert_eq!(previous.stdout(), &capture);
+                    prop_assert_eq!(previous.stderr(), &capture);
+                    prop_assert_eq!(previous.command(), Some(&command));
+                }
+            }
+        }
+
+        mod captured {
+            use crate::model::task::{Capture, Observation};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_independently_generated_capture_values(
+                    stdout in "[a-z]{0,32}",
+                    stderr in "[A-Z]{0,32}",
+                    extra_stdout in u64::MIN..32,
+                    extra_stderr in u64::MIN..32,
+                ) {
+                    let stdout_total = u64::try_from(stdout.len())
+                        .expect("the generated stdout length fits").wrapping_add(extra_stdout);
+                    let stderr_total = u64::try_from(stderr.len())
+                        .expect("the generated stderr length fits").wrapping_add(extra_stderr);
+                    let output = Capture::new(&stdout, stdout_total)
+                        .expect("the generated stdout capture is valid");
+                    let error = Capture::new(&stderr, stderr_total)
+                        .expect("the generated stderr capture is valid");
+                    let observed = Observation::captured(output.clone(), error.clone());
+                    prop_assert_eq!(observed.stdout(), &output);
+                    prop_assert_eq!(observed.stderr(), &error);
+                    prop_assert!(observed.command().is_none());
+                    prop_assert!(observed.coverage_claim().is_none());
+                    prop_assert!(observed.mutation_evidence().is_none());
+                }
+            }
+        }
+    }
+
+    mod mutation_failures {
+        mod new {
+            use crate::model::task::{
+                MutationFailure, MutationFailureKind, MutationFailures, tests::mutation_candidate,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_candidate_identities_and_failure_kinds(
+                    names in prop::collection::vec(
+                        ("[a-z]{1,8}", prop_oneof![
+                            Just(MutationFailureKind::Surviving),
+                            Just(MutationFailureKind::TimedOut),
+                            Just(MutationFailureKind::Unaccounted),
+                        ]), 1..8,
+                    ),
+                ) {
+                    let expected = names.iter().map(|(name, kind)| MutationFailure {
+                        candidate: mutation_candidate(name, 2),
+                        kind: *kind,
+                    }).collect::<Vec<_>>();
+                    let (first, rest) = expected.split_first()
+                        .expect("the generated findings are nonempty");
+                    let failures = MutationFailures::new(first.clone(), rest.to_vec());
+                    prop_assert_eq!(failures.iter().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
+        mod iter {
+            use crate::model::task::{
+                MutationFailure, MutationFailureKind, MutationFailures, tests::mutation_candidate,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn traverses_generated_findings_in_their_original_order(
+                    names in prop::collection::vec("[a-z]{1,8}", 1..8),
+                ) {
+                    let expected = names.iter().map(|name| MutationFailure {
+                        candidate: mutation_candidate(name, 2),
+                        kind: MutationFailureKind::Unaccounted,
+                    }).collect::<Vec<_>>();
+                    let (first, rest) = expected.split_first()
+                        .expect("the generated findings are nonempty");
+                    let failures = MutationFailures::new(first.clone(), rest.to_vec());
+                    prop_assert_eq!(failures.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    mod mutation_failure_kind {
+        mod name {
+            use crate::model::task::MutationFailureKind;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_failure_name_mappings(
+                    (kind, expected) in prop_oneof![
+                        Just((MutationFailureKind::Surviving, "surviving")),
+                        Just((MutationFailureKind::TimedOut, "timed-out")),
+                        Just((MutationFailureKind::Unaccounted, "unaccounted")),
+                    ],
+                ) {
+                    prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod mutation_evidence {
+        mod unviable {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_unviable_candidates_without_projection(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let unviable = names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(
+                        vec![mutation_candidate("caught", 4)], unviable.clone(),
+                    );
+                    prop_assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_independently_generated_outcome_collections(
+                    caught_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                    unviable_names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = caught_names.iter()
+                        .map(|name| mutation_candidate(name, 2)).collect::<Vec<_>>();
+                    let unviable = unviable_names.iter()
+                        .map(|name| mutation_candidate(name, 4)).collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+                    prop_assert_eq!(evidence.caught(), caught);
+                    prop_assert_eq!(evidence.unviable(), unviable);
+                }
+            }
+        }
+
+        mod caught {
+            use crate::model::task::{MutationEvidence, tests::mutation_candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_caught_candidates_without_projection(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let caught = names.iter()
+                        .map(|name| mutation_candidate(name, 2))
+                        .collect::<Vec<_>>();
+                    let evidence = MutationEvidence::new(
+                        caught.clone(), vec![mutation_candidate("unviable", 4)],
+                    );
+                    prop_assert_eq!(evidence.caught(), caught);
+                }
+            }
+        }
+    }
+
+    mod external_command {
+        mod program {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_executable_spelling_unchanged(
+                    program in prop_oneof![
+                        "[a-zA-Z][a-zA-Z0-9_/ .-]{0,32}",
+                        "\u{3bb}[a-z]{0,16}",
+                    ],
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program.clone(), arguments);
+
+                    prop_assert_eq!(command.program(), program.as_str());
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_executable_and_argument_vector(
+                    program in "[a-z][a-z0-9_/ .-]{0,32}",
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program.clone(), arguments.clone());
+
+                    prop_assert_eq!(command.program(), program.as_str());
+                    prop_assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+
+        mod arguments {
+            use crate::model::task::ExternalCommand;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_argument_vector_without_changes(
+                    program in "[a-z]{1,8}",
+                    arguments in vec(any::<String>(), 0..=12),
+                ) {
+                    let command = ExternalCommand::new(program, arguments.clone());
+
+                    prop_assert_eq!(command.arguments(), arguments.as_slice());
+                }
+            }
+        }
+    }
+
+    mod coverage_claim {
+        mod source_level_union {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_positive_count(count in 1..=usize::MAX) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.generated_function_count(), nonzero);
+                }
+            }
+        }
+
+        mod kind {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_the_source_level_union_for_each_positive_count(
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.kind(), "source-level-union");
+                }
+            }
+        }
+
+        mod generated_function_count {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_positive_count(count in 1..=usize::MAX) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.generated_function_count(), nonzero);
+                }
+            }
+        }
+
+        mod boundary {
+            use crate::model::task::CoverageClaim;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_the_owned_span_for_every_generated_positive_count(
+                    count in 1..=usize::MAX,
+                ) {
+                    let nonzero = NonZeroUsize::new(count)
+                        .expect("the generated count is positive");
+                    let claim = CoverageClaim::source_level_union(nonzero);
+
+                    prop_assert_eq!(claim.boundary(), "task-target-owned-source-span");
+                }
+            }
+        }
+    }
+
+    mod capture {
+        mod total_bytes {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_produced_totals(
+                    text in "[a-z]{0,32}",
+                    produced in any::<u64>(),
+                ) {
+                    let retained_length = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let total = produced.max(retained_length);
+                    let capture = Capture::new(&text, total)
+                        .expect("the generated capture must build");
+
+                    prop_assert_eq!(capture.total_bytes(), total);
+                }
+            }
+        }
+
+        mod structured {
+            use crate::model::task::{Capture, Error};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_generated_documents_and_refuses_shrinking_totals(
+                    text in "[a-z]{1,64}",
+                    tail in "[a-z]{0,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(tail.len())
+                        .expect("the generated tail length must fit");
+                    let total = retained.wrapping_add(extra);
+                    let capture = Capture::structured(&text, total)
+                        .expect("the generated document must build");
+
+                    prop_assert_eq!(capture.retained(), text.as_str());
+                    prop_assert_eq!(capture.total_bytes(), total);
+                    prop_assert_eq!(
+                        Capture::structured(&text, retained.wrapping_sub(1)),
+                        Err(Error::CaptureShrank {
+                            retained: text.len(),
+                            total: retained.wrapping_sub(1),
+                        })
+                    );
+                }
+            }
+        }
+
+        mod retained {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_retained_text_independently_of_dropped_bytes(
+                    text in "[a-z]{0,32}",
+                    tail in "[a-z]{0,16}",
+                ) {
+                    let retained_length = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let dropped_length = u64::try_from(tail.len())
+                        .expect("the generated dropped length must fit");
+                    let capture = Capture::new(
+                        &text, retained_length.wrapping_add(dropped_length)
+                    ).expect("the generated capture must build");
+
+                    prop_assert_eq!(capture.retained(), text);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_generated_captures_and_refuses_both_invalid_bounds(
+                    text in "[a-z]{1,64}",
+                    tail in "[a-z]{1,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(tail.len())
+                        .expect("the generated tail length must fit");
+                    let total = retained.wrapping_add(extra);
+                    let capture = Capture::new(&text, total)
+                        .expect("the generated capture must build");
+                    prop_assert_eq!(capture.retained(), text.as_str());
+                    prop_assert_eq!(capture.total_bytes(), total);
+
+                    prop_assert_eq!(
+                        Capture::new(&text, retained.wrapping_sub(1)),
+                        Err(Error::CaptureShrank {
+                            retained: text.len(),
+                            total: retained.wrapping_sub(1),
+                        })
+                    );
+
+                    let length = MAX_CAPTURE_BYTES.wrapping_add(tail.len());
+                    let overlong = format!("{}{tail}", "a".repeat(MAX_CAPTURE_BYTES));
+                    prop_assert_eq!(
+                        Capture::new(&overlong, u64::MAX),
+                        Err(Error::TooLong {
+                            domain: "capture length",
+                            limit: MAX_CAPTURE_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+
+        mod is_truncated {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn distinguishes_generated_complete_and_dropped_tail_captures(
+                    text in "[a-z]{0,32}",
+                    dropped in "[a-z]{1,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(dropped.len())
+                        .expect("the generated dropped length must fit");
+                    let complete = Capture::new(&text, retained)
+                        .expect("the complete capture must build");
+                    let truncated = Capture::new(&text, retained.wrapping_add(extra))
+                        .expect("the truncated capture must build");
+
+                    prop_assert!(!complete.is_truncated());
+                    prop_assert!(truncated.is_truncated());
+                }
+            }
+        }
+
+        mod empty {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn equals_only_generated_zero_length_complete_captures(
+                    text in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(text.len())
+                        .expect("the generated length must fit in u64");
+                    let generated = Capture::new(&text, total)
+                        .expect("the generated complete capture must build");
+
+                    prop_assert_eq!(Capture::empty() == generated, text.is_empty());
+                }
+            }
+        }
+    }
+
+    mod uncovered_item {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{
+                        BranchSide, CoverageDimension, SourceLocation, SourcePosition,
+                        UncoveredItem,
+                    };
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_locations_for_every_dimension(
+                            line in 1..=u32::from(u16::MAX),
+                            start_column in 1..=u32::from(u16::MAX),
+                            width in 1..=u32::from(u16::MAX),
+                        ) {
+                            let end_column = start_column.wrapping_add(width);
+                            let start = SourcePosition::new(
+                                u64::from(line), u64::from(start_column)
+                            ).expect("the generated start must build");
+                            let end = SourcePosition::new(
+                                u64::from(line), u64::from(end_column)
+                            ).expect("the generated end must build");
+                            let location = SourceLocation::new(start, end)
+                                .expect("the generated location must build");
+                            let cases = [
+                                (CoverageDimension::Function, "function"),
+                                (CoverageDimension::Line, "line"),
+                                (CoverageDimension::Region, "region"),
+                                (
+                                    CoverageDimension::Branch { side: BranchSide::Taken },
+                                    "branch taken",
+                                ),
+                                (
+                                    CoverageDimension::Branch { side: BranchSide::NotTaken },
+                                    "branch not-taken",
+                                ),
+                            ];
+
+                            for (dimension, name) in cases {
+                                let item = UncoveredItem { dimension, location };
+                                prop_assert_eq!(
+                                    item.to_string(),
+                                    format!(
+                                        "{line}:{start_column}-{line}:{end_column} uncovered {name} count=0"
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod task_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::function::{
+                        CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName,
+                        TargetKind, TargetName,
+                    };
+                    use crate::model::task::{TaskDiscriminator, TaskId};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_target_names_for_every_discriminator(
+                            name in "[a-z]{1,16}",
+                        ) {
+                            let target = FunctionKey {
+                                target: CargoTarget {
+                                    package: PackageName::parse("rust-test-isolator")
+                                        .expect("the fixture package must parse"),
+                                    name: TargetName::parse("rust-test-isolator")
+                                        .expect("the fixture target must parse"),
+                                    kind: TargetKind::Library,
+                                },
+                                module_path: ModulePath::parse("model")
+                                    .expect("the fixture module must parse"),
+                                owner: Owner::Free,
+                                name: Identifier::parse(&name)
+                                    .expect("the generated function name must parse"),
+                            };
+                            let cases = [
+                                (TaskDiscriminator::Test, "test"),
+                                (TaskDiscriminator::CoverageUnit, "coverage-unit"),
+                                (TaskDiscriminator::CoverageProperty, "coverage-property"),
+                                (TaskDiscriminator::MutationUnit, "mutation-unit"),
+                                (TaskDiscriminator::MutationProperty, "mutation-property"),
+                            ];
+
+                            for (discriminator, suffix) in cases {
+                                let id = TaskId {
+                                    target: target.clone(),
+                                    discriminator,
+                                };
+                                prop_assert_eq!(
+                                    id.to_string(),
+                                    format!("model::{name}#{suffix}")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod job_limit {
+        mod is_serial {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn classifies_generated_serial_and_parallel_limits(
+                    (jobs, expected) in prop_oneof![
+                        Just((1, true)),
+                        (2..=MAX_JOBS).prop_map(|jobs| (jobs, false)),
+                    ],
+                ) {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the generated count is positive");
+                    let limit = JobLimit::new(count).expect("the generated limit is admitted");
+
+                    prop_assert_eq!(limit.is_serial(), expected);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Error, JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_only_generated_counts_within_the_operational_ceiling(
+                    jobs in prop_oneof![
+                        1..=usize::from(MAX_JOBS),
+                        usize::from(MAX_JOBS).wrapping_add(1)..=usize::from(u16::MAX),
+                        usize::from(u16::MAX).wrapping_add(1)..=usize::MAX,
+                    ],
+                ) {
+                    let count = NonZeroUsize::new(jobs)
+                        .expect("the generated count is positive");
+                    let result = JobLimit::new(count);
+
+                    if jobs <= usize::from(MAX_JOBS) {
+                        let expected = u16::try_from(jobs)
+                            .expect("an admitted count fits the carrier");
+                        let limit = result.expect("a count within the ceiling is admitted");
+                        prop_assert_eq!(limit.get(), expected);
+                    } else {
+                        prop_assert_eq!(result, Err(Error::JobLimit { limit: jobs }));
+                    }
+                }
+            }
+        }
+
+        mod get {
+            use crate::model::task::{JobLimit, MAX_JOBS};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_admitted_count(jobs in 1..=MAX_JOBS) {
+                    let count = NonZeroUsize::new(usize::from(jobs))
+                        .expect("the generated count is positive");
+                    let limit = JobLimit::new(count).expect("the generated limit is admitted");
+
+                    prop_assert_eq!(limit.get(), jobs);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{JobLimit, MAX_JOBS};
+                    use core::num::NonZeroUsize;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_each_generated_valid_limit(jobs in 1..=MAX_JOBS) {
+                            let nonzero = NonZeroUsize::new(usize::from(jobs))
+                                .expect("the generated job count is positive");
+                            let limit = JobLimit::new(nonzero)
+                                .expect("the generated limit is within the ceiling");
+
+                            prop_assert_eq!(limit.to_string(), jobs.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod failed_exit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::FailedExit;
+                    use core::num::NonZeroU8;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_nonzero_codes_and_signals(number in 1..=u8::MAX) {
+                            let value = NonZeroU8::new(number)
+                                .expect("the generated exit value is positive");
+
+                            prop_assert_eq!(
+                                FailedExit::Code { code: value }.to_string(),
+                                format!("exit code {number}")
+                            );
+                            prop_assert_eq!(
+                                FailedExit::Signal { signal: value }.to_string(),
+                                format!("signal {number}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::Mode;
+                    use crate::model::contract::TestClass;
+                    use crate::model::task::{
+                        CoverageClaimMismatch, Error, MAX_JOBS, MutationEvidenceMismatch,
+                        SourcePosition,
+                    };
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_error_details(
+                            label in "[a-z]{1,16}",
+                            raw_count in any::<u16>(),
+                        ) {
+                            let count = usize::from(raw_count);
+                            let longer = count.wrapping_add(1);
+                            let task = format!("{label}#test");
+                            let start = SourcePosition::new(2, 1)
+                                .expect("the fixture start must build");
+                            let end = SourcePosition::new(1, 1)
+                                .expect("the fixture end must build");
+                            let cases = [
+                                (
+                                    Error::JobLimit { limit: count },
+                                    format!("job limit {count} is outside 1 through {MAX_JOBS}"),
+                                ),
+                                (
+                                    Error::TooLong {
+                                        domain: "diagnostic",
+                                        limit: count,
+                                        length: longer,
+                                    },
+                                    format!("diagnostic is {longer}, above the limit of {count}"),
+                                ),
+                                (
+                                    Error::Empty { domain: "diagnostic" },
+                                    "diagnostic must not be empty".to_owned(),
+                                ),
+                                (
+                                    Error::InvalidSourcePosition {
+                                        line: 0,
+                                        column: u64::from(raw_count),
+                                    },
+                                    format!(
+                                        "source position 0:{count} is outside one through {}",
+                                        u32::MAX
+                                    ),
+                                ),
+                                (
+                                    Error::InvalidSourceLocation { start, end },
+                                    "source location 2:1-1:1 must have its start before its end"
+                                        .to_owned(),
+                                ),
+                                (
+                                    Error::CaptureShrank {
+                                        retained: longer,
+                                        total: u64::from(raw_count),
+                                    },
+                                    format!(
+                                        "a capture retained {longer} bytes but claims a total of {count}"
+                                    ),
+                                ),
+                                (
+                                    Error::ForeignContract {
+                                        target: label.clone(),
+                                        contract: task.clone(),
+                                        class: TestClass::Unit,
+                                    },
+                                    format!(
+                                        "the unit contract set for {task} cannot scope a task targeting {label}"
+                                    ),
+                                ),
+                                (
+                                    Error::DuplicateTask { task: task.clone() },
+                                    format!("two outcomes claim the task {task}"),
+                                ),
+                                (
+                                    Error::ForeignMode {
+                                        summary: Mode::Coverage,
+                                        task: Mode::Mutation,
+                                    },
+                                    "a mutation task cannot appear in a coverage run summary"
+                                        .to_owned(),
+                                ),
+                            ];
+
+                            for (error, expected) in cases {
+                                prop_assert_eq!(error.to_string(), expected);
+                            }
+
+                            let coverage_cases = [
+                                (
+                                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                                    format!("the test task {task} cannot carry a coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::MissingFromPassed,
+                                    format!("the passing coverage task {task} has no coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::MissingFromUncoveredItems,
+                                    format!("the uncovered coverage task {task} has no coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::UnexpectedForRefusal,
+                                    format!(
+                                        "the coverage task {task} carried a claim without a coverage verdict"
+                                    ),
+                                ),
+                            ];
+                            for (mismatch, expected) in coverage_cases {
+                                prop_assert_eq!(
+                                    Error::CoverageClaim {
+                                        task: task.clone(),
+                                        mismatch,
+                                    }
+                                    .to_string(),
+                                    expected
+                                );
+                            }
+
+                            let mutation_cases = [
+                                (
+                                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                                    format!("the test task {task} cannot carry mutation evidence"),
+                                ),
+                                (
+                                    MutationEvidenceMismatch::MissingFromVerdict,
+                                    format!("the mutation verdict for task {task} has no evidence"),
+                                ),
+                                (
+                                    MutationEvidenceMismatch::UnexpectedForRefusal,
+                                    format!(
+                                        "the mutation task {task} carried evidence without a mutation verdict"
+                                    ),
+                                ),
+                            ];
+                            for (mismatch, expected) in mutation_cases {
+                                prop_assert_eq!(
+                                    Error::MutationEvidence {
+                                        task: task.clone(),
+                                        mismatch,
+                                    }
+                                    .to_string(),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod coverage_dimension {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{BranchSide, CoverageDimension};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_dimension_with_generated_branch_order(
+                            first_is_taken in any::<bool>(),
+                        ) {
+                            for (dimension, expected) in [
+                                (CoverageDimension::Function, "function"),
+                                (CoverageDimension::Line, "line"),
+                                (CoverageDimension::Region, "region"),
+                            ] {
+                                prop_assert_eq!(dimension.to_string(), expected);
+                            }
+                            for is_taken in [first_is_taken, !first_is_taken] {
+                                let side = if is_taken {
+                                    BranchSide::Taken
+                                } else {
+                                    BranchSide::NotTaken
+                                };
+                                let expected = if is_taken {
+                                    "branch taken"
+                                } else {
+                                    "branch not-taken"
+                                };
+                                prop_assert_eq!(
+                                    CoverageDimension::Branch { side }.to_string(),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod branch_side {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::BranchSide;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_both_sides_for_generated_order(reverse in any::<bool>()) {
+                            let sides = if reverse {
+                                [BranchSide::NotTaken, BranchSide::Taken]
+                            } else {
+                                [BranchSide::Taken, BranchSide::NotTaken]
+                            };
+                            for side in sides {
+                                let expected = match side {
+                                    BranchSide::Taken => "taken",
+                                    BranchSide::NotTaken => "not-taken",
+                                };
+                                prop_assert_eq!(side.to_string(), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod diagnostic {
+        mod text {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_admitted_text_unchanged(
+                    text in prop_oneof![
+                        vec(any::<char>(), 1..=64)
+                            .prop_map(|characters| characters.into_iter().collect::<String>()),
+                        (1..=MAX_DIAGNOSTIC_BYTES)
+                            .prop_map(|length| "a".repeat(length)),
+                        Just("a".repeat(MAX_DIAGNOSTIC_BYTES)),
+                    ],
+                ) {
+                    let diagnostic = Diagnostic::new(&text)
+                        .expect("the generated text is nonempty and within the byte limit");
+
+                    prop_assert_eq!(diagnostic.text(), text.as_str());
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_exactly_nonempty_text_within_the_utf8_byte_limit(
+                    text in prop_oneof![
+                        Just(String::new()),
+                        any::<String>(),
+                        (MAX_DIAGNOSTIC_BYTES.wrapping_sub(1)
+                            ..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1))
+                            .prop_map(|length| "a".repeat(length)),
+                        vec(
+                            any::<char>(),
+                            MAX_DIAGNOSTIC_BYTES..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1),
+                        ).prop_map(|characters| characters.into_iter().collect::<String>()),
+                    ],
+                ) {
+                    let result = Diagnostic::new(&text);
+
+                    if text.is_empty() {
+                        prop_assert_eq!(result, Err(Error::Empty { domain: "diagnostic" }));
+                    } else if text.len() > MAX_DIAGNOSTIC_BYTES {
+                        prop_assert_eq!(result, Err(Error::TooLong {
+                            domain: "diagnostic length",
+                            limit: MAX_DIAGNOSTIC_BYTES,
+                            length: text.len(),
+                        }));
+                    } else {
+                        let diagnostic = result.expect("the generated text fits the byte limit");
+                        prop_assert_eq!(diagnostic.text(), text.as_str());
+                    }
+                }
+            }
+        }
+
+        mod bounded {
+            use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+            use core::iter::once;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_the_longest_complete_utf8_prefix(
+                    text in prop_oneof![
+                        Just(String::new()),
+                        any::<String>(),
+                        vec(
+                            any::<char>(),
+                            MAX_DIAGNOSTIC_BYTES..=MAX_DIAGNOSTIC_BYTES.wrapping_add(1),
+                        ).prop_map(|characters| characters.into_iter().collect::<String>()),
+                    ],
+                ) {
+                    let content = if text.is_empty() {
+                        "the runner returned no diagnostic"
+                    } else {
+                        text.as_str()
+                    };
+                    let end = content.char_indices()
+                        .map(|(offset, _)| offset)
+                        .chain(once(content.len()))
+                        .filter(|offset| *offset <= MAX_DIAGNOSTIC_BYTES)
+                        .max()
+                        .expect("the first character always starts at byte zero");
+                    let expected = content.get(..end)
+                        .expect("the selected prefix ends at a character boundary");
+                    let diagnostic = Diagnostic::bounded(&text);
+
+                    prop_assert_eq!(diagnostic.text(), expected);
+                    prop_assert!(!diagnostic.text().is_empty());
+                    prop_assert!(diagnostic.text().len() <= MAX_DIAGNOSTIC_BYTES);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::Diagnostic;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_each_generated_diagnostic_unchanged(
+                            text in "[a-z][a-z0-9 ]{0,63}",
+                        ) {
+                            let diagnostic = Diagnostic::new(&text)
+                                .expect("the generated diagnostic must build");
+
+                            prop_assert_eq!(diagnostic.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod terminal_state {
+        mod is_passed {
+            use crate::failure::FailureClass;
+            use crate::model::task::Capture;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, Observation, TaskFailure, TerminalState,
+                Withheld,
+            };
+            use proptest::prelude::*;
+
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture enumerates terminal outcomes"
+            )]
+            fn cases(observation: Observation) -> [(TerminalState, bool); 6] {
+                [
+                    (
+                        TerminalState::Passed {
+                            observation: observation.clone(),
+                        },
+                        true,
+                    ),
+                    (
+                        TerminalState::Failed {
+                            observation,
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Refused {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::new("runner refusal")
+                                .expect("the diagnostic builds"),
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
+                        false,
+                    ),
+                    (
+                        TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        false,
+                    ),
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn classifies_all_variants_with_generated_observations(
+                    retained in "[a-z]{0,32}",
+                ) {
+                    let total = u64::try_from(retained.len()).expect("the capture length fits");
+                    let capture = Capture::new(&retained, total).expect("the generated capture builds");
+                    let observation = Observation::captured(capture.clone(), capture);
+                    for (state, expected) in cases(observation) {
+                        prop_assert_eq!(state.is_passed(), expected);
+                    }
+                }
+            }
+        }
+
         mod state_name {
             use crate::model::task::tests::terminal_state::state_name::exercise;
             use proptest::prelude::*;
@@ -3946,6 +7690,332 @@ mod proptests {
     }
 
     mod run_summary {
+        mod snapshot {
+            use crate::cli::Mode;
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+                fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::RunSummary;
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            proptest! {
+                #[test]
+                fn retains_generated_repository_snapshots(
+                    directory in "[a-z]{1,16}",
+                    object_text in "[0-9a-f]{40}",
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let object = ObjectId::parse(&object_text).expect("the generated object parses");
+                    let expected = RepositorySnapshot::new(
+                        AbsolutePath::parse(&format!("/home/user/{directory}")).expect("the root parses"),
+                        object, object, Subdirectory::Root,
+                        BuildConfiguration {
+                            target: TargetTriple::parse("aarch64-apple-darwin").expect("the triple parses"),
+                            profile: Profile::Test, features: FeatureSelection::Default,
+                        }, fixture_cargo_execution_inputs(), BTreeSet::new(),
+                        ToolVersions::new(vec![(ToolName::Rustc,
+                            Version::parse("1.97.0").expect("the compiler version parses"))])
+                            .expect("the compiler pin is admitted"),
+                    ).expect("the generated snapshot is admitted");
+                    let summary = RunSummary::from_outcomes(expected.clone(), mode, Vec::new())
+                        .expect("the empty summary is valid");
+                    prop_assert_eq!(summary.snapshot(), &expected);
+                }
+            }
+        }
+
+        mod outcomes {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName,
+                ToolVersions, Version, fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::{
+                Observation, RunSummary, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            };
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            /// One private unit-only task fixture with a distinct identity.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated task setup"
+            )]
+            fn task(name: &str) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                Task::new(target, TaskScope::TestUnit { unit }).expect("the task is admitted")
+            }
+
+            /// One private repository snapshot fixture for outcome summaries.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the summary snapshot setup"
+            )]
+            fn snapshot() -> RepositorySnapshot {
+                let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                    .expect("the object ID parses");
+                RepositorySnapshot::new(
+                    AbsolutePath::parse("/home/user/repo").expect("the root parses"),
+                    object,
+                    object,
+                    Subdirectory::Root,
+                    BuildConfiguration {
+                        target: TargetTriple::parse("aarch64-apple-darwin")
+                            .expect("the triple parses"),
+                        profile: Profile::Test,
+                        features: FeatureSelection::Default,
+                    },
+                    fixture_cargo_execution_inputs(),
+                    BTreeSet::new(),
+                    ToolVersions::new(vec![(
+                        ToolName::Rustc,
+                        Version::parse("1.97.0").expect("the compiler version parses"),
+                    )])
+                    .expect("the compiler pin is admitted"),
+                )
+                .expect("the snapshot is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn returns_generated_outcomes_in_canonical_order(
+                    passing in prop::collection::vec(any::<bool>(), 0..32),
+                ) {
+                    let mut expected = passing.iter().enumerate().map(|(index, success)| {
+                        let state = if *success {
+                            TerminalState::Passed { observation: Observation::blank() }
+                        } else {
+                            TerminalState::Failed { observation: Observation::blank(), failure: TaskFailure::ZeroTestsSelected }
+                        };
+                        TaskOutcome { task: task(&format!("function_{index}")), state }
+                    }).collect::<Vec<_>>();
+                    expected.sort_by_key(|outcome| outcome.task.id().clone());
+                    let mut reversed = expected.clone();
+                    reversed.reverse();
+                    let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, reversed)
+                        .expect("the generated summary is admitted");
+                    prop_assert_eq!(summary.outcomes().cloned().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+
+        mod mode {
+            use crate::cli::Mode;
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+                fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::RunSummary;
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            proptest! {
+                #[test]
+                fn retains_generated_verification_modes(
+                    mode in prop_oneof![Just(Mode::Test), Just(Mode::Coverage), Just(Mode::Mutation)],
+                ) {
+                    let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                        .expect("the object ID parses");
+                    let snapshot = RepositorySnapshot::new(
+                        AbsolutePath::parse("/home/user/repo").expect("the root parses"),
+                        object, object, Subdirectory::Root,
+                        BuildConfiguration {
+                            target: TargetTriple::parse("aarch64-apple-darwin").expect("the triple parses"),
+                            profile: Profile::Test, features: FeatureSelection::Default,
+                        }, fixture_cargo_execution_inputs(), BTreeSet::new(),
+                        ToolVersions::new(vec![(ToolName::Rustc,
+                            Version::parse("1.97.0").expect("the compiler version parses"))])
+                            .expect("the compiler pin is admitted"),
+                    ).expect("the snapshot is admitted");
+                    let summary = RunSummary::from_outcomes(snapshot, mode, Vec::new())
+                        .expect("an empty summary admits the generated mode");
+                    prop_assert_eq!(summary.mode(), mode);
+                }
+            }
+        }
+
+        mod count {
+            use crate::cli::Mode;
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+                RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName,
+                ToolVersions, Version, fixture_cargo_execution_inputs,
+            };
+            use crate::model::task::{
+                Observation, RunSummary, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            };
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+
+            /// One private unit-only task fixture with a distinct identity.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the generated task setup"
+            )]
+            fn task(name: &str) -> Task {
+                let package = PackageName::parse("rust-test-isolator").expect("the package parses");
+                let target_name =
+                    TargetName::parse("rust-test-isolator").expect("the target parses");
+                let module = ModulePath::parse("model").expect("the module parses");
+                let identifier = Identifier::parse(name).expect("the generated identifier parses");
+                let key = FunctionKey {
+                    target: CargoTarget {
+                        package: package.clone(),
+                        name: target_name.clone(),
+                        kind: TargetKind::Library,
+                    },
+                    module_path: module.clone(),
+                    owner: Owner::Free,
+                    name: identifier.clone(),
+                };
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: key.clone(),
+                        file: RepositoryPath::parse("src/lib.rs").expect("the path parses"),
+                        span: SourceRange::new(0, 32).expect("the span builds"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("the fixture target is admitted");
+                let unit = ContractSet::new(
+                    key,
+                    ContractPrefix::<Unit>::new(module, identifier),
+                    vec![TestId {
+                        binary: TestBinaryId {
+                            package,
+                            target: target_name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                                .expect("the runner ID parses"),
+                        },
+                        name: TestName::parse(&format!(
+                            "model::tests::{name}::covers_the_contract"
+                        ))
+                        .expect("the test name parses"),
+                    }],
+                )
+                .expect("the unit contract is admitted");
+                Task::new(target, TaskScope::TestUnit { unit }).expect("the task is admitted")
+            }
+
+            /// One private repository snapshot fixture for count summaries.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "the private fixture names the summary snapshot setup"
+            )]
+            fn snapshot() -> RepositorySnapshot {
+                let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                    .expect("the object ID parses");
+                RepositorySnapshot::new(
+                    AbsolutePath::parse("/home/user/repo").expect("the root parses"),
+                    object,
+                    object,
+                    Subdirectory::Root,
+                    BuildConfiguration {
+                        target: TargetTriple::parse("aarch64-apple-darwin")
+                            .expect("the triple parses"),
+                        profile: Profile::Test,
+                        features: FeatureSelection::Default,
+                    },
+                    fixture_cargo_execution_inputs(),
+                    BTreeSet::new(),
+                    ToolVersions::new(vec![(
+                        ToolName::Rustc,
+                        Version::parse("1.97.0").expect("the compiler version parses"),
+                    )])
+                    .expect("the compiler pin is admitted"),
+                )
+                .expect("the snapshot is admitted")
+            }
+
+            proptest! {
+                #[test]
+                fn counts_generated_unique_tasks_regardless_of_terminal_result(
+                    passing in prop::collection::vec(any::<bool>(), 0..32),
+                ) {
+                    let outcomes = passing.iter().enumerate().map(|(index, success)| {
+                        let state = if *success {
+                            TerminalState::Passed { observation: Observation::blank() }
+                        } else {
+                            TerminalState::Failed { observation: Observation::blank(), failure: TaskFailure::ZeroTestsSelected }
+                        };
+                        TaskOutcome { task: task(&format!("function_{index}")), state }
+                    }).collect::<Vec<_>>();
+                    let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, outcomes)
+                        .expect("the generated summary is admitted");
+                    prop_assert_eq!(summary.count(), passing.len());
+                }
+            }
+        }
+
         mod from_outcomes {
             use crate::model::task::tests::run_summary::from_outcomes::exercise_constructor_contract;
             use proptest::prelude::*;
@@ -3983,123 +8053,300 @@ mod proptests {
         }
     }
 
-    /// The `SourcePosition::new` contract.
-    mod source_position_new {
-        use crate::model::task::{Error, SourcePosition};
-        use proptest::prelude::{prop_assert_eq, prop_oneof, proptest};
+    mod source_position {
+        /// The `SourcePosition::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourcePosition};
+            use proptest::prelude::{prop_assert_eq, prop_oneof, proptest};
 
-        proptest! {
-            #[test]
-            fn preserves_every_positive_coordinate(line in 1..=u32::MAX, column in 1..=u32::MAX) {
-                let position = SourcePosition::new(u64::from(line), u64::from(column))
-                    .expect("every positive u32 coordinate must build");
+            proptest! {
+                #[test]
+                fn preserves_every_positive_coordinate(line in 1..=u32::MAX, column in 1..=u32::MAX) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("every positive u32 coordinate must build");
 
-                let observed = (position.line().get(), position.column().get());
+                    let observed = (position.line().get(), position.column().get());
 
-                prop_assert_eq!(observed, (line, column));
+                    prop_assert_eq!(observed, (line, column));
+                }
+
+                #[test]
+                fn rejects_every_coordinate_outside_the_carrier(
+                    (line, column) in prop_oneof![
+                        (u64::MIN..=u64::MIN, 1..=u64::from(u32::MAX)),
+                        (1..=u64::from(u32::MAX), u64::MIN..=u64::MIN),
+                        ((u64::from(u32::MAX) + 1)..=u64::MAX, 1..=u64::from(u32::MAX)),
+                        (1..=u64::from(u32::MAX), (u64::from(u32::MAX) + 1)..=u64::MAX),
+                    ]
+                ) {
+                    let error = SourcePosition::new(line, column)
+                        .expect_err("every coordinate outside non-zero u32 must be refused");
+
+                    prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
+                }
             }
+        }
 
-            #[test]
-            fn rejects_every_coordinate_outside_the_carrier(
-                (line, column) in prop_oneof![
-                    (u64::MIN..=u64::MIN, 1..=u64::from(u32::MAX)),
-                    (1..=u64::from(u32::MAX), u64::MIN..=u64::MIN),
-                    ((u64::from(u32::MAX) + 1)..=u64::MAX, 1..=u64::from(u32::MAX)),
-                    (1..=u64::from(u32::MAX), (u64::from(u32::MAX) + 1)..=u64::MAX),
-                ]
-            ) {
-                let error = SourcePosition::new(line, column)
-                    .expect_err("every coordinate outside non-zero u32 must be refused");
+        mod column {
+            use crate::model::task::SourcePosition;
+            use proptest::prelude::*;
 
-                prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
+            proptest! {
+                #[test]
+                fn returns_generated_columns_independently_of_the_line(
+                    line in 1..=u32::MAX,
+                    column in 1..=u32::MAX,
+                ) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated position builds");
+                    prop_assert_eq!(position.column().get(), column);
+                }
+            }
+        }
+
+        mod line {
+            use crate::model::task::SourcePosition;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_lines_independently_of_the_column(
+                    line in 1..=u32::MAX,
+                    column in 1..=u32::MAX,
+                ) {
+                    let position = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated position builds");
+                    prop_assert_eq!(position.line().get(), line);
+                }
+            }
+        }
+
+        mod line_start {
+            use crate::model::task::SourcePosition;
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn places_generated_lines_at_the_first_column(
+                    line in 1..=u32::MAX,
+                ) {
+                    let nonzero_line = NonZeroU32::new(line).expect("the generated line is positive");
+                    let position = SourcePosition::line_start(nonzero_line);
+                    prop_assert_eq!(position.line(), nonzero_line);
+                    prop_assert_eq!(position.column(), NonZeroU32::MIN);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::SourcePosition;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_positive_coordinates(
+                            line in 1..=u32::MAX,
+                            column in 1..=u32::MAX,
+                        ) {
+                            let position = SourcePosition::new(
+                                u64::from(line), u64::from(column)
+                            ).expect("the generated position must build");
+
+                            prop_assert_eq!(
+                                position.to_string(),
+                                format!("{line}:{column}")
+                            );
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// The `SourceLocation::new` contract.
-    mod source_location_new {
-        use crate::model::task::{Error, SourceLocation, SourcePosition};
-        use proptest::prelude::{prop_assert_eq, proptest};
+    mod source_location {
+        mod start {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn accepts_every_generated_forward_location(
-                line in 1..=u32::from(u16::MAX),
-                start_column in 1..=u32::from(u16::MAX),
-                width in 1..=u32::from(u16::MAX),
-            ) {
-                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
-                    .expect("the generated start must build");
-                let end_column = start_column.wrapping_add(width);
-                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
-                    .expect("the generated end must build");
-
-                let location = SourceLocation::new(start, end)
-                    .expect("every generated forward location must build");
-
-                prop_assert_eq!((location.start(), location.end()), (start, end));
-            }
-
-            #[test]
-            fn rejects_every_generated_non_forward_location(
-                line in 1..=u32::from(u16::MAX),
-                end_column in 1..=u32::from(u16::MAX),
-                width in 0..=u32::from(u16::MAX),
-            ) {
-                let start_column = end_column.wrapping_add(width);
-                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
-                    .expect("the generated start must build");
-                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
-                    .expect("the generated end must build");
-
-                let error = SourceLocation::new(start, end)
-                    .expect_err("every generated non-forward location must be refused");
-
-                prop_assert_eq!(error, Error::InvalidSourceLocation { start, end });
-            }
-        }
-    }
-
-    /// The `UncoveredItems::new` contract.
-    mod uncovered_items_new {
-        use crate::model::task::{
-            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
-        };
-        use proptest::collection::vec;
-        use proptest::prelude::{prop_assert_eq, proptest};
-
-        /// One uncovered line fixture.
-        fn item(line: u32) -> UncoveredItem {
-            let start =
-                SourcePosition::new(u64::from(line), 1).expect("the generated start must build");
-            let end =
-                SourcePosition::new(u64::from(line), 2).expect("the generated end must build");
-            UncoveredItem {
-                dimension: CoverageDimension::Line,
-                location: SourceLocation::new(start, end)
-                    .expect("the generated location must build"),
+            proptest! {
+                #[test]
+                fn returns_generated_included_endpoints(
+                    line in 1..=u32::MAX,
+                    column in 1..u32::MAX,
+                ) {
+                    let start = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated start builds");
+                    let end = SourcePosition::new(u64::from(line), u64::from(column.wrapping_add(1)))
+                        .expect("the generated end builds");
+                    let location = SourceLocation::new(start, end)
+                        .expect("the generated location builds");
+                    prop_assert_eq!(location.start(), start);
+                }
             }
         }
 
-        proptest! {
-            #[test]
-            fn always_contains_the_required_head_and_every_tail_item(
-                lines in vec(1..=u32::MAX, 0..16)
-            ) {
-                let first = item(1);
-                let rest: Vec<UncoveredItem> = lines.into_iter().map(item).collect();
+        mod spanning {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
 
-                let findings = UncoveredItems::new(first, rest.clone());
+            proptest! {
+                #[test]
+                fn returns_the_exact_generated_enclosing_location(
+                    first_line in 1..=u32::from(u16::MAX),
+                    first_width in 1..=u32::from(u16::MAX),
+                    second_line in 1..=u32::from(u16::MAX),
+                    second_width in 1..=u32::from(u16::MAX),
+                ) {
+                    let first_start = SourcePosition::new(u64::from(first_line), 1)
+                        .expect("the first start builds");
+                    let first_end = SourcePosition::new(u64::from(first_line.wrapping_add(first_width)), 1)
+                        .expect("the first end builds");
+                    let second_start = SourcePosition::new(u64::from(second_line), 1)
+                        .expect("the second start builds");
+                    let second_end = SourcePosition::new(u64::from(second_line.wrapping_add(second_width)), 1)
+                        .expect("the second end builds");
+                    let first = SourceLocation::new(first_start, first_end)
+                        .expect("the first location builds");
+                    let second = SourceLocation::new(second_start, second_end)
+                        .expect("the second location builds");
+                    let expected = SourceLocation::new(
+                        first_start.min(second_start), first_end.max(second_end),
+                    ).expect("the enclosing location builds");
 
-                let expected = [vec![first], rest].concat();
+                    prop_assert_eq!(first.spanning(second), expected);
+                    prop_assert_eq!(second.spanning(first), expected);
+                }
+            }
+        }
 
-                prop_assert_eq!(
-                    (
-                        findings.iter().count(),
-                        findings.iter().copied().collect::<Vec<_>>()
-                    ),
-                    (expected.len(), expected),
-                );
+        /// The `SourceLocation::new` contract.
+        mod new {
+            use crate::model::task::{Error, SourceLocation, SourcePosition};
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn accepts_every_generated_forward_location(
+                    line in 1..=u32::from(u16::MAX),
+                    start_column in 1..=u32::from(u16::MAX),
+                    width in 1..=u32::from(u16::MAX),
+                ) {
+                    let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                        .expect("the generated start must build");
+                    let end_column = start_column.wrapping_add(width);
+                    let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                        .expect("the generated end must build");
+
+                    let location = SourceLocation::new(start, end)
+                        .expect("every generated forward location must build");
+
+                    prop_assert_eq!((location.start(), location.end()), (start, end));
+                }
+
+                #[test]
+                fn rejects_every_generated_non_forward_location(
+                    line in 1..=u32::from(u16::MAX),
+                    end_column in 1..=u32::from(u16::MAX),
+                    width in 0..=u32::from(u16::MAX),
+                ) {
+                    let start_column = end_column.wrapping_add(width);
+                    let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                        .expect("the generated start must build");
+                    let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                        .expect("the generated end must build");
+
+                    let error = SourceLocation::new(start, end)
+                        .expect_err("every generated non-forward location must be refused");
+
+                    prop_assert_eq!(error, Error::InvalidSourceLocation { start, end });
+                }
+            }
+        }
+
+        mod clipped {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_the_exact_generated_half_open_intersection(
+                    source_line in 1..=u32::from(u16::MAX),
+                    source_width in 1..=u32::from(u16::MAX),
+                    bound_start_line in 1..=u32::from(u16::MAX),
+                    bound_end_line in 1..=u32::from(u16::MAX),
+                ) {
+                    let start = SourcePosition::new(u64::from(source_line), 1)
+                        .expect("the generated source start builds");
+                    let end = SourcePosition::new(u64::from(source_line.wrapping_add(source_width)), 1)
+                        .expect("the generated source end builds");
+                    let bound_start = SourcePosition::new(u64::from(bound_start_line), 1)
+                        .expect("the generated bound start builds");
+                    let bound_end = SourcePosition::new(u64::from(bound_end_line), 1)
+                        .expect("the generated bound end builds");
+                    let source = SourceLocation::new(start, end).expect("the source is nonempty");
+                    let expected_start = start.max(bound_start);
+                    let expected_end = end.min(bound_end);
+                    let expected = SourceLocation::new(expected_start, expected_end).ok();
+
+                    prop_assert_eq!(source.clipped(bound_start, bound_end), expected);
+                }
+            }
+        }
+
+        mod end {
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_excluded_endpoints(
+                    line in 1..=u32::MAX,
+                    column in 2..=u32::MAX,
+                ) {
+                    let start = SourcePosition::new(u64::from(line), 1)
+                        .expect("the generated start builds");
+                    let end = SourcePosition::new(u64::from(line), u64::from(column))
+                        .expect("the generated end builds");
+                    let location = SourceLocation::new(start, end)
+                        .expect("the generated location builds");
+                    prop_assert_eq!(location.end(), end);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{SourceLocation, SourcePosition};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_forward_locations(
+                            line in 1..=u32::from(u16::MAX),
+                            start_column in 1..=u32::from(u16::MAX),
+                            width in 1..=u32::from(u16::MAX),
+                        ) {
+                            let end_column = start_column.wrapping_add(width);
+                            let start = SourcePosition::new(
+                                u64::from(line), u64::from(start_column)
+                            ).expect("the generated start must build");
+                            let end = SourcePosition::new(
+                                u64::from(line), u64::from(end_column)
+                            ).expect("the generated end must build");
+                            let location = SourceLocation::new(start, end)
+                                .expect("the generated forward location must build");
+
+                            prop_assert_eq!(
+                                location.to_string(),
+                                format!("{line}:{start_column}-{line}:{end_column}")
+                            );
+                        }
+                    }
+                }
             }
         }
     }

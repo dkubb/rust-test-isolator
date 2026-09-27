@@ -333,6 +333,181 @@ fn validate_name(name: &str) -> Result<(), Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod list {
+        mod matched {
+            use crate::nextest::{FilterMatch, List, MismatchReason, Suite, TestCase, TestId};
+            use std::collections::BTreeMap;
+
+            fn suite(binary_id: &str, testcases: BTreeMap<String, TestCase>) -> Suite {
+                Suite {
+                    package_name: "fixture".to_owned(),
+                    binary_id: binary_id.to_owned(),
+                    binary_name: "fixture".to_owned(),
+                    kind: "lib".to_owned(),
+                    status: "listed".to_owned(),
+                    testcases,
+                }
+            }
+
+            #[test]
+            fn selects_only_matches_and_orders_by_suite_then_name() {
+                let mut cases = BTreeMap::new();
+                for (name, filter_match, ignored) in [
+                    ("z", FilterMatch::Matches, false),
+                    ("same", FilterMatch::Matches, true),
+                    (
+                        "ignored",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::Ignored,
+                        },
+                        true,
+                    ),
+                    (
+                        "expression",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::Expression,
+                        },
+                        false,
+                    ),
+                    (
+                        "default",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::DefaultFilter,
+                        },
+                        false,
+                    ),
+                ] {
+                    cases.insert(
+                        name.to_owned(),
+                        TestCase {
+                            ignored,
+                            filter_match,
+                        },
+                    );
+                }
+                let listing = List {
+                    test_count: u64::MAX,
+                    rust_suites: BTreeMap::from([
+                        ("z".to_owned(), suite("z", cases)),
+                        (
+                            "a".to_owned(),
+                            suite(
+                                "a",
+                                BTreeMap::from([(
+                                    "same".to_owned(),
+                                    TestCase {
+                                        ignored: false,
+                                        filter_match: FilterMatch::Matches,
+                                    },
+                                )]),
+                            ),
+                        ),
+                    ]),
+                };
+                assert_eq!(
+                    listing.matched(),
+                    vec![
+                        TestId {
+                            suite_id: "a".to_owned(),
+                            name: "same".to_owned()
+                        },
+                        TestId {
+                            suite_id: "z".to_owned(),
+                            name: "same".to_owned()
+                        },
+                        TestId {
+                            suite_id: "z".to_owned(),
+                            name: "z".to_owned()
+                        },
+                    ]
+                );
+            }
+
+            #[test]
+            fn empty_inventories_and_empty_suites_select_nothing() {
+                let mut listing = List {
+                    test_count: 0,
+                    rust_suites: BTreeMap::new(),
+                };
+                assert!(listing.matched().is_empty());
+                listing
+                    .rust_suites
+                    .insert("empty".to_owned(), suite("empty", BTreeMap::new()));
+                assert!(listing.matched().is_empty());
+            }
+        }
+    }
+
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::nextest::Error;
+
+                    #[test]
+                    fn renders_each_failure_with_its_context() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let expected = format!(
+                            "nextest list output did not match the proven schema: {source}"
+                        );
+                        assert_eq!(Error::Parse { source }.to_string(), expected);
+                        assert_eq!(
+                            Error::UnsafeName {
+                                name: "bad\n\"name)".to_owned()
+                            }
+                            .to_string(),
+                            r#"name "bad\n\"name)" is outside the proven-safe filterset alphabet"#
+                        );
+                        assert_eq!(
+                            Error::EmptySelection.to_string(),
+                            "an exact filterset requires at least one test name"
+                        );
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::nextest::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn exposes_the_retained_json_error() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let message = source.to_string();
+                        let failure = Error::Parse { source };
+                        let actual = failure
+                            .source()
+                            .expect("the parse cause must exist")
+                            .downcast_ref::<serde_json::Error>()
+                            .expect("the cause must retain its JSON error type");
+                        assert_eq!(actual.to_string(), message);
+                    }
+
+                    #[test]
+                    fn unsafe_names_and_empty_selections_have_no_source() {
+                        for failure in [
+                            Error::UnsafeName {
+                                name: "unsafe)".to_owned(),
+                            },
+                            Error::EmptySelection,
+                        ] {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::{
         FilterMatch, List, MismatchReason, TestId, parse_list, render_binary_exact_filterset,
         render_exact_filterset,
@@ -378,6 +553,15 @@ mod tests {
             FilterMatch, LIST_ALL, LIST_DEFAULT_FILTER, MismatchReason, Workspace, list,
             parse_list, workspace,
         };
+        use crate::nextest::Error;
+
+        #[test]
+        fn parses_an_empty_inventory_without_inventing_suites() {
+            let parsed = parse_list(r#"{"test-count":0,"rust-suites":{}}"#)
+                .expect("an empty inventory satisfies the schema");
+            assert_eq!(parsed.test_count, 0);
+            assert!(parsed.rust_suites.is_empty());
+        }
 
         #[test]
         fn parses_the_captured_inventory() {
@@ -438,7 +622,7 @@ mod tests {
         fn rejects_an_unproven_mismatch_reason() {
             let doctored = LIST_ALL.replace("\"reason\":\"ignored\"", "\"reason\":\"planet\"");
             assert!(
-                parse_list(&doctored).is_err(),
+                matches!(parse_list(&doctored), Err(Error::Parse { .. })),
                 "an unproven exclusion cause must fail parsing"
             );
         }
@@ -446,7 +630,7 @@ mod tests {
         #[test]
         fn rejects_a_document_outside_the_schema() {
             assert!(
-                parse_list("{\"test-count\":1}").is_err(),
+                matches!(parse_list("{\"test-count\":1}"), Err(Error::Parse { .. })),
                 "a document without the proven fields must fail parsing"
             );
         }
@@ -690,6 +874,225 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_list {
+        use crate::nextest::{FilterMatch, MismatchReason, parse_list};
+        use core::error::Error as _;
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+        use serde_json::{Map, json};
+        use std::collections::BTreeMap;
+
+        proptest! {
+            #[test]
+            fn preserves_generated_suite_and_case_fields(
+                cases in collection::vec((any::<bool>(), sample::select(vec![
+                    (FilterMatch::Matches, None),
+                    (FilterMatch::Mismatch { reason: MismatchReason::Ignored }, Some("ignored")),
+                    (FilterMatch::Mismatch { reason: MismatchReason::Expression }, Some("expression")),
+                    (FilterMatch::Mismatch { reason: MismatchReason::DefaultFilter }, Some("default-filter")),
+                ])), 0..12),
+                test_count in any::<u64>(),
+                suite_id in ".{0,16}",
+                package in ".{0,16}",
+                binary_id in ".{0,16}",
+                binary_name in ".{0,16}",
+                kind in ".{0,16}",
+                status in ".{0,16}",
+                prefix in ".{0,16}",
+            ) {
+                let mut case_documents = Map::new();
+                let mut expected = BTreeMap::new();
+                for (index, (ignored, (filter_match, reason))) in cases.into_iter().enumerate() {
+                    let name = format!("{prefix}-{index}");
+                    let filter = reason.map_or_else(
+                        || json!({"status": "matches"}),
+                        |wire_reason| json!({"status": "mismatch", "reason": wire_reason}),
+                    );
+                    case_documents.insert(name.clone(), json!({
+                        "ignored": ignored, "filter-match": filter,
+                    }));
+                    expected.insert(name, (ignored, filter_match));
+                }
+                let mut suites = Map::new();
+                suites.insert(suite_id.clone(), json!({
+                    "package-name": package,
+                    "binary-id": binary_id,
+                    "binary-name": binary_name,
+                    "kind": kind,
+                    "status": status,
+                    "testcases": case_documents,
+                }));
+                let document = json!({"test-count": test_count, "rust-suites": suites}).to_string();
+                let parsed = parse_list(&document).expect("the complete schema must parse");
+                prop_assert_eq!(parsed.test_count, test_count);
+                prop_assert_eq!(parsed.rust_suites.len(), 1);
+                let suite = parsed.rust_suites.get(&suite_id).expect("the exact suite key must remain");
+                prop_assert_eq!(
+                    (suite.package_name.as_str(), suite.binary_id.as_str(),
+                        suite.binary_name.as_str(), suite.kind.as_str(), suite.status.as_str()),
+                    (package.as_str(), binary_id.as_str(), binary_name.as_str(), kind.as_str(), status.as_str())
+                );
+                let actual: BTreeMap<_, _> = suite.testcases.iter()
+                    .map(|(name, case)| (name.clone(), (case.ignored, case.filter_match))).collect();
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn retains_errors_for_unknown_filters_and_missing_fields(suffix in "[a-z]{0,16}") {
+                let count: u64 = 1;
+                let filters = [
+                    json!({"status": format!("unproven{suffix}")}),
+                    json!({"status": "mismatch", "reason": format!("unproven{suffix}")}),
+                ];
+                let mut documents = vec![json!({"test-count": count}).to_string()];
+                for filter in filters {
+                    documents.push(json!({
+                        "test-count": count,
+                        "rust-suites": {"fixture": {
+                            "package-name": "fixture", "binary-id": "fixture",
+                            "binary-name": "fixture", "kind": "lib", "status": "listed",
+                            "testcases": {"test": {"ignored": false, "filter-match": filter}},
+                        }},
+                    }).to_string());
+                }
+                for document in documents {
+                    let failure = parse_list(&document).expect_err("the schema is invalid");
+                    let source = failure.source().expect("the JSON cause must be retained")
+                        .downcast_ref::<serde_json::Error>()
+                        .expect("the cause must retain its JSON error type");
+                    prop_assert!(source.is_data());
+                }
+            }
+        }
+    }
+
+    mod list {
+        mod matched {
+            use crate::nextest::{FilterMatch, List, MismatchReason, Suite, TestCase, TestId};
+            use proptest::prelude::*;
+            use proptest::{collection, sample};
+            use std::collections::BTreeMap;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_selection_identity_and_order(
+                    suites in collection::vec(collection::vec((
+                        any::<bool>(), any::<bool>(), sample::select(vec![
+                            MismatchReason::Ignored, MismatchReason::Expression,
+                            MismatchReason::DefaultFilter,
+                        ]),
+                    ), 0..8), 0..8),
+                    test_count in any::<u64>(),
+                    suite_prefix in ".{0,16}",
+                    test_prefix in ".{0,16}",
+                ) {
+                    let mut rust_suites = BTreeMap::new();
+                    let mut expected = Vec::new();
+                    for (suite_index, cases) in suites.into_iter().enumerate().rev() {
+                        let suite_id = format!("{suite_prefix}-{suite_index}");
+                        let mut testcases = BTreeMap::new();
+                        for (test_index, (selected, ignored, reason)) in cases.into_iter().enumerate().rev() {
+                            let name = format!("{test_prefix}-{test_index}");
+                            let filter_match = if selected {
+                                expected.push(TestId { suite_id: suite_id.clone(), name: name.clone() });
+                                FilterMatch::Matches
+                            } else {
+                                FilterMatch::Mismatch { reason }
+                            };
+                            testcases.insert(name, TestCase { ignored, filter_match });
+                        }
+                        rust_suites.insert(suite_id.clone(), Suite {
+                            package_name: "fixture".to_owned(),
+                            binary_id: suite_id,
+                            binary_name: "fixture".to_owned(),
+                            kind: "lib".to_owned(),
+                            status: "listed".to_owned(),
+                            testcases,
+                        });
+                    }
+                    expected.sort_unstable();
+                    let listing = List { test_count, rust_suites };
+                    prop_assert_eq!(listing.matched(), expected);
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::nextest::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_details_and_escaped_names(
+                            detail in "[a-z]{0,32}",
+                            name in ".{0,32}",
+                        ) {
+                            let document = format!("\"{detail}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let parse_message = format!(
+                                "nextest list output did not match the proven schema: {source}"
+                            );
+                            prop_assert_eq!(Error::Parse { source }.to_string(), parse_message);
+                            let name_message = format!(
+                                "name {name:?} is outside the proven-safe filterset alphabet"
+                            );
+                            prop_assert_eq!(Error::UnsafeName { name }.to_string(), name_message);
+                            prop_assert_eq!(
+                                Error::EmptySelection.to_string(),
+                                "an exact filterset requires at least one test name"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::nextest::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_causes(detail in "[a-z]{0,32}") {
+                            let document = format!("\"{detail}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let message = source.to_string();
+                            let failure = Error::Parse { source };
+                            let actual = failure.source().expect("the parse cause must exist")
+                                .downcast_ref::<serde_json::Error>()
+                                .expect("the cause must retain its JSON error type");
+                            prop_assert_eq!(actual.to_string(), message);
+                        }
+
+                        #[test]
+                        fn generated_names_do_not_create_error_causes(name in ".{0,32}") {
+                            for failure in [Error::UnsafeName { name }, Error::EmptySelection] {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::render_exact_filterset;
 
     mod render_exact_filterset_properties {

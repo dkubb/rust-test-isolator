@@ -65,6 +65,26 @@ subject or a passing unit test.
 | 12 | Delivered | Legacy evidence composition proves task-identity projection is injective and refuses the complete document before emission when distinct current generic owners collapse under schemas V1 through V10. |
 | 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
 | 14 | Delivered | Typed projection, strict-antichain refusal, and IDEA/ARCHITECTURE ratification are accepted incrementally as PRs #11 through #13 with exact-tree gates, independent review, and hosted CI; the earlier TDD atoms remain historical evidence only. |
+| 15 | In progress | Combined Coverage then Mutation orchestration, a stable phase barrier, and schema-V14 workflow evidence are implemented locally; the frozen-range RTI invocation and full repository gates remain. |
+
+## Stage 15: Combined Coverage then Mutation
+
+The agent-facing fast-feedback command is
+`rust-test-isolator --coverage --mutate [<range>]`. With no selection, every
+workflow uses `HEAD`; function-only and all-functions selections remain
+unchanged. One invocation resolves and
+validates the selection once, captures one input snapshot, runs Coverage, and
+starts Mutation only after Coverage passes and the phase barrier confirms the
+inputs remain stable. Default mode is not part of this workflow. The final
+exit status covers both phases, postflight, and cleanup. A skipped Mutation
+phase is explicit in the final evidence.
+
+Acceptance requires the four CLI states to remain closed, existing standalone
+behavior to remain compatible, phase-order and failure-path tests to pass,
+one final V14 workflow summary with exact task reconciliation, a successful
+combined RTI run over the fixed commit range, and the full repository gate.
+Run the combined invocation before the full gates so a Coverage failure stops
+the more expensive Mutation phase and supplies focused repair evidence.
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree

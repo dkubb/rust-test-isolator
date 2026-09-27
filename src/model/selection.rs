@@ -882,6 +882,64 @@ mod tests {
     }
 
     mod function_query {
+        mod target {
+            use super::super::{FunctionQuery, TargetKind};
+
+            #[test]
+            fn returns_none_for_an_unqualified_query() {
+                let query = FunctionQuery::parse_query("evidence::render")
+                    .expect("the exact function query must parse");
+
+                assert!(query.target().is_none());
+            }
+
+            #[test]
+            fn exposes_all_parts_of_a_qualified_target() {
+                let query =
+                    FunctionQuery::parse_query("rust-test-isolator/bin:rti/evidence::render")
+                        .expect("the exact qualified query must parse");
+                let target = query.target().expect("the target qualifier must exist");
+
+                assert_eq!(target.package.text(), "rust-test-isolator");
+                assert_eq!(target.kind, TargetKind::Binary);
+                assert_eq!(target.name.text(), "rti");
+            }
+        }
+
+        mod projection {
+            use super::super::FunctionQuery;
+
+            #[test]
+            fn returns_only_the_function_from_a_qualified_query() {
+                let query =
+                    FunctionQuery::parse_query("rust-test-isolator/bin:rti/evidence::render")
+                        .expect("the exact qualified query must parse");
+
+                assert_eq!(query.projection(), "evidence::render");
+            }
+
+            #[test]
+            fn preserves_an_unqualified_function_projection() {
+                let query = FunctionQuery::parse_query("evidence::render")
+                    .expect("the exact function query must parse");
+
+                assert_eq!(query.projection(), "evidence::render");
+            }
+        }
+
+        mod original {
+            use super::super::FunctionQuery;
+
+            #[test]
+            fn preserves_the_exact_qualified_caller_spelling() {
+                let text = "rust-test-isolator/bin:rti/evidence::render";
+                let query =
+                    FunctionQuery::parse_query(text).expect("the exact qualified query must parse");
+
+                assert_eq!(query.original(), text);
+            }
+        }
+
         mod parse_query {
             use super::super::{
                 Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
@@ -1107,6 +1165,29 @@ mod tests {
     }
 
     mod function_queries {
+        mod queries {
+            use super::super::{FunctionQueries, FunctionQuery};
+
+            #[test]
+            fn exposes_the_canonical_query_slice() {
+                let texts = vec![
+                    "zeta::run".to_owned(),
+                    "alpha::run".to_owned(),
+                    "zeta::run".to_owned(),
+                ];
+                let queries =
+                    FunctionQueries::parse_queries(&texts).expect("the fixture queries must parse");
+
+                let observed: Vec<&str> = queries
+                    .queries()
+                    .iter()
+                    .map(FunctionQuery::original)
+                    .collect();
+
+                assert_eq!(observed, ["alpha::run", "zeta::run"]);
+            }
+        }
+
         mod parse_queries {
             use super::super::{
                 Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
@@ -1664,6 +1745,82 @@ mod proptests {
     }
 
     mod function_query {
+        mod target {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn exposes_generated_optional_target_qualifiers(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target_name in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    library in any::<bool>(),
+                ) {
+                    let projection = format!("{module}::{function}");
+                    let short = FunctionQuery::parse_query(&projection)
+                        .expect("generated function projections must parse");
+                    prop_assert!(short.target().is_none());
+
+                    let kind = if library { "lib" } else { "bin" };
+                    let qualified = format!("{package}/{kind}:{target_name}/{projection}");
+                    let query = FunctionQuery::parse_query(&qualified)
+                        .expect("generated qualified queries must parse");
+                    let target = query.target().expect("qualified queries have a target");
+
+                    prop_assert_eq!(target.package.text(), package);
+                    prop_assert_eq!(target.kind.name(), kind);
+                    prop_assert_eq!(target.name.text(), target_name);
+                }
+            }
+        }
+
+        mod projection {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn extracts_generated_qualified_function_projections(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let projection = format!("{module}::{function}");
+                    let text = format!("{package}/bin:{target}/{projection}");
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("generated qualified queries must parse");
+
+                    prop_assert_eq!(query.projection(), projection);
+                }
+            }
+        }
+
+        mod original {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_qualified_caller_spellings(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    library in any::<bool>(),
+                ) {
+                    let kind = if library { "lib" } else { "bin" };
+                    let text = format!("{package}/{kind}:{target}/{module}::{function}");
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("generated qualified queries must parse");
+
+                    prop_assert_eq!(query.original(), text);
+                }
+            }
+        }
+
         mod parse_query {
             use super::super::*;
             use crate::model::function::{
@@ -1895,6 +2052,33 @@ mod proptests {
     }
 
     mod function_queries {
+        mod queries {
+            use super::super::FunctionQueries;
+            use alloc::collections::BTreeSet;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn exposes_every_generated_distinct_query_in_order(
+                    names in prop::collection::vec("[a-z][a-z0-9_]{0,15}", 1..=8),
+                ) {
+                    let texts = names
+                        .iter()
+                        .map(|name| format!("module::{name}"))
+                        .collect::<Vec<_>>();
+                    let expected = texts.iter().cloned().collect::<BTreeSet<_>>()
+                        .into_iter().collect::<Vec<_>>();
+                    let queries = FunctionQueries::parse_queries(&texts)
+                        .expect("generated exact queries must parse");
+                    let observed = queries.queries().iter()
+                        .map(|query| query.original().to_owned())
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
         mod parse_queries {
             use super::super::*;
             use alloc::collections::BTreeSet;

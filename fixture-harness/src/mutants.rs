@@ -413,6 +413,145 @@ pub fn account(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod span {
+        mod contains {
+            use crate::mutants::{Position, Span};
+
+            fn span(start: (u64, u64), end: (u64, u64)) -> Span {
+                Span {
+                    start: Position {
+                        line: start.0,
+                        column: start.1,
+                    },
+                    end: Position {
+                        line: end.0,
+                        column: end.1,
+                    },
+                }
+            }
+
+            #[test]
+            fn includes_boundaries_and_rejects_either_outside_endpoint() {
+                let outer = span((2, 3), (4, 5));
+                for (start, end, expected) in [
+                    ((2, 3), (4, 5), true),
+                    ((3, 0), (3, u64::MAX), true),
+                    ((2, 3), (3, 0), true),
+                    ((3, 0), (4, 5), true),
+                    ((2, 2), (4, 5), false),
+                    ((1, u64::MAX), (4, 5), false),
+                    ((2, 3), (4, 6), false),
+                    ((2, 3), (5, 0), false),
+                ] {
+                    assert_eq!(outer.contains(&span(start, end)), expected);
+                }
+                let widest = span((0, 0), (u64::MAX, u64::MAX));
+                assert!(widest.contains(&widest));
+                assert!(widest.contains(&outer));
+                assert!(!outer.contains(&widest));
+            }
+        }
+    }
+
+    mod position {
+        mod at_or_before {
+            use crate::mutants::Position;
+
+            #[test]
+            fn orders_lines_before_columns_and_includes_equal_positions() {
+                for (left, right, expected) in [
+                    ((0, 0), (0, 0), true),
+                    ((1, 2), (1, 3), true),
+                    ((1, 3), (1, 2), false),
+                    ((1, u64::MAX), (2, 0), true),
+                    ((2, 0), (1, u64::MAX), false),
+                    ((u64::MAX, u64::MAX), (u64::MAX, u64::MAX), true),
+                    ((u64::MAX, 0), (u64::MAX, u64::MAX), true),
+                    ((u64::MAX, u64::MAX), (u64::MAX, 0), false),
+                ] {
+                    let start = Position {
+                        line: left.0,
+                        column: left.1,
+                    };
+                    let end = Position {
+                        line: right.0,
+                        column: right.1,
+                    };
+                    assert_eq!(start.at_or_before(&end), expected);
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::mutants::Error;
+
+                    #[test]
+                    fn renders_each_failure_with_its_context() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let expected =
+                            format!("mutants output did not match the proven schema: {source}");
+                        assert_eq!(Error::Parse { source }.to_string(), expected);
+                        assert_eq!(
+                            Error::EmptySelection.to_string(),
+                            "an exact mutant selection requires at least one name"
+                        );
+                        assert_eq!(
+                            Error::Unaccounted {
+                                detail: "missing mutant".to_owned()
+                            }
+                            .to_string(),
+                            "mutant accounting failed: missing mutant"
+                        );
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::mutants::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn exposes_the_retained_parse_error() {
+                        let expected = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let detail = expected.to_string();
+                        let failure = Error::Parse { source: expected };
+                        let actual = failure
+                            .source()
+                            .expect("the parse cause must exist")
+                            .downcast_ref::<serde_json::Error>()
+                            .expect("the cause must retain its JSON error type");
+                        assert_eq!(actual.to_string(), detail);
+                    }
+
+                    #[test]
+                    fn selection_and_accounting_failures_have_no_source() {
+                        for failure in [
+                            Error::EmptySelection,
+                            Error::Unaccounted {
+                                detail: "missing mutant".to_owned(),
+                            },
+                        ] {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::{
         Mutant, Outcomes, Scenario, Summary, account, exact_selection_regex, parse_list,
         parse_outcomes,
@@ -505,6 +644,7 @@ mod tests {
 
     mod parse_list {
         use super::{LIST, MEMBER_MUTANT, Workspace, exact_selection_regex, list, parse_list};
+        use crate::mutants::Error;
 
         #[test]
         fn parses_the_captured_listing_with_structured_attribution() {
@@ -541,7 +681,7 @@ mod tests {
         #[test]
         fn rejects_a_document_outside_the_schema() {
             assert!(
-                parse_list("[{\"name\":1}]").is_err(),
+                matches!(parse_list("[{\"name\":1}]"), Err(Error::Parse { .. })),
                 "a document without the proven fields must fail parsing"
             );
         }
@@ -629,6 +769,30 @@ mod tests {
 
     mod exact_selection_regex {
         use super::{Workspace, exact_selection_regex, list};
+        use crate::mutants::Error;
+
+        #[test]
+        fn escapes_every_reserved_character_through_the_public_projection() {
+            for character in [
+                '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#', '&',
+                '-', '~',
+            ] {
+                let name = format!("x{character}y");
+                assert_eq!(
+                    exact_selection_regex(&[name.as_str()]).expect("one name must render"),
+                    format!("^(?:x\\{character}y)$")
+                );
+            }
+            let literal = "<\u{3bb}>\n";
+            assert_eq!(
+                exact_selection_regex(&[literal]).expect("one name must render"),
+                format!("^(?:{literal})$")
+            );
+            assert_eq!(
+                exact_selection_regex(&[""]).expect("one empty name must render"),
+                "^(?:)$"
+            );
+        }
 
         #[test]
         fn anchors_the_alternation_and_escapes_only_metacharacters() {
@@ -640,7 +804,7 @@ mod tests {
         #[test]
         fn rejects_an_empty_selection() {
             assert!(
-                exact_selection_regex(&[]).is_err(),
+                matches!(exact_selection_regex(&[]), Err(Error::EmptySelection)),
                 "an exact selection requires at least one mutant name"
             );
         }
@@ -673,6 +837,7 @@ mod tests {
 
     mod parse_outcomes {
         use super::{OUTCOMES, Summary, mutant_verdicts, parse_outcomes};
+        use crate::mutants::Error;
 
         #[test]
         fn parses_the_captured_outcome_document() {
@@ -727,7 +892,7 @@ mod tests {
         fn rejects_an_unproven_summary_verdict() {
             let doctored = OUTCOMES.replace("\"MissedMutant\"", "\"Quarantined\"");
             assert!(
-                parse_outcomes(&doctored).is_err(),
+                matches!(parse_outcomes(&doctored), Err(Error::Parse { .. })),
                 "an unproven summary verdict must fail parsing"
             );
         }
@@ -735,6 +900,31 @@ mod tests {
 
     mod account {
         use super::{LIST, OUTCOMES, Summary, account, parse_list, parse_outcomes};
+        use crate::mutants::{Outcome, Scenario};
+
+        #[test]
+        fn rejects_duplicate_outcomes_instead_of_overwriting_a_verdict() {
+            let planned: Vec<_> = parse_list(LIST)
+                .expect("the capture must parse")
+                .into_iter()
+                .filter(|mutant| mutant.package == "alpha")
+                .collect();
+            let mut outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            let first = planned.first().expect("the capture plans mutants");
+            outcomes.outcomes.push(Outcome {
+                scenario: Scenario::Mutant(first.clone()),
+                summary: Summary::CaughtMutant,
+            });
+            let failure =
+                account(&planned, &outcomes).expect_err("a second outcome for one name must fail");
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "mutant accounting failed: mutant {:?} has more than one outcome",
+                    first.name
+                )
+            );
+        }
 
         #[test]
         fn maps_every_planned_alpha_mutant_to_exactly_one_verdict() {
@@ -907,6 +1097,426 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_outcomes {
+        use crate::mutants::{Scenario, Summary, parse_list, parse_outcomes};
+        use core::error::Error as _;
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+        use serde_json::{Value, json};
+
+        proptest! {
+            #[test]
+            fn preserves_generated_scenarios_summaries_and_metadata(
+                states in collection::vec((any::<bool>(), sample::select(vec![
+                    (Summary::Success, "Success"),
+                    (Summary::CaughtMutant, "CaughtMutant"),
+                    (Summary::MissedMutant, "MissedMutant"),
+                    (Summary::Timeout, "Timeout"),
+                    (Summary::Unviable, "Unviable"),
+                ])), 0..12),
+                counts in any::<[u64; 5]>(),
+                version in ".{0,24}",
+                name in ".{0,24}",
+            ) {
+                let listing = include_str!("../fixtures/mutants/list.json");
+                let mut template = parse_list(listing).expect("the capture must parse")
+                    .into_iter().next().expect("the capture contains mutants");
+                template.name.clone_from(&name);
+                let mut mutant_document = serde_json::from_str::<Vec<Value>>(listing)
+                    .expect("the captured JSON must parse").into_iter().next()
+                    .expect("the capture contains mutants");
+                let _previous = mutant_document.as_object_mut().expect("a mutant is an object")
+                    .insert("name".to_owned(), Value::from(name))
+                    .expect("the captured mutant has a name");
+                let records: Vec<_> = states.iter().map(|&(baseline, (_summary, wire))| {
+                    let scenario = if baseline {
+                        Value::from("Baseline")
+                    } else {
+                        json!({"Mutant": mutant_document})
+                    };
+                    json!({"scenario": scenario, "summary": wire})
+                }).collect();
+                let [total, missed, caught, timeout, unviable] = counts;
+                let document = json!({
+                    "outcomes": records,
+                    "total_mutants": total,
+                    "missed": missed,
+                    "caught": caught,
+                    "timeout": timeout,
+                    "unviable": unviable,
+                    "cargo_mutants_version": version,
+                }).to_string();
+                let parsed = parse_outcomes(&document).expect("the complete schema must parse");
+                prop_assert_eq!(
+                    (parsed.total_mutants, parsed.missed, parsed.caught, parsed.timeout,
+                        parsed.unviable, parsed.cargo_mutants_version),
+                    (total, missed, caught, timeout, unviable, version)
+                );
+                let expected: Vec<_> = states.iter().map(|&(baseline, (summary, _wire))| {
+                    let scenario = if baseline {
+                        Scenario::Baseline
+                    } else {
+                        Scenario::Mutant(template.clone())
+                    };
+                    (scenario, summary)
+                }).collect();
+                let actual: Vec<_> = parsed.outcomes.into_iter()
+                    .map(|outcome| (outcome.scenario, outcome.summary)).collect();
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn retains_schema_errors_for_unknown_summaries_and_missing_fields(
+                suffix in "[a-z]{0,16}",
+            ) {
+                let zero: u64 = 0;
+                let unknown = json!({
+                    "outcomes": [{"scenario": "Baseline", "summary": format!("Unproven{suffix}")}],
+                    "total_mutants": zero, "missed": zero, "caught": zero,
+                    "timeout": zero, "unviable": zero,
+                    "cargo_mutants_version": "27.1.0",
+                }).to_string();
+                let incomplete = json!({"cargo_mutants_version": suffix}).to_string();
+                for document in [unknown, incomplete] {
+                    let failure = parse_outcomes(&document).expect_err("the schema is invalid");
+                    let source = failure.source().expect("the JSON cause must be retained")
+                        .downcast_ref::<serde_json::Error>()
+                        .expect("the cause must retain its JSON error type");
+                    prop_assert!(source.is_data());
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serde_json's test-only json macro unwraps infallible primitive serialization"
+    )]
+    mod parse_list {
+        use crate::mutants::{Function, Mutant, Position, Span, parse_list};
+        use core::error::Error as _;
+        use proptest::collection;
+        use proptest::prelude::*;
+        use serde_json::json;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_listing_field(
+                names in collection::vec(".{0,16}", 0..12),
+                package in ".{0,16}",
+                file in ".{0,16}",
+                function_name in ".{0,16}",
+                return_type in ".{0,16}",
+                replacement in ".{0,16}",
+                genre in ".{0,16}",
+                positions in any::<[u64; 8]>(),
+            ) {
+                let [function_start_line, function_start_column, function_end_line,
+                    function_end_column, start_line, start_column, end_line, end_column] = positions;
+                let documents: Vec<_> = names.iter().map(|name| json!({
+                    "name": name,
+                    "package": package,
+                    "file": file,
+                    "function": {
+                        "function_name": function_name,
+                        "return_type": return_type,
+                        "span": {
+                            "start": {"line": function_start_line, "column": function_start_column},
+                            "end": {"line": function_end_line, "column": function_end_column},
+                        },
+                    },
+                    "span": {
+                        "start": {"line": start_line, "column": start_column},
+                        "end": {"line": end_line, "column": end_column},
+                    },
+                    "replacement": replacement,
+                    "genre": genre,
+                })).collect();
+                let document = serde_json::to_string(&documents)
+                    .expect("generated JSON values must serialize");
+                let expected: Vec<_> = names.into_iter().map(|name| Mutant {
+                    name,
+                    package: package.clone(),
+                    file: file.clone(),
+                    function: Function {
+                        function_name: function_name.clone(),
+                        return_type: return_type.clone(),
+                        span: Span {
+                            start: Position { line: function_start_line, column: function_start_column },
+                            end: Position { line: function_end_line, column: function_end_column },
+                        },
+                    },
+                    span: Span {
+                        start: Position { line: start_line, column: start_column },
+                        end: Position { line: end_line, column: end_column },
+                    },
+                    replacement: replacement.clone(),
+                    genre: genre.clone(),
+                }).collect();
+                prop_assert_eq!(
+                    parse_list(&document).expect("the complete listing schema must parse"),
+                    expected
+                );
+            }
+
+            #[test]
+            fn retains_schema_errors_for_generated_incomplete_records(name in ".{0,32}") {
+                let document = json!([{"name": name}]).to_string();
+                let failure = parse_list(&document).expect_err("required fields are absent");
+                let source = failure.source().expect("the JSON cause must be retained")
+                    .downcast_ref::<serde_json::Error>()
+                    .expect("the cause must retain its JSON error type");
+                prop_assert!(source.is_data());
+            }
+        }
+    }
+
+    mod account {
+        use crate::mutants::{Mutant, Outcome, Outcomes, Scenario, Summary, account, parse_list};
+        use proptest::collection;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        fn document(planned: &[Mutant], summaries: &[Summary]) -> Outcomes {
+            let count = |summary| {
+                u64::try_from(
+                    summaries
+                        .iter()
+                        .filter(|&&actual| actual == summary)
+                        .count(),
+                )
+                .expect("the fixture count fits u64")
+            };
+            let mut outcomes = vec![Outcome {
+                scenario: Scenario::Baseline,
+                summary: Summary::Success,
+            }];
+            outcomes.extend(
+                planned
+                    .iter()
+                    .zip(summaries)
+                    .map(|(mutant, &summary)| Outcome {
+                        scenario: Scenario::Mutant(mutant.clone()),
+                        summary,
+                    }),
+            );
+            Outcomes {
+                outcomes,
+                total_mutants: u64::try_from(planned.len()).expect("the fixture count fits u64"),
+                missed: count(Summary::MissedMutant),
+                caught: count(Summary::CaughtMutant),
+                timeout: count(Summary::Timeout),
+                unviable: count(Summary::Unviable),
+                cargo_mutants_version: "27.1.0".to_owned(),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn accounts_generated_names_and_rejects_invalid_inventories(
+                prefix in "[a-z|.]{0,12}",
+                summaries in collection::vec(prop_oneof![
+                    Just(Summary::CaughtMutant),
+                    Just(Summary::MissedMutant),
+                    Just(Summary::Timeout),
+                    Just(Summary::Unviable),
+                ], 1..12),
+            ) {
+                let template = parse_list(include_str!("../fixtures/mutants/list.json"))
+                    .expect("the captured listing must parse")
+                    .into_iter().next().expect("the capture contains mutants");
+                let planned: Vec<_> = summaries.iter().enumerate().map(|(index, _summary)| {
+                    let mut mutant = template.clone();
+                    mutant.name = format!("{prefix}-{index}");
+                    mutant
+                }).collect();
+                let expected: BTreeMap<_, _> = planned.iter().zip(&summaries)
+                    .map(|(mutant, &summary)| (mutant.name.clone(), summary)).collect();
+                prop_assert_eq!(
+                    account(&planned, &document(&planned, &summaries))
+                        .expect("every planned name has exactly one outcome"),
+                    expected
+                );
+                prop_assert_eq!(
+                    account(&[], &document(&[], &[])).expect("the baseline is not a mutant"),
+                    BTreeMap::new()
+                );
+
+                let mut missing = document(&planned, &summaries);
+                let _removed = missing.outcomes.pop().expect("the generated inventory is nonempty");
+                let last = planned.last().expect("the generated plan is nonempty");
+                prop_assert_eq!(
+                    account(&planned, &missing).expect_err("a missing outcome must fail").to_string(),
+                    format!("mutant accounting failed: planned mutant {:?} has no outcome", last.name)
+                );
+
+                let first = planned.first().expect("the generated plan is nonempty");
+                let mut duplicate = document(&planned, &summaries);
+                duplicate.outcomes.push(Outcome {
+                    scenario: Scenario::Mutant(first.clone()),
+                    summary: Summary::CaughtMutant,
+                });
+                prop_assert_eq!(
+                    account(&planned, &duplicate).expect_err("a duplicate outcome must fail").to_string(),
+                    format!("mutant accounting failed: mutant {:?} has more than one outcome", first.name)
+                );
+
+                let mut extra_mutant = template;
+                extra_mutant.name = format!("{prefix}-unplanned");
+                let mut extra = document(&planned, &summaries);
+                extra.outcomes.push(Outcome {
+                    scenario: Scenario::Mutant(extra_mutant),
+                    summary: Summary::CaughtMutant,
+                });
+                let extra_count = planned.len().checked_add(1).expect("the bounded count fits usize");
+                prop_assert_eq!(
+                    account(&planned, &extra).expect_err("an unplanned outcome must fail").to_string(),
+                    format!("mutant accounting failed: {extra_count} outcomes for {} planned mutants", planned.len())
+                );
+            }
+        }
+    }
+
+    mod span {
+        mod contains {
+            use crate::mutants::{Position, Span};
+            use proptest::prelude::*;
+
+            fn span(start: (u64, u64), end: (u64, u64)) -> Span {
+                Span {
+                    start: Position {
+                        line: start.0,
+                        column: start.1,
+                    },
+                    end: Position {
+                        line: end.0,
+                        column: end.1,
+                    },
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn checks_both_generated_endpoint_bounds(
+                    outer_start in any::<(u64, u64)>(),
+                    outer_end in any::<(u64, u64)>(),
+                    inner_start in any::<(u64, u64)>(),
+                    inner_end in any::<(u64, u64)>(),
+                ) {
+                    let outer = span(outer_start, outer_end);
+                    let inner = span(inner_start, inner_end);
+                    prop_assert_eq!(
+                        outer.contains(&inner),
+                        outer_start <= inner_start && inner_end <= outer_end
+                    );
+                    prop_assert!(outer.contains(&outer));
+                }
+            }
+        }
+    }
+
+    mod position {
+        mod at_or_before {
+            use crate::mutants::Position;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn matches_lexicographic_order_for_generated_coordinates(
+                    left_line in any::<u64>(),
+                    right_line in any::<u64>(),
+                    left_column in any::<u64>(),
+                    right_column in any::<u64>(),
+                ) {
+                    let left = Position { line: left_line, column: left_column };
+                    let right = Position { line: right_line, column: right_column };
+                    prop_assert_eq!(
+                        left.at_or_before(&right),
+                        (left_line, left_column) <= (right_line, right_column)
+                    );
+                    prop_assert!(left.at_or_before(&left));
+                    let same_line = Position { line: left_line, column: right_column };
+                    prop_assert_eq!(left.at_or_before(&same_line), left_column <= right_column);
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::mutants::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_failure_details(
+                            text in "[a-z]{0,32}",
+                            detail in ".{0,32}",
+                        ) {
+                            let document = format!("\"{text}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let expected = format!(
+                                "mutants output did not match the proven schema: {source}"
+                            );
+                            prop_assert_eq!(Error::Parse { source }.to_string(), expected);
+                            prop_assert_eq!(
+                                Error::EmptySelection.to_string(),
+                                "an exact mutant selection requires at least one name"
+                            );
+                            let accounting_message = format!("mutant accounting failed: {detail}");
+                            prop_assert_eq!(Error::Unaccounted { detail }.to_string(), accounting_message);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::mutants::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_causes(detail in "[a-z]{0,32}") {
+                            let document = format!("\"{detail}\"");
+                            let expected = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let message = expected.to_string();
+                            let failure = Error::Parse { source: expected };
+                            let actual = failure.source().expect("the parse cause must exist")
+                                .downcast_ref::<serde_json::Error>()
+                                .expect("the cause must retain its JSON error type");
+                            prop_assert_eq!(actual.to_string(), message);
+                        }
+
+                        #[test]
+                        fn generated_accounting_details_never_create_a_cause(
+                            detail in ".{0,32}",
+                        ) {
+                            for failure in [Error::EmptySelection, Error::Unaccounted { detail }] {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::exact_selection_regex;
 
     /// The metacharacters the projection must escape; every other ASCII
@@ -916,8 +1526,50 @@ mod proptests {
         '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#', '&', '-', '~',
     ];
 
-    mod exact_selection_regex_properties {
+    mod exact_selection_regex {
         use super::{META, exact_selection_regex};
+        use crate::mutants::Error;
+        use proptest::prelude::*;
+        use proptest::{collection, sample};
+
+        proptest! {
+            #[test]
+            fn projects_generated_name_lists_or_refuses_empty_selections(
+                names in collection::vec("[a-z]{0,16}", 0..16),
+            ) {
+                let references: Vec<_> = names.iter().map(String::as_str).collect();
+                if names.is_empty() {
+                    prop_assert!(
+                        matches!(exact_selection_regex(&references), Err(Error::EmptySelection)),
+                        "an empty selection must fail with its exact error"
+                    );
+                } else {
+                    prop_assert_eq!(
+                        exact_selection_regex(&references).expect("a nonempty selection must render"),
+                        format!("^(?:{})$", names.join("|"))
+                    );
+                }
+            }
+
+            #[test]
+            fn preserves_generated_mixed_literal_and_reserved_fragments(
+                fragments in collection::vec(sample::select(vec![
+                    ("\\", "\\\\"), (".", "\\."), ("+", "\\+"), ("*", "\\*"),
+                    ("?", "\\?"), ("(", "\\("), (")", "\\)"), ("|", "\\|"),
+                    ("[", "\\["), ("]", "\\]"), ("{", "\\{"), ("}", "\\}"),
+                    ("^", "\\^"), ("$", "\\$"), ("#", "\\#"), ("&", "\\&"),
+                    ("-", "\\-"), ("~", "\\~"), ("<", "<"), (">", ">"),
+                    ("\u{3bb}", "\u{3bb}"), ("\n", "\n"), ("a", "a"),
+                ]), 0..32),
+            ) {
+                let name: String = fragments.iter().map(|&(literal, _encoded)| literal).collect();
+                let encoded: String = fragments.iter().map(|&(_literal, encoded)| encoded).collect();
+                prop_assert_eq!(
+                    exact_selection_regex(&[name.as_str()]).expect("one name must render"),
+                    format!("^(?:{encoded})$")
+                );
+            }
+        }
 
         #[test]
         fn every_metacharacter_is_backslash_escaped() {

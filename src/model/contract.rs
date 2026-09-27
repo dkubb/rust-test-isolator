@@ -1002,10 +1002,6 @@ where
     clippy::expect_used,
     reason = "tests fail by panicking; the harness reports the message"
 )]
-#[expect(
-    clippy::single_call_fn,
-    reason = "each fixture helper names one contract component so the group bodies read as their contract"
-)]
 mod tests {
     use crate::model::contract::{
         BinaryKind, ClassTag, ContractPrefix, RunnerBinaryId, TestBinaryId, TestId, TestName,
@@ -1096,265 +1092,489 @@ mod tests {
         }
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use crate::model::contract::Error;
-        use crate::model::function::Error as FunctionError;
+    mod error {
+        mod from {
+            mod function_error {
+                use crate::model::contract::Error;
+                use crate::model::function::Error as FunctionError;
 
-        #[test]
-        fn renders_an_underlying_identity_failure() {
-            assert_eq!(
-                Error::Identity {
-                    source: FunctionError::Empty {
-                        domain: "identifier",
-                    },
+                #[test]
+                fn retains_each_underlying_identity_failure() {
+                    let sources = [
+                        FunctionError::Empty {
+                            domain: "identifier",
+                        },
+                        FunctionError::TooLong {
+                            domain: "identifier length",
+                            limit: 255,
+                            length: 256,
+                        },
+                        FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "space is not allowed".to_owned(),
+                        },
+                    ];
+
+                    for source in sources {
+                        assert_eq!(Error::from(source.clone()), Error::Identity { source });
+                    }
                 }
-                .to_string(),
-                "contract identity is malformed: identifier must not be empty"
-            );
+            }
         }
 
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "contract set",
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_an_underlying_identity_failure() {
+                        assert_eq!(
+                            Error::Identity {
+                                source: FunctionError::Empty {
+                                    domain: "identifier",
+                                },
+                            }
+                            .to_string(),
+                            "contract identity is malformed: identifier must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "contract set",
+                            }
+                            .to_string(),
+                            "contract set must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4096,
+                                length: 4097,
+                            }
+                            .to_string(),
+                            "contract set size is 4097, above the limit of 4096"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_outside_its_grammar() {
+                        assert_eq!(
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "character '/' is not allowed in a binary ID".to_owned(),
+                            }
+                            .to_string(),
+                            "runner binary ID is malformed: character '/' is not allowed in a binary ID"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_test_outside_the_contract_prefix() {
+                        assert_eq!(
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::try_new".to_owned(),
+                                test: "model::tests::parse::rejects_empty".to_owned(),
+                            }
+                            .to_string(),
+                            "test model::tests::parse::rejects_empty does not lie below \
+                             the contract prefix model::tests::try_new"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_prefix_in_a_foreign_module() {
+                        assert_eq!(
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            }
+                            .to_string(),
+                            "a contract in module other cannot scope a target in module model"
+                        );
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal_for_every_variant() {
+                        let refusals = [
+                            Error::Identity {
+                                source: FunctionError::Empty {
+                                    domain: "identifier",
+                                },
+                            },
+                            Error::Empty {
+                                domain: "contract set",
+                            },
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4,
+                                length: 5,
+                            },
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "space".to_owned(),
+                            },
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::parse".to_owned(),
+                                test: "other::case".to_owned(),
+                            },
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            },
+                        ];
+
+                        for refusal in refusals {
+                            let mut sink = RefusingWriter { accepted: 0 };
+                            assert_eq!(write!(sink, "{refusal}"), Err(fmt::Error));
+                        }
+                    }
                 }
-                .to_string(),
-                "contract set must not be empty"
-            );
+            }
         }
 
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "contract set size",
-                    limit: 4096,
-                    length: 4097,
-                }
-                .to_string(),
-                "contract set size is 4097, above the limit of 4096"
-            );
-        }
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::error::Error as _;
 
-        #[test]
-        fn renders_a_value_outside_its_grammar() {
-            assert_eq!(
-                Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character '/' is not allowed in a binary ID".to_owned(),
-                }
-                .to_string(),
-                "runner binary ID is malformed: character '/' is not allowed in a binary ID"
-            );
-        }
+                    #[test]
+                    fn reports_the_underlying_identity_failure() {
+                        let refusal = Error::Identity {
+                            source: FunctionError::Empty {
+                                domain: "identifier",
+                            },
+                        };
+                        assert_eq!(
+                            refusal.source().map(ToString::to_string),
+                            Some("identifier must not be empty".to_owned())
+                        );
+                    }
 
-        #[test]
-        fn renders_a_test_outside_the_contract_prefix() {
-            assert_eq!(
-                Error::OutsidePrefix {
-                    prefix: "model::tests::try_new".to_owned(),
-                    test: "model::tests::parse::rejects_empty".to_owned(),
+                    #[test]
+                    fn reports_no_source_for_a_refusal_of_its_own() {
+                        let refusals = [
+                            Error::Empty {
+                                domain: "contract set",
+                            },
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4096,
+                                length: 4097,
+                            },
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "character '/' is not allowed in a binary ID".to_owned(),
+                            },
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::try_new".to_owned(),
+                                test: "model::tests::parse::rejects_empty".to_owned(),
+                            },
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            },
+                        ];
+                        assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
+                    }
                 }
-                .to_string(),
-                "test model::tests::parse::rejects_empty does not lie below \
-                 the contract prefix model::tests::try_new"
-            );
-        }
-
-        #[test]
-        fn renders_a_prefix_in_a_foreign_module() {
-            assert_eq!(
-                Error::ForeignModule {
-                    target_module: "model".to_owned(),
-                    prefix_module: "other".to_owned(),
-                }
-                .to_string(),
-                "a contract in module other cannot scope a target in module model"
-            );
+            }
         }
     }
 
-    /// The `Error::source` contract.
-    mod error_source {
-        use crate::model::contract::Error;
-        use crate::model::function::Error as FunctionError;
-        use core::error::Error as _;
+    mod test_class {
+        mod module_name {
+            use crate::model::contract::TestClass;
 
-        #[test]
-        fn reports_the_underlying_identity_failure() {
-            let refusal = Error::Identity {
-                source: FunctionError::Empty {
-                    domain: "identifier",
-                },
-            };
-            assert_eq!(
-                refusal.source().map(ToString::to_string),
-                Some("identifier must not be empty".to_owned())
-            );
+            #[test]
+            fn names_both_class_modules() {
+                assert_eq!(TestClass::Unit.module_name(), "tests");
+                assert_eq!(TestClass::Property.module_name(), "proptests");
+            }
         }
 
-        #[test]
-        fn reports_no_source_for_a_refusal_of_its_own() {
-            let refusals = [
-                Error::Empty {
-                    domain: "contract set",
-                },
-                Error::TooLong {
-                    domain: "contract set size",
-                    limit: 4096,
-                    length: 4097,
-                },
-                Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character '/' is not allowed in a binary ID".to_owned(),
-                },
-                Error::OutsidePrefix {
-                    prefix: "model::tests::try_new".to_owned(),
-                    test: "model::tests::parse::rejects_empty".to_owned(),
-                },
-                Error::ForeignModule {
-                    target_module: "model".to_owned(),
-                    prefix_module: "other".to_owned(),
-                },
-            ];
-            assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
+        mod name {
+            use crate::model::contract::TestClass;
+
+            #[test]
+            fn names_both_test_classes() {
+                assert_eq!(TestClass::Unit.name(), "unit");
+                assert_eq!(TestClass::Property.name(), "property");
+            }
         }
-    }
 
-    /// The `TestClass` rendering contract.
-    mod test_class_display {
-        use crate::model::contract::TestClass;
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::TestClass;
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn renders_every_class_as_its_name() {
-            assert_eq!(
-                [TestClass::Unit, TestClass::Property].map(|class| class.to_string()),
-                ["unit".to_owned(), "property".to_owned()]
-            );
+                    #[test]
+                    fn renders_every_class_as_its_name() {
+                        assert_eq!(
+                            [TestClass::Unit, TestClass::Property].map(|class| class.to_string()),
+                            ["unit".to_owned(), "property".to_owned()]
+                        );
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        for class in [TestClass::Unit, TestClass::Property] {
+                            let mut sink = RefusingWriter { accepted: 0 };
+                            assert_eq!(write!(sink, "{class}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// The `BinaryKind::name` contract.
-    mod binary_kind_name {
-        use crate::model::contract::BinaryKind;
+    mod binary_kind {
+        /// The `BinaryKind::name` contract.
+        mod name {
+            use crate::model::contract::BinaryKind;
 
-        #[test]
-        fn names_every_binary_kind() {
-            assert_eq!(
-                [BinaryKind::Library, BinaryKind::Binary, BinaryKind::Test].map(BinaryKind::name),
-                ["lib", "bin", "test"]
-            );
+            #[test]
+            fn names_every_binary_kind() {
+                assert_eq!(
+                    [BinaryKind::Library, BinaryKind::Binary, BinaryKind::Test]
+                        .map(BinaryKind::name),
+                    ["lib", "bin", "test"]
+                );
+            }
         }
     }
 
-    /// The `RunnerBinaryId::parse` contract.
-    mod runner_binary_id_parse {
-        use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
+    mod runner_binary_id {
+        /// The `RunnerBinaryId::parse` contract.
+        mod parse {
+            use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
 
-        #[test]
-        fn accepts_a_separated_identifier() {
-            let id = RunnerBinaryId::parse("rust-test-isolator::bin_main")
-                .expect("a separated ID must parse");
-            assert_eq!(id.text(), "rust-test-isolator::bin_main");
+            #[test]
+            fn accepts_a_separated_identifier() {
+                let id = RunnerBinaryId::parse("rust-test-isolator::bin_main")
+                    .expect("a separated ID must parse");
+                assert_eq!(id.text(), "rust-test-isolator::bin_main");
+            }
+
+            #[test]
+            fn renders_back_to_the_parsed_text() {
+                let id =
+                    RunnerBinaryId::parse("rust-test-isolator").expect("the fixture ID parses");
+                assert_eq!(id.to_string(), "rust-test-isolator");
+            }
+
+            #[test]
+            fn accepts_the_longest_identifier() {
+                let longest = "a".repeat(MAX_BINARY_ID_BYTES);
+                let id = RunnerBinaryId::parse(&longest).expect("the longest ID must parse");
+                assert_eq!(id.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_identifier() {
+                let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
+                assert_eq!(
+                    RunnerBinaryId::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "runner binary ID length",
+                        limit: MAX_BINARY_ID_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_identifier() {
+                assert_eq!(
+                    RunnerBinaryId::parse(""),
+                    Err(Error::Empty {
+                        domain: "runner binary ID"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_character_outside_the_grammar() {
+                assert_eq!(
+                    RunnerBinaryId::parse("rust test isolator"),
+                    Err(Error::Malformed {
+                        domain: "runner binary ID",
+                        detail: "character ' ' is not allowed in a binary ID".to_owned(),
+                    })
+                );
+            }
         }
 
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let id = RunnerBinaryId::parse("rust-test-isolator").expect("the fixture ID parses");
-            assert_eq!(id.to_string(), "rust-test-isolator");
+        mod text {
+            use crate::model::contract::RunnerBinaryId;
+
+            #[test]
+            fn returns_the_exact_runner_owned_spelling() {
+                let spelling = "package::target/path-01_A";
+                let id = RunnerBinaryId::parse(spelling).expect("runner ID must parse");
+
+                assert_eq!(id.text(), spelling);
+            }
         }
 
-        #[test]
-        fn accepts_the_longest_identifier() {
-            let longest = "a".repeat(MAX_BINARY_ID_BYTES);
-            let id = RunnerBinaryId::parse(&longest).expect("the longest ID must parse");
-            assert_eq!(id.text(), longest);
-        }
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::RunnerBinaryId;
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn rejects_one_byte_past_the_longest_identifier() {
-            let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
-            assert_eq!(
-                RunnerBinaryId::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "runner binary ID length",
-                    limit: MAX_BINARY_ID_BYTES,
-                    length,
-                })
-            );
-        }
+                    #[test]
+                    fn renders_the_exact_runner_spelling() {
+                        for spelling in ["runner", "package::target/path-01_A"] {
+                            let id = RunnerBinaryId::parse(spelling).expect("runner ID must parse");
+                            assert_eq!(id.to_string(), spelling);
+                        }
+                    }
 
-        #[test]
-        fn rejects_an_empty_identifier() {
-            assert_eq!(
-                RunnerBinaryId::parse(""),
-                Err(Error::Empty {
-                    domain: "runner binary ID"
-                })
-            );
-        }
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let id =
+                            RunnerBinaryId::parse("package::target").expect("runner ID must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
 
-        #[test]
-        fn rejects_a_character_outside_the_grammar() {
-            assert_eq!(
-                RunnerBinaryId::parse("rust test isolator"),
-                Err(Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character ' ' is not allowed in a binary ID".to_owned(),
-                })
-            );
+                        assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                    }
+                }
+            }
         }
     }
 
-    /// The `TestName` rendering contract.
-    mod test_name_display {
-        use super::{RefusingWriter, test_name};
-        use core::fmt::{self, Write as _};
+    mod test_binary_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, binary};
+                    use crate::model::contract::{BinaryKind, RunnerBinaryId};
+                    use crate::model::function::{PackageName, TargetName};
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn refuses_to_render_past_a_refused_head_write() {
-            let name = test_name("tests::try_new::rejects_empty");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
-        }
+                    #[test]
+                    fn renders_only_the_runner_owned_id() {
+                        let mut id = binary();
+                        id.package = PackageName::parse("different-package")
+                            .expect("the package name must parse");
+                        id.target = TargetName::parse("different-target")
+                            .expect("the target name must parse");
+                        id.kind = BinaryKind::Test;
+                        id.runner_id = RunnerBinaryId::parse("runner::bin/path-01")
+                            .expect("the runner ID must parse");
 
-        #[test]
-        fn refuses_to_render_past_a_refused_tail_write() {
-            let name = test_name("tests::try_new::rejects_empty");
-            let mut sink = RefusingWriter { accepted: 1 };
-            assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
+                        assert_eq!(id.to_string(), "runner::bin/path-01");
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let mut sink = RefusingWriter { accepted: 0 };
+
+                        assert_eq!(write!(sink, "{}", binary()), Err(fmt::Error));
+                    }
+                }
+            }
         }
     }
 
-    /// The `ContractPrefix::class` contract.
-    mod contract_prefix_class {
-        use super::prefix;
-        use crate::model::contract::{Property, TestClass, Unit};
+    mod test_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, test};
+                    use crate::model::contract::RunnerBinaryId;
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn reports_the_class_its_marker_names() {
-            assert_eq!(
-                [
-                    prefix::<Unit>("model", "try_new").class(),
-                    prefix::<Property>("model", "try_new").class(),
-                ],
-                [TestClass::Unit, TestClass::Property]
-            );
-        }
+                    #[test]
+                    fn renders_binary_and_qualified_test_name() {
+                        let mut id = test("tests::run::works");
+                        id.binary.runner_id = RunnerBinaryId::parse("runner/bin-01")
+                            .expect("the runner ID must parse");
 
-        #[test]
-        fn reports_the_public_contract_name() {
-            assert_eq!(
-                prefix::<Unit>("model", "try_new").contract().text(),
-                "try_new"
-            );
+                        assert_eq!(id.to_string(), "runner/bin-01::tests::run::works");
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let id = test("tests::run::works");
+                        for accepted in [0, 1] {
+                            let mut sink = RefusingWriter { accepted };
+                            assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
+        mod module_path {
+            use super::super::{module_path, prefix};
+            use crate::model::contract::Unit;
+
+            #[test]
+            fn returns_the_exact_source_module_at_root_and_nested_depth() {
+                let root = prefix::<Unit>("", "verify");
+                let nested = prefix::<Unit>("model::contract", "verify");
+                assert_eq!(root.module_path(), &module_path(""));
+                assert_eq!(nested.module_path(), &module_path("model::contract"));
+            }
+        }
+
+        mod contract {
+            use super::super::prefix;
+            use crate::model::contract::Unit;
+
+            #[test]
+            fn reports_the_public_contract_name() {
+                assert_eq!(
+                    prefix::<Unit>("model", "try_new").contract().text(),
+                    "try_new"
+                );
+            }
+        }
+
+        mod class {
+            use super::super::prefix;
+            use crate::model::contract::{Property, TestClass, Unit};
+
+            #[test]
+            fn reports_the_class_its_marker_names() {
+                assert_eq!(
+                    [
+                        prefix::<Unit>("model", "try_new").class(),
+                        prefix::<Property>("model", "try_new").class(),
+                    ],
+                    [TestClass::Unit, TestClass::Property]
+                );
+            }
+        }
+
         /// The `ContractPrefix::new` contract.
         mod new {
             use super::super::{module_path, test_name};
@@ -1794,80 +2014,140 @@ mod tests {
         }
     }
 
-    /// The `TestName::parse` contract.
-    mod test_name_parse {
-        use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
-        use crate::model::function::Error as FunctionError;
+    mod test_name {
+        mod components {
+            use crate::model::contract::TestName;
+            use crate::model::function::Identifier;
 
-        #[test]
-        fn parses_a_qualified_name_and_renders_it_back() {
-            let parsed =
-                TestName::parse("tests::try_new::rejects_empty").expect("a qualified name parses");
-            assert_eq!(parsed.to_string(), "tests::try_new::rejects_empty");
+            #[test]
+            fn returns_the_only_component_of_a_bare_name() {
+                let name = TestName::parse("smoke").expect("the bare name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["smoke"]
+                );
+            }
+
+            #[test]
+            fn returns_every_qualified_component_in_order() {
+                let name = TestName::parse("tests::try_new::rejects_empty")
+                    .expect("the qualified name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["tests", "try_new", "rejects_empty"]
+                );
+            }
         }
 
-        #[test]
-        fn parses_a_single_component_name() {
-            let parsed = TestName::parse("smoke").expect("a bare name parses");
-            assert_eq!(parsed.to_string(), "smoke");
+        /// The `TestName::parse` contract.
+        mod parse {
+            use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Error as FunctionError;
+
+            #[test]
+            fn parses_a_qualified_name_and_renders_it_back() {
+                let parsed = TestName::parse("tests::try_new::rejects_empty")
+                    .expect("a qualified name parses");
+                assert_eq!(parsed.to_string(), "tests::try_new::rejects_empty");
+            }
+
+            #[test]
+            fn parses_a_single_component_name() {
+                let parsed = TestName::parse("smoke").expect("a bare name parses");
+                assert_eq!(parsed.to_string(), "smoke");
+            }
+
+            #[test]
+            fn rejects_an_empty_name() {
+                assert_eq!(
+                    TestName::parse(""),
+                    Err(Error::Identity {
+                        source: FunctionError::Empty {
+                            domain: "identifier"
+                        }
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_filterset_metacharacter() {
+                assert_eq!(
+                    TestName::parse("tests::try_new(1)"),
+                    Err(Error::Identity {
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character '(' is not allowed in an identifier".to_owned(),
+                        }
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_embedded_whitespace() {
+                assert_eq!(
+                    TestName::parse("tests::try new"),
+                    Err(Error::Identity {
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character ' ' is not allowed in an identifier".to_owned(),
+                        }
+                    })
+                );
+            }
+
+            #[test]
+            fn accepts_the_deepest_name() {
+                let deepest = vec!["a"; MAX_NAME_COMPONENTS].join("::");
+                let parsed = TestName::parse(&deepest).expect("the bound parses");
+                assert_eq!(parsed.components().count(), MAX_NAME_COMPONENTS);
+            }
+
+            #[test]
+            fn rejects_one_component_past_the_deepest_name() {
+                let length = MAX_NAME_COMPONENTS.wrapping_add(1);
+                assert_eq!(
+                    TestName::parse(&vec!["a"; length].join("::")),
+                    Err(Error::TooLong {
+                        domain: "test name depth",
+                        limit: MAX_NAME_COMPONENTS,
+                        length,
+                    })
+                );
+            }
         }
 
-        #[test]
-        fn rejects_an_empty_name() {
-            assert_eq!(
-                TestName::parse(""),
-                Err(Error::Identity {
-                    source: FunctionError::Empty {
-                        domain: "identifier"
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, test_name};
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_bare_and_qualified_names() {
+                        assert_eq!(test_name("smoke").to_string(), "smoke");
+                        assert_eq!(
+                            test_name("tests::try_new::rejects_empty").to_string(),
+                            "tests::try_new::rejects_empty"
+                        );
                     }
-                })
-            );
-        }
 
-        #[test]
-        fn rejects_a_filterset_metacharacter() {
-            assert_eq!(
-                TestName::parse("tests::try_new(1)"),
-                Err(Error::Identity {
-                    source: FunctionError::Malformed {
-                        domain: "identifier",
-                        detail: "character '(' is not allowed in an identifier".to_owned(),
+                    #[test]
+                    fn refuses_to_render_past_a_refused_head_write() {
+                        let name = test_name("tests::try_new::rejects_empty");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
                     }
-                })
-            );
-        }
 
-        #[test]
-        fn rejects_embedded_whitespace() {
-            assert_eq!(
-                TestName::parse("tests::try new"),
-                Err(Error::Identity {
-                    source: FunctionError::Malformed {
-                        domain: "identifier",
-                        detail: "character ' ' is not allowed in an identifier".to_owned(),
+                    #[test]
+                    fn refuses_to_render_past_a_refused_tail_write() {
+                        let name = test_name("tests::try_new::rejects_empty");
+                        let mut sink = RefusingWriter { accepted: 1 };
+                        assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
                     }
-                })
-            );
-        }
-
-        #[test]
-        fn accepts_the_deepest_name() {
-            let deepest = vec!["a"; MAX_NAME_COMPONENTS].join("::");
-            let parsed = TestName::parse(&deepest).expect("the bound parses");
-            assert_eq!(parsed.components().count(), MAX_NAME_COMPONENTS);
-        }
-
-        #[test]
-        fn rejects_one_component_past_the_deepest_name() {
-            let length = MAX_NAME_COMPONENTS.wrapping_add(1);
-            assert_eq!(
-                TestName::parse(&vec!["a"; length].join("::")),
-                Err(Error::TooLong {
-                    domain: "test name depth",
-                    limit: MAX_NAME_COMPONENTS,
-                    length,
-                })
-            );
+                }
+            }
         }
     }
 
@@ -2215,17 +2495,6 @@ mod tests {
         };
 
         #[test]
-        fn accepts_one_covered_test() {
-            let set = ContractSet::new(
-                key("model", "try_new"),
-                prefix::<Unit>("model", "try_new"),
-                vec![test("model::tests::try_new::rejects_empty")],
-            )
-            .expect("one covered test builds a contract set");
-            assert_eq!(set.count(), 1);
-        }
-
-        #[test]
         fn reports_its_target_function() {
             let set = ContractSet::new(
                 key("model", "try_new"),
@@ -2245,44 +2514,6 @@ mod tests {
             )
             .expect("one covered test builds a contract set");
             assert_eq!(set.class(), TestClass::Unit);
-        }
-
-        #[test]
-        fn reports_its_prefixes_in_canonical_order() {
-            let set = ContractSet::union(
-                key("model", "private"),
-                vec![
-                    prefix::<Unit>("model", "zeta"),
-                    prefix::<Unit>("model", "alpha"),
-                ],
-                vec![
-                    test("model::tests::zeta::works"),
-                    test("model::tests::alpha::works"),
-                ],
-            )
-            .expect("the union must build");
-
-            assert_eq!(
-                set.prefixes().map(ToString::to_string).collect::<Vec<_>>(),
-                vec![
-                    "model::tests::alpha".to_owned(),
-                    "model::tests::zeta".to_owned()
-                ]
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_contract_scope() {
-            assert_eq!(
-                ContractSet::<Unit>::union(
-                    key("model", "private"),
-                    Vec::new(),
-                    vec![test("model::tests::try_new::works")],
-                ),
-                Err(Error::Empty {
-                    domain: "contract scope"
-                })
-            );
         }
 
         #[test]
@@ -2383,21 +2614,6 @@ mod tests {
         }
 
         #[test]
-        fn rejects_a_prefix_in_another_module() {
-            assert_eq!(
-                ContractSet::new(
-                    key("model", "try_new"),
-                    prefix::<Unit>("other", "try_new"),
-                    vec![test("other::tests::try_new::rejects_empty")],
-                ),
-                Err(Error::ForeignModule {
-                    target_module: "model".to_owned(),
-                    prefix_module: "other".to_owned(),
-                })
-            );
-        }
-
-        #[test]
         fn accepts_a_private_target_scoped_to_a_public_contract_in_its_module() {
             let set = ContractSet::new(
                 key("model", "helper"),
@@ -2411,6 +2627,264 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod union {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Error, MAX_CONTRACT_TESTS, Unit};
+
+            #[test]
+            fn canonicalizes_multiple_prefixes_and_tests() {
+                let alpha = prefix::<Unit>("model", "alpha");
+                let zeta = prefix::<Unit>("model", "zeta");
+                let alpha_test = test("model::tests::alpha::works");
+                let zeta_test = test("model::tests::zeta::works");
+                let set = ContractSet::union(
+                    key("model", "private"),
+                    vec![zeta.clone(), alpha.clone(), alpha.clone()],
+                    vec![zeta_test.clone(), alpha_test.clone(), alpha_test.clone()],
+                )
+                .expect("the union must build");
+
+                assert_eq!(set.prefixes().collect::<Vec<_>>(), vec![&alpha, &zeta]);
+                assert_eq!(
+                    set.tests().collect::<Vec<_>>(),
+                    vec![&alpha_test, &zeta_test]
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_contract_scope() {
+                assert_eq!(
+                    ContractSet::<Unit>::union(
+                        key("model", "private"),
+                        Vec::new(),
+                        vec![test("model::tests::alpha::works")],
+                    ),
+                    Err(Error::Empty {
+                        domain: "contract scope"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_prefix_from_another_module() {
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("other", "alpha")],
+                        vec![test("other::tests::alpha::works")],
+                    ),
+                    Err(Error::ForeignModule {
+                        target_module: "model".to_owned(),
+                        prefix_module: "other".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_input_past_the_test_limit() {
+                let length = MAX_CONTRACT_TESTS.wrapping_add(1);
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        vec![test("model::tests::alpha::works"); length],
+                    ),
+                    Err(Error::TooLong {
+                        domain: "contract set size",
+                        limit: MAX_CONTRACT_TESTS,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_test_outside_every_prefix() {
+                let outside = test("model::tests::zeta::works");
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        vec![outside.clone()],
+                    ),
+                    Err(Error::OutsidePrefix {
+                        prefix: "model::tests::alpha".to_owned(),
+                        test: outside.to_string(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_test_set() {
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        Vec::new(),
+                    ),
+                    Err(Error::Empty {
+                        domain: "contract set"
+                    })
+                );
+            }
+        }
+
+        mod new {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Error, Unit};
+
+            #[test]
+            fn accepts_one_covered_test() {
+                let set = ContractSet::new(
+                    key("model", "try_new"),
+                    prefix::<Unit>("model", "try_new"),
+                    vec![test("model::tests::try_new::rejects_empty")],
+                )
+                .expect("one covered test builds a contract set");
+                assert_eq!(set.count(), 1);
+            }
+
+            #[test]
+            fn rejects_a_prefix_in_another_module() {
+                assert_eq!(
+                    ContractSet::new(
+                        key("model", "try_new"),
+                        prefix::<Unit>("other", "try_new"),
+                        vec![test("other::tests::try_new::rejects_empty")],
+                    ),
+                    Err(Error::ForeignModule {
+                        target_module: "model".to_owned(),
+                        prefix_module: "other".to_owned(),
+                    })
+                );
+            }
+        }
+
+        mod target {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn returns_the_owned_target_independently_of_its_contract_name() {
+                let target = key("model", "helper");
+                let set = ContractSet::new(
+                    target.clone(),
+                    prefix::<Unit>("model", "verify"),
+                    vec![test("model::tests::verify::works")],
+                )
+                .expect("the scoped contract set must build");
+
+                assert_eq!(set.target(), &target);
+            }
+        }
+
+        mod scope {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn renders_distinct_prefixes_in_canonical_order() {
+                let set = ContractSet::union(
+                    key("model", "helper"),
+                    vec![
+                        prefix::<Unit>("model", "zeta"),
+                        prefix::<Unit>("model", "alpha"),
+                        prefix::<Unit>("model", "alpha"),
+                    ],
+                    vec![
+                        test("model::tests::alpha::works"),
+                        test("model::tests::zeta::works"),
+                    ],
+                )
+                .expect("the scoped contract set must build");
+
+                assert_eq!(set.scope(), "model::tests::alpha, model::tests::zeta");
+            }
+        }
+
+        mod prefixes {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn returns_canonical_distinct_prefixes() {
+                let alpha = prefix::<Unit>("model", "alpha");
+                let zeta = prefix::<Unit>("model", "zeta");
+                let set = ContractSet::union(
+                    key("model", "helper"),
+                    vec![zeta.clone(), alpha.clone(), alpha.clone()],
+                    vec![
+                        test("model::tests::alpha::works"),
+                        test("model::tests::zeta::works"),
+                    ],
+                )
+                .expect("the scoped contract set must build");
+
+                assert_eq!(set.prefixes().collect::<Vec<_>>(), vec![&alpha, &zeta]);
+            }
+        }
+
+        mod tests {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn returns_distinct_tests_in_canonical_order() {
+                let alpha = test("model::tests::verify::alpha");
+                let zeta = test("model::tests::verify::zeta");
+                let set = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![zeta.clone(), alpha.clone(), alpha.clone()],
+                )
+                .expect("the non-empty contract set must build");
+
+                assert_eq!(set.tests().collect::<Vec<_>>(), vec![&alpha, &zeta]);
+            }
+        }
+
+        mod count {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn counts_distinct_selected_tests_after_duplicate_collapse() {
+                let first = test("model::tests::verify::first");
+                let second = test("model::tests::verify::second");
+                let set = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![first.clone(), second, first],
+                )
+                .expect("the non-empty contract set must build");
+
+                assert_eq!(set.count(), 2);
+            }
+        }
+
+        mod class {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Property, TestClass, Unit};
+
+            #[test]
+            fn reports_the_class_selected_by_the_type_parameter() {
+                let unit = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![test("model::tests::verify::works")],
+                )
+                .expect("unit contract must build");
+                let property = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Property>("model", "verify"),
+                    vec![test("model::proptests::verify::works")],
+                )
+                .expect("property contract must build");
+
+                assert_eq!(unit.class(), TestClass::Unit);
+                assert_eq!(property.class(), TestClass::Property);
+            }
+        }
+
         /// The `ContractSet::legacy_scope` contract.
         mod legacy_scope {
             use super::super::{key, test};
@@ -2462,6 +2936,555 @@ mod proptests {
         TargetName, TraitPath, TypePath,
     };
     use core::iter::once;
+
+    mod error {
+        mod from {
+            mod function_error {
+                use crate::model::contract::Error;
+                use crate::model::function::Error as FunctionError;
+                use proptest::prelude::*;
+
+                proptest! {
+                    #[test]
+                    fn preserves_generated_identity_failures(
+                        detail in "[a-zA-Z0-9 ]{0,16}",
+                        limit in any::<usize>(),
+                        length in any::<usize>(),
+                    ) {
+                        let sources = [
+                            FunctionError::Malformed {
+                                domain: "identifier",
+                                detail,
+                            },
+                            FunctionError::TooLong {
+                                domain: "identifier length",
+                                limit,
+                                length,
+                            },
+                        ];
+
+                        for source in sources {
+                            prop_assert_eq!(
+                                Error::from(source.clone()),
+                                Error::Identity { source },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_refusal_variant(
+                            detail in "[a-zA-Z0-9 ]{0,16}",
+                            prefix in "[a-z]{1,8}",
+                            test in "[a-z]{1,8}",
+                            target_module in "[a-z]{1,8}",
+                            prefix_module in "[a-z]{1,8}",
+                            limit in any::<usize>(),
+                            length in any::<usize>(),
+                        ) {
+                            let cases = [
+                                (
+                                    Error::Identity {
+                                        source: FunctionError::Malformed {
+                                            domain: "identifier",
+                                            detail: detail.clone(),
+                                        },
+                                    },
+                                    format!(
+                                        "contract identity is malformed: identifier is malformed: {detail}"
+                                    ),
+                                ),
+                                (
+                                    Error::Empty { domain: "contract set" },
+                                    "contract set must not be empty".to_owned(),
+                                ),
+                                (
+                                    Error::TooLong {
+                                        domain: "contract set size",
+                                        limit,
+                                        length,
+                                    },
+                                    format!(
+                                        "contract set size is {length}, above the limit of {limit}"
+                                    ),
+                                ),
+                                (
+                                    Error::Malformed {
+                                        domain: "runner binary ID",
+                                        detail: detail.clone(),
+                                    },
+                                    format!("runner binary ID is malformed: {detail}"),
+                                ),
+                                (
+                                    Error::OutsidePrefix {
+                                        prefix: prefix.clone(),
+                                        test: test.clone(),
+                                    },
+                                    format!(
+                                        "test {test} does not lie below the contract prefix {prefix}"
+                                    ),
+                                ),
+                                (
+                                    Error::ForeignModule {
+                                        target_module: target_module.clone(),
+                                        prefix_module: prefix_module.clone(),
+                                    },
+                                    format!(
+                                        "a contract in module {prefix_module} cannot scope a target in module {target_module}"
+                                    ),
+                                ),
+                            ];
+
+                            for (refusal, expected) in cases {
+                                prop_assert_eq!(refusal.to_string(), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn exposes_only_generated_underlying_identity_failures(
+                            detail in "[a-zA-Z0-9 ]{0,16}",
+                            limit in any::<usize>(),
+                            length in any::<usize>(),
+                        ) {
+                            let underlying = FunctionError::TooLong {
+                                domain: "identifier length",
+                                limit,
+                                length,
+                            };
+                            let expected = underlying.to_string();
+                            let wrapped = Error::Identity { source: underlying };
+                            prop_assert_eq!(
+                                wrapped.source().map(ToString::to_string),
+                                Some(expected),
+                            );
+
+                            let refusals = [
+                                Error::Empty { domain: "contract set" },
+                                Error::TooLong {
+                                    domain: "contract set size",
+                                    limit,
+                                    length,
+                                },
+                                Error::Malformed {
+                                    domain: "runner binary ID",
+                                    detail,
+                                },
+                                Error::OutsidePrefix {
+                                    prefix: "model::tests::parse".to_owned(),
+                                    test: "other::case".to_owned(),
+                                },
+                                Error::ForeignModule {
+                                    target_module: "model".to_owned(),
+                                    prefix_module: "other".to_owned(),
+                                },
+                            ];
+                            prop_assert!(refusals.iter().all(|refusal| refusal.source().is_none()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod binary_kind {
+        mod name {
+            use crate::model::contract::BinaryKind;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_stable_name_for_each_selected_kind(
+                    (kind, expected) in prop::sample::select(&[
+                        (BinaryKind::Library, "lib"),
+                        (BinaryKind::Binary, "bin"),
+                        (BinaryKind::Test, "test"),
+                    ]),
+                ) {
+                    prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod test_class {
+        mod module_name {
+            use crate::model::contract::TestClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_module_for_each_selected_class(
+                    (class, expected) in prop::sample::select(&[
+                        (TestClass::Unit, "tests"),
+                        (TestClass::Property, "proptests"),
+                    ]),
+                ) {
+                    prop_assert_eq!(class.module_name(), expected);
+                }
+            }
+        }
+
+        mod name {
+            use crate::model::contract::TestClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_name_for_each_selected_class(
+                    (class, expected) in prop::sample::select(&[
+                        (TestClass::Unit, "unit"),
+                        (TestClass::Property, "property"),
+                    ]),
+                ) {
+                    prop_assert_eq!(class.name(), expected);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::TestClass;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_selected_class_name(
+                            (class, expected) in prop::sample::select(&[
+                                (TestClass::Unit, "unit"),
+                                (TestClass::Property, "property"),
+                            ]),
+                        ) {
+                            prop_assert_eq!(class.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod runner_binary_id {
+        mod parse {
+            use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_ids_and_rejects_each_invalid_shape(
+                    spelling in "[A-Za-z0-9_:/-]{1,32}",
+                ) {
+                    let parsed = RunnerBinaryId::parse(&spelling)
+                        .expect("the generated runner ID must parse");
+                    prop_assert_eq!(parsed.text(), spelling.as_str());
+
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(""),
+                        Err(Error::Empty { domain: "runner binary ID" }),
+                    );
+                    let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(&"a".repeat(length)),
+                        Err(Error::TooLong {
+                            domain: "runner binary ID length",
+                            limit: MAX_BINARY_ID_BYTES,
+                            length,
+                        }),
+                    );
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(&format!("{spelling} ")),
+                        Err(Error::Malformed {
+                            domain: "runner binary ID",
+                            detail: "character ' ' is not allowed in a binary ID".to_owned(),
+                        }),
+                    );
+                }
+            }
+        }
+
+        mod text {
+            use crate::model::contract::RunnerBinaryId;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_runner_spellings(spelling in "[A-Za-z0-9_:/-]{1,32}") {
+                    let id = RunnerBinaryId::parse(&spelling).expect("runner ID must parse");
+
+                    prop_assert_eq!(id.text(), spelling);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::RunnerBinaryId;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_runner_spellings(spelling in "[A-Za-z0-9_:/-]{1,32}") {
+                            let id = RunnerBinaryId::parse(&spelling)
+                                .expect("the generated runner ID must parse");
+
+                            prop_assert_eq!(id.to_string(), spelling);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_binary_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId};
+                    use crate::model::function::{PackageName, TargetName};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_generated_runner_id_independently_of_other_fields(
+                            package in "[a-z][a-z0-9_-]{0,7}",
+                            target in "[a-z][a-z0-9_-]{0,7}",
+                            kind in prop::sample::select(&[
+                                BinaryKind::Library,
+                                BinaryKind::Binary,
+                                BinaryKind::Test,
+                            ]),
+                            runner in "[A-Za-z0-9_:/-]{1,32}",
+                        ) {
+                            let id = TestBinaryId {
+                                package: PackageName::parse(&package)
+                                    .expect("the generated package must parse"),
+                                target: TargetName::parse(&target)
+                                    .expect("the generated target must parse"),
+                                kind,
+                                runner_id: RunnerBinaryId::parse(&runner)
+                                    .expect("the generated runner ID must parse"),
+                            };
+
+                            prop_assert_eq!(id.to_string(), runner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{
+                        BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName,
+                    };
+                    use crate::model::function::{PackageName, TargetName};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_binary_and_name_components(
+                            runner in "[A-Za-z0-9_:/-]{1,32}",
+                            components in prop::collection::vec("[a-z][a-z0-9_]{0,7}", 1..=8),
+                        ) {
+                            let name = components.join("::");
+                            let id = TestId {
+                                binary: TestBinaryId {
+                                    package: PackageName::parse("other-package")
+                                        .expect("the fixture package must parse"),
+                                    target: TargetName::parse("other-target")
+                                        .expect("the fixture target must parse"),
+                                    kind: BinaryKind::Test,
+                                    runner_id: RunnerBinaryId::parse(&runner)
+                                        .expect("the generated runner ID must parse"),
+                                },
+                                name: TestName::parse(&name)
+                                    .expect("the generated test name must parse"),
+                            };
+
+                            prop_assert_eq!(id.to_string(), format!("{runner}::{name}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_name {
+        mod components {
+            use crate::model::contract::{MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Identifier;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_components_in_order(
+                    parts in prop::collection::vec(
+                        "[a-z][a-z0-9_]{0,7}",
+                        1..=MAX_NAME_COMPONENTS,
+                    ),
+                ) {
+                    let name = TestName::parse(&parts.join("::"))
+                        .expect("the generated name must parse");
+                    let observed = name.components().map(Identifier::text)
+                        .collect::<Vec<_>>();
+                    let expected = parts.iter().map(String::as_str).collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
+        mod parse {
+            use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Error as FunctionError;
+            use core::iter::once;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_names_and_refuses_invalid_depth_or_components(
+                    head in "[a-z][a-z0-9_]{0,7}",
+                    tail in prop::collection::vec("[a-z][a-z0-9_]{0,7}", 0..MAX_NAME_COMPONENTS),
+                ) {
+                    let name = once(head.as_str())
+                        .chain(tail.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let parsed = TestName::parse(&name).expect("the generated name must parse");
+                    prop_assert_eq!(parsed.to_string(), name);
+
+                    let single = TestName::parse(&head).expect("the head must parse alone");
+                    prop_assert_eq!(single.to_string(), head.as_str());
+
+                    prop_assert_eq!(
+                        TestName::parse(""),
+                        Err(Error::Identity {
+                            source: FunctionError::Empty { domain: "identifier" },
+                        }),
+                    );
+                    prop_assert_eq!(
+                        TestName::parse(&format!("{head}::")),
+                        Err(Error::Identity {
+                            source: FunctionError::Empty { domain: "identifier" },
+                        }),
+                    );
+                    prop_assert_eq!(
+                        TestName::parse(&format!("{head}::bad name")),
+                        Err(Error::Identity {
+                            source: FunctionError::Malformed {
+                                domain: "identifier",
+                                detail: "character ' ' is not allowed in an identifier".to_owned(),
+                            },
+                        }),
+                    );
+                    let length = MAX_NAME_COMPONENTS.wrapping_add(1);
+                    prop_assert_eq!(
+                        TestName::parse(&vec![head.as_str(); length].join("::")),
+                        Err(Error::TooLong {
+                            domain: "test name depth",
+                            limit: MAX_NAME_COMPONENTS,
+                            length,
+                        }),
+                    );
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{MAX_NAME_COMPONENTS, TestName};
+                    use core::fmt::{self, Write as _};
+                    use core::iter::once;
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the default methods route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            match self.accepted.checked_sub(1) {
+                                Some(remaining) => {
+                                    self.accepted = remaining;
+                                    Ok(())
+                                }
+                                None => Err(fmt::Error),
+                            }
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_names_and_propagates_writer_refusals(
+                            head in "[a-z][a-z0-9_]{0,7}",
+                            tail in prop::collection::vec(
+                                "[a-z][a-z0-9_]{0,7}",
+                                1..MAX_NAME_COMPONENTS,
+                            ),
+                        ) {
+                            let name_text = once(head.as_str())
+                                .chain(tail.iter().map(String::as_str))
+                                .collect::<Vec<_>>()
+                                .join("::");
+                            let name = TestName::parse(&name_text)
+                                .expect("the generated name must parse");
+
+                            prop_assert_eq!(name.to_string(), name_text);
+                            prop_assert_eq!(
+                                TestName::parse(&head)
+                                    .expect("the head must parse alone")
+                                    .to_string(),
+                                head.as_str(),
+                            );
+                            for accepted in [0, 1] {
+                                let mut sink = RefusingWriter { accepted };
+                                prop_assert_eq!(write!(sink, "{name}"), Err(fmt::Error));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fn legacy_prefix(owner: Owner, name: &str) -> ContractPrefix<Unit> {
         let function = FunctionKey {
@@ -2598,6 +3621,71 @@ mod proptests {
 
     /// Properties of `ContractPrefix::for_function`.
     mod contract_prefix {
+        mod module_path {
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_nested_module_paths(
+                    parent in "[a-z]{1,8}",
+                    child in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&format!("{parent}::{child}"))
+                        .expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module.clone(), function);
+                    prop_assert_eq!(unit.module_path(), &module);
+                    prop_assert_eq!(property.module_path(), &module);
+                }
+            }
+        }
+
+        mod contract {
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_contract_names(
+                    module_name in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&module_name).expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module, function.clone());
+                    prop_assert_eq!(unit.contract(), &function);
+                    prop_assert_eq!(property.contract(), &function);
+                }
+            }
+        }
+
+        mod class {
+            use crate::model::contract::{ContractPrefix, Property, TestClass, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn class_is_independent_of_the_namespace(
+                    module_name in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&module_name).expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module, function);
+                    prop_assert_eq!(unit.class(), TestClass::Unit);
+                    prop_assert_eq!(property.class(), TestClass::Property);
+                }
+            }
+        }
+
         mod new {
             use crate::model::contract::{ContractPrefix, TestName, Unit};
             use crate::model::function::{Identifier, ModulePath};
@@ -3319,6 +4407,503 @@ mod proptests {
     }
 
     mod contract_set {
+        mod union {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, Error, MAX_CONTRACT_TESTS, RunnerBinaryId,
+                TestBinaryId, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn preserves_generated_union_and_refusal_contracts(
+                    name in "[a-m][a-z]{0,7}",
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let module = ModulePath::parse("model").expect("module must parse");
+                    let target = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: module.clone(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("private").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        module.clone(),
+                        Identifier::parse(&name).expect("contract must parse"),
+                    );
+                    let zeta = ContractPrefix::<Unit>::new(
+                        module,
+                        Identifier::parse("zeta").expect("contract must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let covered = TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("model::tests::{name}::works"))
+                            .expect("test name must parse"),
+                    };
+                    let zeta_test = TestId {
+                        binary,
+                        name: TestName::parse("model::tests::zeta::works")
+                            .expect("test name must parse"),
+                    };
+                    let set = ContractSet::union(
+                        target.clone(),
+                        vec![zeta.clone(), prefix.clone(), prefix.clone()],
+                        vec![zeta_test.clone(), covered.clone(), covered.clone()],
+                    ).expect("generated union must build");
+
+                    prop_assert_eq!(set.target(), &target);
+                    prop_assert_eq!(set.prefixes().cloned().collect::<Vec<_>>(),
+                        vec![prefix.clone(), zeta]);
+                    prop_assert_eq!(set.tests().cloned().collect::<Vec<_>>(),
+                        vec![covered.clone(), zeta_test.clone()]);
+
+                    let foreign = ContractPrefix::<Unit>::new(
+                        ModulePath::parse("other").expect("foreign module must parse"),
+                        Identifier::parse(&name).expect("contract must parse"),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![foreign], vec![covered.clone()]),
+                        Err(Error::ForeignModule {
+                            target_module: "model".to_owned(),
+                            prefix_module: "other".to_owned(),
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::<Unit>::union(target.clone(), Vec::new(),
+                            vec![covered.clone()]),
+                        Err(Error::Empty { domain: "contract scope" }),
+                    );
+
+                    let length = MAX_CONTRACT_TESTS.wrapping_add(1);
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![prefix.clone()],
+                            vec![covered; length]),
+                        Err(Error::TooLong {
+                            domain: "contract set size",
+                            limit: MAX_CONTRACT_TESTS,
+                            length,
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![prefix.clone()],
+                            vec![zeta_test.clone()]),
+                        Err(Error::OutsidePrefix {
+                            prefix: prefix.to_string(),
+                            test: zeta_test.to_string(),
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target, vec![prefix], Vec::new()),
+                        Err(Error::Empty { domain: "contract set" }),
+                    );
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn retains_generated_covered_tests(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("verify").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("contract must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::verify::{name}"))
+                            .expect("test name must parse"),
+                    }).collect::<Vec<_>>();
+                    let set = ContractSet::new(function.clone(), prefix.clone(), tests.clone())
+                        .expect("generated contract set must build");
+
+                    prop_assert_eq!(set.target(), &function);
+                    prop_assert_eq!(set.prefixes().collect::<Vec<_>>(), vec![&prefix]);
+                    prop_assert_eq!(set.tests().cloned().collect::<Vec<_>>(), tests);
+                }
+            }
+        }
+
+        mod target {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_targets_independently_of_the_contract(
+                    name in "[a-z]{1,8}",
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let target = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse(&name).expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("contract must parse"),
+                    );
+                    let test = TestId {
+                        binary: TestBinaryId {
+                            package: cargo_target.package,
+                            target: cargo_target.name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("witness")
+                                .expect("runner ID must parse"),
+                        },
+                        name: TestName::parse("tests::verify::works")
+                            .expect("test name must parse"),
+                    };
+                    let set = ContractSet::new(target.clone(), prefix, vec![test])
+                        .expect("generated scoped set must build");
+
+                    prop_assert_eq!(set.target(), &target);
+                }
+            }
+        }
+
+        mod scope {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn renders_generated_prefixes_in_canonical_order(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("helper").expect("function must parse"),
+                    };
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let prefixes = names.iter().map(|name| {
+                        ContractPrefix::<Unit>::new(
+                            ModulePath::default(),
+                            Identifier::parse(name).expect("contract must parse"),
+                        )
+                    }).collect::<Vec<_>>();
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::{name}::works"))
+                            .expect("test name must parse"),
+                    }).collect();
+                    let mut reversed = prefixes.clone();
+                    reversed.reverse();
+                    let set = ContractSet::union(function, reversed, tests)
+                        .expect("generated scoped set must build");
+                    let expected = prefixes.iter().map(ToString::to_string)
+                        .collect::<Vec<_>>().join(", ");
+
+                    prop_assert_eq!(set.scope(), expected);
+                }
+            }
+        }
+
+        mod prefixes {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn returns_generated_prefixes_in_canonical_order(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("helper").expect("function must parse"),
+                    };
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let prefixes = names.iter().map(|name| {
+                        ContractPrefix::<Unit>::new(
+                            ModulePath::default(),
+                            Identifier::parse(name).expect("contract must parse"),
+                        )
+                    }).collect::<Vec<_>>();
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::{name}::works"))
+                            .expect("test name must parse"),
+                    }).collect();
+                    let mut reversed = prefixes.clone();
+                    reversed.reverse();
+                    let set = ContractSet::union(function, reversed, tests)
+                        .expect("generated scoped set must build");
+
+                    prop_assert_eq!(set.prefixes().cloned().collect::<Vec<_>>(), prefixes);
+                }
+            }
+        }
+
+        mod tests {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn returns_generated_tests_in_canonical_order(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("verify").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("contract must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::verify::{name}"))
+                            .expect("test name must parse"),
+                    }).collect::<Vec<_>>();
+                    let mut reversed = tests.clone();
+                    reversed.reverse();
+                    let set = ContractSet::new(function, prefix, reversed)
+                        .expect("generated contract set must build");
+
+                    prop_assert_eq!(set.tests().cloned().collect::<Vec<_>>(), tests);
+                }
+            }
+        }
+
+        mod count {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn counts_generated_distinct_test_names(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("verify").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("function must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::verify::{name}"))
+                            .expect("test name must parse"),
+                    }).collect();
+                    let set = ContractSet::new(function, prefix, tests)
+                        .expect("generated contract set must build");
+
+                    prop_assert_eq!(set.count(), names.len());
+                }
+            }
+        }
+
+        mod class {
+            use crate::model::contract::{
+                BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
+                TestBinaryId, TestClass, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            fn set<Class>(name: &str) -> ContractSet<Class>
+            where
+                Class: ClassTag,
+            {
+                let target = CargoTarget {
+                    package: PackageName::parse("witness").expect("package must parse"),
+                    name: TargetName::parse("witness").expect("target must parse"),
+                    kind: TargetKind::Library,
+                };
+                let function = FunctionKey {
+                    target: target.clone(),
+                    module_path: ModulePath::default(),
+                    owner: Owner::Free,
+                    name: Identifier::parse(name).expect("function must parse"),
+                };
+                let prefix = ContractPrefix::<Class>::new(
+                    ModulePath::default(),
+                    Identifier::parse(name).expect("function must parse"),
+                );
+                let test = TestId {
+                    binary: TestBinaryId {
+                        package: target.package,
+                        target: target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness").expect("runner ID must parse"),
+                    },
+                    name: TestName::parse(&format!("{prefix}::works"))
+                        .expect("test name must parse"),
+                };
+                ContractSet::new(function, prefix, vec![test])
+                    .expect("generated contract set must build")
+            }
+
+            proptest! {
+                #[test]
+                fn class_is_independent_of_the_function_name(name in "[a-z]{1,12}") {
+                    prop_assert_eq!(set::<Unit>(&name).class(), TestClass::Unit);
+                    prop_assert_eq!(set::<Property>(&name).class(), TestClass::Property);
+                }
+            }
+        }
+
         mod legacy_scope {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,

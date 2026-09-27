@@ -1,10 +1,11 @@
 //! The command-line surface of ARCHITECTURE Section 3.
 //!
-//! One positional `SELECTOR`, one or more exact `--function` queries,
-//! their intersection, or `--all-functions` is required. Selector meaning belongs to the Git adapter,
-//! so clap preserves the value without interpreting it.
-//! `--coverage` and `--mutate` conflict; with neither present the mode
-//! is the default test mode. `--jobs` is a non-zero integer and
+//! With no selection, the CLI uses `HEAD`. Explicit positional selectors,
+//! exact `--function` queries, their intersection, and `--all-functions`
+//! retain their existing meanings. Selector meaning belongs to the Git
+//! adapter, so clap preserves the value without interpreting it.
+//! `--coverage` and `--mutate` select one of four closed workflows;
+//! with neither present the workflow is the default test mode. `--jobs` is a non-zero integer and
 //! `--fail-fast` changes scheduling, not the definition of a passing
 //! task. `--verbose` renders skipped-construct diagnostics without
 //! changing structured output or the verdict.
@@ -39,7 +40,6 @@ use core::num::NonZeroUsize;
     disable_help_subcommand = true,
     group(
         ArgGroup::new("selection")
-            .required(true)
             .multiple(true)
             .args(["selector", "functions", "all_functions"])
     )
@@ -52,11 +52,13 @@ pub struct Cli {
 
     /// Run each applicable test class in a separate isolated coverage
     /// task and require zero uncovered target functions, lines,
-    /// regions, and branches.
-    #[arg(long, conflicts_with = "mutate")]
+    /// regions, and branches. Combine with `--mutate` to gate mutation
+    /// behind successful coverage.
+    #[arg(long)]
     pub coverage: bool,
 
     /// Run target-scoped mutation testing in separate applicable-class tasks.
+    /// Combine with `--coverage` to run it only after coverage passes.
     #[arg(long)]
     pub mutate: bool,
 
@@ -87,22 +89,86 @@ pub struct Cli {
     pub functions: Vec<String>,
 
     /// An optional change selector: `HEAD`, `<start>..<end>`, or
-    /// `<start>..`. Selector meaning belongs to the Git adapter, not the shell.
+    /// `<start>..`. Defaults to `HEAD` without another selection. Selector
+    /// meaning belongs to the Git adapter, not the shell.
     #[arg(value_name = "SELECTOR")]
     pub selector: Option<String>,
 }
 
 impl Cli {
-    /// The mutually exclusive verification mode the flags select.
+    /// An omitted selection means the current `HEAD` change, except when an
+    /// explicit function or all-functions selection owns the invocation.
     #[inline]
     #[must_use]
-    pub const fn mode(&self) -> Mode {
-        if self.coverage {
-            Mode::Coverage
-        } else if self.mutate {
-            Mode::Mutation
-        } else {
-            Mode::Test
+    pub fn effective_selector(&self) -> Option<String> {
+        self.selector.clone().or_else(|| {
+            (self.functions.is_empty() && !self.all_functions).then(|| "HEAD".to_owned())
+        })
+    }
+
+    /// The closed verification workflow the flags select.
+    #[inline]
+    #[must_use]
+    pub const fn workflow(&self) -> Workflow {
+        match (self.coverage, self.mutate) {
+            (false, false) => Workflow::Test,
+            (true, false) => Workflow::Coverage,
+            (false, true) => Workflow::Mutation,
+            (true, true) => Workflow::CoverageMutation,
+        }
+    }
+}
+
+/// One of the four closed invocation workflows selected by the CLI.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the workflow set is closed by IDEA Section 3: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workflow {
+    /// Run only the default isolated test phase.
+    Test,
+    /// Run only the isolated coverage phase.
+    Coverage,
+    /// Run only the target-scoped mutation phase.
+    Mutation,
+    /// Run coverage, then mutation only after coverage passes.
+    CoverageMutation,
+}
+
+impl Workflow {
+    /// The single task mode for a non-combined workflow.
+    #[inline]
+    #[must_use]
+    pub const fn single_mode(self) -> Option<Mode> {
+        match self {
+            Self::Test => Some(Mode::Test),
+            Self::Coverage => Some(Mode::Coverage),
+            Self::Mutation => Some(Mode::Mutation),
+            Self::CoverageMutation => None,
+        }
+    }
+
+    /// The stable lowercase name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Coverage => "coverage",
+            Self::Mutation => "mutation",
+            Self::CoverageMutation => "coverage-mutation",
+        }
+    }
+}
+
+impl From<Mode> for Workflow {
+    #[inline]
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Test => Self::Test,
+            Mode::Coverage => Self::Coverage,
+            Mode::Mutation => Self::Mutation,
         }
     }
 }
@@ -137,6 +203,197 @@ impl Mode {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property contracts stay inline with their CLI semantic owners"
+)]
+mod proptests {
+    mod mode {
+        mod name {
+            use crate::cli::Mode;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_each_generated_verification_mode(mode in prop_oneof![
+                    Just(Mode::Test),
+                    Just(Mode::Coverage),
+                    Just(Mode::Mutation),
+                ]) {
+                    let expected = match mode {
+                        Mode::Test => "test",
+                        Mode::Coverage => "coverage",
+                        Mode::Mutation => "mutation",
+                    };
+                    prop_assert_eq!(mode.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod cli {
+        #[expect(
+            clippy::expect_used,
+            reason = "generated bounded selector and function names are valid CLI inputs"
+        )]
+        mod effective_selector {
+            use crate::cli::Cli;
+            use clap::Parser as _;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn defaults_generated_workflows_without_selection(
+                    coverage in any::<bool>(),
+                    mutate in any::<bool>(),
+                ) {
+                    let mut arguments = vec!["rust-test-isolator"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated workflow must parse without selection");
+                    prop_assert_eq!(cli.effective_selector(), Some("HEAD".to_owned()));
+                }
+
+                #[test]
+                fn preserves_generated_all_functions_workflows(
+                    coverage in any::<bool>(),
+                    mutate in any::<bool>(),
+                ) {
+                    let mut arguments = vec!["rust-test-isolator", "--all-functions"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated exhaustive workflow must parse");
+                    prop_assert_eq!(cli.effective_selector(), None);
+                }
+
+                #[test]
+                fn preserves_generated_explicit_ranges(
+                    start in "[a-z][a-z0-9]{0,12}",
+                ) {
+                    let range = format!("{start}..HEAD");
+                    let cli = Cli::try_parse_from(["rust-test-isolator", range.as_str()])
+                        .expect("a generated range must parse");
+                    let effective = cli.effective_selector();
+                    prop_assert_eq!(effective.as_deref(), Some(range.as_str()));
+                }
+
+                #[test]
+                fn omits_head_for_generated_function_queries(
+                    name in "[a-z][a-z0-9_]{0,12}",
+                ) {
+                    let cli = Cli::try_parse_from(["rust-test-isolator", "--function", name.as_str()])
+                        .expect("a generated function query must parse");
+                    prop_assert_eq!(cli.effective_selector(), None);
+                }
+            }
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "all generated flag states with HEAD are valid CLI inputs"
+        )]
+        mod workflow {
+            use crate::cli::{Cli, Workflow};
+            use clap::Parser as _;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn flags_select_exactly_one_workflow(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let mut arguments = vec!["rust-test-isolator", "HEAD"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated flag combination must parse");
+                    let expected = match (coverage, mutate) {
+                        (false, false) => Workflow::Test,
+                        (true, false) => Workflow::Coverage,
+                        (false, true) => Workflow::Mutation,
+                        (true, true) => Workflow::CoverageMutation,
+                    };
+
+                    prop_assert_eq!(cli.workflow(), expected);
+                }
+            }
+        }
+    }
+
+    mod workflow {
+        mod single_mode {
+            use crate::cli::{Mode, Workflow};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn narrows_only_generated_standalone_choices(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let (workflow, expected) = match (coverage, mutate) {
+                        (false, false) => (Workflow::Test, Some(Mode::Test)),
+                        (true, false) => (Workflow::Coverage, Some(Mode::Coverage)),
+                        (false, true) => (Workflow::Mutation, Some(Mode::Mutation)),
+                        (true, true) => (Workflow::CoverageMutation, None),
+                    };
+
+                    prop_assert_eq!(workflow.single_mode(), expected);
+                }
+            }
+        }
+
+        mod name {
+            use crate::cli::Workflow;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_every_generated_phase_choice(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let (workflow, expected) = match (coverage, mutate) {
+                        (false, false) => (Workflow::Test, "test"),
+                        (true, false) => (Workflow::Coverage, "coverage"),
+                        (false, true) => (Workflow::Mutation, "mutation"),
+                        (true, true) => (Workflow::CoverageMutation, "coverage-mutation"),
+                    };
+
+                    prop_assert_eq!(workflow.name(), expected);
+                }
+            }
+        }
+
+        mod from {
+            mod mode {
+                use crate::cli::{Mode, Workflow};
+                use proptest::prelude::*;
+
+                proptest! {
+                    #[test]
+                    fn maps_every_generated_standalone_mode(mode in prop_oneof![
+                        Just(Mode::Test),
+                        Just(Mode::Coverage),
+                        Just(Mode::Mutation),
+                    ]) {
+                        let workflow = Workflow::from(mode);
+                        prop_assert_eq!(workflow.single_mode(), Some(mode));
+                        prop_assert_ne!(workflow, Workflow::CoverageMutation);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 /// Command-surface tests: the happy path per flag plus the
 /// design-defining refusals, grouped by the function under test.
 #[expect(
@@ -154,6 +411,96 @@ impl Mode {
 mod tests {
     use super::Cli;
     use clap::Parser as _;
+
+    mod workflow {
+        mod single_mode {
+            use crate::cli::{Mode, Workflow};
+
+            #[test]
+            fn narrows_only_standalone_workflows() {
+                assert_eq!(Workflow::Test.single_mode(), Some(Mode::Test));
+                assert_eq!(Workflow::Coverage.single_mode(), Some(Mode::Coverage));
+                assert_eq!(Workflow::Mutation.single_mode(), Some(Mode::Mutation));
+                assert_eq!(Workflow::CoverageMutation.single_mode(), None);
+            }
+        }
+
+        mod name {
+            use crate::cli::Workflow;
+
+            #[test]
+            fn names_every_workflow_for_evidence() {
+                assert_eq!(Workflow::Test.name(), "test");
+                assert_eq!(Workflow::Coverage.name(), "coverage");
+                assert_eq!(Workflow::Mutation.name(), "mutation");
+                assert_eq!(Workflow::CoverageMutation.name(), "coverage-mutation");
+            }
+        }
+
+        mod from {
+            mod mode {
+                use crate::cli::{Mode, Workflow};
+
+                #[test]
+                fn converts_every_standalone_mode() {
+                    assert_eq!(Workflow::from(Mode::Test), Workflow::Test);
+                    assert_eq!(Workflow::from(Mode::Coverage), Workflow::Coverage);
+                    assert_eq!(Workflow::from(Mode::Mutation), Workflow::Mutation);
+                }
+            }
+        }
+    }
+
+    mod cli {
+        mod effective_selector {
+            use super::super::parse;
+
+            #[test]
+            fn uses_head_only_for_an_omitted_selection() {
+                for flags in [
+                    &[][..],
+                    &["--coverage"][..],
+                    &["--mutate"][..],
+                    &["--coverage", "--mutate"][..],
+                ] {
+                    let cli = parse(flags).expect("a workflow needs no explicit selector");
+                    assert_eq!(cli.effective_selector().as_deref(), Some("HEAD"));
+                }
+                assert_eq!(
+                    parse(&["--function", "evidence::render"])
+                        .expect("function-only selection must parse")
+                        .effective_selector(),
+                    None
+                );
+                assert_eq!(
+                    parse(&["--all-functions"])
+                        .expect("all-functions selection must parse")
+                        .effective_selector(),
+                    None
+                );
+            }
+        }
+
+        mod workflow {
+            use super::super::parse;
+            use crate::cli::Workflow;
+
+            #[test]
+            fn selects_each_closed_flag_state() {
+                for (flags, expected) in [
+                    (&[][..], Workflow::Test),
+                    (&["--coverage"][..], Workflow::Coverage),
+                    (&["--mutate"][..], Workflow::Mutation),
+                    (&["--coverage", "--mutate"][..], Workflow::CoverageMutation),
+                ] {
+                    let mut arguments = flags.to_vec();
+                    arguments.push("HEAD");
+                    let cli = parse(&arguments).expect("each closed flag state must parse");
+                    assert_eq!(cli.workflow(), expected);
+                }
+            }
+        }
+    }
 
     mod readme {
         const README: &str = include_str!("../README.md");
@@ -199,15 +546,24 @@ mod tests {
             clippy::too_many_lines,
             reason = "the exact published schema text is one snapshot assertion"
         )]
-        fn documents_constructive_v13_terminal_reports_after_planning() {
+        fn documents_constructive_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `13`. The schema number, event names,\n",
-                "field meanings, and exit-status table are compatibility surface. Consumers\n",
-                "must inspect `schema_version` and reject any version they do not implement;\n",
-                "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V13 has two document shapes: planned reports contain `task_observation` events\n",
-                "followed by `run_summary`, while a source-proven refusal before planning emits\n",
-                "one `invocation_failure` event.\n\n",
+                "Standalone workflows emit JSONL schema version `13`. A combined planned run\n",
+                "emits the existing V13 Coverage and Mutation phase documents, followed by one\n",
+                "V14 `workflow_summary` with ordered phase status, phase-tagged terminal tasks,\n",
+                "the workflow verdict, and cleanup state. When Mutation is skipped, its phase\n",
+                "entry names the reason and has no fabricated Mutation run or task outcomes.\n",
+                "A combined refusal before planning emits one V14 `invocation_failure` with\n",
+                "`workflow: coverage-mutation` rather than a standalone mode.\n",
+                "If Mutation setup refuses after Coverage passed, the document retains the V13\n",
+                "Coverage phase, adds the source-authored Mutation refusal when available, and\n",
+                "ends with a failed V14 workflow summary; no Mutation task is fabricated.\n",
+                "The schema number,\n",
+                "event names, field meanings, and exit-status table are compatibility surface.\n",
+                "Consumers must inspect `schema_version` and reject versions they do not\n",
+                "implement. Standalone V13 planned reports contain `task_observation` events\n",
+                "followed by `run_summary`; a source-proven refusal before planning emits one\n",
+                "`invocation_failure` event.\n\n",
                 "Every planned V13 event retains V5's `cargo_execution_inputs`: independent\n",
                 "non-secret fingerprints for the complete captured Cargo configuration graph,\n",
                 "selected workspace lock state and bytes, and inherited child environment after\n",
@@ -294,8 +650,8 @@ mod tests {
                 "Schema V13 adds exhaustive current-function selection and exclusion evidence\n",
                 "without changing any V1-through-V12 compatibility rendering.\n",
                 "\n",
-                "Production emits only V13; consumers that implement only older versions must\n",
-                "reject it.\n",
+                "Production standalone runs emit V13; combined runs end with V14. Consumers\n",
+                "must reject every version they do not implement.\n",
                 "\n",
                 "Every non-colliding schema-sensitive identity, task, and contract-scope set is\n",
                 "canonically ordered after that projection. Legacy run IDs and task arrays\n",
@@ -590,16 +946,42 @@ mod tests {
         }
 
         #[test]
-        fn requires_a_selector_or_function_query() {
-            let error = parse(&[]).expect_err("a missing target selection must refuse");
-            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        fn defaults_each_workflow_to_head_without_an_explicit_selection() {
+            for flags in [
+                &[][..],
+                &["--coverage"][..],
+                &["--mutate"][..],
+                &["--coverage", "--mutate"][..],
+            ] {
+                let implicit = parse(flags).expect("a missing selection must parse");
+                let mut explicit_arguments = flags.to_vec();
+                explicit_arguments.push("HEAD");
+                let explicit = parse(&explicit_arguments).expect("an explicit HEAD must parse");
+
+                assert_eq!(implicit.effective_selector(), explicit.effective_selector());
+                assert_eq!(implicit.workflow(), explicit.workflow());
+            }
         }
 
         #[test]
-        fn refuses_coverage_with_mutate() {
-            let error =
-                parse(&["--coverage", "--mutate", "HEAD"]).expect_err("the modes must conflict");
-            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        fn preserves_explicit_function_and_all_functions_selection() {
+            let range = parse(&["main..HEAD"]).expect("a range must parse");
+            let functions = parse(&["--function", "evidence::render"])
+                .expect("a function-only selection must parse");
+            let all = parse(&["--all-functions"]).expect("all-functions selection must parse");
+
+            assert_eq!(range.effective_selector().as_deref(), Some("main..HEAD"));
+            assert_eq!(functions.effective_selector(), None);
+            assert_eq!(all.effective_selector(), None);
+        }
+
+        #[test]
+        fn accepts_coverage_with_mutate_and_one_selector() {
+            let cli = parse(&["--coverage", "--mutate", "HEAD"])
+                .expect("the combined workflow must parse");
+            assert_eq!(cli.selector.as_deref(), Some("HEAD"));
+            assert!(cli.coverage);
+            assert!(cli.mutate);
         }
 
         #[test]
@@ -614,17 +996,19 @@ mod tests {
             let rendered = error.to_string();
             let expected = concat!(
                 "The raw command surface clap collects\n\n",
-                "Usage: rust-test-isolator [OPTIONS] <SELECTOR|--function <FUNCTION>|--all-functions>\n\n",
+                "Usage: rust-test-isolator [OPTIONS] [SELECTOR]\n\n",
                 "Arguments:\n",
                 "  [SELECTOR]  An optional change selector: `HEAD`, `<start>..<end>`, or ",
-                "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
+                "`<start>..`. Defaults to `HEAD` without another selection. Selector meaning ",
+                "belongs to the Git adapter, not the shell\n\n",
                 "Options:\n",
                 "      --all-functions        Select every supported production function active in ",
                 "the current checkout\n",
                 "      --coverage             Run each applicable test class in a separate isolated coverage ",
-                "task and require zero uncovered target functions, lines, regions, and branches\n",
+                "task and require zero uncovered target functions, lines, regions, and branches. Combine with ",
+                "`--mutate` to gate mutation behind successful coverage\n",
                 "      --mutate               Run target-scoped mutation testing in separate ",
-                "applicable-class tasks\n",
+                "applicable-class tasks. Combine with `--coverage` to run it only after coverage passes\n",
                 "      --jobs <N>             Maximum concurrent verification tasks; defaults to the ",
                 "platform's available CPU count\n",
                 "      --fail-fast            Cancel outstanding tasks after the first failing task\n",
@@ -643,40 +1027,63 @@ mod tests {
     }
 
     mod mode {
-        use super::super::Mode;
+        use super::super::Workflow;
         use super::parse;
+
+        mod name {
+            use crate::cli::Mode;
+
+            #[test]
+            fn every_mode_carries_its_stable_lowercase_name() {
+                let expected = [
+                    (Mode::Test, "test"),
+                    (Mode::Coverage, "coverage"),
+                    (Mode::Mutation, "mutation"),
+                ];
+                for (mode, name) in expected {
+                    assert_eq!(mode.name(), name, "name mismatch for {mode:?}");
+                }
+            }
+        }
 
         #[test]
         fn defaults_to_test() {
             let cli = parse(&["HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Test);
+            assert_eq!(cli.workflow(), Workflow::Test);
         }
 
         #[test]
         fn selects_coverage() {
             let cli = parse(&["--coverage", "HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Coverage);
+            assert_eq!(cli.workflow(), Workflow::Coverage);
         }
 
         #[test]
         fn selects_mutation() {
             let cli = parse(&["--mutate", "HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Mutation);
+            assert_eq!(cli.workflow(), Workflow::Mutation);
+        }
+
+        #[test]
+        fn selects_coverage_then_mutation() {
+            let cli = parse(&["--coverage", "--mutate", "HEAD"]).expect("the flags must parse");
+            assert_eq!(cli.workflow(), Workflow::CoverageMutation);
         }
     }
 
     mod name {
-        use super::super::Mode;
+        use super::super::Workflow;
 
         #[test]
-        fn every_mode_carries_its_stable_lowercase_name() {
+        fn every_workflow_carries_its_stable_lowercase_name() {
             let expected = [
-                (Mode::Test, "test"),
-                (Mode::Coverage, "coverage"),
-                (Mode::Mutation, "mutation"),
+                (Workflow::Test, "test"),
+                (Workflow::Coverage, "coverage"),
+                (Workflow::Mutation, "mutation"),
+                (Workflow::CoverageMutation, "coverage-mutation"),
             ];
-            for (mode, name) in expected {
-                assert_eq!(mode.name(), name, "name mismatch for {mode:?}");
+            for (workflow, name) in expected {
+                assert_eq!(workflow.name(), name, "name mismatch for {workflow:?}");
             }
         }
     }

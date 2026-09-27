@@ -832,12 +832,7 @@ fn record(
         }
         return Ok(());
     }
-    let target = TargetFunction::new(
-        function.id.clone(),
-        function.visibility,
-        function.explicit_inputs,
-        &function.activity,
-    )?;
+    let target = function.target()?;
     collected.insert(
         function.id.key.clone(),
         FunctionChange {
@@ -1932,6 +1927,35 @@ mod tests {
         }
 
         #[test]
+        fn admits_a_changed_root_binary_entrypoint() {
+            let text = "fn main() {\n    let changed = 1;\n}\n";
+            let file = "src/main.rs";
+            let source =
+                |path: &RepositoryPath| (path.to_string() == file).then(|| text.to_owned());
+            let effective = effective_configuration();
+            let configured = |_package: &PackageName| Some(&effective);
+            let index = ModuleIndex::from_sources(
+                vec![target("alpha", "alpha", file)],
+                &source,
+                &source,
+                &configured,
+            )
+            .expect("the binary graph must resolve");
+            let changes = ChangeSet::new(vec![modified(file, vec![hunk(2, 1)])])
+                .expect("the changed body must be valid");
+
+            let discovery = discover(&changes, &index, &both(file, text), &configuration())
+                .expect("a changed root main must retain its parser proof");
+
+            let selected = discovery.targets().targets().collect::<Vec<_>>();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(
+                selected.first().map(|target| target.visibility()),
+                Some(Visibility::BinaryEntrypoint)
+            );
+        }
+
+        #[test]
         fn records_each_declared_functions_explicit_input_shape() {
             let text = Assembly::new().with(NESTED_MODULE).text();
             let change = modified(
@@ -2217,6 +2241,93 @@ mod tests {
                 discovery.skipped(),
                 structural_skips(span_of(&text, RECORD_STRUCT))
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated valid source and model identities must remain constructible"
+)]
+mod proptests {
+    mod discover {
+        use super::super::{Error, Side, record};
+        use crate::cargo::Location;
+        use crate::discover::spans::FileIndex;
+        use crate::model::function::{
+            CargoTarget, ModulePath, PackageName, TargetKind, TargetName, Visibility,
+        };
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+        use crate::source::config::Configuration;
+        use core::num::NonZeroU32;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        proptest! {
+            #[test]
+            fn changed_root_main_keeps_its_parser_proof(value in any::<u8>()) {
+                let file = RepositoryPath::parse("src/main.rs")
+                    .expect("the root binary path must parse");
+                let source = format!("fn main() {{ let value = {value}; }}\n");
+                let location = Location {
+                    target: CargoTarget {
+                        package: PackageName::parse("alpha").expect("the package must parse"),
+                        name: TargetName::parse("alpha").expect("the target must parse"),
+                        kind: TargetKind::Binary,
+                    },
+                    module: ModulePath::default().into(),
+                };
+                let configuration = Configuration::new(&["unix"], &[], &[])
+                    .expect("the configuration must build");
+                let index = FileIndex::parse(&source, file.clone(), location.clone(), &configuration)
+                    .expect("the root binary must index");
+                let function = index.functions().first().expect("main must be indexed");
+                let line = LineSpan::Present {
+                    start: NonZeroU32::MIN,
+                    count: NonZeroU32::MIN,
+                };
+                let hunk = Hunk::new(line, line).expect("the changed line must be valid");
+                let change = FileChange::new(ChangeKind::Modified(file), vec![hunk])
+                    .expect("the binary change must be valid");
+                let mut collected = BTreeMap::new();
+
+                record(&mut collected, function, &change, Side::Current)
+                    .expect("parser-proven root main must be admitted");
+                record(&mut collected, function, &change, Side::Current)
+                    .expect("the repeated contribution must deduplicate");
+                record(&mut collected, function, &change, Side::Historical)
+                    .expect("the other side must retain distinct provenance");
+
+                let target = collected
+                    .get(&function.id.key)
+                    .expect("the changed function must be collected")
+                    .target();
+                prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                prop_assert_eq!(
+                    collected.get(&function.id.key)
+                        .expect("the changed function must remain collected")
+                        .contributions().len(),
+                    2,
+                );
+
+                let inactive_source = format!(
+                    "#[cfg(windows)] fn helper() {{ let value = {value}; }}\n"
+                );
+                let inactive_index = FileIndex::parse(
+                    &inactive_source,
+                    RepositoryPath::parse("src/main.rs").expect("the path must parse"),
+                    location,
+                    &configuration,
+                ).expect("the inactive function must index");
+                let inactive = inactive_index.functions().first()
+                    .expect("the inactive function must be indexed");
+                let error = record(&mut BTreeMap::new(), inactive, &change, Side::Current)
+                    .expect_err("an inactive target must refuse");
+                let refused = matches!(error, Error::Target { .. });
+                prop_assert!(refused);
+            }
         }
     }
 }

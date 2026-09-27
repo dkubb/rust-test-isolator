@@ -49,7 +49,7 @@
 #[path = "evidence/json.rs"]
 pub mod json;
 
-use crate::cli::Mode;
+use crate::cli::{Mode, Workflow};
 use crate::discover::current::{ExcludedFunction, FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
@@ -393,6 +393,8 @@ pub enum SchemaVersion {
     V12,
     /// Adds exhaustive current-function selection and inventory evidence.
     V13,
+    /// Adds combined coverage-mutation workflow evidence.
+    V14,
 }
 
 impl SchemaVersion {
@@ -417,6 +419,7 @@ impl SchemaVersion {
             Self::V11 => 11,
             Self::V12 => 12,
             Self::V13 => 13,
+            Self::V14 => 14,
         }
     }
 
@@ -444,6 +447,7 @@ impl SchemaVersion {
             "11" => Ok(Self::V11),
             "12" => Ok(Self::V12),
             "13" => Ok(Self::V13),
+            "14" => Ok(Self::V14),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1733,8 +1737,8 @@ pub struct InvocationFailure {
     functions: Vec<String>,
     /// Whether the caller requested exhaustive current-function selection.
     all_functions: bool,
-    /// The requested verification mode.
-    mode: Mode,
+    /// The requested verification workflow.
+    workflow: Workflow,
     /// The requested outer job bound.
     jobs: JobLimit,
     /// Whether the caller enabled fail-fast scheduling.
@@ -1777,6 +1781,7 @@ impl InvocationFailure {
     /// Constructs one taskless failure from the complete raw target request.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "taskless evidence binds the complete raw request and terminal refusal"
@@ -1792,12 +1797,47 @@ impl InvocationFailure {
         failure: PlanlessFailure,
         retained_artifacts: Vec<AbsolutePath>,
     ) -> Self {
+        Self::new_workflow_selection(
+            selector,
+            functions,
+            all_functions,
+            mode.into(),
+            jobs,
+            fail_fast,
+            verbose,
+            failure,
+            retained_artifacts,
+        )
+    }
+
+    /// Constructs one taskless failure from a complete workflow request.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "taskless evidence binds the complete raw request and terminal refusal"
+    )]
+    pub(crate) fn new_workflow_selection(
+        selector: Option<&str>,
+        functions: &[String],
+        all_functions: bool,
+        workflow: Workflow,
+        jobs: JobLimit,
+        fail_fast: bool,
+        verbose: bool,
+        failure: PlanlessFailure,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
         Self {
-            schema_version: SchemaVersion::CURRENT,
+            schema_version: if workflow == Workflow::CoverageMutation {
+                SchemaVersion::V14
+            } else {
+                SchemaVersion::CURRENT
+            },
             selector: selector.map(str::to_owned),
             functions: functions.to_vec(),
             all_functions,
-            mode,
+            workflow,
             jobs,
             fail_fast,
             verbose,
@@ -1849,6 +1889,10 @@ impl InvocationFailure {
     /// Returns an error if a bounded presentation cannot be composed as
     /// canonical JSON.
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the taskless event keeps its complete versioned field set together"
+    )]
     pub fn event(&self) -> Result<Event, Error> {
         if self.schema_version < SchemaVersion::V13 && self.all_functions {
             return Err(Error::LegacyAllFunctions {
@@ -1911,6 +1955,15 @@ impl InvocationFailure {
                 Value::Text(self.selector.clone().unwrap_or_default()),
             )
         };
+        let workflow = self.workflow.single_mode().map_or_else(
+            || {
+                (
+                    KnownKey::Workflow.into(),
+                    Value::Text(self.workflow.name().to_owned()),
+                )
+            },
+            |mode| (KnownKey::Mode.into(), Value::Text(mode.name().to_owned())),
+        );
         Ok(Event(Object::from_known(vec![
             (
                 KnownKey::SchemaVersion.into(),
@@ -1922,10 +1975,7 @@ impl InvocationFailure {
             ),
             (KnownKey::Phase.into(), Value::Text("pre_plan".to_owned())),
             selection,
-            (
-                KnownKey::Mode.into(),
-                Value::Text(self.mode.name().to_owned()),
-            ),
+            workflow,
             (
                 KnownKey::Jobs.into(),
                 Value::Number(u64::from(self.jobs.get())),
@@ -2874,7 +2924,8 @@ impl Run {
             | SchemaVersion::V10
             | SchemaVersion::V11
             | SchemaVersion::V12
-            | SchemaVersion::V13 => {
+            | SchemaVersion::V13
+            | SchemaVersion::V14 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -2944,6 +2995,231 @@ impl Run {
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
         Ok(Event(Object::from_known(entries)))
     }
+}
+
+/// One Mutation setup refusal retained in the combined evidence.
+pub(crate) struct CombinedMutationRefusal<'report> {
+    /// Source-authored taskless evidence, when composition succeeded.
+    event: Option<&'report str>,
+    /// The failure class controlling the combined exit status.
+    class: FailureClass,
+    /// The actionable refusal detail.
+    detail: &'report str,
+}
+
+impl<'report> CombinedMutationRefusal<'report> {
+    /// Binds one failed Mutation setup to the final workflow evidence.
+    pub(crate) const fn new(
+        event: Option<&'report str>,
+        class: FailureClass,
+        detail: &'report str,
+    ) -> Self {
+        Self {
+            event,
+            class,
+            detail,
+        }
+    }
+}
+
+/// Renders two existing phase documents followed by one schema-V14 workflow
+/// summary. Standalone documents remain byte-compatible schema V13.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the V14 summary keeps its complete versioned field set together"
+)]
+pub(crate) fn combined_document(
+    coverage: &Run,
+    mutation: Option<&Run>,
+    skipped_reason: Option<&str>,
+    refusal: Option<&CombinedMutationRefusal<'_>>,
+) -> Result<String, Error> {
+    debug_assert_eq!(
+        coverage.summary.mode(),
+        Mode::Coverage,
+        "the first combined phase must be Coverage"
+    );
+    debug_assert!(
+        mutation.is_none_or(|run| run.summary.mode() == Mode::Mutation),
+        "a completed second phase must be Mutation"
+    );
+    debug_assert_eq!(
+        mutation.is_none(),
+        skipped_reason.is_some(),
+        "exactly one Mutation result or skip reason must exist"
+    );
+
+    let mut rendered = coverage.render()?;
+    if let Some(run) = mutation {
+        rendered.push_str(&run.render()?);
+    }
+    if let Some(event) = refusal.and_then(|failure| failure.event) {
+        rendered.push_str(event);
+    }
+    let snapshot = coverage.summary.snapshot();
+    let mut identity = Encoder::new();
+    identity.field("rust-test-isolator/workflow-id");
+    identity.field(&coverage.run_id.to_string());
+    match mutation {
+        Some(run) => identity.field(&run.run_id.to_string()),
+        None => identity.field(skipped_reason.unwrap_or("mutation_not_run")),
+    };
+    let workflow_id = identity.finish();
+
+    let mut phases = vec![workflow_phase(coverage)];
+    phases.push(mutation.map_or_else(
+        || {
+            Value::Object(Object::from_known(vec![
+                (KnownKey::Phase.into(), Value::Text("mutation".to_owned())),
+                (KnownKey::State.into(), Value::Text("skipped".to_owned())),
+                (
+                    KnownKey::Reason.into(),
+                    Value::Text(skipped_reason.unwrap_or("mutation_not_run").to_owned()),
+                ),
+            ]))
+        },
+        workflow_phase,
+    ));
+
+    let mut tasks = workflow_tasks(coverage);
+    if let Some(run) = mutation {
+        tasks.extend(workflow_tasks(run));
+    }
+    let overall_verdict = if mutation.is_none()
+        || coverage.summary.verdict() == AggregateVerdict::Failed
+        || mutation.is_some_and(|run| run.summary.verdict() == AggregateVerdict::Failed)
+    {
+        "failed"
+    } else if coverage.summary.verdict() == AggregateVerdict::EmptySelection
+        && mutation.is_some_and(|run| run.summary.verdict() == AggregateVerdict::EmptySelection)
+    {
+        "empty_selection"
+    } else {
+        "passed"
+    };
+    let refused_execution = refusal
+        .map(|failure| RunExecution::Refused(PhaseFailure::new(failure.class, failure.detail)));
+    let execution = refused_execution
+        .as_ref()
+        .or_else(|| {
+            mutation
+                .map(|run| &run.finalization.execution)
+                .filter(|execution| matches!(execution, RunExecution::Refused(_)))
+        })
+        .unwrap_or(&coverage.finalization.execution);
+    let event = Event(Object::from_known(vec![
+        (KnownKey::SchemaVersion.into(), Value::Number(14)),
+        (
+            KnownKey::Event.into(),
+            Value::Text("workflow_summary".to_owned()),
+        ),
+        (
+            KnownKey::WorkflowId.into(),
+            Value::Text(workflow_id.to_string()),
+        ),
+        (
+            KnownKey::Workflow.into(),
+            Value::Text("coverage-mutation".to_owned()),
+        ),
+        (
+            KnownKey::Head.into(),
+            Value::Text(snapshot.head().to_string()),
+        ),
+        (
+            KnownKey::Checkout.into(),
+            Value::Text(snapshot.checkout().to_string()),
+        ),
+        (
+            KnownKey::CargoExecutionInputs.into(),
+            cargo_execution_inputs(snapshot),
+        ),
+        (
+            KnownKey::Selection.into(),
+            selection_value(SchemaVersion::V13, &coverage.selection),
+        ),
+        (
+            KnownKey::Jobs.into(),
+            Value::Number(u64::from(coverage.options.jobs.get())),
+        ),
+        (
+            KnownKey::FailFast.into(),
+            Value::Bool(coverage.options.fail_fast),
+        ),
+        (KnownKey::Tools.into(), tools(snapshot)),
+        (KnownKey::Phases.into(), Value::Array(phases)),
+        (
+            KnownKey::TaskCount.into(),
+            Value::Number(u64::try_from(tasks.len()).unwrap_or(u64::MAX)),
+        ),
+        (KnownKey::Tasks.into(), Value::Array(tasks)),
+        (
+            KnownKey::Verdict.into(),
+            Value::Text(overall_verdict.to_owned()),
+        ),
+        (KnownKey::Execution.into(), run_execution(execution)),
+        (
+            KnownKey::Postflight.into(),
+            run_postflight(&coverage.finalization.postflight),
+        ),
+        (
+            KnownKey::Cleanup.into(),
+            run_cleanup(&coverage.finalization.cleanup),
+        ),
+        (
+            KnownKey::Termination.into(),
+            Value::Text(coverage.finalization.termination.name().to_owned()),
+        ),
+    ]));
+    rendered.push_str(&event.render());
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// One ordered phase entry in a combined workflow summary.
+fn workflow_phase(run: &Run) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Phase.into(),
+            Value::Text(run.summary.mode().name().to_owned()),
+        ),
+        (KnownKey::State.into(), Value::Text("completed".to_owned())),
+        (KnownKey::RunId.into(), Value::Text(run.run_id.to_string())),
+        (
+            KnownKey::Verdict.into(),
+            Value::Text(run.summary.verdict().verdict_name().to_owned()),
+        ),
+        (
+            KnownKey::TaskCount.into(),
+            Value::Number(u64::try_from(run.summary.count()).unwrap_or(u64::MAX)),
+        ),
+    ]))
+}
+
+/// Every phase-qualified task in canonical per-phase order.
+fn workflow_tasks(run: &Run) -> Vec<Value> {
+    run.summary
+        .outcomes()
+        .map(|outcome| {
+            Value::Object(Object::from_known(vec![
+                (
+                    KnownKey::Phase.into(),
+                    Value::Text(run.summary.mode().name().to_owned()),
+                ),
+                (
+                    KnownKey::TaskId.into(),
+                    Value::Text(wire_task_id(SchemaVersion::V13, &outcome.task)),
+                ),
+                (
+                    KnownKey::TaskKind.into(),
+                    Value::Text(outcome.task.id().discriminator.name().to_owned()),
+                ),
+                (
+                    KnownKey::State.into(),
+                    Value::Text(outcome.state.state_name().to_owned()),
+                ),
+            ]))
+        })
+        .collect()
 }
 
 /// The task-state vocabulary exposed by one schema version.
@@ -4550,6 +4826,379 @@ mod tests {
     use std::collections::BTreeSet;
     use std::panic::panic_any;
 
+    mod combined_mutation_refusal {
+        mod new {
+            use crate::evidence::CombinedMutationRefusal;
+            use crate::failure::FailureClass;
+
+            #[test]
+            fn retains_the_source_event_and_refusal() {
+                let refusal = CombinedMutationRefusal::new(
+                    Some("{\"event\":\"invocation_failure\"}\n"),
+                    FailureClass::Tooling,
+                    "mutation listing refused",
+                );
+
+                assert_eq!(refusal.event, Some("{\"event\":\"invocation_failure\"}\n"));
+                assert_eq!(refusal.class, FailureClass::Tooling);
+                assert_eq!(refusal.detail, "mutation listing refused");
+            }
+        }
+    }
+
+    pub(super) mod combined_document {
+        use super::{contracts, key, options, snapshot, target};
+        use crate::cli::Mode;
+        use crate::evidence::{
+            CombinedMutationRefusal, Error, Run, RunSelection, SchemaVersion, combined_document,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::contract::Unit;
+        use crate::model::selector::Selector;
+        use crate::model::task::{
+            CoverageClaim, Diagnostic, MutationApplicability, Observation, RunSummary, Task,
+            TaskOutcome, TaskScope, TerminalState,
+        };
+        use core::num::NonZeroUsize;
+
+        pub(in crate::evidence) fn phase_with_state(mutation: bool, state: TerminalState) -> Run {
+            let (name, mode) = if mutation {
+                ("mutated", Mode::Mutation)
+            } else {
+                ("covered", Mode::Coverage)
+            };
+            let scope = if mutation {
+                TaskScope::MutationUnit {
+                    unit: contracts::<Unit>(&key(name)),
+                }
+            } else {
+                TaskScope::CoverageUnit {
+                    unit: contracts::<Unit>(&key(name)),
+                }
+            };
+            let task = Task::new(target(name), scope).expect("the phase task must build");
+            let summary =
+                RunSummary::from_outcomes(snapshot('a'), mode, vec![TaskOutcome { task, state }])
+                    .expect("the phase outcome must summarize");
+            Run::selected(
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                options(),
+                summary,
+            )
+        }
+
+        #[test]
+        fn orders_both_phase_summaries_before_the_workflow_verdict() {
+            let selection =
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse"));
+            let phase = |mode| {
+                Run::selected(
+                    selection.clone(),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("the empty phase must compose"),
+                )
+            };
+            let coverage = phase(Mode::Coverage);
+            let mutation = phase(Mode::Mutation);
+
+            let document = combined_document(&coverage, Some(&mutation), None, None)
+                .expect("both completed phases must compose");
+            let mut events = document.lines().map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("each event must parse")
+            });
+            let coverage_event = events
+                .next()
+                .expect("Coverage summary must precede Mutation");
+            let mutation_event = events
+                .next()
+                .expect("Mutation summary must follow Coverage");
+            let workflow_event = events
+                .next()
+                .expect("the workflow summary must end the run");
+
+            assert!(events.next().is_none());
+            assert_eq!(
+                coverage_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("run_summary")
+            );
+            assert_eq!(
+                coverage_event
+                    .pointer("/mode")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage")
+            );
+            assert_eq!(
+                mutation_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("run_summary")
+            );
+            assert_eq!(
+                mutation_event
+                    .pointer("/mode")
+                    .and_then(serde_json::Value::as_str),
+                Some("mutation")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/schema_version")
+                    .and_then(serde_json::Value::as_u64),
+                Some(14)
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("workflow_summary")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/phases/0/phase")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/phases/1/phase")
+                    .and_then(serde_json::Value::as_str),
+                Some("mutation")
+            );
+        }
+
+        #[test]
+        fn records_skipped_mutation_and_refusal_after_coverage() {
+            let selection =
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse"));
+            let coverage = Run::selected(
+                selection,
+                options(),
+                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
+                    .expect("the empty coverage phase must compose"),
+            );
+            let refusal = CombinedMutationRefusal::new(
+                Some("{\"event\":\"invocation_failure\"}\n"),
+                FailureClass::Tooling,
+                "mutation setup refused",
+            );
+
+            let document =
+                combined_document(&coverage, None, Some("coverage_failed"), Some(&refusal))
+                    .expect("a skipped mutation phase must compose");
+            let events = document
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("every event must parse")
+                })
+                .collect::<Vec<_>>();
+            let workflow = events.last().expect("the workflow summary must exist");
+
+            assert_eq!(events.len(), 3);
+            assert_eq!(
+                events
+                    .get(1)
+                    .and_then(|event| event.pointer("/event"))
+                    .and_then(serde_json::Value::as_str),
+                Some("invocation_failure")
+            );
+            assert_eq!(
+                workflow
+                    .pointer("/verdict")
+                    .and_then(serde_json::Value::as_str),
+                Some("failed")
+            );
+            assert_eq!(
+                workflow
+                    .pointer("/phases/1/state")
+                    .and_then(serde_json::Value::as_str),
+                Some("skipped")
+            );
+            assert_eq!(
+                workflow
+                    .pointer("/phases/1/reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage_failed")
+            );
+        }
+
+        #[test]
+        fn distinguishes_passed_and_failed_completed_phases() {
+            let coverage_pass = phase_with_state(
+                false,
+                TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
+                },
+            );
+            let mutation_pass = phase_with_state(
+                true,
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                },
+            );
+            let failed = |mutation| {
+                phase_with_state(
+                    mutation,
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("fixture phase refused"),
+                    },
+                )
+            };
+            let coverage_failure = failed(false);
+            let mutation_failure = failed(true);
+
+            for (coverage, mutation, expected) in [
+                (&coverage_pass, &mutation_pass, "passed"),
+                (&coverage_failure, &mutation_pass, "failed"),
+                (&coverage_pass, &mutation_failure, "failed"),
+            ] {
+                let document = combined_document(coverage, Some(mutation), None, None)
+                    .expect("completed phase pair must compose");
+                let summary: serde_json::Value = serde_json::from_str(
+                    document
+                        .lines()
+                        .last()
+                        .expect("a workflow summary must exist"),
+                )
+                .expect("the workflow summary must parse");
+                assert_eq!(
+                    summary
+                        .pointer("/verdict")
+                        .and_then(serde_json::Value::as_str),
+                    Some(expected),
+                );
+            }
+        }
+
+        #[test]
+        fn preserves_either_phase_render_refusal() {
+            let phase = |mode| {
+                Run::selected(
+                    RunSelection::AllFunctions {
+                        selected: Vec::new(),
+                        excluded: Vec::new(),
+                    },
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("the empty phase must summarize"),
+                )
+            };
+            let legacy = |mode| phase(mode).with_schema_version_for_test(SchemaVersion::V12);
+
+            assert_eq!(
+                combined_document(&legacy(Mode::Coverage), None, Some("coverage_failed"), None),
+                Err(Error::LegacyAllFunctions {
+                    schema_version: SchemaVersion::V12,
+                }),
+            );
+            assert_eq!(
+                combined_document(
+                    &phase(Mode::Coverage),
+                    Some(&legacy(Mode::Mutation)),
+                    None,
+                    None
+                ),
+                Err(Error::LegacyAllFunctions {
+                    schema_version: SchemaVersion::V12,
+                }),
+            );
+        }
+
+        #[test]
+        fn marks_empty_coverage_and_nonapplicable_mutation_as_passed() {
+            let coverage = Run::selected(
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                options(),
+                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
+                    .expect("the empty coverage phase must summarize"),
+            );
+            let mutation = phase_with_state(
+                true,
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                },
+            );
+            let document = combined_document(&coverage, Some(&mutation), None, None)
+                .expect("the mixed phase verdict must compose");
+            let summary: serde_json::Value = serde_json::from_str(
+                document
+                    .lines()
+                    .last()
+                    .expect("the workflow summary must exist"),
+            )
+            .expect("the workflow summary must parse");
+
+            assert_eq!(
+                summary
+                    .pointer("/verdict")
+                    .and_then(serde_json::Value::as_str),
+                Some("passed"),
+            );
+        }
+    }
+
+    mod workflow_tasks {
+        use super::{options, snapshot};
+        use crate::cli::Mode;
+        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::{Run, RunSelection, workflow_tasks};
+        use crate::failure::FailureClass;
+        use crate::model::selector::Selector;
+        use crate::model::task::{Diagnostic, RunSummary, TerminalState};
+
+        #[test]
+        fn retains_phase_task_identity_and_terminal_state() {
+            let empty = Run::selected(
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                options(),
+                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
+                    .expect("the empty phase must summarize"),
+            );
+            assert!(workflow_tasks(&empty).is_empty());
+
+            for (mutation, phase, kind) in [
+                (false, "coverage", "coverage-unit"),
+                (true, "mutation", "mutation-unit"),
+            ] {
+                let run = phase_with_state(
+                    mutation,
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("fixture task refused"),
+                    },
+                );
+                let tasks = workflow_tasks(&run);
+                let task: serde_json::Value = serde_json::from_str(
+                    &tasks.first().expect("one phase task must exist").render(),
+                )
+                .expect("the task entry must parse");
+
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(
+                    task.pointer("/phase").and_then(serde_json::Value::as_str),
+                    Some(phase)
+                );
+                assert_eq!(
+                    task.pointer("/task_kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some(kind)
+                );
+                assert_eq!(
+                    task.pointer("/state").and_then(serde_json::Value::as_str),
+                    Some("refused")
+                );
+                assert!(
+                    task.pointer("/task_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                );
+            }
+        }
+    }
+
     /// Every legacy schema that erases supported generic trait arguments.
     pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
         SchemaVersion::V1,
@@ -6070,10 +6719,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("14").expect_err("version fourteen is unsupported");
+            let error = SchemaVersion::parse("15").expect_err("version fifteen is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"14\" is not supported by this build"
+                "evidence schema version \"15\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -6184,10 +6833,10 @@ mod tests {
                         );
                         assert_eq!(
                             Error::UnsupportedSchemaVersion {
-                                version: "14".to_owned(),
+                                version: "15".to_owned(),
                             }
                             .to_string(),
-                            "evidence schema version \"14\" is not supported by this build"
+                            "evidence schema version \"15\" is not supported by this build"
                         );
                         assert_eq!(
                             Error::LegacyAllFunctions {
@@ -6293,7 +6942,7 @@ mod tests {
                                 },
                             },
                             Error::UnsupportedSchemaVersion {
-                                version: "14".to_owned(),
+                                version: "15".to_owned(),
                             },
                             Error::IntegerOutOfRange {
                                 domain: "generated function count",
@@ -6383,13 +7032,18 @@ mod tests {
             }
 
             #[test]
-            fn accepts_the_exhaustive_inventory_version() {
+            fn accepts_the_binary_entrypoint_version() {
                 assert_eq!(SchemaVersion::parse("12"), Ok(SchemaVersion::V12));
             }
 
             #[test]
-            fn accepts_the_binary_entrypoint_version() {
+            fn accepts_the_exhaustive_inventory_version() {
                 assert_eq!(SchemaVersion::parse("13"), Ok(SchemaVersion::V13));
+            }
+
+            #[test]
+            fn accepts_the_combined_workflow_version() {
+                assert_eq!(SchemaVersion::parse("14"), Ok(SchemaVersion::V14));
             }
 
             #[test]
@@ -6401,9 +7055,9 @@ mod tests {
             #[test]
             fn fails_closed_on_a_newer_version() {
                 assert_eq!(
-                    SchemaVersion::parse("14"),
+                    SchemaVersion::parse("15"),
                     Err(Error::UnsupportedSchemaVersion {
-                        version: "14".to_owned()
+                        version: "15".to_owned()
                     })
                 );
             }
@@ -6459,11 +7113,12 @@ mod tests {
                     SchemaVersion::V11,
                     SchemaVersion::V12,
                     SchemaVersion::V13,
+                    SchemaVersion::V14,
                 ];
 
                 let numbers = versions.map(SchemaVersion::number);
 
-                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
             }
         }
     }
@@ -6493,6 +7148,8 @@ mod tests {
         }
 
         mod new_selection {
+            use crate::cli::Workflow;
+
             #[test]
             fn retains_the_complete_raw_target_request() {
                 let evidence = super::failure(true);
@@ -6500,12 +7157,98 @@ mod tests {
                 assert!(evidence.selector.is_none());
                 assert!(evidence.functions.is_empty());
                 assert!(evidence.all_functions);
-                assert_eq!(evidence.mode, super::super::Mode::Test);
+                assert_eq!(evidence.workflow, Workflow::Test);
+            }
+        }
+
+        mod new_workflow_selection {
+            use crate::cli::Workflow;
+            use crate::evidence::{
+                InvocationFailure, PlanlessFailure, PlanlessStage, SchemaVersion,
+            };
+            use crate::failure::FailureClass;
+            use crate::model::task::JobLimit;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn retains_combined_workflow_without_a_fabricated_run() {
+                let failure = InvocationFailure::new_workflow_selection(
+                    Some("HEAD"),
+                    &[],
+                    false,
+                    Workflow::CoverageMutation,
+                    JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    false,
+                    false,
+                    PlanlessFailure::refusal(
+                        PlanlessStage::Preflight,
+                        FailureClass::Tooling,
+                        "required probe refused",
+                    ),
+                    Vec::new(),
+                );
+
+                let event = failure
+                    .event()
+                    .expect("taskless evidence must compose")
+                    .render();
+                assert_eq!(failure.workflow, Workflow::CoverageMutation);
+                assert!(event.contains("\"schema_version\":14"));
+                assert!(event.contains("\"workflow\":\"coverage-mutation\""));
+                assert!(!event.contains("\"run_id\""));
+            }
+
+            #[test]
+            fn uses_the_current_schema_for_each_single_mode() {
+                for (workflow, mode) in [
+                    (Workflow::Test, "test"),
+                    (Workflow::Coverage, "coverage"),
+                    (Workflow::Mutation, "mutation"),
+                ] {
+                    let failure = InvocationFailure::new_workflow_selection(
+                        Some("HEAD"),
+                        &[],
+                        false,
+                        workflow,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        false,
+                        false,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Preflight,
+                            FailureClass::Tooling,
+                            "required probe refused",
+                        ),
+                        Vec::new(),
+                    );
+                    let event: serde_json::Value = serde_json::from_str(
+                        &failure
+                            .event()
+                            .expect("taskless evidence must compose")
+                            .render(),
+                    )
+                    .expect("the event must parse");
+
+                    assert_eq!(failure.schema_version, SchemaVersion::CURRENT);
+                    assert_eq!(failure.workflow, workflow);
+                    assert_eq!(
+                        event
+                            .get("schema_version")
+                            .and_then(serde_json::Value::as_u64),
+                        Some(SchemaVersion::CURRENT.number())
+                    );
+                    assert_eq!(
+                        event.get("mode").and_then(serde_json::Value::as_str),
+                        Some(mode)
+                    );
+                    assert!(event.get("workflow").is_none());
+                }
             }
         }
 
         mod event {
+            use crate::cli::Workflow;
             use crate::evidence::{Error, SchemaVersion};
+            use crate::model::repository::AbsolutePath;
 
             #[test]
             fn composes_the_exact_exhaustive_taskless_selection() {
@@ -6531,6 +7274,102 @@ mod tests {
                         Err(Error::LegacyAllFunctions { schema_version })
                     );
                 }
+            }
+
+            #[test]
+            fn preserves_queries_and_selector_in_exhaustive_selection() {
+                let mut evidence = super::failure(true);
+                evidence.functions = vec!["alpha".to_owned(), "beta".to_owned()];
+                evidence.selector = Some("HEAD".to_owned());
+
+                let event: serde_json::Value =
+                    serde_json::from_str(&evidence.event().expect("event must compose").render())
+                        .expect("event must parse");
+
+                let expected: serde_json::Value = serde_json::from_str(
+                    r#"{"kind":"all-functions","queries":["alpha","beta"],"selector":"HEAD"}"#,
+                )
+                .expect("the fixed selection must parse");
+                assert_eq!(event.get("selection"), Some(&expected));
+            }
+
+            #[test]
+            fn preserves_each_legacy_selection_shape() {
+                for (selector, functions, kind) in [
+                    (Some("HEAD"), vec![], "change"),
+                    (None, vec!["alpha"], "functions"),
+                    (Some("HEAD"), vec!["alpha"], "changed-functions"),
+                    (None, vec![], "missing"),
+                ] {
+                    let mut evidence =
+                        super::failure(false).with_schema_version_for_test(SchemaVersion::V9);
+                    evidence.selector = selector.map(str::to_owned);
+                    evidence.functions = functions.iter().map(ToString::to_string).collect();
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+                    let selection = event.get("selection").expect("selection must exist");
+                    assert_eq!(
+                        selection.get("kind").and_then(serde_json::Value::as_str),
+                        Some(kind)
+                    );
+                    assert_eq!(
+                        selection.get("queries"),
+                        Some(&serde_json::to_value(functions).expect("queries must serialize"))
+                    );
+                    assert_eq!(
+                        selection
+                            .get("selector")
+                            .and_then(serde_json::Value::as_str),
+                        selector
+                    );
+                }
+            }
+
+            #[test]
+            fn uses_the_top_level_selector_before_schema_nine() {
+                for selector in [None, Some("HEAD")] {
+                    let mut evidence =
+                        super::failure(false).with_schema_version_for_test(SchemaVersion::V8);
+                    evidence.selector = selector.map(str::to_owned);
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+
+                    assert_eq!(
+                        event.get("selector").and_then(serde_json::Value::as_str),
+                        Some(selector.unwrap_or_default())
+                    );
+                    assert!(event.get("selection").is_none());
+                }
+            }
+
+            #[test]
+            fn preserves_combined_workflow_and_retained_paths() {
+                let mut evidence = super::failure(false);
+                evidence.workflow = Workflow::CoverageMutation;
+                evidence.retained_artifacts = [
+                    AbsolutePath::parse("/tmp/z").expect("the path must parse"),
+                    AbsolutePath::parse("/tmp/a").expect("the path must parse"),
+                ]
+                .into();
+
+                let event: serde_json::Value =
+                    serde_json::from_str(&evidence.event().expect("event must compose").render())
+                        .expect("event must parse");
+                let expected: serde_json::Value = serde_json::from_str(r#"["/tmp/a","/tmp/z"]"#)
+                    .expect("the fixed paths must parse");
+
+                assert_eq!(
+                    event.get("workflow").and_then(serde_json::Value::as_str),
+                    Some("coverage-mutation")
+                );
+                assert!(event.get("mode").is_none());
+                assert_eq!(event.get("retained_artifacts"), Some(&expected));
             }
         }
     }
@@ -9027,6 +9866,41 @@ mod tests {
             }
 
             #[test]
+            fn combined_document_preserves_either_phase_render_refusal() {
+                use crate::evidence::{RunSelection, combined_document};
+
+                let phase = |mode| {
+                    Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                            .expect("the empty phase summary must compose"),
+                    )
+                };
+                let legacy_coverage =
+                    phase(Mode::Coverage).with_schema_version_for_test(SchemaVersion::V12);
+                let coverage = phase(Mode::Coverage);
+                let legacy_mutation =
+                    phase(Mode::Mutation).with_schema_version_for_test(SchemaVersion::V12);
+
+                assert_eq!(
+                    combined_document(&legacy_coverage, None, Some("coverage_failed"), None),
+                    Err(Error::LegacyAllFunctions {
+                        schema_version: SchemaVersion::V12
+                    })
+                );
+                assert_eq!(
+                    combined_document(&coverage, Some(&legacy_mutation), None, None),
+                    Err(Error::LegacyAllFunctions {
+                        schema_version: SchemaVersion::V12
+                    })
+                );
+            }
+
+            #[test]
             fn refuses_binary_entrypoints_in_every_older_schema() {
                 use core::ops::Range;
                 let versions: Range<u64> = 1..12;
@@ -10899,6 +11773,322 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "generated closed phase states must compose valid task evidence"
+    )]
+    mod workflow_tasks {
+        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::workflow_tasks;
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            CoverageClaim, Diagnostic, MutationApplicability, Observation, TerminalState,
+        };
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn retains_generated_phase_and_state(mutation in any::<bool>(), refused in any::<bool>()) {
+                let state = if refused {
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("generated task refused"),
+                    }
+                } else if mutation {
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    }
+                } else {
+                    TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(
+                            CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                        ),
+                    }
+                };
+                let run = phase_with_state(mutation, state);
+                let tasks = workflow_tasks(&run);
+                let task: serde_json::Value = serde_json::from_str(
+                    &tasks.first().expect("one generated task must exist").render(),
+                ).expect("the generated task entry must parse");
+
+                prop_assert_eq!(tasks.len(), 1);
+                prop_assert_eq!(
+                    task.pointer("/phase").and_then(serde_json::Value::as_str),
+                    Some(if mutation { "mutation" } else { "coverage" }),
+                );
+                prop_assert_eq!(
+                    task.pointer("/task_kind").and_then(serde_json::Value::as_str),
+                    Some(if mutation { "mutation-unit" } else { "coverage-unit" }),
+                );
+                prop_assert_eq!(
+                    task.pointer("/state").and_then(serde_json::Value::as_str),
+                    Some(if refused { "refused" } else if mutation { "not_applicable" } else { "passed" }),
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "generated closed workflow states must compose valid evidence"
+    )]
+    mod combined_document {
+        use crate::cli::Mode;
+        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::{
+            CombinedMutationRefusal, Error, Run, RunSelection, SchemaVersion, combined_document,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::selector::Selector;
+        use crate::model::task::{
+            CoverageClaim, Diagnostic, MutationApplicability, Observation, RunSummary,
+            TerminalState,
+        };
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn preserves_generated_phase_render_refusals(legacy_coverage in any::<bool>()) {
+                let phase = |mode| {
+                    Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(
+                            super::super::tests::snapshot('a'),
+                            mode,
+                            Vec::new(),
+                        ).expect("the generated empty phase must compose"),
+                    )
+                };
+                let legacy = |mode| phase(mode).with_schema_version_for_test(SchemaVersion::V12);
+                let result = if legacy_coverage {
+                    combined_document(&legacy(Mode::Coverage), None, Some("coverage_failed"), None)
+                } else {
+                    combined_document(&phase(Mode::Coverage), Some(&legacy(Mode::Mutation)), None, None)
+                };
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::LegacyAllFunctions { schema_version: SchemaVersion::V12 }),
+                );
+            }
+
+            #[test]
+            fn distinguishes_generated_empty_coverage_from_nonapplicable_mutation(
+                coverage_empty in any::<bool>(),
+            ) {
+                let coverage = if coverage_empty {
+                    Run::selected(
+                        RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(
+                            super::super::tests::snapshot('a'),
+                            Mode::Coverage,
+                            Vec::new(),
+                        ).expect("the generated empty coverage phase must compose"),
+                    )
+                } else {
+                    phase_with_state(false, TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(
+                            CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                        ),
+                    })
+                };
+                let mutation = phase_with_state(true, TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                });
+                let document = combined_document(&coverage, Some(&mutation), None, None)
+                    .expect("the mixed empty and non-applicable phases must compose");
+                let summary: serde_json::Value = serde_json::from_str(
+                    document.lines().last().expect("the workflow summary must exist"),
+                ).expect("the workflow summary must parse");
+
+                prop_assert_eq!(
+                    summary.pointer("/verdict").and_then(serde_json::Value::as_str),
+                    Some("passed"),
+                );
+            }
+
+            #[test]
+            fn preserves_generated_completed_phase_verdicts(
+                coverage_fails in any::<bool>(),
+                mutation_fails in any::<bool>(),
+            ) {
+                let coverage_state = if coverage_fails {
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("generated coverage refusal"),
+                    }
+                } else {
+                    TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(
+                            CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                        ),
+                    }
+                };
+                let mutation_state = if mutation_fails {
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("generated mutation refusal"),
+                    }
+                } else {
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    }
+                };
+                let coverage = phase_with_state(false, coverage_state);
+                let mutation = phase_with_state(true, mutation_state);
+                let document = combined_document(
+                    &coverage,
+                    Some(&mutation),
+                    None,
+                    None,
+                ).expect("generated completed phases must compose");
+                let events = document.lines().map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .expect("the generated event must parse")
+                }).collect::<Vec<_>>();
+                let summary = events.last().expect("the workflow summary must exist");
+
+                prop_assert_eq!(
+                    summary.pointer("/verdict").and_then(serde_json::Value::as_str),
+                    Some(if coverage_fails || mutation_fails { "failed" } else { "passed" }),
+                );
+                prop_assert_eq!(events.len(), 5);
+            }
+
+            #[test]
+            fn preserves_generated_skipped_mutation_refusals(
+                drift in any::<bool>(),
+                refusal_event in any::<bool>(),
+            ) {
+                let coverage = phase_with_state(false, TerminalState::Passed {
+                    observation: Observation::blank().with_coverage_claim(
+                        CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                    ),
+                });
+                let reason = if drift { "input_drift" } else { "coverage_failed" };
+                let refusal = CombinedMutationRefusal::new(
+                    refusal_event.then_some("{\"event\":\"invocation_failure\"}\n"),
+                    FailureClass::Tooling,
+                    "generated mutation setup refusal",
+                );
+                let document = combined_document(&coverage, None, Some(reason), Some(&refusal))
+                    .expect("a generated skipped phase must compose");
+                let events = document.lines().map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .expect("the generated event must parse")
+                }).collect::<Vec<_>>();
+                let summary = events.last().expect("the workflow summary must exist");
+
+                prop_assert_eq!(events.len(), if refusal_event { 4 } else { 3 });
+                prop_assert_eq!(
+                    summary.pointer("/phases/1/reason").and_then(serde_json::Value::as_str),
+                    Some(reason),
+                );
+            }
+
+            #[test]
+            fn keeps_generated_mutation_state_after_coverage(mutation_runs in any::<bool>(), drift in any::<bool>()) {
+                let selection = RunSelection::change(
+                    Selector::parse("HEAD").expect("the selector must parse"),
+                );
+                let phase = |mode| {
+                    Run::selected(
+                        selection.clone(),
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(
+                            super::super::tests::snapshot('a'),
+                            mode,
+                            Vec::new(),
+                        )
+                        .expect("the empty phase must compose"),
+                    )
+                };
+                let coverage = phase(Mode::Coverage);
+                let mutation = mutation_runs.then(|| phase(Mode::Mutation));
+                let reason = if mutation_runs {
+                    None
+                } else if drift {
+                    Some("input_drift")
+                } else {
+                    Some("coverage_failed")
+                };
+                let document = combined_document(&coverage, mutation.as_ref(), reason, None)
+                    .expect("each closed phase state must compose");
+                let mut events = document.lines().map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .expect("each event must parse")
+                });
+                let coverage_event = events.next().expect("Coverage must be first");
+                let second = events.next().expect("the workflow must end with a summary");
+                let final_event = if mutation_runs {
+                    events.next().expect("Mutation must precede the workflow summary")
+                } else {
+                    second.clone()
+                };
+
+                prop_assert!(events.next().is_none());
+                prop_assert_eq!(
+                    coverage_event.pointer("/mode").and_then(serde_json::Value::as_str),
+                    Some("coverage")
+                );
+                prop_assert_eq!(
+                    final_event.pointer("/event").and_then(serde_json::Value::as_str),
+                    Some("workflow_summary")
+                );
+                if mutation_runs {
+                    prop_assert_eq!(
+                        second.pointer("/mode").and_then(serde_json::Value::as_str),
+                        Some("mutation")
+                    );
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/state").and_then(serde_json::Value::as_str),
+                        Some("completed")
+                    );
+                } else {
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/state").and_then(serde_json::Value::as_str),
+                        Some("skipped")
+                    );
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/reason").and_then(serde_json::Value::as_str),
+                        reason
+                    );
+                }
+            }
+        }
+    }
+
+    mod combined_mutation_refusal {
+        mod new {
+            use crate::evidence::CombinedMutationRefusal;
+            use crate::failure::FailureClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_refusal_details(detail in ".{0,48}", has_event in any::<bool>(), tooling in any::<bool>()) {
+                    let event = has_event.then_some("{\"event\":\"invocation_failure\"}\n");
+                    let class = if tooling {
+                        FailureClass::Tooling
+                    } else {
+                        FailureClass::Verification
+                    };
+                    let refusal = CombinedMutationRefusal::new(event, class, &detail);
+
+                    prop_assert_eq!(refusal.event, event);
+                    prop_assert_eq!(refusal.class, class);
+                    prop_assert_eq!(refusal.detail, detail.as_str());
+                }
+            }
+        }
+    }
 
     #[expect(
         clippy::expect_used,
@@ -11242,8 +12432,81 @@ mod proptests {
             }
         }
 
+        mod new_workflow_selection {
+            use super::*;
+            use crate::cli::Workflow;
+
+            proptest! {
+                #[test]
+                fn retains_generated_workflow_refusal_options(
+                    workflow in prop_oneof![
+                        Just(Workflow::Test),
+                        Just(Workflow::Coverage),
+                        Just(Workflow::Mutation),
+                        Just(Workflow::CoverageMutation),
+                    ],
+                    all_functions in any::<bool>(),
+                    fail_fast in any::<bool>(),
+                    verbose in any::<bool>(),
+                    detail in ".{0,32}",
+                ) {
+                    let selector = (!all_functions).then_some("HEAD");
+                    let failure = InvocationFailure::new_workflow_selection(
+                        selector,
+                        &[],
+                        all_functions,
+                        workflow,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast,
+                        verbose,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Preflight,
+                            FailureClass::Tooling,
+                            &detail,
+                        ),
+                        Vec::new(),
+                    );
+                    let event: serde_json::Value = serde_json::from_str(
+                        &failure.event().expect("the generated refusal must compose").render()
+                    ).expect("the event must parse");
+                    let schema = if workflow == Workflow::CoverageMutation {
+                        SchemaVersion::V14
+                    } else {
+                        SchemaVersion::CURRENT
+                    };
+
+                    prop_assert_eq!(failure.workflow, workflow);
+                    prop_assert_eq!(failure.schema_version, schema);
+                    prop_assert_eq!(failure.selector, selector.map(str::to_owned));
+                    prop_assert_eq!(failure.all_functions, all_functions);
+                    prop_assert_eq!(failure.fail_fast, fail_fast);
+                    prop_assert_eq!(failure.verbose, verbose);
+                    prop_assert_eq!(
+                        event.get("schema_version").and_then(serde_json::Value::as_u64),
+                        Some(schema.number())
+                    );
+                    if workflow == Workflow::CoverageMutation {
+                        prop_assert_eq!(
+                            event.get("workflow").and_then(serde_json::Value::as_str),
+                            Some("coverage-mutation")
+                        );
+                        prop_assert!(event.get("mode").is_none());
+                    } else {
+                        prop_assert_eq!(
+                            event.get("mode").and_then(serde_json::Value::as_str),
+                            Some(workflow.name())
+                        );
+                        prop_assert!(event.get("workflow").is_none());
+                    }
+                }
+            }
+        }
+
         mod event {
             use super::*;
+            use crate::cli::Workflow;
+            use crate::model::repository::AbsolutePath;
+            use proptest::collection::vec;
 
             proptest! {
                 #[test]
@@ -11271,6 +12534,110 @@ mod proptests {
 
                     prop_assert!(rendered.contains(&detail_field));
                     prop_assert!(rendered.contains("\"kind\":\"all-functions\""));
+                }
+
+                #[test]
+                fn preserves_generated_selection_and_workflow(
+                    schema_number in 1..=SchemaVersion::V14.number(),
+                    selector in any::<bool>(),
+                    functions in vec("[a-z]{1,8}", 0..3),
+                    all_functions in any::<bool>(),
+                    combined in any::<bool>(),
+                    artifact in "[a-z]{1,8}",
+                ) {
+                    let selector_text = selector.then_some("HEAD");
+                    let workflow = if combined {
+                        Workflow::CoverageMutation
+                    } else {
+                        Workflow::Test
+                    };
+                    let schema = SchemaVersion::parse(&schema_number.to_string())
+                        .expect("the generated schema must parse");
+                    let evidence = InvocationFailure::new_workflow_selection(
+                        selector_text,
+                        &functions,
+                        all_functions,
+                        workflow,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        false,
+                        false,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Discovery,
+                            FailureClass::Contract,
+                            "inventory refused",
+                        ),
+                        vec![AbsolutePath::parse(&format!("/tmp/{artifact}"))
+                            .expect("the generated absolute path must parse")],
+                    )
+                    .with_schema_version_for_test(schema);
+
+                    if schema < SchemaVersion::V13 && all_functions {
+                        prop_assert_eq!(
+                            evidence.event(),
+                            Err(Error::LegacyAllFunctions { schema_version: schema }),
+                        );
+                        return Ok(());
+                    }
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+                    if schema < SchemaVersion::V9 {
+                        prop_assert_eq!(
+                            event.get("selector").and_then(serde_json::Value::as_str),
+                            Some(selector_text.unwrap_or_default())
+                        );
+                        prop_assert!(event.get("selection").is_none());
+                    } else {
+                        let selection = event.get("selection").expect("selection must exist");
+                        let kind = if all_functions {
+                            "all-functions"
+                        } else {
+                            match (selector, functions.is_empty()) {
+                                (true, true) => "change",
+                                (false, false) => "functions",
+                                (true, false) => "changed-functions",
+                                (false, true) => "missing",
+                            }
+                        };
+                        prop_assert_eq!(
+                            selection.get("kind").and_then(serde_json::Value::as_str),
+                            Some(kind)
+                        );
+                        if all_functions && functions.is_empty() {
+                            prop_assert!(selection.get("queries").is_none());
+                        } else {
+                            prop_assert_eq!(
+                                selection.get("queries"),
+                                Some(&serde_json::to_value(&functions).expect("queries must serialize"))
+                            );
+                        }
+                        prop_assert_eq!(
+                            selection.get("selector").and_then(serde_json::Value::as_str),
+                            selector_text
+                        );
+                    }
+                    if combined {
+                        prop_assert_eq!(
+                            event.get("workflow").and_then(serde_json::Value::as_str),
+                            Some("coverage-mutation")
+                        );
+                        prop_assert!(event.get("mode").is_none());
+                    } else {
+                        prop_assert_eq!(
+                            event.get("mode").and_then(serde_json::Value::as_str),
+                            Some("test")
+                        );
+                        prop_assert!(event.get("workflow").is_none());
+                    }
+                    let retained = event.get("retained_artifacts")
+                        .and_then(serde_json::Value::as_array)
+                        .expect("retained paths must be an array");
+                    let expected_path = format!("/tmp/{artifact}");
+                    prop_assert_eq!(retained.len(), 1);
+                    prop_assert_eq!(retained.first().and_then(serde_json::Value::as_str),
+                        Some(expected_path.as_str()));
                 }
             }
         }
@@ -12289,6 +13656,7 @@ mod proptests {
             const VERSION_11: u64 = 11;
             const VERSION_12: u64 = 12;
             const VERSION_13: u64 = 13;
+            const VERSION_14: u64 = 14;
 
             proptest! {
                 #[test]
@@ -12307,6 +13675,7 @@ mod proptests {
                         Just((SchemaVersion::V11, VERSION_11)),
                         Just((SchemaVersion::V12, VERSION_12)),
                         Just((SchemaVersion::V13, VERSION_13)),
+                        Just((SchemaVersion::V14, VERSION_14)),
                     ],
                 ) {
                     prop_assert_eq!(version.number(), number);
@@ -12335,6 +13704,7 @@ mod proptests {
                         Just(("11", SchemaVersion::V11)),
                         Just(("12", SchemaVersion::V12)),
                         Just(("13", SchemaVersion::V13)),
+                        Just(("14", SchemaVersion::V14)),
                     ],
                 ) {
                     prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -12344,7 +13714,7 @@ mod proptests {
                 fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                     prop_assume!(!matches!(
                         wire.as_str(),
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
                     ));
                     let expected = Error::UnsupportedSchemaVersion {
                         version: wire.clone(),

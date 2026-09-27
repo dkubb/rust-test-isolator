@@ -127,10 +127,10 @@ fn main() -> ExitCode {
         return ExitCode::from(USAGE_EXIT_CODE);
     };
     let request = Request {
-        selector: cli.selector.clone(),
+        selector: cli.effective_selector(),
         functions: cli.functions.clone(),
         all_functions: cli.all_functions,
-        mode: cli.mode(),
+        mode: cli.workflow(),
         jobs: limit,
         fail_fast: cli.fail_fast,
         verbose: cli.verbose,
@@ -154,7 +154,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::{project, run_from_current_directory};
     use core::num::NonZeroUsize;
-    use rust_test_isolator::cli::Mode;
+    use rust_test_isolator::cli::Workflow;
     use rust_test_isolator::failure::{ExitStatus, FailureClass};
     use rust_test_isolator::model::task::JobLimit;
     use rust_test_isolator::pipeline::{Error, Report, Request};
@@ -192,7 +192,7 @@ mod tests {
             selector: Some("HEAD".to_owned()),
             functions: Vec::new(),
             all_functions: false,
-            mode: Mode::Test,
+            mode: Workflow::Test,
             jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
             fail_fast: false,
             verbose: false,

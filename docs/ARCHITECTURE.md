@@ -79,9 +79,9 @@ result, but the command's plan and verdict are mechanical.
 The proposed initial command is:
 
 ```text
-rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast]
+rust-test-isolator [--coverage] [--mutate] [--jobs N] [--fail-fast]
                    [--verbose]
-                   <SELECTOR | --function FUNCTION... | --all-functions>
+                   [SELECTOR | --function FUNCTION... | --all-functions]
 ```
 
 `SELECTOR` is at most one positional value. Its forms are `HEAD`,
@@ -101,8 +101,9 @@ check before root creation or evidence retention. Every query resolves against
 the captured current checkout before any change filtering. A selector alone
 keeps the existing change behavior;
 functions alone directly select those current functions; and the combination
-intersects the Git targets with the resolved function identities. At least one
-selector or function is required unless `--all-functions` is present. The
+intersects the Git targets with the resolved function identities. With none of
+these selection forms, the CLI supplies `HEAD` to every workflow. It does not
+add `HEAD` to an explicit function-only or all-functions selection. The
 exhaustive flag conflicts with both narrowing forms. It inventories the same
 canonical current functions, selects every active supported function in every
 production workspace member, and carries cfg-inactive functions as explicit
@@ -111,8 +112,11 @@ malformed Cargo metadata, and unusable contracts
 refuse before planning. The conventional `--` delimiter before the selector
 is accepted but has no semantic effect.
 
-`--coverage` and `--mutate` conflict. With neither present, the mode is
-`test`. `--jobs` is a non-zero integer and defaults to the platform's available
+With neither verification flag, the workflow runs the `test` task mode.
+Either flag alone runs its named task mode. Both flags select Coverage followed
+by Mutation: selection, discovery, and input capture happen once; Mutation
+starts only after Coverage passes and an intermediate stability check succeeds.
+`--jobs` is a non-zero integer and defaults to the platform's available
 CPU count. `--jobs 1` is the supported serial form. `--fail-fast` changes task
 scheduling and cancellation, not the definition of a passing task.
 `--verbose` renders deterministically ordered skipped-construct diagnostics to
@@ -199,7 +203,8 @@ alone sufficient identity. Owner identity distinguishes same-named methods.
 
 ### 4.4. Execution Types
 
-- `Mode`: test, coverage, or mutation.
+- `Mode`: test, coverage, or mutation task execution.
+- `Workflow`: one of test, coverage, mutation, or coverage then mutation.
 - `TaskId`: stable digest or canonical encoding of mode, function identity,
   test class, and contract scope.
 - `Task`: a fully validated execution request with no discovery left to do.
@@ -883,14 +888,16 @@ for a private function's module-wide public contract. The later 60-second
 budget also became insufficient when the required serial self-dogfood baseline
 ran 42 module-wide tests; 120 seconds is the smallest accepted current budget.
 
-The mutation adapter does not imply the coverage verdict. That is why coverage
-and mutation remain exclusive user-selected modes with distinct claims.
+The mutation adapter does not imply the coverage verdict. The combined
+workflow preserves the distinct claims: it executes Coverage first, checks
+input stability, then executes Mutation through the existing adapter. Its
+phase outcomes contribute to one final workflow verdict.
 
 ## 11. Evidence, Failures, and Exit Status
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V13 object with at least:
+Every standalone planned stdout line is a self-contained schema-V13 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -972,7 +979,7 @@ standard root binary entrypoints. Both unit and property contracts are required
 from integration-test binaries of the same package and target name, even when
 the Rust signature has no explicit parameters. V1 through V11 refuse planned
 reports containing binary-entrypoint targets before composing any event.
-Production emits only V13.
+Standalone production runs emit V13; combined runs end with V14.
 
 Legacy contract-prefix projection has a second, independent integrity rule.
 Within each contract class, equal projected prefixes retain the frozen
@@ -1021,6 +1028,21 @@ cargo-mutants listing. Current-directory and invocation-root creation failures
 occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
+
+A planned combined workflow emits each completed phase as its ordinary V13
+task observations and run summary, in Coverage then Mutation order. Its final
+line is a V14 `workflow_summary` containing ordered phase entries, their
+run IDs and verdicts when completed, phase-tagged terminal task identities,
+the combined verdict, input stability, and cleanup state. A skipped Mutation
+phase has a reason of `coverage_failed`, `interrupted`, `input_drift`, or
+`mutation_refused` and no Mutation run ID or fabricated task observations.
+When Mutation setup refuses after Coverage passed, the completed Coverage
+document remains, source-authored refusal evidence follows when available,
+and the V14 workflow summary records the refusal class and detail. A combined
+refusal before either phase emits one V14 `invocation_failure` with the raw
+selection and `workflow: coverage-mutation`. Standalone V13 documents keep
+their existing shape and meaning. Consumers MUST dispatch on each line's
+`schema_version`.
 
 Schema V13 retains V12's binary-entrypoint visibility, V11's generic owner identity,
 V10's mutation applicability, V9's normalized selection evidence, and V8's

@@ -307,6 +307,10 @@ impl Pin {
     clippy::inline_modules,
     reason = "unit tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's exact Error trait contract repeats the trait and type names"
+)]
 mod tests {
     use super::{Pin, SUPPORTED, parse_first_line};
 
@@ -338,8 +342,81 @@ mod tests {
         RUSTC_NIGHTLY_VERSION,
     ];
 
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::versions::Error;
+
+                    #[test]
+                    fn renders_each_version_failure_with_its_context() {
+                        let probe = Error::Probe {
+                            detail: "process exited 7".to_owned(),
+                        };
+                        assert_eq!(probe.to_string(), "version probe failed: process exited 7");
+
+                        let parse = Error::Parse {
+                            line: "bad\nline".to_owned(),
+                        };
+                        assert_eq!(
+                            parse.to_string(),
+                            "version line \"bad\\nline\" has no tool name and version"
+                        );
+
+                        let unsupported = Error::Unsupported {
+                            expected: "cargo 1".to_owned(),
+                            found: "cargo 2".to_owned(),
+                        };
+                        assert_eq!(
+                            unsupported.to_string(),
+                            "unsupported tool version: expected cargo 1, found cargo 2"
+                        );
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::versions::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn none_of_the_version_errors_has_a_nested_source() {
+                        let failures = [
+                            Error::Probe {
+                                detail: "could not run".to_owned(),
+                            },
+                            Error::Parse {
+                                line: "cargo".to_owned(),
+                            },
+                            Error::Unsupported {
+                                expected: "cargo 1".to_owned(),
+                                found: "cargo 2".to_owned(),
+                            },
+                        ];
+                        for failure in failures {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod parse_first_line {
         use super::{NEXTEST_VERSION, RUSTC_NIGHTLY_VERSION, parse_first_line};
+
+        #[test]
+        fn parses_a_version_without_build_metadata() {
+            let report = parse_first_line("cargo 1.98.1")
+                .expect("a tool and version must form a complete report");
+
+            assert_eq!(report.tool, "cargo");
+            assert_eq!(report.version, "1.98.1");
+            assert_eq!(report.build, None);
+        }
 
         #[test]
         fn parses_a_multi_line_output_from_its_first_line() {
@@ -369,70 +446,119 @@ mod tests {
         }
     }
 
-    mod verify {
-        use super::{CAPTURES, SUPPORTED};
+    mod pin {
+        mod verify {
+            use super::super::{CAPTURES, SUPPORTED};
+            use crate::versions::Error;
 
-        #[test]
-        fn accepts_every_captured_output_against_its_pin() {
-            for (pin, capture) in SUPPORTED.iter().zip(CAPTURES) {
-                pin.verify(capture)
-                    .expect("every captured output must satisfy its pin");
+            #[test]
+            fn accepts_every_captured_output_against_its_pin() {
+                for (pin, capture) in SUPPORTED.iter().zip(CAPTURES) {
+                    pin.verify(capture)
+                        .expect("every captured output must satisfy its pin");
+                }
+            }
+
+            #[test]
+            fn rejects_a_patch_version_drift() {
+                let (pin, capture) = (
+                    SUPPORTED.first().expect("the table is non-empty"),
+                    CAPTURES.first().expect("the captures are non-empty"),
+                );
+                let drifted = capture.replace("1.98.1", "1.97.0");
+                assert!(pin.verify(&drifted).is_err());
+            }
+
+            #[test]
+            fn rejects_a_build_metadata_drift_on_the_pinned_nightly() {
+                let pin = SUPPORTED.last().expect("the table is non-empty");
+                assert!(
+                    pin.verify("rustc 1.100.0-nightly (aaaaaaaaa 2026-05-01)")
+                        .is_err(),
+                    "a different nightly of the same semver must be refused"
+                );
+            }
+
+            #[test]
+            fn rejects_a_different_tool_name() {
+                let pin = SUPPORTED.first().expect("the table is non-empty");
+                assert!(
+                    pin.verify("cargo-nextest-fork 0.9.122 (14513ce84 2026-01-14)")
+                        .is_err()
+                );
+            }
+
+            #[test]
+            fn rejects_unexpected_build_metadata_when_none_is_pinned() {
+                let llvm_cov = SUPPORTED.get(2).expect("the table has the coverage pin");
+                assert!(llvm_cov.verify("cargo-llvm-cov 0.8.7 (deadbeef)").is_err());
+            }
+
+            #[test]
+            fn rejects_an_output_without_a_version() {
+                assert!(matches!(
+                    SUPPORTED[0].verify("cargo"),
+                    Err(Error::Parse { .. })
+                ));
             }
         }
 
-        #[test]
-        fn rejects_a_patch_version_drift() {
-            let (pin, capture) = (
-                SUPPORTED.first().expect("the table is non-empty"),
-                CAPTURES.first().expect("the captures are non-empty"),
-            );
-            let drifted = capture.replace("1.98.1", "1.97.0");
-            assert!(pin.verify(&drifted).is_err());
-        }
+        mod probe {
+            use super::super::{Pin, SUPPORTED};
+            use crate::versions::Error;
 
-        #[test]
-        fn rejects_a_build_metadata_drift_on_the_pinned_nightly() {
-            let pin = SUPPORTED.last().expect("the table is non-empty");
-            assert!(
-                pin.verify("rustc 1.100.0-nightly (aaaaaaaaa 2026-05-01)")
-                    .is_err(),
-                "a different nightly of the same semver must be refused"
-            );
-        }
-
-        #[test]
-        fn rejects_a_different_tool_name() {
-            let pin = SUPPORTED.first().expect("the table is non-empty");
-            assert!(
-                pin.verify("cargo-nextest-fork 0.9.122 (14513ce84 2026-01-14)")
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn rejects_unexpected_build_metadata_when_none_is_pinned() {
-            let llvm_cov = SUPPORTED.get(2).expect("the table has the coverage pin");
-            assert!(llvm_cov.verify("cargo-llvm-cov 0.8.7 (deadbeef)").is_err());
-        }
-    }
-
-    mod probe {
-        use super::{Pin, SUPPORTED};
-
-        #[test]
-        fn every_installed_tool_matches_the_supported_table() {
-            for pin in &SUPPORTED {
-                pin.probe().expect("the installed tool must match its pin");
+            #[test]
+            fn every_installed_tool_matches_the_supported_table() {
+                for pin in &SUPPORTED {
+                    pin.probe().expect("the installed tool must match its pin");
+                }
             }
-        }
 
-        #[test]
-        fn a_missing_program_is_a_probe_failure() {
-            let pin = Pin {
-                program: "rust-test-isolator-no-such-probe",
-                ..*SUPPORTED.first().expect("the table is non-empty")
-            };
-            assert!(pin.probe().is_err());
+            #[test]
+            fn a_missing_program_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "rust-test-isolator-no-such-probe",
+                    ..*SUPPORTED.first().expect("the table is non-empty")
+                };
+                assert!(pin.probe().is_err());
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn a_nonzero_exit_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "exit 7"],
+                    ..SUPPORTED[0]
+                };
+                assert!(
+                    matches!(pin.probe(), Err(Error::Probe { detail }) if detail.contains("exited"))
+                );
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn non_utf8_output_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "printf '\\377'"],
+                    ..SUPPORTED[0]
+                };
+                assert!(
+                    matches!(pin.probe(), Err(Error::Probe { detail }) if detail.contains("non-UTF-8"))
+                );
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn a_successful_process_still_must_match_its_pin() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "printf 'cargo 0.0.0'"],
+                    ..SUPPORTED[0]
+                };
+                assert!(matches!(pin.probe(), Err(Error::Unsupported { .. })));
+            }
         }
     }
 }
@@ -448,10 +574,176 @@ mod tests {
     clippy::inline_modules,
     reason = "property tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's exact Error trait contract repeats the trait and type names"
+)]
 mod proptests {
     use super::parse_first_line;
 
-    mod parse_first_line_properties {
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::versions::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_failure_payloads(
+                            detail in "[a-z\\n]{0,16}",
+                            expected in "[a-z]{0,16}",
+                            found in "[a-z]{0,16}",
+                        ) {
+                            let probe = Error::Probe { detail: detail.clone() };
+                            prop_assert_eq!(probe.to_string(), format!("version probe failed: {detail}"));
+
+                            let parse = Error::Parse { line: detail.clone() };
+                            prop_assert_eq!(
+                                parse.to_string(),
+                                format!("version line {detail:?} has no tool name and version")
+                            );
+
+                            let unsupported = Error::Unsupported {
+                                expected: expected.clone(),
+                                found: found.clone(),
+                            };
+                            prop_assert_eq!(
+                                unsupported.to_string(),
+                                format!("unsupported tool version: expected {expected}, found {found}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod error {
+            mod error {
+                mod source {
+                    use crate::versions::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn generated_version_errors_have_no_nested_source(detail in "[a-z]{0,16}") {
+                            let failures = [
+                                Error::Probe { detail: detail.clone() },
+                                Error::Parse { line: detail.clone() },
+                                Error::Unsupported {
+                                    expected: detail.clone(),
+                                    found: detail,
+                                },
+                            ];
+                            for failure in failures {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod pin {
+        mod verify {
+            use super::super::super::{Error, SUPPORTED};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_each_pin_with_generated_trailing_lines(index in 0..SUPPORTED.len(), tail in "[a-z]{0,12}") {
+                    let pin = SUPPORTED.get(index).expect("generated index is in bounds");
+                    let build = pin.build.map(|value| format!(" {value}")).unwrap_or_default();
+                    let output = format!("{} {}{build}\n{tail}", pin.tool, pin.version);
+                    prop_assert!(pin.verify(&output).is_ok());
+                }
+
+                #[test]
+                fn rejects_a_generated_component_mismatch(index in 0..SUPPORTED.len(), change_tool in any::<bool>(), change_version in any::<bool>()) {
+                    let pin = SUPPORTED.get(index).expect("generated index is in bounds");
+                    let tool = if change_tool { "other-tool" } else { pin.tool };
+                    let version = if !change_tool && change_version { "0.0.0" } else { pin.version };
+                    let build = if !change_tool && !change_version { "other-build" } else { pin.build.unwrap_or("") };
+                    let output = format!("{tool} {version} {build}");
+                    let refused = matches!(pin.verify(&output), Err(Error::Unsupported { .. }));
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn rejects_generated_missing_version(tool in "[a-z]{0,12}") {
+                    let refused = matches!(SUPPORTED[0].verify(&tool), Err(Error::Parse { .. }));
+                    prop_assert!(refused);
+                }
+            }
+        }
+
+        mod probe {
+            use super::super::super::{Error, Pin, SUPPORTED};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn verifies_all_supported_probes_in_generated_order(reverse in any::<bool>()) {
+                    let mut pins = SUPPORTED;
+                    if reverse {
+                        pins.reverse();
+                    }
+                    for pin in pins {
+                        prop_assert!(pin.probe().is_ok());
+                    }
+                }
+            }
+
+            #[cfg(unix)]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn distinguishes_generated_probe_failures(use_alternate_missing in any::<bool>()) {
+                    let missing = Pin {
+                        program: if use_alternate_missing {
+                            "rust-test-isolator-no-such-probe-a"
+                        } else {
+                            "rust-test-isolator-no-such-probe-b"
+                        },
+                        ..SUPPORTED[0]
+                    };
+                    let missing_refused = matches!(missing.probe(), Err(Error::Probe { .. }));
+                    prop_assert!(missing_refused);
+
+                    let nonzero = Pin {
+                        program: "sh",
+                        arguments: &["-c", "exit 7"],
+                        ..SUPPORTED[0]
+                    };
+                    let nonzero_refused = matches!(nonzero.probe(), Err(Error::Probe { detail }) if detail.contains("exited"));
+                    prop_assert!(nonzero_refused);
+
+                    let invalid_utf8 = Pin {
+                        program: "sh",
+                        arguments: &["-c", "printf '\\377'"],
+                        ..SUPPORTED[0]
+                    };
+                    let invalid_utf8_refused = matches!(invalid_utf8.probe(), Err(Error::Probe { detail }) if detail.contains("non-UTF-8"));
+                    prop_assert!(invalid_utf8_refused);
+
+                    let unsupported = Pin {
+                        program: "sh",
+                        arguments: &["-c", "printf 'cargo 0.0.0'"],
+                        ..SUPPORTED[0]
+                    };
+                    let unsupported_refused = matches!(unsupported.probe(), Err(Error::Unsupported { .. }));
+                    prop_assert!(unsupported_refused);
+                }
+            }
+        }
+    }
+
+    mod parse_first_line {
         use super::parse_first_line;
 
         #[test]
