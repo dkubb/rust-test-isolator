@@ -333,6 +333,47 @@ fn validate_name(name: &str) -> Result<(), Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::nextest::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn exposes_the_retained_json_error() {
+                        let source = serde_json::from_str::<bool>("{}")
+                            .expect_err("an object cannot deserialize as a boolean");
+                        let message = source.to_string();
+                        let failure = Error::Parse { source };
+                        let actual = failure
+                            .source()
+                            .expect("the parse cause must exist")
+                            .downcast_ref::<serde_json::Error>()
+                            .expect("the cause must retain its JSON error type");
+                        assert_eq!(actual.to_string(), message);
+                    }
+
+                    #[test]
+                    fn unsafe_names_and_empty_selections_have_no_source() {
+                        for failure in [
+                            Error::UnsafeName {
+                                name: "unsafe)".to_owned(),
+                            },
+                            Error::EmptySelection,
+                        ] {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::{
         FilterMatch, List, MismatchReason, TestId, parse_list, render_binary_exact_filterset,
         render_exact_filterset,
@@ -690,6 +731,44 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    #[expect(
+        clippy::module_inception,
+        reason = "RTI's Error trait contract repeats the trait and type names"
+    )]
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::nextest::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_parse_causes(detail in "[a-z]{0,32}") {
+                            let document = format!("\"{detail}\"");
+                            let source = serde_json::from_str::<bool>(&document)
+                                .expect_err("a JSON string cannot deserialize as a boolean");
+                            let message = source.to_string();
+                            let failure = Error::Parse { source };
+                            let actual = failure.source().expect("the parse cause must exist")
+                                .downcast_ref::<serde_json::Error>()
+                                .expect("the cause must retain its JSON error type");
+                            prop_assert_eq!(actual.to_string(), message);
+                        }
+
+                        #[test]
+                        fn generated_names_do_not_create_error_causes(name in ".{0,32}") {
+                            for failure in [Error::UnsafeName { name }, Error::EmptySelection] {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::render_exact_filterset;
 
     mod render_exact_filterset_properties {
