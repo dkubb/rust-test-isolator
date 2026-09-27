@@ -333,6 +333,111 @@ fn validate_name(name: &str) -> Result<(), Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod list {
+        mod matched {
+            use crate::nextest::{FilterMatch, List, MismatchReason, Suite, TestCase, TestId};
+            use std::collections::BTreeMap;
+
+            fn suite(binary_id: &str, testcases: BTreeMap<String, TestCase>) -> Suite {
+                Suite {
+                    package_name: "fixture".to_owned(),
+                    binary_id: binary_id.to_owned(),
+                    binary_name: "fixture".to_owned(),
+                    kind: "lib".to_owned(),
+                    status: "listed".to_owned(),
+                    testcases,
+                }
+            }
+
+            #[test]
+            fn selects_only_matches_and_orders_by_suite_then_name() {
+                let mut cases = BTreeMap::new();
+                for (name, filter_match, ignored) in [
+                    ("z", FilterMatch::Matches, false),
+                    ("same", FilterMatch::Matches, true),
+                    (
+                        "ignored",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::Ignored,
+                        },
+                        true,
+                    ),
+                    (
+                        "expression",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::Expression,
+                        },
+                        false,
+                    ),
+                    (
+                        "default",
+                        FilterMatch::Mismatch {
+                            reason: MismatchReason::DefaultFilter,
+                        },
+                        false,
+                    ),
+                ] {
+                    cases.insert(
+                        name.to_owned(),
+                        TestCase {
+                            ignored,
+                            filter_match,
+                        },
+                    );
+                }
+                let listing = List {
+                    test_count: u64::MAX,
+                    rust_suites: BTreeMap::from([
+                        ("z".to_owned(), suite("z", cases)),
+                        (
+                            "a".to_owned(),
+                            suite(
+                                "a",
+                                BTreeMap::from([(
+                                    "same".to_owned(),
+                                    TestCase {
+                                        ignored: false,
+                                        filter_match: FilterMatch::Matches,
+                                    },
+                                )]),
+                            ),
+                        ),
+                    ]),
+                };
+                assert_eq!(
+                    listing.matched(),
+                    vec![
+                        TestId {
+                            suite_id: "a".to_owned(),
+                            name: "same".to_owned()
+                        },
+                        TestId {
+                            suite_id: "z".to_owned(),
+                            name: "same".to_owned()
+                        },
+                        TestId {
+                            suite_id: "z".to_owned(),
+                            name: "z".to_owned()
+                        },
+                    ]
+                );
+            }
+
+            #[test]
+            fn empty_inventories_and_empty_suites_select_nothing() {
+                let mut listing = List {
+                    test_count: 0,
+                    rust_suites: BTreeMap::new(),
+                };
+                assert!(listing.matched().is_empty());
+                listing
+                    .rust_suites
+                    .insert("empty".to_owned(), suite("empty", BTreeMap::new()));
+                assert!(listing.matched().is_empty());
+            }
+        }
+    }
+
     #[expect(
         clippy::module_inception,
         reason = "RTI's Error trait contract repeats the trait and type names"
@@ -760,6 +865,58 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    mod list {
+        mod matched {
+            use crate::nextest::{FilterMatch, List, MismatchReason, Suite, TestCase, TestId};
+            use proptest::prelude::*;
+            use proptest::{collection, sample};
+            use std::collections::BTreeMap;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_selection_identity_and_order(
+                    suites in collection::vec(collection::vec((
+                        any::<bool>(), any::<bool>(), sample::select(vec![
+                            MismatchReason::Ignored, MismatchReason::Expression,
+                            MismatchReason::DefaultFilter,
+                        ]),
+                    ), 0..8), 0..8),
+                    test_count in any::<u64>(),
+                    suite_prefix in ".{0,16}",
+                    test_prefix in ".{0,16}",
+                ) {
+                    let mut rust_suites = BTreeMap::new();
+                    let mut expected = Vec::new();
+                    for (suite_index, cases) in suites.into_iter().enumerate().rev() {
+                        let suite_id = format!("{suite_prefix}-{suite_index}");
+                        let mut testcases = BTreeMap::new();
+                        for (test_index, (selected, ignored, reason)) in cases.into_iter().enumerate().rev() {
+                            let name = format!("{test_prefix}-{test_index}");
+                            let filter_match = if selected {
+                                expected.push(TestId { suite_id: suite_id.clone(), name: name.clone() });
+                                FilterMatch::Matches
+                            } else {
+                                FilterMatch::Mismatch { reason }
+                            };
+                            testcases.insert(name, TestCase { ignored, filter_match });
+                        }
+                        rust_suites.insert(suite_id.clone(), Suite {
+                            package_name: "fixture".to_owned(),
+                            binary_id: suite_id,
+                            binary_name: "fixture".to_owned(),
+                            kind: "lib".to_owned(),
+                            status: "listed".to_owned(),
+                            testcases,
+                        });
+                    }
+                    expected.sort_unstable();
+                    let listing = List { test_count, rust_suites };
+                    prop_assert_eq!(listing.matched(), expected);
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::module_inception,
         reason = "RTI's Error trait contract repeats the trait and type names"
