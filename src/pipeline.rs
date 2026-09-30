@@ -15127,7 +15127,8 @@ fn main() {
                 let [
                     llvm_cov,
                     locked,
-                    workspace,
+                    package_flag,
+                    package,
                     target_flag,
                     target,
                     no_cfg_coverage,
@@ -15153,7 +15154,7 @@ fn main() {
                     [
                         llvm_cov.as_str(),
                         locked.as_str(),
-                        workspace.as_str(),
+                        package_flag.as_str(),
                         target_flag.as_str(),
                         no_cfg_coverage.as_str(),
                         no_cfg_coverage_nightly.as_str(),
@@ -15171,7 +15172,7 @@ fn main() {
                     [
                         "llvm-cov",
                         "--locked",
-                        "--workspace",
+                        "--package",
                         "--target",
                         "--no-cfg-coverage",
                         "--no-cfg-coverage-nightly",
@@ -15187,6 +15188,7 @@ fn main() {
                         "-E",
                     ]
                 );
+                assert_eq!(package, "witness");
                 TargetTriple::parse(target).expect("the explicit coverage target must parse");
                 assert!(Path::new(nextest_configuration).is_absolute());
                 self.requests

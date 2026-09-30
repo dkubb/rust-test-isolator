@@ -717,10 +717,10 @@ unsupported until the relevant proof spike establishes an equally strict
 owned-output boundary. Child tools therefore do not modify the permitted
 pre-existing workspace target directory.
 
-Coverage passes `--workspace` at the cargo-llvm-cov driver boundary before it
-forwards the exact one-class filter to nextest. A contract selected from any
-member is therefore built even when the invocation directory is the workspace
-root rather than that member's package directory.
+Coverage passes the task's exact `--package` at the cargo-llvm-cov driver
+boundary before forwarding the one-class filter to nextest. A contract selected
+from any member is built from the workspace root without compiling unrelated
+workspace members.
 
 Without fail-fast, every task reaches a terminal state. With fail-fast, the
 first decisive failure closes the admission queue and requests cancellation of

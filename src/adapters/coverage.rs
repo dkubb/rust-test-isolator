@@ -48,6 +48,7 @@ use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
 use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
+use crate::model::function::PackageName;
 use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
     Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
@@ -851,6 +852,7 @@ impl Context {
 #[inline]
 #[must_use]
 pub fn run_arguments(
+    package: &PackageName,
     filterset: &str,
     report: &Path,
     configuration: &BuildConfiguration,
@@ -859,7 +861,8 @@ pub fn run_arguments(
     vec![
         "llvm-cov".to_owned(),
         "--locked".to_owned(),
-        "--workspace".to_owned(),
+        "--package".to_owned(),
+        package.to_string(),
         "--target".to_owned(),
         configuration.target.text().to_owned(),
         "--no-cfg-coverage".to_owned(),
@@ -988,6 +991,7 @@ where
     let request = ChildRequest {
         program: PROGRAM.to_owned(),
         arguments: run_arguments(
+            &task.target().key().target.package,
             &filterset,
             &report,
             &context.configuration,
@@ -2086,7 +2090,8 @@ mod tests {
             arguments: vec![
                 "llvm-cov".to_owned(),
                 "--locked".to_owned(),
-                "--workspace".to_owned(),
+                "--package".to_owned(),
+                "alpha".to_owned(),
                 "--target".to_owned(),
                 "x86_64-unknown-linux-gnu".to_owned(),
                 "--no-cfg-coverage".to_owned(),
@@ -2473,11 +2478,13 @@ mod tests {
     /// The `run_arguments` contract.
     mod run_arguments {
         use super::{configuration, run_arguments};
+        use crate::model::function::PackageName;
         use std::path::Path;
 
         #[test]
-        fn selects_every_workspace_member_before_forwarding_the_exact_nextest_filter() {
+        fn selects_the_task_package_before_forwarding_the_exact_nextest_filter() {
             let arguments = run_arguments(
+                &PackageName::parse("member").expect("package"),
                 "package(=member) & test(=tests::member)",
                 Path::new("/owned/report.json"),
                 &configuration(),
@@ -2489,7 +2496,8 @@ mod tests {
                 [
                     "llvm-cov",
                     "--locked",
-                    "--workspace",
+                    "--package",
+                    "member",
                     "--target",
                     "x86_64-unknown-linux-gnu",
                     "--no-cfg-coverage",
@@ -5633,6 +5641,7 @@ mod proptests {
     /// The `run_arguments` contract.
     mod run_arguments {
         use super::super::run_arguments;
+        use crate::model::function::PackageName;
         use crate::model::repository::{
             BuildConfiguration, FeatureSelection, Profile, TargetTriple,
         };
@@ -5642,7 +5651,7 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn preserves_generated_axes_while_selecting_the_workspace_once(
+            fn preserves_generated_axes_while_selecting_the_package_once(
                 architecture in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
                 vendor in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
                 system in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
@@ -5664,13 +5673,14 @@ mod proptests {
                 let report = PathBuf::from(format!("/owned/{report_name}.json"));
                 let nextest = PathBuf::from(format!("/owned/{report_name}.toml"));
 
-                let arguments = run_arguments(&filter, &report, &configuration, &nextest);
+                let selected = PackageName::parse(&package).expect("generated package");
+                let arguments = run_arguments(&selected, &filter, &report, &configuration, &nextest);
 
-                let workspace_positions: Vec<_> = arguments
+                let package_positions: Vec<_> = arguments
                     .iter()
                     .enumerate()
                     .filter_map(|(position, argument)| {
-                        (argument == "--workspace").then_some(position)
+                        (argument == "--package").then_some(position)
                     })
                     .collect();
                 let nextest_position = arguments
@@ -5678,12 +5688,14 @@ mod proptests {
                     .position(|argument| argument == "nextest")
                     .expect("the driver subcommand must be present");
                 let expected_target = ["--target".to_owned(), target];
-                prop_assert_eq!(workspace_positions.len(), 1);
-                let workspace_position = workspace_positions
+                prop_assert_eq!(package_positions.len(), 1);
+                prop_assert!(!arguments.iter().any(|argument| argument == "--workspace"));
+                prop_assert!(arguments.windows(2).any(|pair| pair.first().is_some_and(|argument| argument == "--package") && pair.get(1) == Some(&package)));
+                let package_position = package_positions
                     .first()
                     .copied()
-                    .expect("the workspace selector must be present");
-                prop_assert!(workspace_position < nextest_position);
+                    .expect("the package selector must be present");
+                prop_assert!(package_position < nextest_position);
                 prop_assert_eq!(
                     arguments
                         .windows(2)
