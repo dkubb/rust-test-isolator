@@ -1093,10 +1093,8 @@ mod proptests {
         }
     }
 
-    use super::render_exact_filterset;
-
-    mod render_exact_filterset_properties {
-        use super::render_exact_filterset;
+    mod render_exact_filterset {
+        use crate::nextest::render_exact_filterset;
 
         #[test]
         fn every_safe_alphabet_character_renders_inside_its_clause() {
