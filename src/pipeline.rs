@@ -11352,11 +11352,18 @@ fn main() {
         fn install_fixture_with(workspace: &Path, listing: &str, outcomes: &str) {
             fs::create_dir_all(workspace.join(".cargo"))
                 .expect("the Cargo configuration directory must build");
-            fs::create_dir_all(workspace.join("src/bin"))
-                .expect("the alias binary directory must build");
+            // The fake tool is a separate package: its Cargo invocations must
+            // not compile the application whose mutation outcome it supplies.
+            fs::create_dir_all(workspace.join(".cargo/fixture/src"))
+                .expect("the alias package directory must build");
+            fs::write(
+                workspace.join(".cargo/fixture/Cargo.toml"),
+                "[package]\nname = \"witness\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"fixture_mutants\"\npath = \"src/main.rs\"\n\n[workspace]\n",
+            )
+            .expect("the alias package manifest must be writable");
             fs::write(
                 workspace.join(".cargo/config.toml"),
-                "[alias]\nmutants = \"run --quiet --bin fixture_mutants --\"\n",
+                "[alias]\nmutants = \"run --quiet --manifest-path .cargo/fixture/Cargo.toml --bin fixture_mutants --\"\n",
             )
             .expect("the Cargo alias must be writable");
             fs::write(workspace.join(".cargo/listing.json"), listing)
@@ -11364,7 +11371,7 @@ fn main() {
             fs::write(workspace.join(".cargo/outcomes.json"), outcomes)
                 .expect("the outcome fixture must be writable");
             fs::write(
-                workspace.join("src/bin/fixture_mutants.rs"),
+                workspace.join(".cargo/fixture/src/main.rs"),
                 FIXTURE_MUTANTS,
             )
             .expect("the alias binary must be writable");
