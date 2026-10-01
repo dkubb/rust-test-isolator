@@ -4796,6 +4796,79 @@ mod tests {
         }
     }
 
+    /// A cheap listing provider retaining the caller's real artifact authority.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct ListingFixture<'executor>(&'executor ProcessArtifactExecutor);
+
+    #[cfg(unix)]
+    impl Executor for ListingFixture<'_> {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
+            self.0.execute(request)
+        }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, Error> {
+            self.0.execute_cancellable(request, cancellation)
+        }
+    }
+
+    #[cfg(unix)]
+    impl ArtifactExecutor for ListingFixture<'_> {
+        fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
+            self.0.execute_artifact(request)
+        }
+    }
+
+    #[cfg(unix)]
+    impl ListingExecutor for ListingFixture<'_> {
+        fn listing_aggregate_limit(&self) -> NonZeroU64 {
+            self.0.aggregate_limit()
+        }
+
+        fn write_projection(
+            &self,
+            relative: RepositoryPath,
+            document: &[u8],
+            limit: NonZeroU64,
+        ) -> Result<OwnedArtifactPath, ArtifactCause> {
+            self.0.write_input(relative, document, limit)
+        }
+
+        fn listing_request(
+            &self,
+            mut child: ChildRequest,
+            stdout: RepositoryPath,
+            limit: NonZeroU64,
+        ) -> ArtifactRequest {
+            assert_eq!(child.program, "cargo");
+            assert_eq!(child.arguments.first().map(String::as_str), Some("mutants"));
+            // Substitute the provider before minting the request: the retained
+            // command must describe the native child that actually streamed JSON.
+            child.program = "cat".to_owned();
+            child.arguments = vec![
+                child
+                    .directory
+                    .join(".cargo/listing.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            self.0.listing_request(child, stdout, limit)
+        }
+
+        fn execute_listing_cancellable(
+            &self,
+            request: &ArtifactRequest,
+            cancellation: &Cancellation,
+        ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error> {
+            self.0.execute_artifact_cancellable(request, cancellation)
+        }
+    }
+
     #[derive(Debug)]
     pub(super) struct Fake {
         _fixture: TempDir,
@@ -9622,7 +9695,7 @@ mod tests {
         pub(in crate::adapters::mutation) mod new {
             use super::super::plan_mutation::{
                 ListingBoundary, cargo_alias_workspace, drift_listing_directory, jobs,
-                mutation_selections_fixture_on,
+                mutation_selections_setup_on,
             };
             use super::super::{
                 MutationError, TargetSelections, artifact_executor, contracts, mutation_versions,
@@ -9687,7 +9760,7 @@ mod tests {
                 let listing_workspace = cargo_alias_workspace();
                 let (owned, proving_executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-                let selections = mutation_selections_fixture_on(
+                let selections = mutation_selections_setup_on(
                     &targets,
                     &proving_executor,
                     listing_workspace.path(),
@@ -9717,7 +9790,7 @@ mod tests {
                 let listing_workspace = cargo_alias_workspace();
                 let (owned, proving_executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-                let selections = mutation_selections_fixture_on(
+                let selections = mutation_selections_setup_on(
                     &targets,
                     &proving_executor,
                     listing_workspace.path(),
@@ -9748,7 +9821,7 @@ mod tests {
                 let (_owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
                 let mut selections =
-                    mutation_selections_fixture_on(&targets, &executor, listing_workspace.path());
+                    mutation_selections_setup_on(&targets, &executor, listing_workspace.path());
                 drift_listing_directory(
                     &mut selections,
                     ListingBoundary::Global,
@@ -9766,7 +9839,7 @@ mod tests {
                 let (owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
                 let mut selections =
-                    mutation_selections_fixture_on(&targets, &executor, listing_workspace.path());
+                    mutation_selections_setup_on(&targets, &executor, listing_workspace.path());
                 let (workspace, detail) = match relationship {
                     TopologyRelationship::Equal => (
                         owned.path().to_path_buf(),
@@ -10135,6 +10208,29 @@ mod tests {
                 fail_fast,
             )
             .expect("the mutation plan must build")
+        }
+
+        #[cfg(unix)]
+        pub(super) fn mutation_selections_setup_on(
+            targets: &[TargetFunction],
+            executor: &ProcessArtifactExecutor,
+            workspace: &Path,
+        ) -> TargetSelections {
+            fs::write(
+                workspace.join(".cargo/listing.json"),
+                super::ATTRIBUTION_JSON,
+            )
+            .expect("the attributed listing fixture must be writable");
+            let git = super::Captured;
+            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
+            super::super::acquire_selections_with(
+                &super::ListingFixture(executor),
+                workspace,
+                targets,
+                &snapshot,
+                &super::configuration(),
+            )
+            .expect("the executor must acquire every listing proof")
         }
 
         #[cfg(unix)]
