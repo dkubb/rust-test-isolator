@@ -9454,7 +9454,7 @@ mod tests {
     #[cfg(unix)]
     pub(in crate::adapters::mutation) mod mutation_runner {
         pub(in crate::adapters::mutation) mod execute_with_cancellation {
-            use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_fixture_on};
+            use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_setup_on};
             use super::super::{
                 artifact_executor, execution_input, exercise_observed_error_projection, target,
             };
@@ -9534,7 +9534,7 @@ mod tests {
                 let (_owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
                 let targets = vec![target("double_until")];
-                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let plan = mutation_plan_setup_on(&targets, &executor, workspace.path());
                 let task = plan.plan().tasks().first().expect("the unit task");
                 let input = execution_input(&plan, task.id()).expect("the input must build");
                 let cancellation = Cancellation::new();
@@ -9574,7 +9574,7 @@ mod tests {
                 let (_owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
                 let targets = vec![target("double_until")];
-                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let plan = mutation_plan_setup_on(&targets, &executor, workspace.path());
                 let task = plan.plan().tasks().first().expect("the unit task");
                 let input = execution_input(&plan, task.id()).expect("the input must build");
                 let execute: GeneratedExecution = refuse_generated;
@@ -9599,7 +9599,7 @@ mod tests {
                 let (_owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
                 let targets = vec![target(target_name)];
-                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let plan = mutation_plan_setup_on(&targets, &executor, workspace.path());
                 let expected_tasks = plan
                     .plan()
                     .tasks()
@@ -10206,6 +10206,25 @@ mod tests {
                 selections,
                 jobs,
                 fail_fast,
+            )
+            .expect("the mutation plan must build")
+        }
+
+        /// Prepares an admission/execution plan without compiling its listing provider.
+        /// Native listing-acquisition contracts keep using `mutation_plan_fixture_on`.
+        #[cfg(unix)]
+        pub(super) fn mutation_plan_setup_on(
+            targets: &[TargetFunction],
+            executor: &ProcessArtifactExecutor,
+            workspace: &Path,
+        ) -> MutationPlan {
+            plan_mutation(
+                targets,
+                &contracts(targets),
+                &mutation_versions(),
+                mutation_selections_setup_on(targets, executor, workspace),
+                jobs(),
+                false,
             )
             .expect("the mutation plan must build")
         }
