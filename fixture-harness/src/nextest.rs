@@ -303,17 +303,16 @@ pub fn render_binary_exact_filterset(
 /// Accepts exactly the proven-safe filterset alphabet: ASCII
 /// alphanumerics, underscores, and colons.
 fn validate_name(name: &str) -> Result<(), Error> {
-    let safe = !name.is_empty()
-        && name
+    if name.is_empty()
+        || !name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'));
-    if safe {
-        Ok(())
-    } else {
-        Err(Error::UnsafeName {
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'))
+    {
+        return Err(Error::UnsafeName {
             name: name.to_owned(),
-        })
+        });
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -669,6 +668,63 @@ mod tests {
                 Vec::<TestId>::new(),
                 "a default-filter mask must leave zero matches for the exact selection"
             );
+        }
+    }
+
+    mod render_binary_exact_filterset {
+        use crate::nextest::{Error, render_binary_exact_filterset};
+
+        #[test]
+        fn retains_binary_identity_selection_order_and_duplicates() {
+            let actual = render_binary_exact_filterset(
+                "alpha",
+                &[
+                    ("zeta", "tests::same"),
+                    ("beta", "tests::same"),
+                    ("zeta", "tests::same"),
+                ],
+            )
+            .expect("safe binary-qualified identities must render");
+
+            assert_eq!(
+                actual,
+                "package(=alpha) & ((binary_id(=zeta) & test(=tests::same)) | (binary_id(=beta) & test(=tests::same)) | (binary_id(=zeta) & test(=tests::same)))"
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_selection() {
+            let actual = render_binary_exact_filterset("alpha", &[]);
+
+            assert!(matches!(actual, Err(Error::EmptySelection)));
+        }
+
+        #[test]
+        fn rejects_an_empty_package_before_the_empty_selection() {
+            let actual = render_binary_exact_filterset("", &[]);
+
+            assert!(matches!(actual, Err(Error::UnsafeName { name }) if name.is_empty()));
+        }
+
+        #[test]
+        fn rejects_a_package_metacharacter() {
+            let actual = render_binary_exact_filterset("alpha)", &[("alpha", "tests::same")]);
+
+            assert!(matches!(actual, Err(Error::UnsafeName { name }) if name == "alpha)"));
+        }
+
+        #[test]
+        fn rejects_a_binary_metacharacter_before_the_test_name() {
+            let actual = render_binary_exact_filterset("alpha", &[("alpha)", "tests(evil)")]);
+
+            assert!(matches!(actual, Err(Error::UnsafeName { name }) if name == "alpha)"));
+        }
+
+        #[test]
+        fn rejects_a_test_metacharacter_after_a_safe_binary() {
+            let actual = render_binary_exact_filterset("alpha", &[("alpha", "tests(evil)")]);
+
+            assert!(matches!(actual, Err(Error::UnsafeName { name }) if name == "tests(evil)"));
         }
     }
 
@@ -1093,10 +1149,113 @@ mod proptests {
         }
     }
 
-    use super::render_exact_filterset;
+    mod render_binary_exact_filterset {
+        use crate::nextest::{Error, render_binary_exact_filterset};
+        use proptest::collection;
+        use proptest::prelude::*;
 
-    mod render_exact_filterset_properties {
-        use super::render_exact_filterset;
+        proptest! {
+            #[test]
+            fn generated_identities_preserve_exact_clauses(
+                package in "[A-Za-z0-9_:]{1,24}",
+                identities in collection::vec(
+                    ("[A-Za-z0-9_:]{1,24}", "[A-Za-z0-9_:]{1,24}"), 1..8),
+            ) {
+                let selection: Vec<(&str, &str)> = identities.iter()
+                    .map(|(binary, name)| (binary.as_str(), name.as_str())).collect();
+                let clauses: Vec<String> = identities.iter()
+                    .map(|(binary, name)| format!("(binary_id(={binary}) & test(={name}))")).collect();
+                let expected = format!("package(={package}) & ({})", clauses.join(" | "));
+
+                let actual = render_binary_exact_filterset(&package, &selection)
+                    .expect("generated safe identities must render");
+
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn generated_safe_packages_reject_empty_selection(package in "[A-Za-z0-9_:]{1,24}") {
+                let actual = render_binary_exact_filterset(&package, &[]);
+
+                prop_assert!(matches!(actual, Err(Error::EmptySelection)));
+            }
+
+            #[test]
+            fn generated_unsafe_packages_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_binary_exact_filterset(&name, &[("alpha", "tests::same")]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe package must be retained exactly");
+            }
+
+            #[test]
+            fn generated_unsafe_binaries_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_binary_exact_filterset("alpha", &[(name.as_str(), "tests::same")]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe binary must be retained exactly");
+            }
+
+            #[test]
+            fn generated_unsafe_tests_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_binary_exact_filterset("alpha", &[("alpha", name.as_str())]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe test must be retained exactly");
+            }
+        }
+    }
+
+    mod render_exact_filterset {
+        use crate::nextest::{Error, render_exact_filterset};
+        use proptest::collection;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_names_preserve_exact_selection_order(
+                package in "[A-Za-z0-9_:]{1,24}",
+                names in collection::vec("[A-Za-z0-9_:]{1,24}", 1..8),
+            ) {
+                let selection: Vec<&str> = names.iter().map(String::as_str).collect();
+                let clauses: Vec<String> = names.iter()
+                    .map(|name| format!("test(={name})")).collect();
+                let expected = format!("package(={package}) & ({})", clauses.join(" | "));
+
+                let actual = render_exact_filterset(&package, &selection)
+                    .expect("generated safe selections must render");
+
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn generated_safe_packages_reject_empty_selection(package in "[A-Za-z0-9_:]{1,24}") {
+                let actual = render_exact_filterset(&package, &[]);
+
+                prop_assert!(matches!(actual, Err(Error::EmptySelection)));
+            }
+
+            #[test]
+            fn generated_unsafe_packages_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_exact_filterset(&name, &["tests::same"]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe package must be retained exactly");
+            }
+
+            #[test]
+            fn generated_unsafe_tests_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_exact_filterset("alpha", &["tests::first", name.as_str()]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe test must be retained exactly");
+            }
+        }
 
         #[test]
         fn every_safe_alphabet_character_renders_inside_its_clause() {

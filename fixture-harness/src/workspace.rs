@@ -45,7 +45,7 @@ pub const STABLE_TOOLCHAIN: &str = "1.98.1";
 /// Scrubbing them means an outer `cargo test`, `cargo llvm-cov`, or
 /// nextest invocation can never leak build redirection, coverage
 /// instrumentation, or runner configuration into a fixture run.
-pub const REMOVED_VARIABLES: [&str; 14] = [
+pub const REMOVED_VARIABLES: [&str; 15] = [
     "CARGO",
     "CARGO_HOME",
     "CARGO_LLVM_COV",
@@ -53,6 +53,7 @@ pub const REMOVED_VARIABLES: [&str; 14] = [
     "CARGO_LLVM_COV_TARGET_DIR",
     "CARGO_MANIFEST_DIR",
     "CARGO_MANIFEST_PATH",
+    "CARGO_RESOLVER_LOCKFILE_PATH",
     "CARGO_TARGET_DIR",
     "LLVM_PROFILE_FILE",
     "NEXTEST",
@@ -505,6 +506,21 @@ mod tests {
             use super::super::{REMOVED_VARIABLES, Workspace};
 
             #[test]
+            fn removes_the_outer_resolver_lockfile_path() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+
+                let command = fixture.cargo("1.98.1");
+
+                assert_eq!(
+                    command
+                        .get_envs()
+                        .find(|&(key, _)| key == "CARGO_RESOLVER_LOCKFILE_PATH")
+                        .map(|(_, value)| value),
+                    Some(None)
+                );
+            }
+
+            #[test]
             fn scrubs_the_inherited_tool_environment() {
                 let fixture =
                     Workspace::materialize().expect("the fixture workspace must materialize");
@@ -825,6 +841,10 @@ mod proptests {
                             .any(|(key, value)| key == variable && value.is_none());
                         prop_assert!(removed);
                     }
+                    let lockfile = command.get_envs()
+                        .find(|&(key, _)| key == "CARGO_RESOLVER_LOCKFILE_PATH")
+                        .map(|(_, value)| value);
+                    prop_assert_eq!(lockfile, Some(None));
                 }
             }
         }
