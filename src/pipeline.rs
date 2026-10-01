@@ -3853,20 +3853,6 @@ impl<'invocation> DiscoveryContext<'invocation> {
     }
 }
 
-/// The discovered targets and captured sources of one resolved change.
-#[cfg(test)]
-fn discovered<'runner>(
-    git: &'runner dyn Runner,
-    executor: &dyn Executor,
-    directory: &Path,
-    context: DiscoveryContext<'_>,
-    change: &ResolvedChange,
-    cancellation: &Cancellation,
-) -> Result<CapturedDiscovery<'runner>, Error> {
-    discovered_for_run(git, executor, directory, context, change, cancellation)
-        .map_err(RunFailure::into_primary)
-}
-
 /// Acquires discovery while retaining exact metadata and probe source stages.
 #[cfg(test)]
 #[expect(
@@ -9467,10 +9453,10 @@ mod tests {
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
             PrePlanCancellationCause, Request, ResolvedTargetSelection, RetainedCleanupRefusal,
             RunControl, RunFailure, before_report, build_configuration, cargo_configuration_inputs,
-            coverage_from_attempt, current_functions_from_inputs, current_inventory_from_inputs,
-            discovered, discovered_for_run, dispatch_mode, fixture_source_target,
-            mode_attempt_for_run, mode_summary, prepare_cargo_lockfile, render,
-            selected_discovery_for_run, verified, verified_coverage, verified_for_run,
+            changed_discovery_from_inputs, coverage_from_attempt, current_functions_from_inputs,
+            current_inventory_from_inputs, discovered_for_run, dispatch_mode,
+            fixture_source_target, mode_attempt_for_run, mode_summary, prepare_cargo_lockfile,
+            render, selected_discovery_for_run, verified, verified_coverage, verified_for_run,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -9501,7 +9487,7 @@ mod tests {
             ToolProbe, ToolVersions, Version, fixture_cargo_execution_inputs,
         };
         use crate::model::selection::{FunctionQueries, FunctionQuery};
-        use crate::model::selector::Selector;
+        use crate::model::selector::{ResolvedChange, Selector};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::plan;
         use crate::process::{
@@ -9683,27 +9669,13 @@ mod tests {
                 .expect("the commit must apply");
             repo.write_file("README.md", "changed documentation\n")
                 .expect("the non-Rust change must be written");
-            let executor = ProcessExecutor;
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let selector = Selector::parse("HEAD").expect("the selector must parse");
             let root = snapshot::root(&git).expect("the repository root must resolve");
-            let owned_directory = tempdir().expect("the owned root must build");
-            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
-                .expect("the owned root must parse");
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the non-Rust change must resolve");
-            let build = super::super::fixture_build_configuration();
-            prepare_owned_lockfile(&root, &owned);
-            let captured = discovered(
-                &git,
-                &executor,
-                repo.path(),
-                DiscoveryContext::new(&root, &owned, &build),
-                &change,
-                &Cancellation::new(),
-            )
-            .expect("the empty discovery must complete");
+            let captured = captured_fixture_discovery(&git, &change);
             assertion(&captured, &root)
         }
 
@@ -9724,28 +9696,34 @@ mod tests {
                 &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
             )
             .expect("the Rust change must be written");
-            let executor = ProcessExecutor;
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let selector = Selector::parse("HEAD").expect("the selector must parse");
             let root = snapshot::root(&git).expect("the repository root must resolve");
-            let owned_directory = tempdir().expect("the owned root must build");
-            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
-                .expect("the owned root must parse");
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
-            let build = super::super::fixture_build_configuration();
-            prepare_owned_lockfile(&root, &owned);
-            let captured = discovered(
-                &git,
-                &executor,
-                repo.path(),
-                DiscoveryContext::new(&root, &owned, &build),
-                &change,
-                &Cancellation::new(),
-            )
-            .expect("the changed discovery must complete");
+            let captured = captured_fixture_discovery(&git, &change);
             assertion(&captured, &root)
+        }
+
+        /// Discovers real Git source bytes under this fixture's fixed Cargo
+        /// target and cfg. Downstream boundary tests do not acquire Cargo inputs;
+        /// the public-run integration cases independently exercise that layer.
+        fn captured_fixture_discovery<'runner>(
+            git: &'runner ProcessRunner,
+            change: &ResolvedChange,
+        ) -> CapturedDiscovery<'runner> {
+            let mut target = fixture_source_target();
+            target.target.package =
+                PackageName::parse("witness").expect("the fixture package must parse");
+            target.target.name =
+                TargetName::parse("witness").expect("the fixture target must parse");
+            let configuration = Configuration::new(&["unix"], &[], &[])
+                .expect("the fixture configuration must build");
+            let configurations =
+                Configurations::new(vec![(target.target.package.clone(), configuration)]);
+            changed_discovery_from_inputs(git, change, &[target], &configurations)
+                .expect("the fixture discovery must complete")
         }
 
         /// Establishes the shared lockfile required by lower-level Cargo
