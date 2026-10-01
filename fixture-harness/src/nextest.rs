@@ -303,17 +303,16 @@ pub fn render_binary_exact_filterset(
 /// Accepts exactly the proven-safe filterset alphabet: ASCII
 /// alphanumerics, underscores, and colons.
 fn validate_name(name: &str) -> Result<(), Error> {
-    let safe = !name.is_empty()
-        && name
+    if name.is_empty()
+        || !name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'));
-    if safe {
-        Ok(())
-    } else {
-        Err(Error::UnsafeName {
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'))
+    {
+        return Err(Error::UnsafeName {
             name: name.to_owned(),
-        })
+        });
     }
+    Ok(())
 }
 
 #[cfg(test)]
