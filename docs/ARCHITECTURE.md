@@ -887,6 +887,9 @@ budget was insufficient for a valid self-dogfood baseline that ran 44 tests
 for a private function's module-wide public contract. The later 60-second
 budget also became insufficient when the required serial self-dogfood baseline
 ran 42 module-wide tests; 120 seconds is the smallest accepted current budget.
+Each mutation test run also forwards `--max-fail=1:immediate` so the first
+failing selected test terminates tests still running; a mutant that only hangs
+still times out and fails.
 
 The mutation adapter does not imply the coverage verdict. The combined
 workflow preserves the distinct claims: it executes Coverage first, checks

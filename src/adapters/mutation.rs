@@ -2234,6 +2234,9 @@ fn bind_execution_input<'plan>(
 }
 
 /// Builds the exact cargo-mutants child for one non-empty plan task.
+///
+/// Stops each mutated test run after its first failure and terminates
+/// running tests so unrelated work cannot consume the mutant timeout.
 fn execution_request(
     task: &Task,
     projection: &ExecutionProjection<'_>,
@@ -2268,6 +2271,7 @@ fn execution_request(
         "--config-file".to_owned(),
         nextest_configuration.to_string_lossy().into_owned(),
         IGNORE_DEFAULT_FILTER.to_owned(),
+        "--max-fail=1:immediate".to_owned(),
         "-E".to_owned(),
         filterset.to_owned(),
     ]);
@@ -11711,6 +11715,7 @@ mod tests {
                         "--config-file".to_owned(),
                         format!("{owned_path}/rust-test-isolator-nextest.toml"),
                         "--ignore-default-filter".to_owned(),
+                        "--max-fail=1:immediate".to_owned(),
                         "-E".to_owned(),
                         input.filterset().to_owned(),
                     ],
@@ -11795,6 +11800,7 @@ mod tests {
                     "--config-file".to_owned(),
                     format!("{owned_path}/rust-test-isolator-nextest.toml"),
                     "--ignore-default-filter".to_owned(),
+                    "--max-fail=1:immediate".to_owned(),
                     "-E".to_owned(),
                     input.filterset().to_owned(),
                 ]
@@ -15059,10 +15065,14 @@ mod proptests {
                         pair.first().map(String::as_str) == Some("--timeout")
                             && pair.get(1).map(String::as_str) == Some("120")
                     });
-                    (request.directory, has_timeout)
+                    let has_immediate_cancellation = request.arguments.windows(2).any(|pair| {
+                        pair.first().map(String::as_str) == Some("--max-fail=1:immediate")
+                            && pair.get(1).map(String::as_str) == Some("-E")
+                    });
+                    (request.directory, has_timeout, has_immediate_cancellation)
                 });
 
-                prop_assert_eq!(observed, Ok((workspace, true)));
+                prop_assert_eq!(observed, Ok((workspace, true, true)));
             }
         }
     }
