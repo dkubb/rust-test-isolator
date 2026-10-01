@@ -1211,7 +1211,52 @@ mod proptests {
     }
 
     mod render_exact_filterset {
-        use crate::nextest::render_exact_filterset;
+        use crate::nextest::{Error, render_exact_filterset};
+        use proptest::collection;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_names_preserve_exact_selection_order(
+                package in "[A-Za-z0-9_:]{1,24}",
+                names in collection::vec("[A-Za-z0-9_:]{1,24}", 1..8),
+            ) {
+                let selection: Vec<&str> = names.iter().map(String::as_str).collect();
+                let clauses: Vec<String> = names.iter()
+                    .map(|name| format!("test(={name})")).collect();
+                let expected = format!("package(={package}) & ({})", clauses.join(" | "));
+
+                let actual = render_exact_filterset(&package, &selection)
+                    .expect("generated safe selections must render");
+
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn generated_safe_packages_reject_empty_selection(package in "[A-Za-z0-9_:]{1,24}") {
+                let actual = render_exact_filterset(&package, &[]);
+
+                prop_assert!(matches!(actual, Err(Error::EmptySelection)));
+            }
+
+            #[test]
+            fn generated_unsafe_packages_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_exact_filterset(&name, &["tests::same"]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe package must be retained exactly");
+            }
+
+            #[test]
+            fn generated_unsafe_tests_retain_the_rejected_name(
+                name in prop_oneof![Just(String::new()), "[^A-Za-z0-9_:]"],
+            ) {
+                let actual = render_exact_filterset("alpha", &["tests::first", name.as_str()]);
+
+                prop_assert!(matches!(actual, Err(Error::UnsafeName { name: rejected }) if rejected == name), "the unsafe test must be retained exactly");
+            }
+        }
 
         #[test]
         fn every_safe_alphabet_character_renders_inside_its_clause() {
