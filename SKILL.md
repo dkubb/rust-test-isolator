@@ -246,8 +246,9 @@ The capture runner makes sure that the checkout is clean before and after RTI op
 Coverage `passed` shows zero uncovered applicable functions, lines, regions, and branches for each necessary contract class.
 Keep the JSONL output.
 Without saved counters or reports, do not write that you did offline counter checks.
-Account for exclusions and
-non-applicability. `EMPTY` means no function was verified and cannot qualify
+Record exclusions and non-applicability.
+
+`EMPTY` means no function was verified and cannot qualify
 a Rust behavior change, including a test-only regression. Use applicable
 repository gates for surfaces outside RTI's selected production functions.
 Check the recorded commit sequence remains unchanged after the pass.
