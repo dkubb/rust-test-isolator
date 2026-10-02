@@ -82,10 +82,15 @@ does not establish source provenance; RTI has no `--version` command. When RTI
 itself changes selection behavior, prove a local candidate outside the checkout;
 keep the global installation on `origin/main`.
 
-Set up one evidence directory and this reusable capture driver outside the
-checkout. Replace the verifier and provenance paths with existing qualified
-artifacts. It preserves every attempt, including failed and incomplete runs.
-Embedding the driver lets a consumer use this document without cloning RTI.
+Reuse a reviewed capture runner that preserves checked identities, every
+attempt, exit status, and raw stdout/stderr. Follow user and repository language
+preferences; the Python driver below is an optional example. When substituting
+capture commands, retain the native rebase flags and sequence guards.
+
+For this example, set up one evidence directory and driver outside the checkout.
+Replace the verifier and provenance paths with existing qualified artifacts.
+It preserves every attempt, including failed and incomplete runs. Embedding the
+driver lets a consumer use this document without cloning RTI.
 
 ```bash
 export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
