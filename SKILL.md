@@ -258,7 +258,7 @@ After coverage, make sure that the sequence did not change.
 If the user or repository gives a gate order, obey that order.
 Without that instruction, complete applicable repository coverage and acceptance gates before mutation tests.
 For RTI changes, use the development procedure in [README.md](README.md#development) for repository coverage.
-Always complete coverage of all finalized commits before beginning mutation.
+Always complete coverage on all completed commits before mutation tests.
 
 ```console
 rti_base=$(cat "$RTI_EVIDENCE/base")
