@@ -5128,6 +5128,21 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
     ) -> Result<TerminalState, RunnerFailure> {
         let name = task_root_name(task.id());
         task_root(&self.roots, &name, &task.id().to_string()).and_then(|directory| {
+            match fs::symlink_metadata(&directory) {
+                Ok(_existing) => {
+                    return Err(RunnerFailure::new(
+                        FailureClass::Tooling,
+                        "task target already exists",
+                    ));
+                }
+                Err(source) if source.kind() == io::ErrorKind::NotFound => (),
+                Err(source) => {
+                    return Err(RunnerFailure::new(
+                        FailureClass::Tooling,
+                        &source.to_string(),
+                    ));
+                }
+            }
             let context = Context {
                 package: task.target().key().target.package.clone(),
                 workspace: self.workspace.clone(),
@@ -6635,9 +6650,488 @@ mod tests {
     pub(in crate::pipeline) mod nextest_runner {
         pub(in crate::pipeline) mod task_runner {
             pub(in crate::pipeline) mod run {
+                use self::freshness_fixture::{RUN, TargetState, file_parent_fixture, fixture};
+                use self::scoped_fixture::ScopedCase;
+                use crate::failure::FailureClass;
+                use crate::model::task::{
+                    Capture, ExternalCommand, Observation, TaskFailure, TerminalState, Withheld,
+                };
+                use crate::scheduler::TaskRunner;
+                use std::fs;
+                use std::io;
+                use std::io::ErrorKind;
+                #[cfg(unix)]
+                use std::os::unix::fs::symlink;
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task verdict and child count assertions follow fallible arrangement"
+                )]
+                fn runs_a_fresh_task_target() -> io::Result<()> {
+                    let fixture = fixture(TargetState::Fresh, b"")?;
+                    let arguments = vec![
+                        "nextest".to_owned(),
+                        "run".to_owned(),
+                        "--message-format".to_owned(),
+                        "libtest-json-plus".to_owned(),
+                        "--message-format-version".to_owned(),
+                        "0.1".to_owned(),
+                        "--ignore-default-filter".to_owned(),
+                        "--no-fail-fast".to_owned(),
+                        "-E".to_owned(),
+                        "package(=alpha) & ((binary_id(=alpha) & test(=tests::double::doubles_two)))".to_owned(),
+                        "--package".to_owned(),
+                        "alpha".to_owned(),
+                        "--config-file".to_owned(),
+                        fixture.owned.join("rust-test-isolator-nextest.toml").to_string_lossy().into_owned(),
+                        "--target-dir".to_owned(),
+                        fixture.target.to_string_lossy().into_owned(),
+                        "--target".to_owned(),
+                        "x86_64-unknown-linux-gnu".to_owned(),
+                        "--cargo-profile".to_owned(),
+                        "test".to_owned(),
+                        "--locked".to_owned(),
+                    ];
+                    let expected = TerminalState::Passed {
+                        observation: Observation::captured(
+                            Capture::new(RUN, 464).expect("fixed run capture"),
+                            Capture::empty(),
+                        )
+                        .with_command(ExternalCommand::new("cargo".to_owned(), arguments)),
+                    };
+                    assert!(!fixture.target.exists());
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    assert_eq!(result.expect("completed task"), expected);
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                    assert!(!fixture.target.exists());
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task result and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_existing_directory_without_a_child() -> io::Result<()> {
+                    let bytes = b"preserved";
+                    let fixture = fixture(TargetState::ExistingDirectory, bytes)?;
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(fixture.target.join("unrelated"))?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task result and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_empty_existing_directory_payload_without_a_child() -> io::Result<()> {
+                    let bytes = b"";
+                    let fixture = fixture(TargetState::ExistingDirectory, bytes)?;
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(fixture.target.join("unrelated"))?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task result and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_an_existing_file_without_a_child() -> io::Result<()> {
+                    let bytes = b"foreign file";
+                    let fixture = fixture(TargetState::ExistingFile, bytes)?;
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(&fixture.target)?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task result and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_an_empty_existing_file_without_a_child() -> io::Result<()> {
+                    let bytes = b"";
+                    let fixture = fixture(TargetState::ExistingFile, bytes)?;
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(&fixture.target)?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task refusal and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_a_file_parent_without_a_child() -> io::Result<()> {
+                    let bytes = b"preserved";
+                    let fixture = file_parent_fixture(bytes)?;
+                    let source = fs::symlink_metadata(&fixture.target).expect_err("file parent");
+
+                    let failure =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation)
+                            .expect_err("target lookup refused");
+
+                    assert_eq!(source.kind(), ErrorKind::NotADirectory);
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), source.to_string());
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(fixture.owned)?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task refusal and preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_an_empty_file_parent_without_a_child() -> io::Result<()> {
+                    let bytes = b"";
+                    let fixture = file_parent_fixture(bytes)?;
+                    let source = fs::symlink_metadata(&fixture.target).expect_err("file parent");
+
+                    let failure =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation)
+                            .expect_err("target lookup refused");
+
+                    assert_eq!(source.kind(), ErrorKind::NotADirectory);
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), source.to_string());
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(fixture.owned)?, bytes);
+                    Ok(())
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task refusal and preservation assertions follow fallible arrangement"
+                )]
+                fn refuses_an_occupied_target_before_requested_cancellation() -> io::Result<()> {
+                    let bytes = b"preserved";
+                    let fixture = fixture(TargetState::ExistingFile, bytes)?;
+                    fixture.cancellation.request();
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(&fixture.target)?, bytes);
+                    Ok(())
+                }
+
+                #[cfg(unix)]
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the task refusal and link preservation assertions follow fallible arrangement"
+                )]
+                fn preserves_a_dangling_symlink_without_a_child() -> io::Result<()> {
+                    let fixture = fixture(TargetState::Fresh, b"")?;
+                    let target = &fixture.target;
+                    let missing = fixture.owned.join("missing");
+                    symlink(&missing, target)?;
+                    assert!(!missing.exists());
+                    assert_eq!(fs::read_link(target)?, missing);
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    let failure = result.expect_err("existing target refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), "task target already exists");
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read_link(target)?, missing);
+                    assert!(!missing.exists());
+                    Ok(())
+                }
+
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the fixture's public smart constructors receive fixed valid values"
+                )]
+                #[expect(
+                    clippy::inline_modules,
+                    reason = "arrangement-only helpers are shared by inline unit and property contracts"
+                )]
+                pub(in crate::pipeline) mod freshness_fixture {
+                    use crate::contracts::inventory::SUPPORTED_RUNNER;
+                    use crate::model::contract::{
+                        BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId,
+                        TestId, TestName, Unit,
+                    };
+                    use crate::model::function::{
+                        CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                        ModulePath, Owner, SourceRange, TargetFunction, Visibility,
+                    };
+                    use crate::model::repository::{RepositoryPath, Version};
+                    use crate::model::task::{Capture, Observation, Task, TaskScope};
+                    use crate::pipeline::{
+                        NextestRunner, fixture_build_configuration, fixture_source_target,
+                    };
+                    use crate::plan::task_root_name;
+                    use crate::process::{
+                        Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError,
+                        Executor,
+                    };
+                    use std::fs;
+                    use std::io;
+                    use std::path::PathBuf;
+                    use std::sync::Mutex;
+                    use tempfile::{TempDir, tempdir};
+
+                    const LIST: &str = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
+
+                    /// The complete result stream for the selected unit test.
+                    pub(in crate::pipeline) const RUN: &str = concat!(
+                        r#"{"type":"suite","event":"started","test_count":1,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                        "\n",
+                        r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+                        "\n",
+                        r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+                        "\n",
+                        r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                    );
+
+                    /// Counts actual child requests and supplies valid cold responses.
+                    #[derive(Debug)]
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "unit and property contracts inspect the arranged child count directly"
+                    )]
+                    pub(in crate::pipeline) struct ArtifactExecutor {
+                        pub(in crate::pipeline) calls: Mutex<usize>,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the fake inherits the cancellation admission boundary"
+                    )]
+                    impl Executor for ArtifactExecutor {
+                        #[expect(
+                            clippy::unwrap_in_result,
+                            reason = "the fixture lock, small child count and bounded response cannot overflow"
+                        )]
+                        fn execute(
+                            &self,
+                            request: &ChildRequest,
+                        ) -> Result<ChildResult, ProcessError> {
+                            let mut calls = self.calls.lock().expect("calls");
+                            *calls = calls.checked_add(1).expect("small child count");
+                            drop(calls);
+                            let stdout =
+                                if request.arguments.iter().any(|argument| argument == "list") {
+                                    LIST
+                                } else {
+                                    RUN
+                                };
+                            let count = u64::try_from(stdout.len()).expect("length");
+                            Ok(ChildResult {
+                                completion: Completion::Succeeded,
+                                observation: Observation::captured(
+                                    Capture::new(stdout, count).expect("capture"),
+                                    Capture::empty(),
+                                ),
+                            })
+                        }
+                    }
+
+                    /// The target states arranged by the shared freshness fixture.
+                    #[derive(Clone, Copy, Debug)]
+                    pub(in crate::pipeline) enum TargetState {
+                        Fresh,
+                        ExistingFile,
+                        ExistingDirectory,
+                    }
+
+                    /// Retains the arranged filesystem and public task subject.
+                    #[derive(Debug)]
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "sibling contracts share arrangement and inspect their actual results locally"
+                    )]
+                    pub(in crate::pipeline) struct RunnerFixture {
+                        _root: TempDir,
+                        pub(in crate::pipeline) owned: PathBuf,
+                        pub(in crate::pipeline) target: PathBuf,
+                        pub(in crate::pipeline) runner: NextestRunner<ArtifactExecutor>,
+                        pub(in crate::pipeline) selected: Task,
+                        pub(in crate::pipeline) cancellation: Cancellation,
+                    }
+
+                    /// Arranges one target state without executing or asserting the task.
+                    pub(in crate::pipeline) fn fixture(
+                        state: TargetState,
+                        bytes: &[u8],
+                    ) -> io::Result<RunnerFixture> {
+                        fixture_in(tempdir()?, state, bytes)
+                    }
+
+                    /// Arranges the planned target shape below a caller-owned temporary root.
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        reason = "the pinned runner version is a required fixture value"
+                    )]
+                    pub(in crate::pipeline) fn fixture_in(
+                        root: TempDir,
+                        state: TargetState,
+                        bytes: &[u8],
+                    ) -> io::Result<RunnerFixture> {
+                        let owned = root.path().join("owned");
+                        let workspace = root.path().join("workspace");
+                        fs::create_dir_all(&owned)?;
+                        fs::create_dir_all(&workspace)?;
+                        let selected = task();
+                        let target_directory = owned.join(task_root_name(selected.id()));
+                        match state {
+                            TargetState::Fresh => (),
+                            TargetState::ExistingFile => fs::write(&target_directory, bytes)?,
+                            TargetState::ExistingDirectory => {
+                                fs::create_dir_all(&target_directory)?;
+                                fs::write(target_directory.join("unrelated"), bytes)?;
+                            }
+                        }
+                        let runner = NextestRunner {
+                            executor: ArtifactExecutor {
+                                calls: Mutex::new(0),
+                            },
+                            workspace,
+                            owned: owned.clone(),
+                            runner: Version::parse(SUPPORTED_RUNNER).expect("version"),
+                            lockfile: owned.join("Cargo.lock"),
+                            configuration: fixture_build_configuration(),
+                            roots: vec![(task_root_name(selected.id()), target_directory.clone())],
+                        };
+                        Ok(RunnerFixture {
+                            _root: root,
+                            owned,
+                            target: target_directory,
+                            runner,
+                            selected,
+                            cancellation: Cancellation::new(),
+                        })
+                    }
+
+                    /// Arranges a real file parent without executing or asserting the task.
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        reason = "the pinned runner version is a required fixture value"
+                    )]
+                    pub(in crate::pipeline) fn file_parent_fixture(
+                        bytes: &[u8],
+                    ) -> io::Result<RunnerFixture> {
+                        let root = tempdir()?;
+                        let parent = root.path().join("file");
+                        fs::write(&parent, bytes)?;
+                        let selected = task();
+                        let directory = parent.join(task_root_name(selected.id()));
+                        let runner = NextestRunner {
+                            executor: ArtifactExecutor {
+                                calls: Mutex::new(0),
+                            },
+                            workspace: root.path().to_path_buf(),
+                            owned: parent.clone(),
+                            runner: Version::parse(SUPPORTED_RUNNER).expect("version"),
+                            lockfile: parent.join("Cargo.lock"),
+                            configuration: fixture_build_configuration(),
+                            roots: vec![(task_root_name(selected.id()), directory.clone())],
+                        };
+                        Ok(RunnerFixture {
+                            _root: root,
+                            owned: parent,
+                            target: directory,
+                            runner,
+                            selected,
+                            cancellation: Cancellation::new(),
+                        })
+                    }
+
+                    /// Builds one ordinary unit task through the public contract carriers.
+                    fn task() -> Task {
+                        let cargo_target = fixture_source_target().target;
+                        let key = FunctionKey {
+                            target: cargo_target.clone(),
+                            module_path: ModulePath::default(),
+                            owner: Owner::Free,
+                            name: Identifier::parse("double").expect("name"),
+                        };
+                        let target = TargetFunction::new(
+                            FunctionId {
+                                key: key.clone(),
+                                file: RepositoryPath::parse("src/lib.rs").expect("path"),
+                                span: SourceRange::new(0, 32).expect("span"),
+                            },
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                            &CfgActivity::Active,
+                        )
+                        .expect("target");
+                        let test = TestId {
+                            binary: TestBinaryId {
+                                package: cargo_target.package,
+                                target: cargo_target.name,
+                                kind: BinaryKind::Library,
+                                runner_id: RunnerBinaryId::parse("alpha").expect("runner id"),
+                            },
+                            name: TestName::parse("tests::double::doubles_two").expect("test"),
+                        };
+                        let unit = ContractSet::<Unit>::new(
+                            key.clone(),
+                            ContractPrefix::new(ModulePath::default(), key.name),
+                            vec![test],
+                        )
+                        .expect("contract");
+                        Task::new(target, TaskScope::TestUnit { unit }).expect("task")
+                    }
+                }
+
                 pub(in crate::pipeline) mod scoped_fixture {
                     use crate::contracts::inventory::SUPPORTED_RUNNER;
-                    use crate::failure::FailureClass;
                     use crate::model::contract::{
                         BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId,
                         TestId, TestName, Unit,
@@ -6647,10 +7141,7 @@ mod tests {
                         ModulePath, Owner, PackageName, SourceRange, TargetFunction, Visibility,
                     };
                     use crate::model::repository::{RepositoryPath, Version};
-                    use crate::model::task::{
-                        Capture, FailedExit, Observation, Task, TaskFailure, TaskScope,
-                        TerminalState, Withheld,
-                    };
+                    use crate::model::task::{Capture, FailedExit, Observation, Task, TaskScope};
                     use crate::pipeline::{
                         NextestRunner, fixture_build_configuration, fixture_source_target,
                     };
@@ -6659,10 +7150,12 @@ mod tests {
                         Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError,
                         Executor,
                     };
-                    use crate::scheduler::TaskRunner;
                     use core::num::NonZeroU8;
+                    use std::fs;
+                    use std::io;
                     use std::path::PathBuf;
                     use std::sync::Mutex;
+                    use tempfile::{TempDir, tempdir};
                     const LIST: &str = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
 
                     /// The complete nextest result stream for the exact selected unit test.
@@ -6717,7 +7210,7 @@ mod tests {
                     }
 
                     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-                    enum ScopedCase {
+                    pub(in crate::pipeline) enum ScopedCase {
                         Passed,
                         MissingRoot,
                         Cancelled,
@@ -6727,11 +7220,15 @@ mod tests {
                     }
 
                     #[derive(Debug)]
-                    struct ScopedExecutor {
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "the owning tests inspect recorded requests directly"
+                    )]
+                    pub(in crate::pipeline) struct ScopedExecutor {
                         case: ScopedCase,
                         leaf: String,
                         package: String,
-                        requests: Mutex<Vec<ChildRequest>>,
+                        pub(in crate::pipeline) requests: Mutex<Vec<ChildRequest>>,
                     }
 
                     #[expect(
@@ -6818,28 +7315,168 @@ mod tests {
                         }
                     }
 
-                    /// Checks the exact package/filter and invocation-owned inputs for every child.
-                    fn assert_scoped_requests(
-                        requests: &[ChildRequest],
+                    /// Retains owned arrangement and independent request predicate inputs.
+                    #[derive(Debug)]
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "owning unit and property tests perform their own acts and assertions"
+                    )]
+                    pub(in crate::pipeline) struct ScopedFixture {
+                        _owned: TempDir,
+                        pub(in crate::pipeline) runner: NextestRunner<ScopedExecutor>,
+                        pub(in crate::pipeline) selected: Task,
+                        pub(in crate::pipeline) cancellation: Cancellation,
+                        pub(in crate::pipeline) workspace: PathBuf,
+                        pub(in crate::pipeline) argument_pairs: [[String; 2]; 5],
+                        pub(in crate::pipeline) filter_fragments: [String; 2],
+                        pub(in crate::pipeline) environment_pairs: [(String, String); 2],
+                    }
+
+                    /// Arranges one scoped terminal case without executing or asserting it.
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        reason = "the pinned version and selected task constructors receive known valid fixture values"
+                    )]
+                    pub(in crate::pipeline) fn fixture(
+                        case: ScopedCase,
                         package: &str,
                         leaf: &str,
-                    ) {
-                        for request in requests {
-                            assert_eq!(request.program, "cargo");
-                            assert_eq!(request.directory, PathBuf::from("/workspace"));
+                    ) -> io::Result<ScopedFixture> {
+                        let selected = scoped_task(package, leaf);
+                        let owned = tempdir()?;
+                        let workspace = owned.path().join("workspace");
+                        fs::create_dir_all(&workspace)?;
+                        let target = owned.path().join(task_root_name(selected.id()));
+                        let target_text = target.to_string_lossy().into_owned();
+                        let configuration = owned.path().join("rust-test-isolator-nextest.toml");
+                        let lockfile = owned.path().join("Cargo.lock");
+                        let argument_pairs = [
+                            ["--package".to_owned(), package.to_owned()],
+                            ["--target-dir".to_owned(), target_text.clone()],
+                            [
+                                "--config-file".to_owned(),
+                                configuration.to_string_lossy().into_owned(),
+                            ],
+                            ["--target".to_owned(), "x86_64-unknown-linux-gnu".to_owned()],
+                            ["--cargo-profile".to_owned(), "test".to_owned()],
+                        ];
+                        let filter_fragments = [
+                            format!("package(={package})"),
+                            format!("test(=tests::double::{leaf})"),
+                        ];
+                        let environment_pairs = [
+                            ("CARGO_TARGET_DIR".to_owned(), target_text),
+                            (
+                                "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                                lockfile.to_string_lossy().into_owned(),
+                            ),
+                        ];
+                        let runner = NextestRunner {
+                            executor: ScopedExecutor {
+                                case,
+                                leaf: leaf.to_owned(),
+                                package: package.to_owned(),
+                                requests: Mutex::new(Vec::new()),
+                            },
+                            workspace: workspace.clone(),
+                            owned: owned.path().to_path_buf(),
+                            runner: Version::parse(SUPPORTED_RUNNER).expect("runner"),
+                            lockfile,
+                            configuration: fixture_build_configuration(),
+                            roots: if case == ScopedCase::MissingRoot {
+                                Vec::new()
+                            } else {
+                                vec![(task_root_name(selected.id()), target)]
+                            },
+                        };
+                        let cancellation = Cancellation::new();
+                        if case == ScopedCase::Cancelled {
+                            cancellation.request();
+                        }
+                        Ok(ScopedFixture {
+                            _owned: owned,
+                            runner,
+                            selected,
+                            cancellation,
+                            workspace,
+                            argument_pairs,
+                            filter_fragments,
+                            environment_pairs,
+                        })
+                    }
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the explicit scoped task assertions follow fallible arrangement"
+                )]
+                fn preserves_package_scoping_and_every_scoped_task_transition() -> io::Result<()> {
+                    let cases = [
+                        ScopedCase::Passed,
+                        ScopedCase::MissingRoot,
+                        ScopedCase::Cancelled,
+                        ScopedCase::SpawnFailed,
+                        ScopedCase::MalformedList,
+                        ScopedCase::FailedRun,
+                    ];
+                    for case in cases {
+                        let fixture = scoped_fixture::fixture(case, "member", "doubles_two")?;
+
+                        let result = TaskRunner::run(
+                            &fixture.runner,
+                            &fixture.selected,
+                            &fixture.cancellation,
+                        );
+
+                        let actual = match &result {
+                            Ok(TerminalState::Passed { .. }) => Some(ScopedCase::Passed),
+                            Ok(TerminalState::Withheld {
+                                reason: Withheld::Cancelled,
+                            }) => Some(ScopedCase::Cancelled),
+                            Ok(TerminalState::Failed { failure, .. }) => match failure {
+                                TaskFailure::RunnerFailure { .. } => {
+                                    Some(ScopedCase::MalformedList)
+                                }
+                                TaskFailure::ChildExit { .. } => Some(ScopedCase::FailedRun),
+                                TaskFailure::ZeroTestsSelected
+                                | TaskFailure::SkippedRequiredTests { .. }
+                                | TaskFailure::UncoveredItems { .. }
+                                | TaskFailure::MutationFailures { .. } => None,
+                            },
+                            Err(failure)
+                                if failure.class == FailureClass::Internal
+                                    && failure
+                                        .detail
+                                        .to_string()
+                                        .contains("owns no output root") =>
+                            {
+                                Some(ScopedCase::MissingRoot)
+                            }
+                            Err(failure) if failure.class == FailureClass::Tooling => {
+                                Some(ScopedCase::SpawnFailed)
+                            }
+                            _ => None,
+                        };
+                        assert_eq!(actual, Some(case), "{result:?}");
+                        let requests = fixture.runner.executor.requests.lock().expect("requests");
+                        let expected = match case {
+                            ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
+                            ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
+                            ScopedCase::Passed | ScopedCase::FailedRun => 2,
+                        };
+                        assert_eq!(requests.len(), expected);
+                        for request in requests.iter() {
+                            assert_eq!(request.program.as_str(), "cargo");
+                            assert_eq!(request.directory.as_path(), fixture.workspace.as_path());
                             assert!(
                                 !request
                                     .arguments
                                     .iter()
                                     .any(|argument| argument == "--workspace")
                             );
-                            for pair in [
-                                ["--package", package],
-                                ["--target-dir", "/owned/scoped-target"],
-                                ["--config-file", "/owned/rust-test-isolator-nextest.toml"],
-                                ["--target", "x86_64-unknown-linux-gnu"],
-                                ["--cargo-profile", "test"],
-                            ] {
+                            for pair in &fixture.argument_pairs {
                                 assert!(
                                     request
                                         .arguments
@@ -6860,120 +7497,17 @@ mod tests {
                                 .and_then(|pair| pair.get(1))
                                 .expect("exact filter");
                             assert!(
-                                filter.contains(&format!("package(={package})"))
-                                    && filter.contains(&format!("test(=tests::double::{leaf})"))
+                                fixture
+                                    .filter_fragments
+                                    .iter()
+                                    .all(|fragment| filter.contains(fragment))
                             );
-                            assert!(request.environment.iter().any(|pair| pair
-                                == &(
-                                    "CARGO_TARGET_DIR".to_owned(),
-                                    "/owned/scoped-target".to_owned()
-                                )));
-                            assert!(request.environment.iter().any(|pair| pair
-                                == &(
-                                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                                    "/owned/Cargo.lock".to_owned()
-                                )));
+                            for pair in &fixture.environment_pairs {
+                                assert!(request.environment.iter().any(|entry| entry == pair));
+                            }
                         }
                     }
-
-                    /// Exercises the package-scoped task boundary without starting native children.
-                    pub(in crate::pipeline) fn exercise_scoped_boundary(
-                        reverse: bool,
-                        package: &str,
-                        leaf: &str,
-                    ) {
-                        let mut cases = [
-                            ScopedCase::Passed,
-                            ScopedCase::MissingRoot,
-                            ScopedCase::Cancelled,
-                            ScopedCase::SpawnFailed,
-                            ScopedCase::MalformedList,
-                            ScopedCase::FailedRun,
-                        ];
-                        if reverse {
-                            cases.reverse();
-                        }
-                        for case in cases {
-                            let selected = scoped_task(package, leaf);
-                            let target = PathBuf::from("/owned/scoped-target");
-                            let runner = NextestRunner {
-                                executor: ScopedExecutor {
-                                    case,
-                                    leaf: leaf.to_owned(),
-                                    package: package.to_owned(),
-                                    requests: Mutex::new(Vec::new()),
-                                },
-                                workspace: PathBuf::from("/workspace"),
-                                owned: PathBuf::from("/owned"),
-                                runner: Version::parse(SUPPORTED_RUNNER).expect("runner"),
-                                lockfile: PathBuf::from("/owned/Cargo.lock"),
-                                configuration: fixture_build_configuration(),
-                                roots: if case == ScopedCase::MissingRoot {
-                                    Vec::new()
-                                } else {
-                                    vec![(task_root_name(selected.id()), target.clone())]
-                                },
-                            };
-                            let cancellation = Cancellation::new();
-                            if case == ScopedCase::Cancelled {
-                                cancellation.request();
-                            }
-                            let result = TaskRunner::run(&runner, &selected, &cancellation);
-                            match case {
-                                ScopedCase::Passed => {
-                                    assert!(result.expect("verified task").is_passed());
-                                }
-                                ScopedCase::MissingRoot => {
-                                    let failure = result.expect_err("missing root");
-                                    assert_eq!(failure.class, FailureClass::Internal);
-                                    assert!(
-                                        failure.detail.to_string().contains("owns no output root")
-                                    );
-                                }
-                                ScopedCase::Cancelled => assert!(matches!(
-                                    result,
-                                    Ok(TerminalState::Withheld {
-                                        reason: Withheld::Cancelled
-                                    })
-                                )),
-                                ScopedCase::SpawnFailed => assert_eq!(
-                                    result.expect_err("spawn refusal").class,
-                                    FailureClass::Tooling
-                                ),
-                                ScopedCase::MalformedList => {
-                                    assert!(matches!(
-                                        result,
-                                        Ok(TerminalState::Failed {
-                                            failure: TaskFailure::RunnerFailure { .. },
-                                            ..
-                                        })
-                                    ));
-                                }
-                                ScopedCase::FailedRun => {
-                                    assert!(matches!(
-                                        result,
-                                        Ok(TerminalState::Failed {
-                                            failure: TaskFailure::ChildExit { .. },
-                                            ..
-                                        })
-                                    ));
-                                }
-                            }
-                            let requests = runner.executor.requests.lock().expect("requests");
-                            let expected = match case {
-                                ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
-                                ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
-                                ScopedCase::Passed | ScopedCase::FailedRun => 2,
-                            };
-                            assert_eq!(requests.len(), expected);
-                            assert_scoped_requests(&requests, package, leaf);
-                        }
-                    }
-                }
-
-                #[test]
-                fn preserves_package_scoping_and_every_scoped_task_transition() {
-                    scoped_fixture::exercise_scoped_boundary(false, "member", "doubles_two");
+                    Ok(())
                 }
             }
         }
@@ -20336,12 +20870,241 @@ mod proptests {
     mod nextest_runner {
         mod task_runner {
             mod run {
-                use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::exercise_scoped_boundary;
+                use crate::failure::FailureClass;
+                use crate::model::task::{
+                    Capture, ExternalCommand, Observation, TaskFailure, TerminalState, Withheld,
+                };
+                use crate::pipeline::tests::nextest_runner::task_runner::run::freshness_fixture::{
+                    RUN, TargetState, file_parent_fixture, fixture, fixture_in,
+                };
+                use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::{
+                    ScopedCase, fixture as scoped_fixture,
+                };
+                use crate::scheduler::TaskRunner;
+                use proptest::collection::vec;
                 use proptest::prelude::*;
+                use std::fs;
+                use std::io::ErrorKind;
+                #[cfg(unix)]
+                use std::os::unix::fs::symlink;
+                use tempfile::Builder;
+
+                /// The declared bound for preserved-byte property fixtures.
+                const MAX_PAYLOAD_BYTES: usize = 128;
+
+                /// All byte strings within the fixture's declared in-memory bound.
+                fn payload_valid_broad() -> BoxedStrategy<Vec<u8>> {
+                    vec(any::<u8>(), 0..=MAX_PAYLOAD_BYTES).boxed()
+                }
+
+                /// Empty payloads and strings immediately inside and at the fixture bound.
+                fn payload_valid_biased() -> BoxedStrategy<Vec<u8>> {
+                    prop_oneof![Just(Vec::new()), vec(any::<u8>(), 127..=MAX_PAYLOAD_BYTES)].boxed()
+                }
+
+                /// Payload bytes are unconstrained; invalid cases vary the target state.
+                fn payload_valid() -> BoxedStrategy<Vec<u8>> {
+                    prop_oneof![80 => payload_valid_biased(), 20 => payload_valid_broad()].boxed()
+                }
+
+                /// Fixture-only lowercase names of length 1..=16 bound path setup cost.
+                ///
+                /// Fresh cases vary the temporary root prefix while preserving planned
+                /// task leaves. Link cases vary the exact stored missing-destination path.
+                /// This raw fixture model does not restrict production path admission.
+                fn fixture_name_valid() -> BoxedStrategy<String> {
+                    prop_oneof![80 => "[a-z]|[a-z]{15,16}", 20 => "[a-z]{1,16}"].boxed()
+                }
+
                 proptest! {
                     #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin the task verdict and child count")]
+                    fn runs_every_generated_fresh_target(name in fixture_name_valid()) {
+                        let root = Builder::new().prefix(&format!("rti-fresh-{name}-")).tempdir()?;
+                        let fixture = fixture_in(root, TargetState::Fresh, b"")?;
+                        let target = &fixture.target;
+                        let arguments = vec![
+                            "nextest".to_owned(),
+                            "run".to_owned(),
+                            "--message-format".to_owned(),
+                            "libtest-json-plus".to_owned(),
+                            "--message-format-version".to_owned(),
+                            "0.1".to_owned(),
+                            "--ignore-default-filter".to_owned(),
+                            "--no-fail-fast".to_owned(),
+                            "-E".to_owned(),
+                            "package(=alpha) & ((binary_id(=alpha) & test(=tests::double::doubles_two)))".to_owned(),
+                            "--package".to_owned(),
+                            "alpha".to_owned(),
+                            "--config-file".to_owned(),
+                            fixture.owned.join("rust-test-isolator-nextest.toml").to_string_lossy().into_owned(),
+                            "--target-dir".to_owned(),
+                            target.to_string_lossy().into_owned(),
+                            "--target".to_owned(),
+                            "x86_64-unknown-linux-gnu".to_owned(),
+                            "--cargo-profile".to_owned(),
+                            "test".to_owned(),
+                            "--locked".to_owned(),
+                        ];
+                        let expected = TerminalState::Passed {
+                            observation: Observation::captured(
+                                Capture::new(RUN, 464).expect("fixed run capture"),
+                                Capture::empty(),
+                            )
+                            .with_command(ExternalCommand::new("cargo".to_owned(), arguments)),
+                        };
+                        prop_assert!(!target.exists());
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        prop_assert_eq!(result.expect("completed task"), expected);
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                        prop_assert!(!target.exists());
+                    }
+
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin the task verdict and child count")]
+                    fn preserves_generated_existing_target_refusal(bytes in payload_valid()) {
+                        let fixture = fixture(TargetState::ExistingFile, &bytes)?;
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        let failure = result.expect_err("existing target refused");
+                        prop_assert_eq!(failure.class, FailureClass::Tooling);
+                        prop_assert_eq!(failure.detail.to_string(), "task target already exists");
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::read(&fixture.target)?, bytes);
+                    }
+
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin task admission and preserved payload")]
+                    fn refuses_every_occupied_target_before_requested_cancellation(bytes in payload_valid()) {
+                        let fixture = fixture(TargetState::ExistingFile, &bytes)?;
+                        fixture.cancellation.request();
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        let failure = result.expect_err("existing target refused");
+                        prop_assert_eq!(failure.class, FailureClass::Tooling);
+                        prop_assert_eq!(failure.detail.to_string(), "task target already exists");
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::read(&fixture.target)?, bytes);
+                    }
+
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin the task verdict and child count")]
+                    fn preserves_existing_directories_for_every_generated_payload(bytes in payload_valid()) {
+                        let fixture = fixture(TargetState::ExistingDirectory, &bytes)?;
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        let failure = result.expect_err("existing target refused");
+                        prop_assert_eq!(failure.class, FailureClass::Tooling);
+                        prop_assert_eq!(failure.detail.to_string(), "task target already exists");
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::read(fixture.target.join("unrelated"))?, bytes);
+                    }
+
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin the task verdict and child count")]
+                    fn preserves_every_file_parent_without_starting_a_child(bytes in payload_valid()) {
+                        let fixture = file_parent_fixture(&bytes)?;
+                        let source = fs::symlink_metadata(&fixture.target).expect_err("file parent");
+
+                        let failure = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation).expect_err("target lookup refused");
+
+                        prop_assert_eq!(source.kind(), ErrorKind::NotADirectory);
+                        prop_assert_eq!(failure.class, FailureClass::Tooling);
+                        prop_assert_eq!(failure.detail.to_string(), source.to_string());
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::read(fixture.owned)?, bytes);
+                    }
+                }
+
+                #[cfg(unix)]
+                proptest! {
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the explicit property assertions pin the task refusal and preserved link target")]
+                    fn preserves_every_dangling_symlink_without_starting_a_child(name in fixture_name_valid()) {
+                        let fixture = fixture(TargetState::Fresh, b"")?;
+                        let target = &fixture.target;
+                        let missing = fixture.owned.join(format!("missing-{name}"));
+                        symlink(&missing, target)?;
+                        prop_assert!(!missing.exists());
+                        prop_assert_eq!(&fs::read_link(target)?, &missing);
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        let failure = result.expect_err("existing target refused");
+                        prop_assert_eq!(failure.class, FailureClass::Tooling);
+                        prop_assert_eq!(failure.detail.to_string(), "task target already exists");
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(&fs::read_link(target)?, &missing);
+                        prop_assert!(!missing.exists());
+                    }
+                }
+
+                proptest! {
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "owning property assertions pin every arranged scoped terminal case and child request")]
                     fn preserves_scoped_task_transitions_for_generated_contract_leaves(reverse in any::<bool>(), package in "[a-z]{1,12}", leaf in "[a-z]{1,20}") {
-                        exercise_scoped_boundary(reverse, &package, &leaf);
+                        let mut cases = [
+                            ScopedCase::Passed,
+                            ScopedCase::MissingRoot,
+                            ScopedCase::Cancelled,
+                            ScopedCase::SpawnFailed,
+                            ScopedCase::MalformedList,
+                            ScopedCase::FailedRun,
+                        ];
+                        if reverse {
+                            cases.reverse();
+                        }
+                        for case in cases {
+                            let fixture = scoped_fixture(case, &package, &leaf)?;
+
+                            let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                            let actual = match &result {
+                                Ok(TerminalState::Passed { .. }) => Some(ScopedCase::Passed),
+                                Ok(TerminalState::Withheld { reason: Withheld::Cancelled }) => Some(ScopedCase::Cancelled),
+                                Ok(TerminalState::Failed { failure, .. }) => match failure {
+                                    TaskFailure::RunnerFailure { .. } => Some(ScopedCase::MalformedList),
+                                    TaskFailure::ChildExit { .. } => Some(ScopedCase::FailedRun),
+                                    TaskFailure::ZeroTestsSelected
+                                    | TaskFailure::SkippedRequiredTests { .. }
+                                    | TaskFailure::UncoveredItems { .. }
+                                    | TaskFailure::MutationFailures { .. } => None,
+                                },
+                                Err(failure) if failure.class == FailureClass::Internal
+                                    && failure.detail.to_string().contains("owns no output root") => Some(ScopedCase::MissingRoot),
+                                Err(failure) if failure.class == FailureClass::Tooling => Some(ScopedCase::SpawnFailed),
+                                _ => None,
+                            };
+                            prop_assert_eq!(actual, Some(case), "{:?}", result);
+                            let requests = fixture.runner.executor.requests.lock().expect("requests");
+                            let expected = match case {
+                                ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
+                                ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
+                                ScopedCase::Passed | ScopedCase::FailedRun => 2,
+                            };
+                            prop_assert_eq!(requests.len(), expected);
+                            for request in requests.iter() {
+                                prop_assert_eq!(request.program.as_str(), "cargo");
+                                prop_assert_eq!(request.directory.as_path(), fixture.workspace.as_path());
+                                prop_assert!(!request.arguments.iter().any(|argument| argument == "--workspace"));
+                                for pair in &fixture.argument_pairs {
+                                    prop_assert!(request.arguments.windows(2).any(|arguments| arguments == pair));
+                                }
+                                prop_assert!(request.arguments.iter().any(|argument| argument == "--locked"));
+                                let filter = request.arguments.windows(2)
+                                    .find(|pair| pair.first().is_some_and(|argument| argument == "-E"))
+                                    .and_then(|pair| pair.get(1)).expect("exact filter");
+                                prop_assert!(fixture.filter_fragments.iter().all(|fragment| filter.contains(fragment)));
+                                for pair in &fixture.environment_pairs {
+                                    prop_assert!(request.environment.iter().any(|entry| entry == pair));
+                                }
+                            }
+                        }
                     }
                 }
             }
