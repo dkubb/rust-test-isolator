@@ -5128,6 +5128,21 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
     ) -> Result<TerminalState, RunnerFailure> {
         let name = task_root_name(task.id());
         task_root(&self.roots, &name, &task.id().to_string()).and_then(|directory| {
+            match fs::symlink_metadata(&directory) {
+                Ok(_existing) => {
+                    return Err(RunnerFailure::new(
+                        FailureClass::Tooling,
+                        "task target already exists",
+                    ));
+                }
+                Err(source) if source.kind() == io::ErrorKind::NotFound => (),
+                Err(source) => {
+                    return Err(RunnerFailure::new(
+                        FailureClass::Tooling,
+                        &source.to_string(),
+                    ));
+                }
+            }
             let context = Context {
                 package: task.target().key().target.package.clone(),
                 workspace: self.workspace.clone(),
@@ -6635,6 +6650,242 @@ mod tests {
     pub(in crate::pipeline) mod nextest_runner {
         pub(in crate::pipeline) mod task_runner {
             pub(in crate::pipeline) mod run {
+                use crate::contracts::inventory::SUPPORTED_RUNNER;
+                use crate::failure::FailureClass;
+                use crate::model::contract::{
+                    BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                    TestName, Unit,
+                };
+                use crate::model::function::{
+                    CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+                    Owner, SourceRange, TargetFunction, Visibility,
+                };
+                use crate::model::repository::{RepositoryPath, Version};
+                use crate::model::task::{Capture, Observation, Task, TaskScope, TerminalState};
+                use crate::pipeline::{
+                    NextestRunner, fixture_build_configuration, fixture_source_target,
+                };
+                use crate::plan::task_root_name;
+                use crate::process::{
+                    Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError,
+                    Executor,
+                };
+                use crate::scheduler::TaskRunner;
+                use std::fs;
+                use std::io::ErrorKind;
+                use std::sync::Mutex;
+                use tempfile::tempdir;
+
+                const LIST: &str = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
+
+                /// The complete nextest result stream for the exact selected unit test.
+                const RUN: &str = concat!(
+                    r#"{"type":"suite","event":"started","test_count":1,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                    "\n",
+                    r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+                    "\n",
+                    r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+                    "\n",
+                    r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                );
+
+                /// Counts children while supplying valid ordinary cold responses.
+                #[derive(Debug)]
+                struct ArtifactExecutor {
+                    calls: Mutex<usize>,
+                }
+
+                #[expect(
+                    clippy::missing_trait_methods,
+                    reason = "the fake inherits the cancellation admission boundary"
+                )]
+                impl Executor for ArtifactExecutor {
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        reason = "broken wiring fixtures fail immediately"
+                    )]
+                    fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                        let mut calls = self.calls.lock().expect("calls");
+                        *calls = calls.checked_add(1).expect("small child count");
+                        drop(calls);
+                        let stdout = if request.arguments.iter().any(|argument| argument == "list")
+                        {
+                            LIST
+                        } else {
+                            RUN
+                        };
+                        let count = u64::try_from(stdout.len()).expect("length");
+                        Ok(ChildResult {
+                            completion: Completion::Succeeded,
+                            observation: Observation::captured(
+                                Capture::new(stdout, count).expect("capture"),
+                                Capture::empty(),
+                            ),
+                        })
+                    }
+                }
+
+                /// Builds one ordinary unit task through the public contract carriers.
+                fn task() -> Task {
+                    let cargo_target = fixture_source_target().target;
+                    let key = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("double").expect("name"),
+                    };
+                    let target = TargetFunction::new(
+                        FunctionId {
+                            key: key.clone(),
+                            file: RepositoryPath::parse("src/lib.rs").expect("path"),
+                            span: SourceRange::new(0, 32).expect("span"),
+                        },
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                        &CfgActivity::Active,
+                    )
+                    .expect("target");
+                    let test = TestId {
+                        binary: TestBinaryId {
+                            package: cargo_target.package,
+                            target: cargo_target.name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("alpha").expect("runner id"),
+                        },
+                        name: TestName::parse("tests::double::doubles_two").expect("test"),
+                    };
+                    let unit = ContractSet::<Unit>::new(
+                        key.clone(),
+                        ContractPrefix::new(ModulePath::default(), key.name),
+                        vec![test],
+                    )
+                    .expect("contract");
+                    Task::new(target, TaskScope::TestUnit { unit }).expect("task")
+                }
+
+                #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+                pub(in crate::pipeline) enum TargetState {
+                    Fresh,
+                    ExistingFile,
+                    ExistingDirectory,
+                }
+
+                /// Exercises fresh targets alongside existing file and directory payloads.
+                pub(in crate::pipeline) fn exercise(
+                    state: TargetState,
+                    bytes: &[u8],
+                ) -> (bool, usize) {
+                    let root = tempdir().expect("root");
+                    let owned = root.path().join("owned");
+                    let workspace = root.path().join("workspace");
+                    fs::create_dir_all(&owned).expect("owned");
+                    fs::create_dir_all(&workspace).expect("workspace");
+                    let target_directory = owned.join("task");
+                    if state == TargetState::ExistingDirectory {
+                        fs::create_dir_all(&target_directory).expect("existing directory");
+                        fs::write(target_directory.join("unrelated"), bytes)
+                            .expect("unrelated bytes");
+                    } else if state == TargetState::ExistingFile {
+                        fs::write(&target_directory, bytes).expect("target file");
+                    } else {
+                        assert_eq!(state, TargetState::Fresh);
+                    }
+                    let selected = task();
+                    let runner = NextestRunner {
+                        executor: ArtifactExecutor {
+                            calls: Mutex::new(0),
+                        },
+                        workspace,
+                        owned: owned.clone(),
+                        runner: Version::parse(SUPPORTED_RUNNER).expect("version"),
+                        lockfile: owned.join("Cargo.lock"),
+                        configuration: fixture_build_configuration(),
+                        roots: vec![(task_root_name(selected.id()), target_directory)],
+                    };
+                    let cancellation = Cancellation::new();
+                    let result = TaskRunner::run(&runner, &selected, &cancellation);
+                    let passed = result.as_ref().is_ok_and(TerminalState::is_passed);
+                    let calls = *runner.executor.calls.lock().expect("calls");
+                    if matches!(
+                        state,
+                        TargetState::ExistingFile | TargetState::ExistingDirectory
+                    ) {
+                        let failure = result.as_ref().expect_err("existing target refused");
+                        assert_eq!(failure.class, FailureClass::Tooling);
+                        assert_eq!(failure.detail.to_string(), "task target already exists");
+                    }
+                    if state == TargetState::ExistingDirectory {
+                        assert_eq!(
+                            fs::read(owned.join("task/unrelated"))
+                                .expect("existing target survives"),
+                            bytes
+                        );
+                    }
+                    if state == TargetState::ExistingFile {
+                        assert_eq!(
+                            fs::read(owned.join("task")).expect("existing file survives"),
+                            bytes
+                        );
+                    }
+                    (passed, calls)
+                }
+
+                #[test]
+                fn preserves_existing_directory_without_a_child() {
+                    assert_eq!(
+                        exercise(TargetState::ExistingDirectory, b"preserved"),
+                        (false, 0)
+                    );
+                }
+                #[test]
+                fn preserves_empty_existing_directory_payload_without_a_child() {
+                    assert_eq!(exercise(TargetState::ExistingDirectory, b""), (false, 0));
+                }
+                #[test]
+                fn preserves_an_existing_file_without_a_child() {
+                    assert_eq!(
+                        exercise(TargetState::ExistingFile, b"foreign file"),
+                        (false, 0)
+                    );
+                }
+                #[test]
+                fn preserves_an_empty_existing_file_without_a_child() {
+                    assert_eq!(exercise(TargetState::ExistingFile, b""), (false, 0));
+                }
+                #[test]
+                fn preserves_a_file_parent_without_a_child() {
+                    exercise_file_parent_refusal(b"preserved");
+                    exercise_file_parent_refusal(b"");
+                }
+
+                /// Shares exact file-parent refusal and preservation with both test classes.
+                pub(in crate::pipeline) fn exercise_file_parent_refusal(bytes: &[u8]) {
+                    let root = tempdir().expect("root");
+                    let parent = root.path().join("file");
+                    fs::write(&parent, bytes).expect("file parent");
+                    let directory = parent.join("task");
+                    let source = fs::symlink_metadata(&directory).expect_err("file parent");
+                    assert_eq!(source.kind(), ErrorKind::NotADirectory);
+                    let selected = task();
+                    let runner = NextestRunner {
+                        executor: ArtifactExecutor {
+                            calls: Mutex::new(0),
+                        },
+                        workspace: root.path().to_path_buf(),
+                        owned: root.path().to_path_buf(),
+                        runner: Version::parse(SUPPORTED_RUNNER).expect("version"),
+                        lockfile: root.path().join("Cargo.lock"),
+                        configuration: fixture_build_configuration(),
+                        roots: vec![(task_root_name(selected.id()), directory)],
+                    };
+                    let failure = TaskRunner::run(&runner, &selected, &Cancellation::new())
+                        .expect_err("target lookup refused");
+                    assert_eq!(failure.class, FailureClass::Tooling);
+                    assert_eq!(failure.detail.to_string(), source.to_string());
+                    assert_eq!(*runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(fs::read(parent).expect("parent survives"), bytes);
+                }
+
                 pub(in crate::pipeline) mod scoped_fixture {
                     use crate::contracts::inventory::SUPPORTED_RUNNER;
                     use crate::failure::FailureClass;
@@ -20337,7 +20588,30 @@ mod proptests {
         mod task_runner {
             mod run {
                 use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::exercise_scoped_boundary;
+                use crate::pipeline::tests::nextest_runner::task_runner::run::{
+                    TargetState, exercise, exercise_file_parent_refusal,
+                };
+                use proptest::collection::vec;
                 use proptest::prelude::*;
+                use proptest::test_runner::Config;
+                proptest! {
+                    #![proptest_config(Config::with_cases(16))]
+                    #[test]
+                    fn preserves_generated_cold_fallback_and_existing_target_refusal(existing_target in any::<bool>(), bytes in vec(any::<u8>(), 0..80)) {
+                        let state = if existing_target { TargetState::ExistingFile } else { TargetState::Fresh };
+                        let expected = if existing_target { (false, 0) } else { (true, 2) };
+                        prop_assert_eq!(exercise(state, &bytes), expected);
+                    }
+                    #[test]
+                    fn preserves_existing_directories_for_every_generated_payload(bytes in vec(any::<u8>(), 0..80)) {
+                        prop_assert_eq!(exercise(TargetState::ExistingDirectory, &bytes), (false, 0));
+                    }
+                    #[test]
+                    fn preserves_every_file_parent_without_starting_a_child(bytes in vec(any::<u8>(), 0..80)) {
+                        exercise_file_parent_refusal(&bytes);
+                    }
+                }
+
                 proptest! {
                     #[test]
                     fn preserves_scoped_task_transitions_for_generated_contract_leaves(reverse in any::<bool>(), package in "[a-z]{1,12}", leaf in "[a-z]{1,20}") {
