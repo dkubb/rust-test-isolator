@@ -20,11 +20,12 @@ Complete each step independently.
 An acceptance gate is a repository check that must give satisfactory results.
 Use the changed repository's gates. For RTI changes, use RTI repository gates.
 
-## Write working code
+## Write code that operates correctly
 
-Implement the requested behavior with fast, uninstrumented feedback for touched
-code. Fix failures after each useful step and iterate until feature complete.
-Run neither coverage nor mutation during this pass.
+Write the code for the specified work.
+Use fast tests without instrumentation for changed code.
+Correct errors until the code does all specified work.
+Do not do coverage or mutation tests here.
 
 ```console
 rust-test-isolator HEAD --jobs 4 --fail-fast
