@@ -67,7 +67,7 @@ Remove state that is not necessary.
 Refactor code and tests in different changes.
 The part without changes shows whether the changed part is correct.
 Do not make the visibility of a private function wider only to let RTI select it.
-Exit with feature complete code that is clear enough to review.
+Continue with completed code that is clear.
 
 ## Prepare atomic Git artifacts
 
