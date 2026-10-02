@@ -293,8 +293,9 @@ A combined `--coverage --mutate` command does not complete coverage on all commi
 Examine the commits and receipts independently.
 Complete applicable hosted checks.
 With the user's approval, push or merge the commits.
-Reuse
-complete matching evidence; never rename old receipts to claim a new head.
+If completed evidence agrees with the commits, use it again.
+Do not rename earlier receipts to show verification of a new head.
+
 Keep the historical executed command separate from any normalized replay recipe.
 Metadata-only rewrites can reuse original receipts with a separately verified
 tree, patch, and input mapping; retain the originally checked head. Append
