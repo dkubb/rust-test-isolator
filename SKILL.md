@@ -186,8 +186,12 @@ Reuse unchanged prefix receipts through verified tree/patch/input mappings,
 retaining the original checked head. A receipt still marked `started` is
 incomplete, even if some output exists.
 
-Qualified RTI exit 0 already certifies complete accounting, stable postflight,
-and successful cleanup. Its passed coverage verdict implies zero uncovered
+With a qualified verifier, exit 0 shows that all necessary tasks have satisfactory results or non-applicability that RTI recorded.
+It also shows correct cleanup and captured inputs that did not change.
+RTI exit 0 does not show a clean Git checkout.
+The capture runner makes sure that the checkout is clean before and after RTI operates.
+
+RTI's passed coverage verdict implies zero uncovered
 applicable functions, lines, regions, and branches in each required isolated
 class. Preserve the actual JSONL; when counters or reports were not retained,
 do not claim an independent offline counter check. Account for exclusions and
