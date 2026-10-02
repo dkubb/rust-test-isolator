@@ -268,7 +268,7 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
   --exec 'python3 "$RTI_CAPTURE" mutate' "$rti_base"
 ```
 
-The same qualified verifier, base, and finalized commit sequence must be used.
+Use the same qualified verifier, base SHA, and commit sequence.
 RTI invokes cargo-mutants for selected functions in isolated contract classes.
 Preserve exact mutant accounting.
 
