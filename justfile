@@ -25,7 +25,7 @@ deny:
 
 # Lint the planning documents
 docs-lint:
-    mado check README.md docs >/dev/null
+    mado check --quiet README.md docs
 
 # Format code (fix in place)
 fmt *args:
