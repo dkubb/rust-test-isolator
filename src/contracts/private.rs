@@ -2,14 +2,16 @@
 //!
 //! A private function has no contract module of its own. The
 //! convention never invents `tests::<private_name>`: the mapper finds
-//! every public contract in the same production source module and
-//! scopes the private target to the union of those contracts. Default
-//! and coverage tasks use the unit and property unions; mutation tasks
-//! use the unit union alone.
+//! eligible public contracts in the same Cargo target and logical
+//! module, then scopes the private target to their union.
+//! Default tasks combine the applicable unit and property sets;
+//! coverage and mutation enforce each applicable class independently.
 //!
-//! An empty public scope is a contract failure, not an empty run: a
-//! private function whose module exposes nothing cannot be reached
-//! through any public contract, so there is nothing to verify it with.
+//! An empty eligible public scope is a contract failure, not an empty
+//! run: no eligible public provider exists in the target's logical
+//! module. That structural refusal does not prove that the private
+//! behavior is unreachable through a genuine production entrypoint
+//! or public interface in any supported production configuration.
 //!
 //! The mapping proves convention scope and nothing more. Default mode
 //! makes no dynamic-reachability claim about a private function; only
@@ -34,18 +36,19 @@ use crate::contracts::public::{Contracts, Error, class_set, class_set_optional, 
 use crate::model::contract::{ContractPrefix, Property, Unit};
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 
-/// Maps one private target function onto the public contracts of its
-/// own source module.
+/// Maps one private target function onto the eligible public contracts
+/// of its own Cargo target and logical module.
 ///
-/// `module` lists every function the target's module declares,
-/// including the target itself; only the public ones become scope, and
-/// the private target never scopes itself.
+/// `module` may contain functions from other Cargo targets and logical
+/// modules. Only [`Visibility::PublicContract`] entries with the target's
+/// Cargo target and module path become scope; the private target never
+/// scopes itself.
 ///
 /// # Errors
 ///
-/// Returns a refusal when the module exposes no public contract, a
-/// required scoped class has no test, a selected test is ignored, or the
-/// selected scope contradicts the validated model.
+/// Returns a refusal when no eligible public contract exists, a required
+/// scoped class has no test, a selected test is ignored, or the selected
+/// scope contradicts the validated model.
 #[inline]
 pub fn map_private(
     target: &TargetFunction,
@@ -83,12 +86,13 @@ pub fn map_private(
     }
 }
 
-/// The public contract prefixes of one target's own source module.
+/// The eligible public provider keys and explicit-input classifications
+/// for one private target's Cargo target and logical module.
 ///
 /// # Errors
 ///
-/// Returns [`Error::EmptyPublicScope`] when the module exposes no
-/// public contract other than the private target itself.
+/// Returns [`Error::EmptyPublicScope`] when no eligible public contract
+/// exists.
 #[expect(
     clippy::single_call_fn,
     reason = "the named scope constructor isolates the fail-closed empty-scope rule"
