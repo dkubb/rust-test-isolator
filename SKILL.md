@@ -301,8 +301,9 @@ Record a changed replay command in a different record.
 
 After metadata-only changes, make sure that each receipt's mapping to the new commit is correct before you use it again.
 Keep each receipt's recorded head.
-Append
-completion receipts last, citing matching source evidence and explicit `EMPTY`
-or `N/A` where no Rust function verification ran.
+Write completion receipts last.
+Record the related source evidence.
+Where RTI did no Rust function verification, record `EMPTY` or `N/A`.
+
 After you merge RTI, fetch `origin/main`.
 Install that revision as the global RTI installation.
