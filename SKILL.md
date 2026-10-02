@@ -78,7 +78,8 @@ Use `git-review` to examine the commits.
 
 Where possible, put one public symbol and its tests in each commit.
 Keep a private function with its first caller and the tests of that caller.
-Separate transformation verbs and order dependencies before dependents.
+Put different transformation types in different commits.
+Order dependencies before dependents.
 
 LLMs often stop splitting too early. Search within large symbols and related
 features before starting long verification. A failed cut proves that cut failed,
