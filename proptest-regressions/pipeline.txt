@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+# The cannot_remove label comes from an earlier property shape; retain its
+# RNG seed for replay alongside the empty-bytes case pinned by unit contracts.
+cc 15099c06e1fb2e164935fd90d9ee12510df7e718f3e9c2176966e0d9bee68e91 # shrinks to cannot_remove = false
+cc 3d161e02901b1e5b2f39c267ab9bef29987eede183502cb7215d33fb4bc4ebc1 # shrinks to bytes = []

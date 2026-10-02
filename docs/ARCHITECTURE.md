@@ -719,6 +719,19 @@ unsupported until the relevant proof spike establishes an equally strict
 owned-output boundary. Child tools therefore do not modify the permitted
 pre-existing workspace target directory.
 
+Only unit-bound files inside Cargo's `deps` and `.fingerprint` containers may
+be copied. Workspace and mutable path units rebuild, as do build-script units,
+dynamic procedural macros, and their reverse dependency closure. Closure edges
+use Cargo's unit fingerprints, including renamed dependencies. Generated
+outputs, incremental state, reports, profiles, and verdicts are excluded.
+Cargo checks each retained unit's fingerprint and every selected contract
+executes. Registry and Git source bytes are trusted under the immutable-root
+assumption; cached units do not detect edits to those sources.
+Unsupported depinfo path names, including spaces, backslashes, colons, embedded
+newlines, and other whitespace, cause a seed refusal or rebuild the affected
+unit. Seed build paths exclude these bytes to prevent forged lines in rustc's
+raw rule targets.
+
 Coverage passes the task's exact `--package` at the cargo-llvm-cov driver
 boundary before forwarding the one-class filter to nextest. A contract selected
 from any member is built from the workspace root without compiling unrelated

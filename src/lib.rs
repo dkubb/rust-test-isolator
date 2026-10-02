@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+mod dependency_seed;
+
 /// The command-line surface of ARCHITECTURE Section 3.
 pub mod cli;
 

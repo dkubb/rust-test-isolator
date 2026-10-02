@@ -61,6 +61,7 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{
     self, ContractMap, map_all, preflight as contract_namespace_preflight,
 };
+use crate::dependency_seed;
 use crate::discover::current::{self, intersect_changed, select_current};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 #[cfg(test)]
@@ -1968,6 +1969,8 @@ struct CargoExecutionContext<'invocation> {
     versions: &'invocation ToolVersions,
     /// The effective Cargo axes every child reproduces.
     configuration: &'invocation BuildConfiguration,
+    /// Canonical immutable sources resolved from the captured Cargo home.
+    immutable_roots: &'invocation [PathBuf],
 }
 
 /// The exact ignored, external, and ambient Cargo inputs captured for one run.
@@ -1979,8 +1982,11 @@ struct CapturedCargoInputs {
     environment: configuration::InheritedEnvironment,
     /// Non-secret identity stored in the repository snapshot.
     identity: CargoExecutionInputs,
+    /// Canonical immutable dependency sources from this same Cargo-home capture.
+    immutable_roots: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 impl<'invocation> CargoExecutionContext<'invocation> {
     /// Binds admitted tools to the effective Cargo axes they must reproduce.
     #[inline]
@@ -1992,6 +1998,7 @@ impl<'invocation> CargoExecutionContext<'invocation> {
         Self {
             versions,
             configuration,
+            immutable_roots: &[],
         }
     }
 }
@@ -2332,7 +2339,12 @@ where
                 )
                 .and_then(|(discovery, run_selection)| {
                     let configuration = snapshot.build_configuration().clone();
-                    let cargo = CargoExecutionContext::new(&versions, &configuration);
+                    let cargo = CargoExecutionContext {
+                        versions: &versions,
+                        configuration: &configuration,
+                        immutable_roots: &cargo_inputs.immutable_roots,
+                    };
+
                     invocation_attempt_for_run(
                         executor,
                         &discovery,
@@ -4707,8 +4719,16 @@ where
         .mode
         .single_mode()
         .expect("mode-summary tests require a standalone workflow");
+    let configuration = snapshot.build_configuration().clone();
     mode_attempt_for_run(
-        executor, captured, versions, workspace, owned, snapshot, mode, control,
+        executor,
+        captured,
+        CargoExecutionContext::new(versions, &configuration),
+        workspace,
+        owned,
+        snapshot,
+        mode,
+        control,
     )
     .map(|attempt| attempt.summary)
     .map_err(RunFailure::into_primary)
@@ -4722,7 +4742,7 @@ where
 fn mode_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
@@ -4741,8 +4761,6 @@ where
     contract_namespace_preflight(&preflight_targets, captured.discovery().module_functions())
         .map_err(|source| Error::Contracts { source })
         .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
-    let configuration = snapshot.build_configuration().clone();
-    let cargo = CargoExecutionContext::new(versions, &configuration);
     let workspace_path = workspace.to_string();
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
@@ -4832,7 +4850,7 @@ where
         return mode_attempt_for_run(
             executor,
             captured,
-            cargo.versions,
+            cargo,
             workspace,
             owned,
             snapshot,
@@ -4850,7 +4868,7 @@ where
     let coverage = mode_attempt_for_run(
         executor,
         captured,
-        cargo.versions,
+        cargo,
         workspace,
         owned,
         snapshot.clone(),
@@ -5033,6 +5051,7 @@ where
                 &plan,
                 cargo.versions,
                 cargo.configuration,
+                cargo.immutable_roots,
             ),
             control.cancellation,
         )
@@ -5069,6 +5088,7 @@ fn tasks<E>(
     plan: &Plan,
     versions: &ToolVersions,
     configuration: &BuildConfiguration,
+    immutable_roots: &[PathBuf],
 ) -> NextestRunner<E>
 where
     E: Executor + Sync,
@@ -5093,6 +5113,7 @@ where
         lockfile: owned.join("Cargo.lock"),
         configuration: configuration.clone(),
         roots,
+        immutable_roots: immutable_roots.to_vec(),
     }
 }
 
@@ -5113,6 +5134,8 @@ struct NextestRunner<E> {
     configuration: BuildConfiguration,
     /// Each task's invocation-owned target directory, by root name.
     roots: Vec<(String, PathBuf)>,
+    /// The captured immutable sources allowed into dependency-only task copies.
+    immutable_roots: Vec<PathBuf>,
 }
 
 impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
@@ -5142,6 +5165,14 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
                         &source.to_string(),
                     ));
                 }
+            }
+            if !cancellation.requested() {
+                let _copied = dependency_seed::seed(
+                    &self.owned.join("inventory"),
+                    &directory,
+                    &self.workspace,
+                    &self.immutable_roots,
+                );
             }
             let context = Context {
                 package: task.target().key().target.package.clone(),
@@ -5517,13 +5548,18 @@ fn cargo_configuration_inputs(
         Path::new(&workspace_root.to_string()),
     )
     .map_err(configuration_snapshot_error)?;
-    captured_cargo_inputs(configuration, environment)
+    captured_cargo_inputs(
+        configuration,
+        environment,
+        dependency_seed::immutable_roots(&cargo_home),
+    )
 }
 
 /// Joins captured filesystem and ambient Cargo inputs into one snapshot atom.
 fn captured_cargo_inputs(
     configuration: configuration::ConfigurationInputs,
     environment: configuration::InheritedEnvironment,
+    immutable_roots: Vec<PathBuf>,
 ) -> Result<CapturedCargoInputs, snapshot::Error> {
     let identity = configuration
         .execution_inputs(&environment)
@@ -5532,6 +5568,7 @@ fn captured_cargo_inputs(
         configuration,
         environment,
         identity,
+        immutable_roots,
     })
 }
 
@@ -6661,7 +6698,9 @@ mod tests {
                     Owner, SourceRange, TargetFunction, Visibility,
                 };
                 use crate::model::repository::{RepositoryPath, Version};
-                use crate::model::task::{Capture, Observation, Task, TaskScope, TerminalState};
+                use crate::model::task::{
+                    Capture, Observation, Task, TaskScope, TerminalState, Withheld,
+                };
                 use crate::pipeline::{
                     NextestRunner, fixture_build_configuration, fixture_source_target,
                 };
@@ -6673,6 +6712,7 @@ mod tests {
                 use crate::scheduler::TaskRunner;
                 use std::fs;
                 use std::io::ErrorKind;
+                use std::path::PathBuf;
                 use std::sync::Mutex;
                 use tempfile::tempdir;
 
@@ -6689,9 +6729,11 @@ mod tests {
                     r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
                 );
 
-                /// Counts children while supplying valid ordinary cold responses.
+                /// Checks what the actual runner exposes to both nextest children.
                 #[derive(Debug)]
                 struct ArtifactExecutor {
+                    expected: Option<Vec<u8>>,
+                    target: PathBuf,
                     calls: Mutex<usize>,
                 }
 
@@ -6702,10 +6744,31 @@ mod tests {
                 impl Executor for ArtifactExecutor {
                     #[expect(
                         clippy::unwrap_in_result,
+                        clippy::panic_in_result_fn,
                         reason = "broken wiring fixtures fail immediately"
                     )]
                     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
                         let mut calls = self.calls.lock().expect("calls");
+                        if *calls == 0 {
+                            if let Some(bytes) = &self.expected {
+                                assert_eq!(
+                                    fs::read(
+                                        self.target
+                                            .join("debug/deps/liboutside-000000000000abcd.rlib")
+                                    )
+                                    .expect("seed exposed to child"),
+                                    *bytes
+                                );
+                                fs::write(
+                                    self.target
+                                        .join("debug/deps/liboutside-000000000000abcd.rlib"),
+                                    b"task-private",
+                                )
+                                .expect("private write");
+                            } else {
+                                assert!(!self.target.exists());
+                            }
+                        }
                         *calls = calls.checked_add(1).expect("small child count");
                         drop(calls);
                         let stdout = if request.arguments.iter().any(|argument| argument == "list")
@@ -6764,35 +6827,62 @@ mod tests {
                 }
 
                 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-                pub(in crate::pipeline) enum TargetState {
-                    Fresh,
+                pub(in crate::pipeline) enum SeedState {
+                    Eligible,
+                    Cancelled,
+                    Malformed,
                     ExistingFile,
                     ExistingDirectory,
                 }
 
-                /// Exercises fresh targets alongside existing file and directory payloads.
+                /// Exercises the runner seam with pristine, cold, and existing target states.
                 pub(in crate::pipeline) fn exercise(
-                    state: TargetState,
+                    state: SeedState,
                     bytes: &[u8],
                 ) -> (bool, usize) {
+                    use crate::dependency_seed::fixture_unit;
                     let root = tempdir().expect("root");
                     let owned = root.path().join("owned");
                     let workspace = root.path().join("workspace");
                     fs::create_dir_all(&owned).expect("owned");
                     fs::create_dir_all(&workspace).expect("workspace");
                     let target_directory = owned.join("task");
-                    if state == TargetState::ExistingDirectory {
+                    let seed = owned.join("inventory");
+                    let source = matches!(
+                        state,
+                        SeedState::Eligible | SeedState::Cancelled | SeedState::Malformed
+                    )
+                    .then(|| fixture_unit(&seed, "outside", "000000000000abcd", &[], false));
+                    let immutable_roots = source
+                        .iter()
+                        .map(|fixture| fixture.path().to_path_buf())
+                        .collect();
+                    if matches!(state, SeedState::Eligible | SeedState::Cancelled) {
+                        fs::write(
+                            seed.join("debug/deps/liboutside-000000000000abcd.rlib"),
+                            bytes,
+                        )
+                        .expect("seed");
+                    } else if state == SeedState::Malformed {
+                        fs::write(
+                            seed.join(
+                                "debug/.fingerprint/outside-000000000000abcd/lib-outside.json",
+                            ),
+                            b"malformed",
+                        )
+                        .expect("corrupt seed");
+                    } else if state == SeedState::ExistingDirectory {
                         fs::create_dir_all(&target_directory).expect("existing directory");
                         fs::write(target_directory.join("unrelated"), bytes)
                             .expect("unrelated bytes");
-                    } else if state == TargetState::ExistingFile {
-                        fs::write(&target_directory, bytes).expect("target file");
                     } else {
-                        assert_eq!(state, TargetState::Fresh);
+                        fs::write(&target_directory, bytes).expect("target file");
                     }
                     let selected = task();
                     let runner = NextestRunner {
                         executor: ArtifactExecutor {
+                            expected: (state == SeedState::Eligible).then(|| bytes.to_vec()),
+                            target: target_directory.clone(),
                             calls: Mutex::new(0),
                         },
                         workspace,
@@ -6801,27 +6891,47 @@ mod tests {
                         lockfile: owned.join("Cargo.lock"),
                         configuration: fixture_build_configuration(),
                         roots: vec![(task_root_name(selected.id()), target_directory)],
+                        immutable_roots,
                     };
                     let cancellation = Cancellation::new();
+                    if state == SeedState::Cancelled {
+                        cancellation.interrupt();
+                    }
                     let result = TaskRunner::run(&runner, &selected, &cancellation);
                     let passed = result.as_ref().is_ok_and(TerminalState::is_passed);
                     let calls = *runner.executor.calls.lock().expect("calls");
                     if matches!(
                         state,
-                        TargetState::ExistingFile | TargetState::ExistingDirectory
+                        SeedState::ExistingFile | SeedState::ExistingDirectory
                     ) {
                         let failure = result.as_ref().expect_err("existing target refused");
                         assert_eq!(failure.class, FailureClass::Tooling);
                         assert_eq!(failure.detail.to_string(), "task target already exists");
                     }
-                    if state == TargetState::ExistingDirectory {
+                    if matches!(state, SeedState::Eligible | SeedState::Cancelled) {
+                        assert_eq!(
+                            fs::read(seed.join("debug/deps/liboutside-000000000000abcd.rlib"))
+                                .expect("seed remains"),
+                            bytes
+                        );
+                    }
+                    if state == SeedState::Cancelled {
+                        assert!(matches!(
+                            &result,
+                            Ok(TerminalState::Withheld {
+                                reason: Withheld::Cancelled,
+                            })
+                        ));
+                        assert!(!owned.join("task").exists());
+                    }
+                    if state == SeedState::ExistingDirectory {
                         assert_eq!(
                             fs::read(owned.join("task/unrelated"))
                                 .expect("existing target survives"),
                             bytes
                         );
                     }
-                    if state == TargetState::ExistingFile {
+                    if state == SeedState::ExistingFile {
                         assert_eq!(
                             fs::read(owned.join("task")).expect("existing file survives"),
                             bytes
@@ -6831,26 +6941,46 @@ mod tests {
                 }
 
                 #[test]
+                fn clones_dependencies_without_sharing_child_writes() {
+                    assert_eq!(exercise(SeedState::Eligible, b"dependency"), (true, 2));
+                }
+                #[test]
+                fn clones_empty_dependency_bytes_without_sharing_child_writes() {
+                    assert_eq!(exercise(SeedState::Eligible, b""), (true, 2));
+                }
+                #[test]
+                fn leaves_cancelled_task_target_absent() {
+                    assert_eq!(exercise(SeedState::Cancelled, b"unused"), (false, 0));
+                }
+                #[test]
+                fn runs_cold_after_seed_refusal_without_partial_target() {
+                    assert_eq!(exercise(SeedState::Malformed, b"unused"), (true, 2));
+                }
+                #[test]
+                fn runs_cold_after_seed_refusal_with_empty_fixture_bytes() {
+                    assert_eq!(exercise(SeedState::Malformed, b""), (true, 2));
+                }
+                #[test]
                 fn preserves_existing_directory_without_a_child() {
                     assert_eq!(
-                        exercise(TargetState::ExistingDirectory, b"preserved"),
+                        exercise(SeedState::ExistingDirectory, b"preserved"),
                         (false, 0)
                     );
                 }
                 #[test]
                 fn preserves_empty_existing_directory_payload_without_a_child() {
-                    assert_eq!(exercise(TargetState::ExistingDirectory, b""), (false, 0));
+                    assert_eq!(exercise(SeedState::ExistingDirectory, b""), (false, 0));
                 }
                 #[test]
                 fn preserves_an_existing_file_without_a_child() {
                     assert_eq!(
-                        exercise(TargetState::ExistingFile, b"foreign file"),
+                        exercise(SeedState::ExistingFile, b"foreign file"),
                         (false, 0)
                     );
                 }
                 #[test]
                 fn preserves_an_empty_existing_file_without_a_child() {
-                    assert_eq!(exercise(TargetState::ExistingFile, b""), (false, 0));
+                    assert_eq!(exercise(SeedState::ExistingFile, b""), (false, 0));
                 }
                 #[test]
                 fn preserves_a_file_parent_without_a_child() {
@@ -6869,6 +6999,8 @@ mod tests {
                     let selected = task();
                     let runner = NextestRunner {
                         executor: ArtifactExecutor {
+                            expected: None,
+                            target: directory.clone(),
                             calls: Mutex::new(0),
                         },
                         workspace: root.path().to_path_buf(),
@@ -6877,6 +7009,7 @@ mod tests {
                         lockfile: root.path().join("Cargo.lock"),
                         configuration: fixture_build_configuration(),
                         roots: vec![(task_root_name(selected.id()), directory)],
+                        immutable_roots: Vec::new(),
                     };
                     let failure = TaskRunner::run(&runner, &selected, &Cancellation::new())
                         .expect_err("target lookup refused");
@@ -7164,6 +7297,7 @@ mod tests {
                                 } else {
                                     vec![(task_root_name(selected.id()), target.clone())]
                                 },
+                                immutable_roots: Vec::new(),
                             };
                             let cancellation = Cancellation::new();
                             if case == ScopedCase::Cancelled {
@@ -11152,7 +11286,10 @@ mod tests {
                         document: EMPTY_INVENTORY,
                     },
                     captured,
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
@@ -15518,7 +15655,7 @@ fn main() {
             let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
                 .expect("the fixture environment must capture");
 
-            let error = captured_cargo_inputs(configuration, environment)
+            let error = captured_cargo_inputs(configuration, environment, Vec::new())
                 .expect_err("the identity path must refuse composition");
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
@@ -20589,7 +20726,7 @@ mod proptests {
             mod run {
                 use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::exercise_scoped_boundary;
                 use crate::pipeline::tests::nextest_runner::task_runner::run::{
-                    TargetState, exercise, exercise_file_parent_refusal,
+                    SeedState, exercise, exercise_file_parent_refusal,
                 };
                 use proptest::collection::vec;
                 use proptest::prelude::*;
@@ -20597,14 +20734,22 @@ mod proptests {
                 proptest! {
                     #![proptest_config(Config::with_cases(16))]
                     #[test]
+                    fn preserves_generated_dependency_bytes_and_isolation(bytes in vec(any::<u8>(), 0..80)) {
+                        prop_assert_eq!(exercise(SeedState::Eligible, &bytes), (true, 2));
+                    }
+                    #[test]
                     fn preserves_generated_cold_fallback_and_existing_target_refusal(existing_target in any::<bool>(), bytes in vec(any::<u8>(), 0..80)) {
-                        let state = if existing_target { TargetState::ExistingFile } else { TargetState::Fresh };
+                        let state = if existing_target { SeedState::ExistingFile } else { SeedState::Malformed };
                         let expected = if existing_target { (false, 0) } else { (true, 2) };
                         prop_assert_eq!(exercise(state, &bytes), expected);
                     }
                     #[test]
                     fn preserves_existing_directories_for_every_generated_payload(bytes in vec(any::<u8>(), 0..80)) {
-                        prop_assert_eq!(exercise(TargetState::ExistingDirectory, &bytes), (false, 0));
+                        prop_assert_eq!(exercise(SeedState::ExistingDirectory, &bytes), (false, 0));
+                    }
+                    #[test]
+                    fn preserves_cancelled_task_and_seed_for_every_generated_payload(bytes in vec(any::<u8>(), 0..80)) {
+                        prop_assert_eq!(exercise(SeedState::Cancelled, &bytes), (false, 0));
                     }
                     #[test]
                     fn preserves_every_file_parent_without_starting_a_child(bytes in vec(any::<u8>(), 0..80)) {
