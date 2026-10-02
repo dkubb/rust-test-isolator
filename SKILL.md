@@ -253,12 +253,11 @@ This result gives no verification of a Rust change or test-only regression.
 For code outside selected production functions, use applicable gates.
 After coverage, make sure that the sequence did not change.
 
-## Complete coverage, then stripe mutation
+## Complete coverage before mutation tests
 
-User and repository gate-order requirements take precedence. By default, finish
-the consumer repository's applicable coverage and other acceptance gates before
-mutation, so source or test repairs happen first. RTI development follows its
-[README protocol](README.md#development) for repository coverage here.
+If the user or repository gives a gate order, obey that order.
+Without that instruction, complete applicable repository coverage and acceptance gates before mutation tests.
+For RTI changes, use the development procedure in [README.md](README.md#development) for repository coverage.
 Always complete coverage of all finalized commits before beginning mutation.
 
 ```console
