@@ -77,7 +77,7 @@ If applicable, use `git-factor` to divide commits.
 Use `git-review` to examine the commits.
 
 Where possible, put one public symbol and its tests in each commit.
-Keep a private function with its first caller and the tests of that caller.
+Keep a private function with its first caller and the tests of the caller.
 Put different transformation types in different commits.
 Put dependencies before their dependents.
 
