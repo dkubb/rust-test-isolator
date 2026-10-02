@@ -44,7 +44,7 @@ A commit is not necessary for these tests.
 Without `--coverage` or `--mutate`, RTI does selected tests without instrumentation in isolated unit and property contract classes.
 RTI has no unit-only flag.
 For unit tests only, use the package's unit-test runner with the correct selection.
-Identify the evidence as unit-only.
+Identify the results from this runner as unit-only.
 RTI does not do doctests.
 If doctests are applicable, use the repository's doctest gate.
 
