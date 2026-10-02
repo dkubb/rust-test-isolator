@@ -280,9 +280,13 @@ A timeout is not a `caught` result.
 For each survivor, add assertions that find that mutant.
 Put them in the first commit in this sequence that changes the mutated function.
 Before mutation continues, do coverage tests again for changed commits.
-Exit with every
-applicable mutant accounted for and no unresolved survivor, timeout, or failed
-verification. Keep justified non-applicability honest. A combined
+Before you complete this step, make sure that:
+
+- All applicable mutants have recorded results.
+- There are no survivors, timeouts, or verification errors to repair.
+- Records give reasons for non-applicability.
+
+A combined
 `--coverage --mutate` invocation does not stripe coverage over the entire branch
 before beginning mutation.
 
