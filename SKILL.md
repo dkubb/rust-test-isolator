@@ -52,8 +52,8 @@ Try to get test results in approximately one minute.
 Record setup, discovery compilation, and test execution times independently.
 Before you change a test, find which part is slow.
 No output during a build does not show that the tests are slow.
-Simplify or optimize tests and code
-without weakening their effectiveness, scope, or timeout protection.
+Make tests and code faster or easier to read.
+Do not decrease scope, test coverage, defect detection, or timeout protection.
 
 Exit when the requested behavior works and the touched contracts pass; a green
 test result alone does not establish feature completeness.
