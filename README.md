@@ -401,12 +401,12 @@ through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
 after preparation also carries `--locked`, directly or as its driver-specific
 Cargo argument. Inventory and every verification task also select the captured
 host target and `test` profile explicitly. Inventory selects each package
-owning a selected function with `--package`, so unrelated workspace members
-are not compiled for discovery. Default test tasks pass `--workspace` to
-nextest. Coverage selects the exact owning package with `--package` and
-forwards the profile as `--cargo-profile test` to nextest. Package scoping
-preserves every selected contract; nextest's distinct `--profile` configuration
-selector is not used for the Cargo profile.
+owning a selected function with `--package`; unrelated workspace members are
+not compiled for discovery. Default test and coverage tasks select their exact
+owning package too. Coverage forwards the profile to nextest as
+`--cargo-profile test`; it does not use nextest's distinct `--profile`
+configuration selector. Package scoping preserves every selected contract and
+the default adapter's exact list/run round-trip.
 The mutation adapter disables
 cargo-mutants configuration and forwards the target and lock options through
 its Cargo-argument interface. Initial and global mutation listings pass

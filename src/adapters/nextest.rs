@@ -49,6 +49,7 @@ use crate::contracts::nextest_result;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render, union, verify};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
+use crate::model::function::PackageName;
 use crate::model::repository::{BuildConfiguration, Version};
 use crate::model::task::{
     Diagnostic, ExternalCommand, FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, Task,
@@ -312,6 +313,8 @@ impl From<selection::Error> for Error {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
+    /// The selected package whose test binaries may be compiled.
+    pub package: PackageName,
     /// The workspace directory the runner is invoked from.
     pub workspace: PathBuf,
     /// The invocation-owned Cargo target directory, outside the
@@ -339,6 +342,8 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn request(&self, mut arguments: Vec<String>) -> ChildRequest {
+        arguments.retain(|argument| argument != "--workspace");
+        arguments.extend(["--package".to_owned(), self.package.to_string()]);
         arguments.push("--config-file".to_owned());
         arguments.push(self.configuration_file.to_string_lossy().into_owned());
         arguments.push("--target-dir".to_owned());
@@ -775,6 +780,7 @@ mod tests {
     /// The context every test runs in.
     pub(super) fn context() -> Context {
         Context {
+            package: PackageName::parse("alpha").expect("package"),
             workspace: PathBuf::from("/workspace"),
             target_directory: PathBuf::from("/owned/target"),
             lockfile: PathBuf::from("/owned/Cargo.lock"),
@@ -786,6 +792,46 @@ mod tests {
                 features: FeatureSelection::Default,
             },
             runner: runner(),
+        }
+    }
+
+    mod context {
+        mod request {
+            use super::super::super::run_arguments;
+            use super::super::context as fixture_context;
+            use crate::contracts::selection::list_arguments;
+            use crate::process::StdoutCapture;
+            use std::path::Path;
+
+            #[test]
+            fn scopes_both_commands_without_changing_the_exact_filter_or_owned_inputs() {
+                let context = fixture_context();
+                for arguments in [
+                    Vec::from(list_arguments("test(=selected)")),
+                    run_arguments("test(=selected)"),
+                ] {
+                    let request = context.request(arguments);
+                    assert_eq!(request.program, "cargo");
+                    assert_eq!(request.directory, Path::new("/workspace"));
+                    assert_eq!(request.stdout_capture, StdoutCapture::Diagnostic);
+                    assert!(!request.arguments.iter().any(|value| value == "--workspace"));
+                    for pair in [
+                        ["--package", "alpha"],
+                        ["-E", "test(=selected)"],
+                        ["--target-dir", "/owned/target"],
+                        ["--config-file", "/owned/task-nextest.toml"],
+                        ["--target", "x86_64-unknown-linux-gnu"],
+                        ["--cargo-profile", "test"],
+                    ] {
+                        assert!(request.arguments.windows(2).any(|values| values == pair));
+                    }
+                    assert_eq!(
+                        request.arguments.last().map(String::as_str),
+                        Some("--locked")
+                    );
+                    assert_eq!(request.environment, context.environment());
+                }
+            }
         }
     }
 
@@ -1473,7 +1519,7 @@ mod tests {
                 cancels_after_listing_without_starting_the_run_child,
                 lists_before_running,
                 passes_the_default_filter_override_to_both_children,
-                selects_the_workspace_for_both_children,
+                selects_the_task_package_for_both_children,
                 gives_every_child_the_owned_target_directory,
                 fails_the_task_when_the_runner_reports_no_selected_test,
                 fails_the_task_when_a_selected_test_fails,
@@ -1862,7 +1908,7 @@ mod tests {
         }
 
         #[test]
-        fn selects_the_workspace_for_both_children() {
+        fn selects_the_task_package_for_both_children() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
                 Ok(result(&matching_run(), Completion::Succeeded)),
@@ -1874,9 +1920,9 @@ mod tests {
             assert!(
                 executor.requests.borrow().iter().all(|request| request
                     .arguments
-                    .iter()
-                    .any(|argument| argument == "--workspace")),
-                "both children must include workspace member packages"
+                    .windows(2)
+                    .any(|pair| pair == ["--package", "alpha"])),
+                "both children must compile the selected package"
             );
         }
 
@@ -2175,6 +2221,33 @@ mod proptests {
     use crate::model::task::{TaskFailure, TerminalState};
     use crate::process::{Cancellation, Completion};
     use proptest::prelude::*;
+
+    mod context {
+        mod request {
+            use super::super::super::run_arguments;
+            use super::super::super::tests::context as fixture_context;
+            use crate::contracts::selection::list_arguments;
+            use crate::model::function::PackageName;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_each_exact_package_and_filter(
+                    package in "[a-z]{1,12}", name in "[a-z]{1,20}", list in any::<bool>(),
+                ) {
+                    let mut context = fixture_context();
+                    context.package = PackageName::parse(&package).map_err(|source| TestCaseError::fail(source.to_string()))?;
+                    let filter = format!("test(={name})");
+                    let arguments = if list { Vec::from(list_arguments(&filter)) } else { run_arguments(&filter) };
+                    let request = context.request(arguments);
+                    prop_assert!(!request.arguments.iter().any(|value| value == "--workspace"));
+                    prop_assert!(request.arguments.windows(2).any(|values| values == ["--package", package.as_str()]));
+                    prop_assert!(request.arguments.windows(2).any(|values| values == ["-E", filter.as_str()]));
+                    prop_assert_eq!(request.arguments.iter().filter(|value| *value == "--package").count(), 1);
+                }
+            }
+        }
+    }
 
     mod run_arguments {
         use super::*;
