@@ -227,8 +227,9 @@ If you repair a commit while the rebase is stopped, do these steps:
 4. Write the new commit sequence to `$RTI_EVIDENCE/commits`.
 5. Do coverage tests again for commits that the repair changed.
 
-Use auditable
-fixups, not content amends or implicit `git fix-branch`. Abort and restack when
+Use fixups that a reviewer can examine.
+Do not use `git commit --amend` for content changes or `git fix-branch` during verification.
+Abort and restack when
 that is the safer repair path; do not skip a failed exec on continuation.
 Reuse unchanged prefix receipts through verified tree/patch/input mappings,
 retaining the original checked head. A receipt still marked `started` is
