@@ -1542,11 +1542,20 @@ impl TaskReport {
         })
         .collect::<Vec<_>>()
         .concat();
+        let guidance = if timed_out == 0 {
+            String::new()
+        } else {
+            format!(
+                "rust-test-isolator: mutation test run exceeded {MUTANT_TIMEOUT_SECONDS} seconds; this should be unusual.\n\
+                 rust-test-isolator: inspect the tests and the code under test, including unintended loops introduced by a mutation.\n\
+                 rust-test-isolator: simplify or optimize the tests and optimize the code without losing coverage or effectiveness.\n"
+            )
+        };
         format!(
             "rust-test-isolator: mutation task {}\n\
              {execution}\n\
              rust-test-isolator: mutation result caught {caught}, surviving {missed}, timed-out {timed_out}, unaccounted {unaccounted}, unviable {unviable}\n\
-             {findings}",
+             {findings}{guidance}",
             self.task
         )
     }
@@ -10636,7 +10645,7 @@ mod tests {
                 .expect("the unit task must exist")
                 .id()
                 .clone();
-            let report = super::super::TaskReport {
+            let mut report = super::super::TaskReport {
                 task: task.clone(),
                 execution: super::super::ReportExecution::Completed {
                     command: "cargo mutants --package alpha".to_owned(),
@@ -10656,12 +10665,21 @@ mod tests {
                  rust-test-isolator: mutation surviving alpha/src/lib.rs:2:5: replace double_until -> u64 with 2\n\
                  rust-test-isolator: mutation timed-out alpha/src/lib.rs:2:5: replace double_until -> u64 with 3\n\
                  rust-test-isolator: mutation unaccounted alpha/src/lib.rs:2:5: replace double_until -> u64 with 4\n\
-                 rust-test-isolator: mutation unviable alpha/src/lib.rs:2:5: replace double_until -> u64 with 5\n"
+                 rust-test-isolator: mutation unviable alpha/src/lib.rs:2:5: replace double_until -> u64 with 5\n\
+                 rust-test-isolator: mutation test run exceeded 120 seconds; this should be unusual.\n\
+                 rust-test-isolator: inspect the tests and the code under test, including unintended loops introduced by a mutation.\n\
+                 rust-test-isolator: simplify or optimize the tests and optimize the code without losing coverage or effectiveness.\n"
             );
 
             let human = report.human();
 
             assert_eq!(human, expected);
+            report.report.timed_out.clear();
+            let without_timeout = report.human();
+            assert!(without_timeout.contains("timed-out 0"));
+            assert!(!without_timeout.contains("mutation timed-out"));
+            assert!(!without_timeout.contains("seconds"));
+            assert!(!without_timeout.contains("without losing coverage or effectiveness"));
         }
 
         #[test]
@@ -10681,7 +10699,10 @@ mod tests {
             let expected = completed_report_human(
                 &analysis,
                 "caught 0, surviving 0, timed-out 1, unaccounted 0, unviable 0",
-                "rust-test-isolator: mutation timed-out alpha/src/lib.rs:2:5: replace double_until -> u64 with 0\n",
+                "rust-test-isolator: mutation timed-out alpha/src/lib.rs:2:5: replace double_until -> u64 with 0\n\
+                 rust-test-isolator: mutation test run exceeded 120 seconds; this should be unusual.\n\
+                 rust-test-isolator: inspect the tests and the code under test, including unintended loops introduced by a mutation.\n\
+                 rust-test-isolator: simplify or optimize the tests and optimize the code without losing coverage or effectiveness.\n",
             );
 
             let report = analysis.report();
