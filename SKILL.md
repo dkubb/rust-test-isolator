@@ -64,8 +64,9 @@ Before you continue, make sure that:
 
 Use the same fast tests.
 Remove state that is not necessary.
-Refactor code and tests separately so one remains the
-oracle for the other. Do not widen private visibility merely to make a helper
+Refactor code and tests in different changes.
+The part without changes shows whether the changed part is correct.
+Do not widen private visibility merely to make a helper
 RTI-selectable. Exit with feature complete code that is clear enough to review.
 
 ## Prepare atomic Git artifacts
