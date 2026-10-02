@@ -92,9 +92,9 @@ While you divide changes into commits, do not change the Git tree for the comple
 
 Before coverage, complete the linear commit sequence, messages, and dates.
 Do not change refs outside that sequence.
-`git fix-branch` is not a metadata-only tool: legacy
-versions can autosquash, rebase, and update other refs. Do not invoke it as an
-implicit verification step.
+Some `git fix-branch` versions can autosquash, rebase, and update other refs.
+Use `git fix-branch` only for history changes that the user approved.
+Do not use it as a verification step.
 
 Exit with small independently passing Git artifacts, no pending edits, and no
 unfinished fixups. Do not run coverage or mutation before this outcome.
