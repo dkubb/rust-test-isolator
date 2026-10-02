@@ -112,9 +112,8 @@ Keep its provenance record:
 
 A binary hash does not show source provenance.
 RTI has no `--version` command.
-When RTI
-itself changes selection behavior, prove a local candidate outside the checkout;
-keep the global installation on `origin/main`.
+If you change RTI function selection, do verification of a local candidate outside the checkout before you use it.
+Keep the global RTI installation on `origin/main`.
 
 Reuse a reviewed capture runner that preserves checked identities, every
 attempt, exit status, and raw stdout/stderr. Follow user and repository language
