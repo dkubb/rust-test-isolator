@@ -176,10 +176,18 @@ SHA avoids one legacy hazard, but does not remove their other side effects.
 Keep verification separate from authorized history normalization.
 
 A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
-the attempt and repair work; use fast feedback for the owning change. After any
-in-pause artifact repair, return to authorized artifact preparation: finish the
-owning fixup/restack and metadata as a separate step, preserve the old sequence,
-refresh `$RTI_EVIDENCE/commits`, then redo affected coverage. Use auditable
+the attempt and repair work; use fast feedback for the owning change.
+
+A restack rebases commits onto changed dependencies.
+If you repair a commit while the rebase is stopped, do these steps:
+
+1. Make a fixup for the first commit in this sequence that contains the defect.
+2. Complete the approved fixup/restack and metadata in a different step.
+3. Keep a record of the initial commit sequence.
+4. Write the new commit sequence to `$RTI_EVIDENCE/commits`.
+5. Do coverage tests again for commits that the repair changed.
+
+Use auditable
 fixups, not content amends or implicit `git fix-branch`. Abort and restack when
 that is the safer repair path; do not skip a failed exec on continuation.
 Reuse unchanged prefix receipts through verified tree/patch/input mappings,
