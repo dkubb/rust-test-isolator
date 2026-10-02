@@ -37,9 +37,9 @@ To select specified functions, give one `--function` option for each function.
 Do not give a Git selector.
 Use the canonical function names that README gives.
 
-Explicit ranges select committed changes while executing
-current checkout bytes, so they can miss newly edited owners. No commit is
-needed for working-code feedback.
+Git ranges select committed changes but use checkout bytes.
+They do not always select functions with uncommitted changes.
+A commit is not necessary for these tests.
 
 Default RTI runs the selected unit and property contracts without instrumentation.
 There is no unit-only flag. For literal unit-only feedback, use the affected
