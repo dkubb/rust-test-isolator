@@ -115,8 +115,9 @@ RTI has no `--version` command.
 If you change RTI function selection, do verification of a local candidate outside the checkout before you use it.
 Keep the global RTI installation on `origin/main`.
 
-Reuse a reviewed capture runner that preserves checked identities, every
-attempt, exit status, and raw stdout/stderr. Follow user and repository language
+Use an examined capture runner that records identities, all attempts, exit status, and stdout and stderr.
+Record stdout and stderr as RTI wrote them, with no changes.
+Follow user and repository language
 preferences; the Python driver below is an optional example. When substituting
 capture commands, retain the native rebase flags and sequence guards.
 
