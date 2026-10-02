@@ -3378,6 +3378,13 @@ fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<Accounted
     let mut summaries = vec![None; selected.len()];
     for outcome in &outcomes.items {
         let Some(candidate) = outcome.candidate() else {
+            if outcome.summary() == OutcomeSummary::Timeout {
+                return Err(accounting(&format!(
+                    "the baseline test run exceeded {MUTANT_TIMEOUT_SECONDS} seconds; this should be unusual. \
+                     Inspect the tests and the code under test. \
+                     Simplify or optimize the tests and optimize the code without losing coverage or effectiveness."
+                )));
+            }
             if outcome.summary() != OutcomeSummary::Success {
                 return Err(accounting("the baseline did not report Success"));
             }
@@ -9480,6 +9487,11 @@ mod tests {
                 ProcessArtifactExecutor,
             };
 
+            #[test]
+            fn retains_timeout_guidance_and_total_outcome_accounting() {
+                super::super::plan_mutation::exercise_accounting(false);
+            }
+
             #[derive(Debug, Clone, Copy)]
             enum ExecutionCase {
                 Empty,
@@ -9992,6 +10004,7 @@ mod tests {
         use std::process::Command;
         use std::sync::Mutex;
         use std::thread;
+
         use tempfile::{TempDir, tempdir};
 
         #[derive(Debug)]
@@ -12134,6 +12147,10 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "the refusal matrix keeps each inconsistent partition beside its exact diagnostic"
+        )]
         fn refuses_every_non_total_candidate_partition() {
             let selection = selected_candidate();
             let cases: &[AccountingCase] = &[
@@ -12204,6 +12221,16 @@ mod tests {
                     "a mutant reported the baseline-only Success state",
                 ),
                 (
+                    "success counter mismatch",
+                    |outcomes| outcomes.success = 1,
+                    "reported counters differ from structured outcomes",
+                ),
+                (
+                    "total mutant counter mismatch",
+                    |outcomes| outcomes.total_mutants = 0,
+                    "reported counters differ from structured outcomes",
+                ),
+                (
                     "counter mismatch",
                     |outcomes| outcomes.caught = 0,
                     "reported counters differ from structured outcomes",
@@ -12228,6 +12255,69 @@ mod tests {
                     error.to_string(),
                     format!("mutation outcome accounting failed: {detail}")
                 );
+            }
+        }
+
+        #[test]
+        fn explains_a_timed_out_baseline_without_admitting_it() {
+            let selection = selected_candidate();
+            let mut outcomes = parsed_outcomes(ONE_OUTCOME);
+            outcomes.items.first_mut().expect("the baseline").summary = OutcomeSummary::Timeout;
+
+            let error =
+                account(&selection, &outcomes).expect_err("a timed-out baseline must refuse");
+
+            assert_eq!(
+                error,
+                MutationError::OutcomeAccounting {
+                    detail: "the baseline test run exceeded 120 seconds; this should be unusual. \
+                             Inspect the tests and the code under test. \
+                             Simplify or optimize the tests and optimize the code without losing coverage or effectiveness."
+                        .to_owned(),
+                }
+            );
+
+            let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the fixture must be UTF-8")
+                .replace("\"summary\":\"Success\"", "\"summary\":\"Timeout\"");
+            let case = execution_case(
+                ReportFixture::Exact(document.into_bytes().into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let execution = case.execution.expect("completed evidence must exist");
+            let expected_observation = execution.observation();
+            let plan = mutation_plan_fixture(&[target("double_until")]);
+            let input = execution_input(&plan, &case.task).expect("the task must be planned");
+
+            let failure = input
+                .analyze(execution)
+                .expect_err("the baseline must refuse sealing");
+
+            assert!(matches!(
+                &failure,
+                MutationError::ObservedOutcome { source, observation }
+                    if **source == error && **observation == expected_observation
+            ));
+            assert_eq!(failure.to_string(), error.to_string());
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_accounting(reverse: bool) {
+            let mut cases: [fn(); 6] = [
+                accounts_one_exact_selected_candidate,
+                accounts_every_mutant_state,
+                refuses_inconsistent_target_selection_carriers,
+                refuses_every_non_total_candidate_partition,
+                accounts_a_missing_planned_mutant_as_a_class_failure,
+                explains_a_timed_out_baseline_without_admitting_it,
+            ];
+            if reverse {
+                cases.reverse();
+            }
+            for case in cases {
+                case();
             }
         }
 
@@ -14569,10 +14659,16 @@ mod proptests {
     mod mutation_runner {
         mod execute_with_cancellation {
             use crate::adapters::mutation::tests::mutation_runner::execute_with_cancellation::exercise;
+            use crate::adapters::mutation::tests::plan_mutation::exercise_accounting;
             use proptest::prelude::*;
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn retains_accounting_and_timeout_advice_in_every_order(reverse in any::<bool>()) {
+                    exercise_accounting(reverse);
+                }
 
                 #[test]
                 fn preserves_every_execution_authority_in_every_order(reverse in any::<bool>()) {
