@@ -55,8 +55,10 @@ No output during a build does not show that the tests are slow.
 Make tests and code faster or easier to read.
 Do not decrease scope, test coverage, defect detection, or timeout protection.
 
-Exit when the requested behavior works and the touched contracts pass; a green
-test result alone does not establish feature completeness.
+Before you continue, make sure that:
+
+- The code does all specified work.
+- The selected unit and property tests give satisfactory results.
 
 ## Make the code more correct and easier to read
 
