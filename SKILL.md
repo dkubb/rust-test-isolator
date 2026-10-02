@@ -41,7 +41,7 @@ Git ranges select committed changes but use checkout bytes.
 They do not always select functions with uncommitted changes.
 A commit is not necessary for these tests.
 
-Default RTI runs the selected unit and property contracts without instrumentation.
+Without `--coverage` or `--mutate`, RTI does selected tests without instrumentation in isolated unit and property contract classes.
 There is no unit-only flag. For literal unit-only feedback, use the affected
 package's exact unit-test runner and label that evidence accordingly. Default
 RTI does not run doctests; use the repository's doctest gate when applicable.
