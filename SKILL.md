@@ -308,4 +308,4 @@ Record the related source evidence.
 Where RTI did no Rust function verification, record `EMPTY` or `N/A`.
 
 After you merge RTI, fetch `origin/main`.
-Install that revision as the global RTI installation.
+Install the revision as the global RTI installation.
