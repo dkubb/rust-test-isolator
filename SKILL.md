@@ -89,7 +89,8 @@ For larger commits, record where you tried to divide them and the dependency or 
 
 During this step, use fast tests without instrumentation for changed code.
 Do fast applicable checks for each commit.
-While you divide changes into commits, do not change the Git tree for the completed work.
+While you divide changes into commits, keep the Git tree that you want for the completed work.
+Git trees for commits before the last commit can be different.
 
 Before coverage, complete the linear commit sequence, messages, and dates.
 Do not change refs outside that sequence.
