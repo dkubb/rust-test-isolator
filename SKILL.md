@@ -236,7 +236,7 @@ When you continue the rebase, do not use `git rebase --skip` for a failed exec.
 
 If the repair did not change a commit, make sure that its receipt mapping to the new commit is correct.
 The mapping includes the tree, patch, and inputs.
-Then use that receipt again.
+Then use the receipt again.
 Keep each receipt's recorded head.
 A receipt with `started` is not completed, with or without output.
 
