@@ -211,7 +211,7 @@ Before you use `rebase-verify`, make sure that its installed version has these p
 
 Some versions do not have these properties.
 A new base ref with the correct fork-point removes only the fork-point risk.
-Keep verification separate from authorized history normalization.
+Keep verification and approved history changes in different steps.
 
 A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
 the attempt and repair work; use fast feedback for the owning change.
