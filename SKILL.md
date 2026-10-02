@@ -88,7 +88,9 @@ For larger commits, record where you tried to divide them and the dependency or 
 
 During this step, use fast tests without instrumentation for changed code.
 Do fast applicable checks for each commit.
-Preserve the intended final tree. Finalize the
+While you divide changes into commits, do not change the Git tree for the completed work.
+
+Finalize the
 linear commits, messages, and dates before coverage; keep recovery and other
 non-target refs intact. `git fix-branch` is not a metadata-only tool: legacy
 versions can autosquash, rebase, and update other refs. Do not invoke it as an
