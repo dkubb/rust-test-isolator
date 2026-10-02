@@ -81,10 +81,10 @@ Keep a private function with its first caller and the tests of that caller.
 Put different transformation types in different commits.
 Put dependencies before their dependents.
 
-LLMs often stop splitting too early. Search within large symbols and related
-features before starting long verification. A failed cut proves that cut failed,
-not that every finer split is impossible. For a retained larger atom, identify
-the attempted boundary and the concrete dependency or gate it failed.
+Large language models frequently stop with commits that are too large.
+Before long verification, examine large symbols and related features for smaller commits.
+If you cannot divide a commit at one point, smaller commits can be possible.
+For larger commits, record where you tried to divide them and the dependency or gate that stopped you.
 
 Use fast uninstrumented touched-code tests while splitting, plus inexpensive
 checks relevant to each atom. Preserve the intended final tree. Finalize the
