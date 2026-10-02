@@ -200,11 +200,17 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
   --exec 'python3 "$RTI_CAPTURE" coverage' "$rti_base"
 ```
 
-This is the safe native fallback for `rebase-verify`. Use the helper instead
-only when its installed version disables fork-point, preserves non-target refs,
-reschedules failed execs (by flag or `rebase.rescheduleFailedExec=true`), and
-performs no post-gate normalization or fetch. Legacy helpers do not meet
-that contract. A dedicated fresh base ref whose fork-point equals its intended
+This command replaces `rebase-verify`.
+Before you use `rebase-verify`, make sure that its installed version has these properties:
+
+- It disables fork-point.
+- It does not change refs outside the commit sequence.
+- It schedules failed execs again with a flag or `rebase.rescheduleFailedExec=true`.
+- It does not change history, content, or metadata after a gate.
+- It does not fetch after a gate.
+
+Some versions do not have these properties.
+A dedicated fresh base ref whose fork-point equals its intended
 SHA avoids one legacy hazard, but does not remove their other side effects.
 Keep verification separate from authorized history normalization.
 
