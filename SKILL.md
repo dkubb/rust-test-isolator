@@ -42,8 +42,10 @@ They do not always select functions with uncommitted changes.
 A commit is not necessary for these tests.
 
 Without `--coverage` or `--mutate`, RTI does selected tests without instrumentation in isolated unit and property contract classes.
-There is no unit-only flag. For literal unit-only feedback, use the affected
-package's exact unit-test runner and label that evidence accordingly. Default
+RTI has no unit-only flag.
+For unit tests only, use the package's unit-test runner with the correct selection.
+Identify that evidence as unit-only.
+Default
 RTI does not run doctests; use the repository's doctest gate when applicable.
 
 Aim for feedback in about a minute. Separate setup, discovery compilation, and
