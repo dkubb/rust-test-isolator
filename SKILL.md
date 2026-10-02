@@ -33,10 +33,13 @@ rust-test-isolator HEAD --jobs 4 --fail-fast
 
 With uncommitted changes, `HEAD` selects functions from tracked and non-ignored untracked changes against `HEAD`.
 Without uncommitted changes, `HEAD` selects functions that the `HEAD` commit changed against its first parent.
-Repeat `--function` without a Git selector to check exact current owners across
-accumulated edits. Explicit ranges select committed changes while executing
+To select specified functions, give one `--function` option for each function.
+Do not give a Git selector.
+Use the canonical function names that README gives.
+
+Explicit ranges select committed changes while executing
 current checkout bytes, so they can miss newly edited owners. No commit is
-needed for working-code feedback. Use README's canonical function names.
+needed for working-code feedback.
 
 Default RTI runs the selected unit and property contracts without instrumentation.
 There is no unit-only flag. For literal unit-only feedback, use the affected
