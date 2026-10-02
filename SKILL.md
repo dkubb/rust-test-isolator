@@ -187,9 +187,9 @@ export RTI_EVIDENCE=/absolute/path/to/existing/rti-evidence.directory
 export RTI_CAPTURE="$RTI_EVIDENCE/capture.py"
 ```
 
-Resolve the parent of the first atomic commit once, replacing `BASE` with that
-ref. Save its immutable SHA and reuse it for both passes; retain the ordered
-commit list.
+Replace `BASE` with the parent ref of the first atomic commit.
+Save its SHA and the commit sequence one time.
+Do not change the base SHA between coverage and mutation tests.
 
 ```console
 rti_base=$(git rev-parse --verify 'BASE^{commit}')
