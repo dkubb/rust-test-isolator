@@ -248,8 +248,9 @@ Keep the JSONL output.
 Without saved counters or reports, do not write that you did offline counter checks.
 Record exclusions and non-applicability.
 
-`EMPTY` means no function was verified and cannot qualify
-a Rust behavior change, including a test-only regression. Use applicable
+`EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
+This result gives no verification of a Rust change or test-only regression.
+Use applicable
 repository gates for surfaces outside RTI's selected production functions.
 Check the recorded commit sequence remains unchanged after the pass.
 
