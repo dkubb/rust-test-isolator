@@ -177,8 +177,8 @@ sys.exit(result.returncode or (0 if record["stable_checkout"] else 3))
 PY
 ```
 
-After a shell restart, restore these exports using the original paths. Resume
-the existing evidence directory; do not recreate the driver or evidence.
+After you start a new shell, set these exports to their initial paths.
+Do not make a new capture runner or evidence directory.
 
 ```console
 export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
