@@ -93,7 +93,7 @@ While you divide changes into commits, keep the Git tree that you want for the c
 Git trees for commits before the last commit can be different.
 
 Before coverage, complete the linear commit sequence, messages, and dates.
-Do not change refs outside that sequence.
+Do not change refs outside the sequence.
 Some `git fix-branch` versions can autosquash, rebase, and update other refs.
 Use `git fix-branch` only for history changes that the user approved.
 Do not use it as a verification step.
