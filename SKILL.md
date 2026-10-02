@@ -250,8 +250,7 @@ Record exclusions and non-applicability.
 
 `EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
 This result gives no verification of a Rust change or test-only regression.
-Use applicable
-repository gates for surfaces outside RTI's selected production functions.
+For code outside selected production functions, use applicable gates.
 Check the recorded commit sequence remains unchanged after the pass.
 
 ## Complete coverage, then stripe mutation
