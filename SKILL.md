@@ -279,7 +279,7 @@ Do not change it.
 A timeout can show an unwanted program loop, slow test, or defect.
 A timeout is not a `caught` result.
 
-For each survivor, add assertions that find that mutant.
+For each survivor, add assertions that find the mutant.
 Put them in the first commit in this sequence that changes the mutated function.
 Before mutation continues, do coverage tests again for changed commits.
 Before you complete this step, make sure that:
