@@ -26,6 +26,8 @@ deny:
 # Lint the planning documents
 docs-lint:
     mado check --quiet README.md docs
+    # MD041 does not recognize skill YAML front matter; keep every other rule.
+    mado --config <(sed '/"MD041"/d' .mado.toml) check --quiet SKILL.md
 
 # Format code (fix in place)
 fmt *args:
