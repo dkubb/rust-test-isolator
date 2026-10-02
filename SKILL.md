@@ -83,7 +83,8 @@ Put dependencies before their dependents.
 
 Large language models frequently stop with commits that are too large.
 Before long verification, examine large symbols and related features for smaller commits.
-If you cannot divide a commit at one point, smaller commits can be possible.
+If you cannot divide a commit at one point, this result shows only that you cannot divide it there.
+Other smaller commits can be possible.
 For larger commits, record where you tried to divide them and the dependency or gate that stopped you.
 
 During this step, use fast tests without instrumentation for changed code.
