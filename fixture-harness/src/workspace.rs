@@ -45,9 +45,10 @@ pub const STABLE_TOOLCHAIN: &str = "1.98.1";
 /// Scrubbing them means an outer `cargo test`, `cargo llvm-cov`, or
 /// nextest invocation can never leak build redirection, coverage
 /// instrumentation, or runner configuration into a fixture run.
-pub const REMOVED_VARIABLES: [&str; 15] = [
+pub const REMOVED_VARIABLES: [&str; 16] = [
     "CARGO",
     "CARGO_HOME",
+    "CARGO_BUILD_BUILD_DIR",
     "CARGO_LLVM_COV",
     "CARGO_LLVM_COV_SHOW_ENV",
     "CARGO_LLVM_COV_TARGET_DIR",
@@ -535,6 +536,7 @@ mod tests {
                 for variable in REMOVED_VARIABLES {
                     assert!(removed.contains(&variable), "{variable} must be removed");
                 }
+                assert!(removed.contains(&"CARGO_BUILD_BUILD_DIR"));
                 let pinned = command
                     .get_envs()
                     .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
@@ -836,6 +838,7 @@ mod proptests {
                         .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
                         .and_then(|(_, value)| value);
                     prop_assert_eq!(pinned, Some(toolchain.as_ref()));
+                    prop_assert!(command.get_envs().any(|(key, value)| key == "CARGO_BUILD_BUILD_DIR" && value.is_none()));
                     for variable in REMOVED_VARIABLES {
                         let removed = command.get_envs()
                             .any(|(key, value)| key == variable && value.is_none());
