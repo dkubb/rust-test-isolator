@@ -559,8 +559,9 @@ and `TestName` admits one or more `::`-joined ASCII identifier components.
 The renderer projects those closed types without a second string-validation
 state. Both qualifiers are required because an unqualified `test(=...)`
 filter can match across packages and across multiple test binaries in one
-package. The initial inventory and every exact-selection relist pass
-`--workspace`, so a root package cannot hide a selected member package.
+package. The initial inventory selects each package owning a selected function with
+`--package`, so unrelated members do not compile for discovery. Exact-selection
+relists still pass `--workspace` to reach selected non-default members.
 `--ignore-default-filter` is REQUIRED: a repository
 `.config/nextest.toml` `default-filter` otherwise silently masks an exactly
 selected test. A required test listed `ignored: true` still mismatches with
