@@ -213,8 +213,10 @@ Some versions do not have these properties.
 A new base ref with the correct fork-point removes only the fork-point risk.
 Keep verification and approved history changes in different steps.
 
-A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
-the attempt and repair work; use fast feedback for the owning change.
+After a failed exec, Git stops the rebase.
+`--reschedule-failed-exec` tells Git to schedule that exec again.
+Keep repair work and capture evidence.
+Use fast tests for repairs.
 
 A restack rebases commits onto changed dependencies.
 If you repair a commit while the rebase is stopped, do these steps:
