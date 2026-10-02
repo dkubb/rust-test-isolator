@@ -250,4 +250,5 @@ Metadata-only rewrites can reuse original receipts with a separately verified
 tree, patch, and input mapping; retain the originally checked head. Append
 completion receipts last, citing matching source evidence and explicit `EMPTY`
 or `N/A` where no Rust function verification ran.
-After merging RTI itself, install exact current `origin/main` globally.
+After you merge RTI, fetch `origin/main`.
+Install that revision as the global RTI installation.
