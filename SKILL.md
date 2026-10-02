@@ -277,7 +277,9 @@ Do not change it.
 A timeout can show an unwanted program loop, slow test, or defect.
 A timeout is not a `caught` result.
 
-Repair survivors in the owning commit with effective assertions. Reestablish
+For each survivor, add assertions that find that mutant.
+Put them in the first commit in this sequence that changes the mutated function.
+Reestablish
 coverage for every affected artifact before resuming mutation. Exit with every
 applicable mutant accounted for and no unresolved survivor, timeout, or failed
 verification. Keep justified non-applicability honest. A combined
