@@ -1,18 +1,24 @@
 ---
 name: rust-test-isolator
 description: >-
-  Get fast feedback on touched Rust code, prepare small atomic commits, then
-  complete coverage across the commits before running mutation verification.
+  Get fast test results for changed Rust code. Prepare small atomic commits.
+  Complete coverage on all commits before mutation tests.
 ---
 
 # Rust Test Isolator
 
-Write working code, refine it, prepare atomic Git artifacts, complete coverage,
-then run mutation testing. Keep these passes separate. Each pass ends with a
-usable result; each check should make the next action clear.
-[README.md](README.md) defines RTI's CLI, tool pins, isolation, and evidence.
-Use the consumer repository's own acceptance gates; RTI's repository recipes
-apply when developing RTI itself.
+Use Rust Test Isolator (RTI) in these steps:
+
+1. Write code that operates correctly.
+2. Make the code more correct and easier to read.
+3. Prepare small atomic commits.
+4. Complete coverage on all commits.
+5. Do mutation tests on all commits.
+
+Complete each step independently.
+[README.md](README.md) gives the RTI commands, tool versions, isolation, and evidence.
+An acceptance gate is a repository check that must give satisfactory results.
+Use the changed repository's gates. For RTI changes, use RTI repository gates.
 
 ## Write working code
 
