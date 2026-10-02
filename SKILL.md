@@ -101,12 +101,18 @@ Before you start coverage or mutation, make sure that:
 - The commits are small and give satisfactory gate results independently.
 - There are no uncommitted changes or fixups to complete.
 
-## Capture once, then stripe coverage
+## Record evidence and complete coverage
 
-Use an already-qualified RTI executable, including an absolute local path.
-Retain its source/build provenance receipt: source revision, build inputs and
-artifact identity, or the verified installation record. A binary hash alone
-does not establish source provenance; RTI has no `--version` command. When RTI
+Use a qualified verifier: RTI with satisfactory verification results and source/build provenance.
+An absolute local path is permitted.
+Keep its provenance record:
+
+- Source revision, build inputs, and build artifact identity, or
+- The installation record that you examined.
+
+A binary hash does not show source provenance.
+RTI has no `--version` command.
+When RTI
 itself changes selection behavior, prove a local candidate outside the checkout;
 keep the global installation on `origin/main`.
 
