@@ -76,8 +76,8 @@ An atomic commit contains one change that gives satisfactory gate results indepe
 If applicable, use `git-factor` to divide commits.
 Use `git-review` to examine the commits.
 
-Default to one independent public
-symbol with its direct tests; keep a private helper with its first tested caller.
+Where possible, put one public symbol and its tests in each commit.
+Keep a private function with its first caller and the tests of that caller.
 Separate transformation verbs and order dependencies before dependents.
 
 LLMs often stop splitting too early. Search within large symbols and related
