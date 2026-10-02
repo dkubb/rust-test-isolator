@@ -117,8 +117,9 @@ Keep the global RTI installation on `origin/main`.
 
 Use an examined capture runner that records identities, all attempts, exit status, and stdout and stderr.
 Record stdout and stderr as RTI wrote them, with no changes.
-Follow user and repository language
-preferences; the Python driver below is an optional example. When substituting
+Obey user and repository programming-language instructions.
+The Python example is optional.
+When substituting
 capture commands, retain the native rebase flags and sequence guards.
 
 For this example, set up one evidence directory and driver outside the checkout.
