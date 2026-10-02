@@ -232,8 +232,11 @@ Do not use `git commit --amend` for content changes or `git fix-branch` during v
 If it is safer to abort, abort the rebase before you restack.
 When you continue the rebase, do not use `git rebase --skip` for a failed exec.
 
-Reuse unchanged prefix receipts through verified tree/patch/input mappings,
-retaining the original checked head. A receipt still marked `started` is
+If the repair did not change a commit, make sure that its receipt mapping to the new commit is correct.
+The mapping includes the tree, patch, and inputs.
+Then use that receipt again.
+Keep each receipt's recorded head.
+A receipt still marked `started` is
 incomplete, even if some output exists.
 
 With a qualified verifier, exit 0 shows that all necessary tasks have satisfactory results or non-applicability that RTI recorded.
