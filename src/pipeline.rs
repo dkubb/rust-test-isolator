@@ -2331,10 +2331,12 @@ where
                     ),
                 )
                 .and_then(|(discovery, run_selection)| {
+                    let configuration = snapshot.build_configuration().clone();
+                    let cargo = CargoExecutionContext::new(&versions, &configuration);
                     invocation_attempt_for_run(
                         executor,
                         &discovery,
-                        &versions,
+                        cargo,
                         &workspace.absolute,
                         &owned_root,
                         snapshot,
@@ -4813,7 +4815,7 @@ where
 fn invocation_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
@@ -4830,7 +4832,7 @@ where
         return mode_attempt_for_run(
             executor,
             captured,
-            versions,
+            cargo.versions,
             workspace,
             owned,
             snapshot,
@@ -4848,7 +4850,7 @@ where
     let coverage = mode_attempt_for_run(
         executor,
         captured,
-        versions,
+        cargo.versions,
         workspace,
         owned,
         snapshot.clone(),
@@ -4894,10 +4896,9 @@ where
         ));
     }
 
-    let configuration = snapshot.build_configuration().clone();
     let mutation_result = mutation_attempt_for_run(
         captured,
-        CargoExecutionContext::new(versions, &configuration),
+        cargo,
         workspace,
         owned,
         snapshot,
@@ -13888,19 +13889,14 @@ fn main() {
         use super::super::{
             CompletedProbe, Error, PrimaryFailure, Request, RunFailure, absolute_directory,
             before_report, before_report_discovery, before_report_mode, before_report_preflight,
-            before_report_probe, build_configuration, captured_cargo_inputs,
-            cargo_configuration_inputs, cargo_environment, cargo_workspace,
+            before_report_probe, build_configuration, cargo_environment, cargo_workspace,
             cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
             completed_probe_pair_refusal, configuration_arguments, configuration_snapshot_error,
             configurations, current_directory_failure, exact_cargo_version, inventory,
             inventory_for_run, prepare_cargo_lockfile, probe_with_capture,
             run_with_cleanup_and_root, tool_versions,
         };
-        #[cfg(unix)]
-        use crate::cargo::configuration::fixture_configuration_with_source;
-        use crate::cargo::configuration::{
-            ConfigurationInputs, Error as ConfigurationError, InheritedEnvironment,
-        };
+        use crate::cargo::configuration::{ConfigurationInputs, Error as ConfigurationError};
         use crate::cli::Mode;
         use crate::contracts::map::{Error as ContractMapError, Unmapped};
         use crate::failure::FailureClass;
@@ -13913,7 +13909,7 @@ fn main() {
         use crate::plan::Error as PlanError;
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, ProcessExecutor, REMOVED_VARIABLES, StdoutCapture,
+            Error as ProcessError, Executor, ProcessExecutor, StdoutCapture,
             default_execute_cancellable,
         };
         use core::cell::{Cell, RefCell};
@@ -14854,74 +14850,6 @@ fn main() {
         }
 
         #[test]
-        fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
-            let root = AbsolutePath::parse("/workspace").expect("the root must parse");
-            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
-                .expect("the fixture environment must capture");
-            let error = cargo_configuration_inputs(Path::new("relative"), &root, environment)
-                .expect_err("a relative Cargo invocation directory must refuse");
-
-            assert!(matches!(error, snapshot::Error::Configuration { .. }));
-            assert_eq!(error.class(), FailureClass::Repository);
-            assert!(error.to_string().contains("not absolute"));
-            assert!(error.source().is_some());
-        }
-
-        #[test]
-        fn captures_one_complete_cargo_execution_input_identity() {
-            let workspace = tempdir().expect("the workspace must build");
-            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
-                .expect("the workspace root must parse");
-            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
-                .expect("the fixture environment must capture");
-
-            let inputs = cargo_configuration_inputs(workspace.path(), &root, environment)
-                .expect("the complete Cargo inputs must capture");
-
-            assert!(!inputs.identity.configuration_graph().to_string().is_empty());
-            assert!(!inputs.identity.source_lock().to_string().is_empty());
-            assert!(
-                !inputs
-                    .identity
-                    .inherited_environment()
-                    .to_string()
-                    .is_empty()
-            );
-        }
-
-        #[test]
-        fn refuses_a_malformed_configuration_during_complete_capture() {
-            let workspace = tempdir().expect("the workspace must build");
-            let config = workspace.path().join(".cargo/config.toml");
-            fs::create_dir_all(config.parent().expect("the config parent must exist"))
-                .expect("the config parent must build");
-            fs::write(&config, "not valid TOML\n").expect("the malformed config must be written");
-            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
-                .expect("the workspace root must parse");
-            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
-                .expect("the fixture environment must capture");
-
-            let error = cargo_configuration_inputs(workspace.path(), &root, environment)
-                .expect_err("the malformed configuration must refuse capture");
-
-            assert!(matches!(error, snapshot::Error::Configuration { .. }));
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn refuses_an_unrepresentable_captured_identity_path() {
-            let path = PathBuf::from(OsString::from_vec(b"/workspace/invalid-\xff".to_vec()));
-            let configuration = fixture_configuration_with_source(path);
-            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
-                .expect("the fixture environment must capture");
-
-            let error = captured_cargo_inputs(configuration, environment)
-                .expect_err("the identity path must refuse composition");
-
-            assert!(matches!(error, snapshot::Error::Configuration { .. }));
-        }
-
-        #[test]
         fn adapts_an_environment_capture_refusal_to_snapshot_preflight() {
             let error = configuration_snapshot_error(ConfigurationError::EnvironmentDrift);
 
@@ -15253,16 +15181,18 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request, RunFailure,
-            before_report_preflight, cargo_configuration_inputs, configuration_from,
-            finalize_owned_result, listing_presentation, owned_root, prepare_cargo_lockfile,
-            prepared_run_inputs, run_cancellable, run_with, run_with_cancellation,
-            run_with_cleanup, run_with_cleanup_and_root,
+            before_report_preflight, captured_cargo_inputs, cargo_configuration_inputs,
+            configuration_from, finalize_owned_result, listing_presentation, owned_root,
+            prepare_cargo_lockfile, prepared_run_inputs, run_cancellable, run_with,
+            run_with_cancellation, run_with_cleanup, run_with_cleanup_and_root,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, ProcessExecutor, default_execute_cancellable,
+            Error as ProcessError, Executor, ProcessExecutor, REMOVED_VARIABLES,
+            default_execute_cancellable,
         };
         use core::cell::Cell;
+        use core::error::Error as _;
         use core::num::NonZeroUsize;
         use core::slice;
         use core::sync::atomic::{AtomicBool, Ordering};
@@ -15273,7 +15203,75 @@ fn main() {
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
         use std::sync::{Arc, Mutex, Once};
-        use tempfile::TempDir;
+        use tempfile::{TempDir, tempdir};
+
+        #[test]
+        fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
+            let root = AbsolutePath::parse("/workspace").expect("the root must parse");
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+            let error = cargo_configuration_inputs(Path::new("relative"), &root, environment)
+                .expect_err("a relative Cargo invocation directory must refuse");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert!(error.to_string().contains("not absolute"));
+            assert!(error.source().is_some());
+        }
+
+        #[test]
+        fn captures_one_complete_cargo_execution_input_identity() {
+            let workspace = tempdir().expect("the workspace must build");
+            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
+                .expect("the workspace root must parse");
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let inputs = cargo_configuration_inputs(workspace.path(), &root, environment)
+                .expect("the complete Cargo inputs must capture");
+
+            assert!(!inputs.identity.configuration_graph().to_string().is_empty());
+            assert!(!inputs.identity.source_lock().to_string().is_empty());
+            assert!(
+                !inputs
+                    .identity
+                    .inherited_environment()
+                    .to_string()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn refuses_a_malformed_configuration_during_complete_capture() {
+            let workspace = tempdir().expect("the workspace must build");
+            let config = workspace.path().join(".cargo/config.toml");
+            fs::create_dir_all(config.parent().expect("the config parent must exist"))
+                .expect("the config parent must build");
+            fs::write(&config, "not valid TOML\n").expect("the malformed config must be written");
+            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
+                .expect("the workspace root must parse");
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let error = cargo_configuration_inputs(workspace.path(), &root, environment)
+                .expect_err("the malformed configuration must refuse capture");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_an_unrepresentable_captured_identity_path() {
+            let path = PathBuf::from(OsString::from_vec(b"/workspace/invalid-\xff".to_vec()));
+            let configuration = fixture_configuration_with_source(path);
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let error = captured_cargo_inputs(configuration, environment)
+                .expect_err("the identity path must refuse composition");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
 
         #[test]
         fn covers_every_private_mode_summary_dispatch() {
@@ -15352,13 +15350,13 @@ fn main() {
         };
         #[cfg(unix)]
         use super::compose_mutation_dispatch::{install_feature_fixture, install_fixture};
-        #[cfg(unix)]
         use crate::cargo::configuration::InheritedEnvironment;
+        #[cfg(unix)]
+        use crate::cargo::configuration::fixture_configuration_with_source;
         #[cfg(unix)]
         use crate::evidence::{RunId, RunOptions};
         #[cfg(unix)]
         use crate::git::command::ProcessRunner;
-        #[cfg(unix)]
         use crate::git::snapshot;
         #[cfg(unix)]
         use crate::model::function::{PackageName, TargetName};
@@ -15372,7 +15370,7 @@ fn main() {
         #[cfg(unix)]
         use crate::pipeline::{build_configuration, configurations, preflight_tool_versions};
         #[cfg(unix)]
-        use crate::process::{REMOVED_VARIABLES, StdoutCapture};
+        use crate::process::StdoutCapture;
         use crate::source::config::Activity;
         use crate::source::index::Index;
         use serde_json::Value;
@@ -15381,6 +15379,10 @@ fn main() {
         #[cfg(unix)]
         use std::collections::BTreeSet;
         use std::env;
+        #[cfg(unix)]
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
         #[cfg(unix)]
         use std::path::PathBuf;
 
