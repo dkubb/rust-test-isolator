@@ -173,42 +173,49 @@ mod tests {
             .pointer("/request/arguments")
             .and_then(serde_json::Value::as_array)
             .expect("the inventory request must retain its arguments");
-        assert_eq!(arguments.len(), 15);
+        assert_eq!(arguments.len(), 18);
         let expected_prefix = serde_json::json!([
             "nextest",
             "list",
-            "--workspace",
             "--message-format",
             "json",
             "--ignore-default-filter",
             "--config-file"
         ]);
         assert_eq!(
-            &arguments[0..7],
+            &arguments[0..6],
             expected_prefix
                 .as_array()
                 .expect("the expected prefix must be an array")
         );
-        let config = arguments[7]
+        let config = arguments[6]
             .as_str()
             .expect("the config path must be a string");
         assert!(config.ends_with("/rust-test-isolator-nextest.toml"));
-        assert_eq!(arguments[8], serde_json::json!("--target-dir"));
-        let target_dir = arguments[9]
+        assert_eq!(arguments[7], serde_json::json!("--target-dir"));
+        let target_dir = arguments[8]
             .as_str()
             .expect("the target directory must be a string");
         assert!(target_dir.ends_with("/inventory"));
-        let target = arguments[11]
+        let target = arguments[10]
             .as_str()
             .expect("the target triple must be a string");
         assert!(!target.is_empty());
         let expected_suffix =
             serde_json::json!(["--target", target, "--cargo-profile", "test", "--locked"]);
         assert_eq!(
-            &arguments[10..],
+            &arguments[9..14],
             expected_suffix
                 .as_array()
                 .expect("the expected suffix must be an array")
+        );
+        let expected_packages =
+            serde_json::json!(["--package", "member", "--package", "workspace-root"]);
+        assert_eq!(
+            &arguments[14..],
+            expected_packages
+                .as_array()
+                .expect("the selected packages must be an array")
         );
         let config_root = config
             .strip_suffix("/rust-test-isolator-nextest.toml")
