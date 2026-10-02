@@ -299,8 +299,9 @@ Do not rename earlier receipts to show verification of a new head.
 Record the command that you used.
 Record a changed replay command in a different record.
 
-Metadata-only rewrites can reuse original receipts with a separately verified
-tree, patch, and input mapping; retain the originally checked head. Append
+After metadata-only changes, make sure that each receipt's mapping to the new commit is correct before you use it again.
+Keep each receipt's recorded head.
+Append
 completion receipts last, citing matching source evidence and explicit `EMPTY`
 or `N/A` where no Rust function verification ran.
 After you merge RTI, fetch `origin/main`.
