@@ -197,10 +197,11 @@ Check the recorded commit sequence remains unchanged after the pass.
 
 ## Complete coverage, then stripe mutation
 
-Before mutation, finish the consumer repository's applicable coverage and other
-acceptance gates that could require source or test repairs. For RTI development,
-the [README protocol](README.md#development) runs its repository coverage here.
-Only proceed when the entire per-commit coverage pass and these gates are green.
+User and repository gate-order requirements take precedence. By default, finish
+the consumer repository's applicable coverage and other acceptance gates before
+mutation, so source or test repairs happen first. RTI development follows its
+[README protocol](README.md#development) for repository coverage here.
+Always complete coverage of all finalized commits before beginning mutation.
 
 ```console
 rti_base=$(cat "$RTI_EVIDENCE/base")
