@@ -6635,9 +6635,14 @@ mod tests {
     pub(in crate::pipeline) mod nextest_runner {
         pub(in crate::pipeline) mod task_runner {
             pub(in crate::pipeline) mod run {
+                use self::scoped_fixture::ScopedCase;
+                use crate::failure::FailureClass;
+                use crate::model::task::{TaskFailure, TerminalState, Withheld};
+                use crate::scheduler::TaskRunner;
+                use std::io;
+
                 pub(in crate::pipeline) mod scoped_fixture {
                     use crate::contracts::inventory::SUPPORTED_RUNNER;
-                    use crate::failure::FailureClass;
                     use crate::model::contract::{
                         BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId,
                         TestId, TestName, Unit,
@@ -6647,10 +6652,7 @@ mod tests {
                         ModulePath, Owner, PackageName, SourceRange, TargetFunction, Visibility,
                     };
                     use crate::model::repository::{RepositoryPath, Version};
-                    use crate::model::task::{
-                        Capture, FailedExit, Observation, Task, TaskFailure, TaskScope,
-                        TerminalState, Withheld,
-                    };
+                    use crate::model::task::{Capture, FailedExit, Observation, Task, TaskScope};
                     use crate::pipeline::{
                         NextestRunner, fixture_build_configuration, fixture_source_target,
                     };
@@ -6659,10 +6661,12 @@ mod tests {
                         Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError,
                         Executor,
                     };
-                    use crate::scheduler::TaskRunner;
                     use core::num::NonZeroU8;
+                    use std::fs;
+                    use std::io;
                     use std::path::PathBuf;
                     use std::sync::Mutex;
+                    use tempfile::{TempDir, tempdir};
                     const LIST: &str = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
 
                     /// The complete nextest result stream for the exact selected unit test.
@@ -6717,7 +6721,7 @@ mod tests {
                     }
 
                     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-                    enum ScopedCase {
+                    pub(in crate::pipeline) enum ScopedCase {
                         Passed,
                         MissingRoot,
                         Cancelled,
@@ -6727,11 +6731,15 @@ mod tests {
                     }
 
                     #[derive(Debug)]
-                    struct ScopedExecutor {
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "the owning tests inspect recorded requests directly"
+                    )]
+                    pub(in crate::pipeline) struct ScopedExecutor {
                         case: ScopedCase,
                         leaf: String,
                         package: String,
-                        requests: Mutex<Vec<ChildRequest>>,
+                        pub(in crate::pipeline) requests: Mutex<Vec<ChildRequest>>,
                     }
 
                     #[expect(
@@ -6818,28 +6826,168 @@ mod tests {
                         }
                     }
 
-                    /// Checks the exact package/filter and invocation-owned inputs for every child.
-                    fn assert_scoped_requests(
-                        requests: &[ChildRequest],
+                    /// Retains owned arrangement and independent request predicate inputs.
+                    #[derive(Debug)]
+                    #[expect(
+                        clippy::field_scoped_visibility_modifiers,
+                        reason = "owning unit and property tests perform their own acts and assertions"
+                    )]
+                    pub(in crate::pipeline) struct ScopedFixture {
+                        _owned: TempDir,
+                        pub(in crate::pipeline) runner: NextestRunner<ScopedExecutor>,
+                        pub(in crate::pipeline) selected: Task,
+                        pub(in crate::pipeline) cancellation: Cancellation,
+                        pub(in crate::pipeline) workspace: PathBuf,
+                        pub(in crate::pipeline) argument_pairs: [[String; 2]; 5],
+                        pub(in crate::pipeline) filter_fragments: [String; 2],
+                        pub(in crate::pipeline) environment_pairs: [(String, String); 2],
+                    }
+
+                    /// Arranges one scoped terminal case without executing or asserting it.
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        reason = "the pinned version and selected task constructors receive known valid fixture values"
+                    )]
+                    pub(in crate::pipeline) fn fixture(
+                        case: ScopedCase,
                         package: &str,
                         leaf: &str,
-                    ) {
-                        for request in requests {
-                            assert_eq!(request.program, "cargo");
-                            assert_eq!(request.directory, PathBuf::from("/workspace"));
+                    ) -> io::Result<ScopedFixture> {
+                        let selected = scoped_task(package, leaf);
+                        let owned = tempdir()?;
+                        let workspace = owned.path().join("workspace");
+                        fs::create_dir_all(&workspace)?;
+                        let target = owned.path().join(task_root_name(selected.id()));
+                        let target_text = target.to_string_lossy().into_owned();
+                        let configuration = owned.path().join("rust-test-isolator-nextest.toml");
+                        let lockfile = owned.path().join("Cargo.lock");
+                        let argument_pairs = [
+                            ["--package".to_owned(), package.to_owned()],
+                            ["--target-dir".to_owned(), target_text.clone()],
+                            [
+                                "--config-file".to_owned(),
+                                configuration.to_string_lossy().into_owned(),
+                            ],
+                            ["--target".to_owned(), "x86_64-unknown-linux-gnu".to_owned()],
+                            ["--cargo-profile".to_owned(), "test".to_owned()],
+                        ];
+                        let filter_fragments = [
+                            format!("package(={package})"),
+                            format!("test(=tests::double::{leaf})"),
+                        ];
+                        let environment_pairs = [
+                            ("CARGO_TARGET_DIR".to_owned(), target_text),
+                            (
+                                "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                                lockfile.to_string_lossy().into_owned(),
+                            ),
+                        ];
+                        let runner = NextestRunner {
+                            executor: ScopedExecutor {
+                                case,
+                                leaf: leaf.to_owned(),
+                                package: package.to_owned(),
+                                requests: Mutex::new(Vec::new()),
+                            },
+                            workspace: workspace.clone(),
+                            owned: owned.path().to_path_buf(),
+                            runner: Version::parse(SUPPORTED_RUNNER).expect("runner"),
+                            lockfile,
+                            configuration: fixture_build_configuration(),
+                            roots: if case == ScopedCase::MissingRoot {
+                                Vec::new()
+                            } else {
+                                vec![(task_root_name(selected.id()), target)]
+                            },
+                        };
+                        let cancellation = Cancellation::new();
+                        if case == ScopedCase::Cancelled {
+                            cancellation.request();
+                        }
+                        Ok(ScopedFixture {
+                            _owned: owned,
+                            runner,
+                            selected,
+                            cancellation,
+                            workspace,
+                            argument_pairs,
+                            filter_fragments,
+                            environment_pairs,
+                        })
+                    }
+                }
+
+                #[test]
+                #[expect(
+                    clippy::panic_in_result_fn,
+                    clippy::unwrap_in_result,
+                    reason = "the explicit scoped task assertions follow fallible arrangement"
+                )]
+                fn preserves_package_scoping_and_every_scoped_task_transition() -> io::Result<()> {
+                    let cases = [
+                        ScopedCase::Passed,
+                        ScopedCase::MissingRoot,
+                        ScopedCase::Cancelled,
+                        ScopedCase::SpawnFailed,
+                        ScopedCase::MalformedList,
+                        ScopedCase::FailedRun,
+                    ];
+                    for case in cases {
+                        let fixture = scoped_fixture::fixture(case, "member", "doubles_two")?;
+
+                        let result = TaskRunner::run(
+                            &fixture.runner,
+                            &fixture.selected,
+                            &fixture.cancellation,
+                        );
+
+                        let actual = match &result {
+                            Ok(TerminalState::Passed { .. }) => Some(ScopedCase::Passed),
+                            Ok(TerminalState::Withheld {
+                                reason: Withheld::Cancelled,
+                            }) => Some(ScopedCase::Cancelled),
+                            Ok(TerminalState::Failed { failure, .. }) => match failure {
+                                TaskFailure::RunnerFailure { .. } => {
+                                    Some(ScopedCase::MalformedList)
+                                }
+                                TaskFailure::ChildExit { .. } => Some(ScopedCase::FailedRun),
+                                TaskFailure::ZeroTestsSelected
+                                | TaskFailure::SkippedRequiredTests { .. }
+                                | TaskFailure::UncoveredItems { .. }
+                                | TaskFailure::MutationFailures { .. } => None,
+                            },
+                            Err(failure)
+                                if failure.class == FailureClass::Internal
+                                    && failure
+                                        .detail
+                                        .to_string()
+                                        .contains("owns no output root") =>
+                            {
+                                Some(ScopedCase::MissingRoot)
+                            }
+                            Err(failure) if failure.class == FailureClass::Tooling => {
+                                Some(ScopedCase::SpawnFailed)
+                            }
+                            _ => None,
+                        };
+                        assert_eq!(actual, Some(case), "{result:?}");
+                        let requests = fixture.runner.executor.requests.lock().expect("requests");
+                        let expected = match case {
+                            ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
+                            ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
+                            ScopedCase::Passed | ScopedCase::FailedRun => 2,
+                        };
+                        assert_eq!(requests.len(), expected);
+                        for request in requests.iter() {
+                            assert_eq!(request.program.as_str(), "cargo");
+                            assert_eq!(request.directory.as_path(), fixture.workspace.as_path());
                             assert!(
                                 !request
                                     .arguments
                                     .iter()
                                     .any(|argument| argument == "--workspace")
                             );
-                            for pair in [
-                                ["--package", package],
-                                ["--target-dir", "/owned/scoped-target"],
-                                ["--config-file", "/owned/rust-test-isolator-nextest.toml"],
-                                ["--target", "x86_64-unknown-linux-gnu"],
-                                ["--cargo-profile", "test"],
-                            ] {
+                            for pair in &fixture.argument_pairs {
                                 assert!(
                                     request
                                         .arguments
@@ -6860,120 +7008,17 @@ mod tests {
                                 .and_then(|pair| pair.get(1))
                                 .expect("exact filter");
                             assert!(
-                                filter.contains(&format!("package(={package})"))
-                                    && filter.contains(&format!("test(=tests::double::{leaf})"))
+                                fixture
+                                    .filter_fragments
+                                    .iter()
+                                    .all(|fragment| filter.contains(fragment))
                             );
-                            assert!(request.environment.iter().any(|pair| pair
-                                == &(
-                                    "CARGO_TARGET_DIR".to_owned(),
-                                    "/owned/scoped-target".to_owned()
-                                )));
-                            assert!(request.environment.iter().any(|pair| pair
-                                == &(
-                                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                                    "/owned/Cargo.lock".to_owned()
-                                )));
+                            for pair in &fixture.environment_pairs {
+                                assert!(request.environment.iter().any(|entry| entry == pair));
+                            }
                         }
                     }
-
-                    /// Exercises the package-scoped task boundary without starting native children.
-                    pub(in crate::pipeline) fn exercise_scoped_boundary(
-                        reverse: bool,
-                        package: &str,
-                        leaf: &str,
-                    ) {
-                        let mut cases = [
-                            ScopedCase::Passed,
-                            ScopedCase::MissingRoot,
-                            ScopedCase::Cancelled,
-                            ScopedCase::SpawnFailed,
-                            ScopedCase::MalformedList,
-                            ScopedCase::FailedRun,
-                        ];
-                        if reverse {
-                            cases.reverse();
-                        }
-                        for case in cases {
-                            let selected = scoped_task(package, leaf);
-                            let target = PathBuf::from("/owned/scoped-target");
-                            let runner = NextestRunner {
-                                executor: ScopedExecutor {
-                                    case,
-                                    leaf: leaf.to_owned(),
-                                    package: package.to_owned(),
-                                    requests: Mutex::new(Vec::new()),
-                                },
-                                workspace: PathBuf::from("/workspace"),
-                                owned: PathBuf::from("/owned"),
-                                runner: Version::parse(SUPPORTED_RUNNER).expect("runner"),
-                                lockfile: PathBuf::from("/owned/Cargo.lock"),
-                                configuration: fixture_build_configuration(),
-                                roots: if case == ScopedCase::MissingRoot {
-                                    Vec::new()
-                                } else {
-                                    vec![(task_root_name(selected.id()), target.clone())]
-                                },
-                            };
-                            let cancellation = Cancellation::new();
-                            if case == ScopedCase::Cancelled {
-                                cancellation.request();
-                            }
-                            let result = TaskRunner::run(&runner, &selected, &cancellation);
-                            match case {
-                                ScopedCase::Passed => {
-                                    assert!(result.expect("verified task").is_passed());
-                                }
-                                ScopedCase::MissingRoot => {
-                                    let failure = result.expect_err("missing root");
-                                    assert_eq!(failure.class, FailureClass::Internal);
-                                    assert!(
-                                        failure.detail.to_string().contains("owns no output root")
-                                    );
-                                }
-                                ScopedCase::Cancelled => assert!(matches!(
-                                    result,
-                                    Ok(TerminalState::Withheld {
-                                        reason: Withheld::Cancelled
-                                    })
-                                )),
-                                ScopedCase::SpawnFailed => assert_eq!(
-                                    result.expect_err("spawn refusal").class,
-                                    FailureClass::Tooling
-                                ),
-                                ScopedCase::MalformedList => {
-                                    assert!(matches!(
-                                        result,
-                                        Ok(TerminalState::Failed {
-                                            failure: TaskFailure::RunnerFailure { .. },
-                                            ..
-                                        })
-                                    ));
-                                }
-                                ScopedCase::FailedRun => {
-                                    assert!(matches!(
-                                        result,
-                                        Ok(TerminalState::Failed {
-                                            failure: TaskFailure::ChildExit { .. },
-                                            ..
-                                        })
-                                    ));
-                                }
-                            }
-                            let requests = runner.executor.requests.lock().expect("requests");
-                            let expected = match case {
-                                ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
-                                ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
-                                ScopedCase::Passed | ScopedCase::FailedRun => 2,
-                            };
-                            assert_eq!(requests.len(), expected);
-                            assert_scoped_requests(&requests, package, leaf);
-                        }
-                    }
-                }
-
-                #[test]
-                fn preserves_package_scoping_and_every_scoped_task_transition() {
-                    scoped_fixture::exercise_scoped_boundary(false, "member", "doubles_two");
+                    Ok(())
                 }
             }
         }
@@ -20336,12 +20381,74 @@ mod proptests {
     mod nextest_runner {
         mod task_runner {
             mod run {
-                use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::exercise_scoped_boundary;
+                use crate::failure::FailureClass;
+                use crate::model::task::{TaskFailure, TerminalState, Withheld};
+                use crate::pipeline::tests::nextest_runner::task_runner::run::scoped_fixture::{
+                    ScopedCase, fixture as scoped_fixture,
+                };
+                use crate::scheduler::TaskRunner;
                 use proptest::prelude::*;
                 proptest! {
                     #[test]
+                    #[expect(clippy::expect_used, reason = "owning property assertions pin every arranged scoped terminal case and child request")]
                     fn preserves_scoped_task_transitions_for_generated_contract_leaves(reverse in any::<bool>(), package in "[a-z]{1,12}", leaf in "[a-z]{1,20}") {
-                        exercise_scoped_boundary(reverse, &package, &leaf);
+                        let mut cases = [
+                            ScopedCase::Passed,
+                            ScopedCase::MissingRoot,
+                            ScopedCase::Cancelled,
+                            ScopedCase::SpawnFailed,
+                            ScopedCase::MalformedList,
+                            ScopedCase::FailedRun,
+                        ];
+                        if reverse {
+                            cases.reverse();
+                        }
+                        for case in cases {
+                            let fixture = scoped_fixture(case, &package, &leaf)?;
+
+                            let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                            let actual = match &result {
+                                Ok(TerminalState::Passed { .. }) => Some(ScopedCase::Passed),
+                                Ok(TerminalState::Withheld { reason: Withheld::Cancelled }) => Some(ScopedCase::Cancelled),
+                                Ok(TerminalState::Failed { failure, .. }) => match failure {
+                                    TaskFailure::RunnerFailure { .. } => Some(ScopedCase::MalformedList),
+                                    TaskFailure::ChildExit { .. } => Some(ScopedCase::FailedRun),
+                                    TaskFailure::ZeroTestsSelected
+                                    | TaskFailure::SkippedRequiredTests { .. }
+                                    | TaskFailure::UncoveredItems { .. }
+                                    | TaskFailure::MutationFailures { .. } => None,
+                                },
+                                Err(failure) if failure.class == FailureClass::Internal
+                                    && failure.detail.to_string().contains("owns no output root") => Some(ScopedCase::MissingRoot),
+                                Err(failure) if failure.class == FailureClass::Tooling => Some(ScopedCase::SpawnFailed),
+                                _ => None,
+                            };
+                            prop_assert_eq!(actual, Some(case), "{:?}", result);
+                            let requests = fixture.runner.executor.requests.lock().expect("requests");
+                            let expected = match case {
+                                ScopedCase::MissingRoot | ScopedCase::Cancelled => 0,
+                                ScopedCase::SpawnFailed | ScopedCase::MalformedList => 1,
+                                ScopedCase::Passed | ScopedCase::FailedRun => 2,
+                            };
+                            prop_assert_eq!(requests.len(), expected);
+                            for request in requests.iter() {
+                                prop_assert_eq!(request.program.as_str(), "cargo");
+                                prop_assert_eq!(request.directory.as_path(), fixture.workspace.as_path());
+                                prop_assert!(!request.arguments.iter().any(|argument| argument == "--workspace"));
+                                for pair in &fixture.argument_pairs {
+                                    prop_assert!(request.arguments.windows(2).any(|arguments| arguments == pair));
+                                }
+                                prop_assert!(request.arguments.iter().any(|argument| argument == "--locked"));
+                                let filter = request.arguments.windows(2)
+                                    .find(|pair| pair.first().is_some_and(|argument| argument == "-E"))
+                                    .and_then(|pair| pair.get(1)).expect("exact filter");
+                                prop_assert!(fixture.filter_fragments.iter().all(|fragment| filter.contains(fragment)));
+                                for pair in &fixture.environment_pairs {
+                                    prop_assert!(request.environment.iter().any(|entry| entry == pair));
+                                }
+                            }
+                        }
                     }
                 }
             }
