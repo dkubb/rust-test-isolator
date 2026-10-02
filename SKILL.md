@@ -288,10 +288,12 @@ Before you complete this step, make sure that:
 
 A combined `--coverage --mutate` command does not complete coverage on all commits before mutation tests.
 
-## Review and publish
+## Examine and push the commits
 
-Review the final artifacts and receipts independently, complete applicable
-hosted checks, then publish or merge under the user's authorization. Reuse
+Examine the commits and receipts independently.
+Complete applicable hosted checks.
+With the user's approval, push or merge the commits.
+Reuse
 complete matching evidence; never rename old receipts to claim a new head.
 Keep the historical executed command separate from any normalized replay recipe.
 Metadata-only rewrites can reuse original receipts with a separately verified
