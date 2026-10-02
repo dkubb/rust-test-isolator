@@ -229,8 +229,9 @@ If you repair a commit while the rebase is stopped, do these steps:
 
 Use fixups that a reviewer can examine.
 Do not use `git commit --amend` for content changes or `git fix-branch` during verification.
-Abort and restack when
-that is the safer repair path; do not skip a failed exec on continuation.
+If it is safer to abort, abort the rebase before you restack.
+When you continue the rebase, do not use `git rebase --skip` for a failed exec.
+
 Reuse unchanged prefix receipts through verified tree/patch/input mappings,
 retaining the original checked head. A receipt still marked `started` is
 incomplete, even if some output exists.
