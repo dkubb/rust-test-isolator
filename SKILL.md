@@ -69,10 +69,14 @@ The part without changes shows whether the changed part is correct.
 Do not make the visibility of a private function wider only to let RTI select it.
 Continue with completed code that is clear.
 
-## Prepare atomic Git artifacts
+## Prepare atomic commits
 
-Use `atomic-changes`, `git-factor` when useful, and `git-review` to extract and
-review the smallest coherent transformations. Default to one independent public
+Use `atomic-changes` for the smallest atomic commits.
+An atomic commit contains one change that gives satisfactory gate results independently.
+If applicable, use `git-factor` to divide commits.
+Use `git-review` to examine the commits.
+
+Default to one independent public
 symbol with its direct tests; keep a private helper with its first tested caller.
 Separate transformation verbs and order dependencies before dependents.
 
