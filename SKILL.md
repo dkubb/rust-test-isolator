@@ -296,7 +296,9 @@ With the user's approval, push or merge the commits.
 If completed evidence agrees with the commits, use it again.
 Do not rename earlier receipts to show verification of a new head.
 
-Keep the historical executed command separate from any normalized replay recipe.
+Record the command that you used.
+Record a changed replay command in a different record.
+
 Metadata-only rewrites can reuse original receipts with a separately verified
 tree, patch, and input mapping; retain the originally checked head. Append
 completion receipts last, citing matching source evidence and explicit `EMPTY`
