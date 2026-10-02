@@ -236,8 +236,7 @@ If the repair did not change a commit, make sure that its receipt mapping to the
 The mapping includes the tree, patch, and inputs.
 Then use that receipt again.
 Keep each receipt's recorded head.
-A receipt still marked `started` is
-incomplete, even if some output exists.
+A receipt with `started` is not completed, with or without output.
 
 With a qualified verifier, exit 0 shows that all necessary tasks have satisfactory results or non-applicability that RTI recorded.
 It also shows correct cleanup and captured inputs that did not change.
