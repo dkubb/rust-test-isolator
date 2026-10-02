@@ -31,8 +31,8 @@ Do not do coverage or mutation tests here.
 rust-test-isolator HEAD --jobs 4 --fail-fast
 ```
 
-Dirty `HEAD` selects pending tracked and non-ignored untracked edits against
-`HEAD`; clean `HEAD` selects the current commit against its first parent.
+With uncommitted changes, `HEAD` selects functions from tracked and non-ignored untracked changes against `HEAD`.
+Without uncommitted changes, `HEAD` selects functions that the `HEAD` commit changed against its first parent.
 Repeat `--function` without a Git selector to check exact current owners across
 accumulated edits. Explicit ranges select committed changes while executing
 current checkout bytes, so they can miss newly edited owners. No commit is
