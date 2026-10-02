@@ -210,8 +210,7 @@ Before you use `rebase-verify`, make sure that its installed version has these p
 - It does not fetch after a gate.
 
 Some versions do not have these properties.
-A dedicated fresh base ref whose fork-point equals its intended
-SHA avoids one legacy hazard, but does not remove their other side effects.
+A new base ref with the correct fork-point removes only the fork-point risk.
 Keep verification separate from authorized history normalization.
 
 A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
