@@ -49,6 +49,7 @@ mod tests {
     )]
     fn selects_functions_from_a_nondefault_workspace_member() {
         const CONTRACT_REFUSAL: i32 = 6;
+        let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
 
         let fixture =
             Workspace::materialize_member_workspace().expect("the member fixture must materialize");
@@ -81,6 +82,7 @@ mod tests {
             .expect("the initial status must read");
 
         let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+            .env("TMPDIR", rti_temporary.path())
             .current_dir(repo.path())
             .args(["--all-functions", "--jobs", "2"])
             .output()

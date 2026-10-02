@@ -82,14 +82,17 @@ mod tests {
 
         #[test]
         fn covers_default_and_invalid_job_limit_paths() {
+            let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
             let directory =
                 tempfile::tempdir().expect("the non-repository fixture directory must exist");
             let default = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(directory.path())
                 .arg("HEAD")
                 .output()
                 .expect("the default-job process must run");
             let invalid = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(directory.path())
                 .args(["HEAD", "--jobs", "1025"])
                 .output()
@@ -119,6 +122,7 @@ mod tests {
             reason = "one linear real-process contract keeps action and complete assertions together; process status fixes the zero to i32"
         )]
         fn qualifies_the_real_binary_through_both_process_contracts() {
+            let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
             let repo = fixture_repository();
             let head = repo
                 .git(&["rev-parse", "HEAD"])
@@ -128,6 +132,7 @@ mod tests {
                 .expect("the initial status must read");
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(repo.path())
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--all-functions", "--jobs", "2"])
@@ -317,6 +322,7 @@ mod tests {
             reason = "one linear process contract keeps every exact-selection assertion visible"
         )]
         fn qualifies_one_exact_binary_through_both_process_contracts() {
+            let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
             let repo = fixture_repository();
             let head = repo
                 .git(&["rev-parse", "HEAD"])
@@ -326,6 +332,7 @@ mod tests {
                 .expect("the initial status must read");
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(repo.path())
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--jobs", "2"])
@@ -494,12 +501,14 @@ mod tests {
             reason = "one linear process contract keeps every coverage event and summary assertion visible"
         )]
         fn qualifies_the_real_binary_under_process_coverage() {
+            let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
             let repo = fixture_repository();
             let before = repo
                 .git(&["status", "--porcelain=v1", "--untracked-files=all"])
                 .expect("the initial status must read");
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(repo.path())
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--coverage", "--jobs", "2"])
@@ -790,12 +799,14 @@ mod tests {
             reason = "one linear process contract keeps every mutation event and summary assertion visible"
         )]
         fn qualifies_the_real_binary_under_process_mutation() {
+            let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
             let repo = fixture_repository();
             let before = repo
                 .git(&["status", "--porcelain=v1", "--untracked-files=all"])
                 .expect("the initial status must read");
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .env("TMPDIR", rti_temporary.path())
                 .current_dir(repo.path())
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--mutate", "--jobs", "2"])
@@ -1103,6 +1114,7 @@ mod proptests {
             fn valid_job_limits_reach_terminal_reporting(
                 jobs in FIRST_SUPPORTED_JOB_LIMIT..=LAST_SAMPLED_JOB_LIMIT,
             ) {
+                let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
                 let directory = tempfile::tempdir()
                     .expect("the non-repository fixture directory must exist");
                 let job_text = jobs.to_string();
@@ -1112,6 +1124,7 @@ mod proptests {
                         arguments.extend(["--jobs", job_text.as_str()]);
                     }
                     let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                        .env("TMPDIR", rti_temporary.path())
                         .current_dir(directory.path())
                         .args(arguments)
                         .output()
@@ -1135,7 +1148,9 @@ mod proptests {
             fn refuses_every_job_limit_above_the_supported_range(
                 jobs in FIRST_UNSUPPORTED_JOB_LIMIT..=u16::MAX,
             ) {
+                let rti_temporary = tempfile::tempdir().expect("private nested RTI temporary parent");
                 let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                    .env("TMPDIR", rti_temporary.path())
                     .args(["HEAD", "--jobs", &jobs.to_string()])
                     .output()
                     .expect("the verifier process must run");

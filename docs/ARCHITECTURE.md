@@ -719,6 +719,13 @@ unsupported until the relevant proof spike establishes an equally strict
 owned-output boundary. Child tools therefore do not modify the permitted
 pre-existing workspace target directory.
 
+Successful pristine inventory builds may publish dependency artifacts into an
+owner-only cache outside the repository. Admission uses the canonical workspace
+path, captured Cargo configuration and environment, shared lock bytes, pinned
+build tools, target, profile, and features. Each invocation resolves immutable
+registry and Git source roots from its captured Cargo home. Injected test compositions supply
+their own roots or disable persistent reuse.
+
 Only unit-bound files inside Cargo's `deps` and `.fingerprint` containers may
 be copied. Workspace and mutable path units rebuild, as do build-script units,
 dynamic procedural macros, and their reverse dependency closure. Closure edges
@@ -731,6 +738,20 @@ Unsupported depinfo path names, including spaces, backslashes, colons, embedded
 newlines, and other whitespace, cause a seed refusal or rebuild the affected
 unit. Seed build paths exclude these bytes to prevent forged lines in rustc's
 raw rule targets.
+
+Restoration stages independent files before publishing into an absent owned
+target. macOS may use copy-on-write storage through the standard file-copy
+implementation. Admission, copy, or publication misses fall back to cold
+builds; an existing target is preserved and refused during preparation.
+Restoration holds a shared publication lock through validation and copying.
+Control-file reads are bounded to 8 MiB; oversized inputs fall back to cold builds.
+Persistent publication is locked, rejects empty snapshots, and is bounded to
+eight retained directories and 2 GiB of retained bytes without eviction.
+Links and special files in retained snapshots block publication until removed.
+Incomplete snapshots for the same key can be replaced within the projected
+bounds. Verification results never enter the cache. Coverage targets remain
+cold, and mutation preparation retains its descriptor-confined authority;
+both modes may reuse their stable preflight inventory dependencies.
 
 Coverage passes the task's exact `--package` at the cargo-llvm-cov driver
 boundary before forwarding the one-class filter to nextest. A contract selected

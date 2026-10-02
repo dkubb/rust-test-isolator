@@ -131,12 +131,13 @@ fn canonical_roots<'destination>(
         })
 }
 
-/// Bounds persisted Cargo control files before decoding them.
+/// Bounds persisted Cargo and cache control files before decoding them.
 #[expect(
+    clippy::redundant_pub_crate,
     clippy::return_and_then,
-    reason = "dependency inspection shares the bounded control-file reader"
+    reason = "the cache consumes the same bounded control-file reader"
 )]
-fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
     File::open(path).and_then(|file| {
         let mut bytes = Vec::new();
         file.take(MAX_CONTROL_BYTES + 1)
@@ -146,7 +147,11 @@ fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Admits control bytes only when a subsequent bounded read can retain them.
-fn bounded_control_bytes(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "cache publication shares the reader's byte admission boundary"
+)]
+pub(crate) fn bounded_control_bytes(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     if u64::try_from(bytes.len()).is_ok_and(|length| length <= MAX_CONTROL_BYTES) {
         Ok(bytes)
     } else {

@@ -55,6 +55,7 @@ use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
 use crate::adapters::nextest::{self, Context};
+use crate::build_cache;
 use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration, metadata};
 use crate::cli::{Mode, Workflow};
 use crate::contracts::inventory::{self, TestInventory};
@@ -111,6 +112,7 @@ use core::fmt::{self, Write as _};
 use core::iter::once;
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::env::temp_dir;
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -1969,6 +1971,8 @@ struct CargoExecutionContext<'invocation> {
     versions: &'invocation ToolVersions,
     /// The effective Cargo axes every child reproduces.
     configuration: &'invocation BuildConfiguration,
+    /// One admitted persistent inventory seed; absent for uncached test seams.
+    seed: Option<&'invocation build_cache::Seed>,
     /// Canonical immutable sources resolved from the captured Cargo home.
     immutable_roots: &'invocation [PathBuf],
 }
@@ -1998,6 +2002,7 @@ impl<'invocation> CargoExecutionContext<'invocation> {
         Self {
             versions,
             configuration,
+            seed: None,
             immutable_roots: &[],
         }
     }
@@ -2026,7 +2031,13 @@ pub fn run_cancellable(
     directory: &Path,
     cancellation: &Cancellation,
 ) -> Result<Report, Error> {
-    run_with_cancellation(ProcessExecutor, request, directory, cancellation)
+    run_with_cancellation(
+        ProcessExecutor,
+        request,
+        directory,
+        cancellation,
+        Some(&temp_dir()),
+    )
 }
 
 /// Builds the one taskless terminal refusal for a current-directory lookup
@@ -2051,7 +2062,7 @@ fn run_with<E>(executor: E, request: &Request, directory: &Path) -> Result<Repor
 where
     E: Executor + Sync,
 {
-    run_with_cancellation(executor, request, directory, &Cancellation::new())
+    run_with_cancellation(executor, request, directory, &Cancellation::new(), None)
 }
 
 /// Runs one injected invocation under caller-owned cancellation authority.
@@ -2060,6 +2071,7 @@ fn run_with_cancellation<E>(
     request: &Request,
     directory: &Path,
     cancellation: &Cancellation,
+    cache_parent: Option<&Path>,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2070,6 +2082,7 @@ where
         directory,
         cancellation,
         Box::new(TempDir::close),
+        cache_parent,
     )
 }
 
@@ -2080,6 +2093,7 @@ fn run_with_cleanup<E>(
     directory: &Path,
     cancellation: &Cancellation,
     cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
+    cache_parent: Option<&Path>,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2093,6 +2107,7 @@ where
         cancellation,
         cleanup_fn,
         root,
+        cache_parent,
     )
 }
 
@@ -2109,6 +2124,7 @@ fn run_with_cleanup_and_root<E>(
     cancellation: &Cancellation,
     cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
     owned_root_result: Result<OwnedRoot, Error>,
+    cache_parent: Option<&Path>,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2339,9 +2355,25 @@ where
                 )
                 .and_then(|(discovery, run_selection)| {
                     let configuration = snapshot.build_configuration().clone();
+                    let seed = cache_parent.and_then(|parent| {
+                        build_cache::private_root(parent)
+                            .and_then(|cache_root| {
+                                build_cache::Seed::try_new(
+                                    &cache_root,
+                                    &workspace_path,
+                                    &PathBuf::from(owned_root.to_string()).join("Cargo.lock"),
+                                    &configuration,
+                                    &versions,
+                                    snapshot.cargo_execution_inputs(),
+                                    &cargo_inputs.immutable_roots,
+                                )
+                            })
+                            .ok()
+                    });
                     let cargo = CargoExecutionContext {
                         versions: &versions,
                         configuration: &configuration,
+                        seed: seed.as_ref(),
                         immutable_roots: &cargo_inputs.immutable_roots,
                     };
 
@@ -4633,8 +4665,7 @@ fn mutation_attempt_for_run(
         &executor,
         Path::new(&workspace_text),
         Path::new(&owned.to_string()),
-        cargo.versions,
-        cargo.configuration,
+        cargo,
         cancellation,
         captured
             .discovery()
@@ -4787,8 +4818,7 @@ where
                 &executor,
                 workspace_directory,
                 owned_directory,
-                cargo.versions,
-                cargo.configuration,
+                cargo,
                 control.cancellation,
                 preflight_targets
                     .iter()
@@ -4916,7 +4946,11 @@ where
 
     let mutation_result = mutation_attempt_for_run(
         captured,
-        cargo,
+        CargoExecutionContext {
+            // Mutation reuses coverage's inventory, so skip seeded preparation.
+            seed: None,
+            ..cargo
+        },
         workspace,
         owned,
         snapshot,
@@ -4994,8 +5028,7 @@ where
         &executor,
         directory,
         owned,
-        cargo.versions,
-        cargo.configuration,
+        cargo,
         cancellation,
         preflight_targets
             .iter()
@@ -5360,18 +5393,28 @@ fn inventory_for_run(
     executor: &dyn Executor,
     directory: &Path,
     owned: &Path,
-    versions: &ToolVersions,
-    configuration: &BuildConfiguration,
+    cargo: CargoExecutionContext<'_>,
     cancellation: &Cancellation,
     packages: BTreeSet<&PackageName>,
 ) -> Result<CompletedInventory, RunFailure> {
-    let pinned = versions
+    let pinned = cargo
+        .versions
         .version(ToolName::CargoNextest)
         .ok_or_else(|| Error::Tooling {
             detail: "cargo-nextest is not pinned".to_owned(),
         })
         .map_err(before_report_probe)?;
-    let request = inventory_request(directory, owned, configuration, packages);
+    let request = inventory_request(directory, owned, cargo.configuration, packages);
+    if let Some(cache) = cargo.seed
+        && !cancellation.requested()
+    {
+        cache
+            .prepare(&owned.join("inventory"))
+            .map_err(|source| Error::Tooling {
+                detail: source.to_string(),
+            })
+            .map_err(before_report_probe)?;
+    }
     let execution = execute_cancellable(executor, &request, cancellation)
         .map_err(|source| Error::Tooling {
             detail: source.to_string(),
@@ -5411,11 +5454,18 @@ fn inventory_for_run(
         }),
     };
     match parsed {
-        Ok(inventory) => Ok(CompletedInventory {
-            inventory,
-            request,
-            child: result,
-        }),
+        Ok(inventory) => {
+            if let Some(cache) = cargo.seed
+                && !cancellation.requested()
+            {
+                let _published = cache.publish(&owned.join("inventory"));
+            }
+            Ok(CompletedInventory {
+                inventory,
+                request,
+                child: result,
+            })
+        }
         Err(primary) => Err(before_report_observed_child(
             PlanlessChildStage::Probe,
             primary,
@@ -14275,14 +14325,14 @@ fn main() {
     )]
     mod helper_boundaries {
         use super::super::{
-            CompletedProbe, Error, PrimaryFailure, Request, RunFailure, absolute_directory,
-            before_report, before_report_discovery, before_report_mode, before_report_preflight,
-            before_report_probe, build_configuration, cargo_environment, cargo_workspace,
-            cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
-            completed_probe_pair_refusal, configuration_arguments, configuration_snapshot_error,
-            configurations, current_directory_failure, exact_cargo_version, inventory,
-            inventory_for_run, prepare_cargo_lockfile, probe_with_capture,
-            run_with_cleanup_and_root, tool_versions,
+            CargoExecutionContext, CompletedProbe, Error, PrimaryFailure, Request, RunFailure,
+            absolute_directory, before_report, before_report_discovery, before_report_mode,
+            before_report_preflight, before_report_probe, build_configuration, cargo_environment,
+            cargo_workspace, cargo_workspace_absolute, cargo_workspace_from_manifest,
+            cargo_workspace_subdirectory, completed_probe_pair_refusal, configuration_arguments,
+            configuration_snapshot_error, configurations, current_directory_failure,
+            exact_cargo_version, inventory, inventory_for_run, prepare_cargo_lockfile,
+            probe_with_capture, run_with_cleanup_and_root, tool_versions,
         };
         use crate::cargo::configuration::{ConfigurationInputs, Error as ConfigurationError};
         use crate::cli::Mode;
@@ -14566,6 +14616,7 @@ fn main() {
                 Err(Error::OwnedRoot {
                     detail: "permission denied".to_owned(),
                 }),
+                None,
             )
             .expect_err("root creation refusal must report before cleanup");
             let current = current_directory_failure(&request, io::ErrorKind::NotFound);
@@ -14938,6 +14989,339 @@ fn main() {
             assert!(matches!(inaccessible, Error::Tooling { .. }));
         }
 
+        #[cfg(unix)]
+        mod inventory_cache {
+            use super::{
+                BTreeSet, CargoExecutionContext, Replay, inventory_for_run, inventory_versions,
+                success,
+            };
+            use crate::build_cache::{Seed, private_root};
+            use crate::dependency_seed::fixture_unit;
+            use crate::model::repository::fixture_cargo_execution_inputs;
+            use crate::pipeline::{
+                CompletedInventory, Error, RunFailure, fixture_build_configuration,
+            };
+            use crate::process::{
+                CancellableChildExecution, Cancellation, ChildRequest, ChildResult,
+                Error as ProcessError, Executor, default_execute_cancellable,
+            };
+            use std::fs;
+            use std::io::ErrorKind;
+            use std::path::{Path, PathBuf};
+            use tempfile::{TempDir, tempdir};
+
+            const EMPTY_INVENTORY: &str = r#"{"test-count":0,"rust-suites":{}}"#;
+            const ARTIFACT: &str = "debug/deps/liboutside-000000000000abcd.rlib";
+            const LOCKFILE: &[u8] = b"one locked resolution";
+
+            /// Observes the prepared target before supplying one complete inventory child.
+            #[derive(Debug)]
+            struct InventoryReplay<'fixture> {
+                replay: Replay,
+                template: &'fixture Path,
+                expected: Option<&'fixture [u8]>,
+                written: &'fixture [u8],
+                cancel_after_child: Option<&'fixture Cancellation>,
+            }
+
+            impl<'fixture> InventoryReplay<'fixture> {
+                fn new(
+                    document: &str,
+                    template: &'fixture Path,
+                    expected: Option<&'fixture [u8]>,
+                    written: &'fixture [u8],
+                ) -> Self {
+                    Self {
+                        replay: Replay::new(vec![Ok(success(document))]),
+                        template,
+                        expected,
+                        written,
+                        cancel_after_child: None,
+                    }
+                }
+            }
+
+            impl Executor for InventoryReplay<'_> {
+                #[expect(
+                    clippy::unwrap_in_result,
+                    clippy::panic_in_result_fn,
+                    reason = "the strict child seam rejects incorrect target preparation"
+                )]
+                fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                    let target = request
+                        .environment
+                        .iter()
+                        .find(|(name, _value)| name == "CARGO_TARGET_DIR")
+                        .map(|(_name, value)| Path::new(value))
+                        .expect("inventory target environment");
+                    assert!(request.arguments.windows(2).any(|pair| {
+                        pair.first()
+                            .is_some_and(|argument| argument == "--target-dir")
+                            && pair
+                                .get(1)
+                                .is_some_and(|argument| Path::new(argument) == target)
+                    }));
+                    if let Some(expected) = self.expected {
+                        assert_eq!(
+                            fs::read(target.join(ARTIFACT)).expect("warm bytes"),
+                            expected
+                        );
+                    } else {
+                        assert!(!target.exists(), "cache miss must reach the child cold");
+                    }
+                    for relative in [
+                        ARTIFACT,
+                        "debug/deps/outside-000000000000abcd.d",
+                        "debug/.fingerprint/outside-000000000000abcd/lib-outside.json",
+                        "debug/.fingerprint/outside-000000000000abcd/lib-outside",
+                    ] {
+                        let destination = target.join(relative);
+                        fs::create_dir_all(destination.parent().expect("artifact parent"))
+                            .expect("artifact directories");
+                        fs::copy(self.template.join(relative), destination)
+                            .expect("child artifact");
+                    }
+                    fs::write(target.join(ARTIFACT), self.written).expect("child-private write");
+                    let result = self.replay.execute(request);
+                    if let Some(cancellation) = self.cancel_after_child {
+                        cancellation.interrupt();
+                    }
+                    result
+                }
+
+                #[inline]
+                fn execute_cancellable(
+                    &self,
+                    request: &ChildRequest,
+                    cancellation: &Cancellation,
+                ) -> Result<CancellableChildExecution, ProcessError> {
+                    default_execute_cancellable(self, request, cancellation)
+                }
+            }
+
+            /// Keeps the isolated immutable source alive through both publication and restore.
+            pub(super) fn fixture() -> (TempDir, TempDir, Seed) {
+                let root = tempdir().expect("workspace");
+                let source = fixture_unit(
+                    &root.path().join("template"),
+                    "outside",
+                    "000000000000abcd",
+                    &[],
+                    false,
+                );
+                fs::write(root.path().join("Cargo.lock"), LOCKFILE).expect("lockfile");
+                let seed = Seed::try_new(
+                    &private_root(root.path()).expect("private cache root"),
+                    root.path(),
+                    &root.path().join("Cargo.lock"),
+                    &fixture_build_configuration(),
+                    &inventory_versions(),
+                    fixture_cargo_execution_inputs(),
+                    &[source.path().to_path_buf()],
+                )
+                .expect("cache admission");
+                (root, source, seed)
+            }
+
+            pub(super) fn owned(workspace: &Path, name: &str) -> PathBuf {
+                let root = workspace.join(name);
+                fs::create_dir_all(&root).expect("invocation root");
+                fs::write(root.join("Cargo.lock"), LOCKFILE).expect("lockfile");
+                root
+            }
+
+            fn acquire(
+                executor: &InventoryReplay<'_>,
+                workspace: &Path,
+                owned: &Path,
+                seed: Option<&Seed>,
+            ) -> Result<CompletedInventory, RunFailure> {
+                inventory_for_run(
+                    executor,
+                    workspace,
+                    owned,
+                    CargoExecutionContext {
+                        seed,
+                        ..CargoExecutionContext::new(
+                            &inventory_versions(),
+                            &fixture_build_configuration(),
+                        )
+                    },
+                    &Cancellation::new(),
+                    BTreeSet::new(),
+                )
+            }
+
+            #[test]
+            pub(super) fn publishes_cold_inventory_and_restores_before_the_next_child() {
+                let (workspace, _source, seed) = fixture();
+                let template = workspace.path().join("template");
+                let first = owned(workspace.path(), "first");
+                let second = owned(workspace.path(), "second");
+                let cold = InventoryReplay::new(EMPTY_INVENTORY, &template, None, b"pristine");
+                let cold_completed =
+                    acquire(&cold, workspace.path(), &first, Some(&seed)).expect("cold inventory");
+                assert_eq!(
+                    cold.replay.requests.borrow().as_slice(),
+                    &[cold_completed.request]
+                );
+
+                let warm = InventoryReplay::new(
+                    EMPTY_INVENTORY,
+                    &template,
+                    Some(b"pristine"),
+                    b"private write",
+                );
+                let warm_completed =
+                    acquire(&warm, workspace.path(), &second, Some(&seed)).expect("warm inventory");
+                assert_eq!(
+                    warm.replay.requests.borrow().as_slice(),
+                    &[warm_completed.request]
+                );
+                assert_eq!(
+                    fs::read(second.join("inventory").join(ARTIFACT)).expect("child write"),
+                    b"private write"
+                );
+                assert_eq!(
+                    fs::read(first.join("inventory").join(ARTIFACT)).expect("first target"),
+                    b"pristine"
+                );
+
+                let sibling = workspace.path().join("sibling");
+                seed.restore(&sibling).expect("completed seed");
+                assert_eq!(
+                    fs::read(sibling.join(ARTIFACT)).expect("immutable seed"),
+                    b"pristine"
+                );
+            }
+
+            #[test]
+            pub(super) fn refuses_invalid_inventory_without_publishing_child_artifacts() {
+                let (workspace, _source, seed) = fixture();
+                let template = workspace.path().join("template");
+                let root = owned(workspace.path(), "owned");
+                let replay = InventoryReplay::new("not inventory", &template, None, b"unverified");
+                let refusal = acquire(&replay, workspace.path(), &root, Some(&seed))
+                    .expect_err("invalid inventory");
+                assert!(
+                    matches!(refusal, RunFailure::BeforeReport(failure) if matches!(&failure.primary, Error::Inventory { .. }))
+                );
+                assert_eq!(replay.replay.requests.borrow().len(), 1);
+                assert_eq!(
+                    fs::read(root.join("inventory").join(ARTIFACT))
+                        .expect("child artifact remains"),
+                    b"unverified"
+                );
+                let restored = workspace.path().join("restored");
+                assert_eq!(
+                    seed.restore(&restored)
+                        .expect_err("invalid inventory must not publish")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                assert!(!restored.exists());
+            }
+
+            #[test]
+            pub(super) fn leaves_uncached_inventory_cold_without_publication() {
+                let (workspace, _source, seed) = fixture();
+                let template = workspace.path().join("template");
+                let root = owned(workspace.path(), "owned");
+                let replay = InventoryReplay::new(EMPTY_INVENTORY, &template, None, b"uncached");
+                let completed =
+                    acquire(&replay, workspace.path(), &root, None).expect("uncached inventory");
+                assert_eq!(
+                    replay.replay.requests.borrow().as_slice(),
+                    &[completed.request]
+                );
+                let restored = workspace.path().join("restored");
+                assert_eq!(
+                    seed.restore(&restored)
+                        .expect_err("disabled cache must not publish")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                assert!(!restored.exists());
+            }
+
+            #[test]
+            pub(super) fn skips_cache_preparation_after_cancellation() {
+                let (workspace, _source, seed) = fixture();
+                seed.publish(&workspace.path().join("template"))
+                    .expect("existing pristine seed");
+                let root = owned(workspace.path(), "cancelled");
+                let replay = Replay::new(Vec::new());
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+                let failure = inventory_for_run(
+                    &replay,
+                    workspace.path(),
+                    &root,
+                    CargoExecutionContext {
+                        seed: Some(&seed),
+                        ..CargoExecutionContext::new(
+                            &inventory_versions(),
+                            &fixture_build_configuration(),
+                        )
+                    },
+                    &cancellation,
+                    BTreeSet::new(),
+                )
+                .expect_err("cancelled before inventory");
+                assert!(
+                    matches!(failure, RunFailure::BeforeReport(observed) if matches!(observed.primary, Error::PrePlanCancelled { .. }))
+                );
+                assert!(replay.requests.borrow().is_empty());
+                assert!(!root.join("inventory").exists());
+                let sibling = workspace.path().join("sibling");
+                seed.restore(&sibling).expect("seed remains available");
+                assert!(sibling.join(ARTIFACT).is_file());
+            }
+
+            #[test]
+            pub(super) fn skips_publication_when_cancellation_arrives_after_the_child() {
+                let (workspace, _source, seed) = fixture();
+                let template = workspace.path().join("template");
+                let root = owned(workspace.path(), "cancelled");
+                let cancellation = Cancellation::new();
+                let mut replay =
+                    InventoryReplay::new(EMPTY_INVENTORY, &template, None, b"child bytes");
+                replay.cancel_after_child = Some(&cancellation);
+                let completed = inventory_for_run(
+                    &replay,
+                    workspace.path(),
+                    &root,
+                    CargoExecutionContext {
+                        seed: Some(&seed),
+                        ..CargoExecutionContext::new(
+                            &inventory_versions(),
+                            &fixture_build_configuration(),
+                        )
+                    },
+                    &cancellation,
+                    BTreeSet::new(),
+                )
+                .expect("completed inventory remains authoritative");
+                assert!(cancellation.requested());
+                assert_eq!(
+                    replay.replay.requests.borrow().as_slice(),
+                    &[completed.request]
+                );
+                assert_eq!(
+                    fs::read(root.join("inventory").join(ARTIFACT)).expect("completed child"),
+                    b"child bytes"
+                );
+                let sibling = workspace.path().join("sibling");
+                assert_eq!(
+                    seed.restore(&sibling)
+                        .expect_err("cancelled publication skipped")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                assert!(!sibling.exists());
+            }
+        }
+
         #[test]
         fn source_proven_inventory_refusals_retain_the_completed_child() {
             let versions = inventory_versions();
@@ -14945,8 +15329,7 @@ fn main() {
                 &Replay::new(vec![Ok(success("not inventory"))]),
                 Path::new("/workspace"),
                 Path::new("/owned"),
-                &versions,
-                &super::super::fixture_build_configuration(),
+                CargoExecutionContext::new(&versions, &super::super::fixture_build_configuration()),
                 &Cancellation::new(),
                 BTreeSet::new(),
             )
@@ -14997,8 +15380,10 @@ fn main() {
                 &Replay::new(vec![Ok(success(r#"{"test-count":0,"rust-suites":{}}"#))]),
                 Path::new("/workspace"),
                 Path::new("/owned"),
-                &inventory_versions(),
-                &super::super::fixture_build_configuration(),
+                CargoExecutionContext::new(
+                    &inventory_versions(),
+                    &super::super::fixture_build_configuration(),
+                ),
                 &Cancellation::new(),
                 BTreeSet::new(),
             )
@@ -15080,8 +15465,7 @@ fn main() {
                 &Replay::new(Vec::new()),
                 directory,
                 owned,
-                &common_versions(),
-                &configuration,
+                CargoExecutionContext::new(&common_versions(), &configuration),
                 &open,
                 BTreeSet::new(),
             )
@@ -15094,8 +15478,7 @@ fn main() {
                 &Replay::new(Vec::new()),
                 directory,
                 owned,
-                &inventory_versions(),
-                &configuration,
+                CargoExecutionContext::new(&inventory_versions(), &configuration),
                 &interrupted,
                 BTreeSet::new(),
             )
@@ -15111,8 +15494,7 @@ fn main() {
                 &Replay::new(vec![Ok(child("prefix", total, "", Completion::Succeeded))]),
                 directory,
                 owned,
-                &inventory_versions(),
-                &configuration,
+                CargoExecutionContext::new(&inventory_versions(), &configuration),
                 &open,
                 BTreeSet::new(),
             )
@@ -15132,8 +15514,7 @@ fn main() {
                 ))]),
                 directory,
                 owned,
-                &inventory_versions(),
-                &configuration,
+                CargoExecutionContext::new(&inventory_versions(), &configuration),
                 &open,
                 BTreeSet::new(),
             )
@@ -15529,14 +15910,232 @@ fn main() {
             }));
         }
 
+        /// Checks preparation refusal before any inventory child can start.
+        #[cfg(unix)]
+        pub(super) fn inventory_preparation_refusal(bytes: &[u8]) {
+            let (workspace, _source, seed) = inventory_cache::fixture();
+            let owned = inventory_cache::owned(workspace.path(), "occupied");
+            let target = owned.join("inventory");
+            fs::write(&target, bytes).expect("existing inventory target");
+            let replay = Replay::new(Vec::new());
+            let failure = inventory_for_run(
+                &replay,
+                workspace.path(),
+                &owned,
+                CargoExecutionContext {
+                    seed: Some(&seed),
+                    ..CargoExecutionContext::new(
+                        &inventory_versions(),
+                        &super::super::fixture_build_configuration(),
+                    )
+                },
+                &Cancellation::new(),
+                BTreeSet::new(),
+            )
+            .expect_err("existing inventory must refuse preparation");
+
+            assert!(matches!(&failure, RunFailure::BeforeReport(refusal)
+                if matches!(&refusal.primary, Error::Tooling { detail }
+                    if detail == "cache target must be fresh")));
+            let report = before_report(
+                &Request {
+                    selector: Some("HEAD".to_owned()),
+                    functions: Vec::new(),
+                    all_functions: false,
+                    mode: Mode::Test.into(),
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    fail_fast: false,
+                    verbose: false,
+                },
+                failure
+                    .source_evidence()
+                    .expect("preparation source evidence"),
+                Vec::new(),
+            )
+            .expect("preparation refusal evidence must compose");
+            let event: serde_json::Value =
+                serde_json::from_str(report.events.trim()).expect("one preparation refusal event");
+
+            assert_eq!(
+                event
+                    .pointer("/failure/stage")
+                    .and_then(serde_json::Value::as_str),
+                Some("probe")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/class")
+                    .and_then(serde_json::Value::as_str),
+                Some("tooling")
+            );
+            assert!(replay.requests.borrow().is_empty());
+            assert_eq!(fs::read(target).expect("preserved inventory target"), bytes);
+        }
+
         /// Exercises every source-proven refusal adapter that the public run
         /// contract shares with the focused helper tests above.
+        #[expect(
+            clippy::semicolon_outside_block,
+            reason = "the conditional scenario group keeps the same statement style as the following scenarios"
+        )]
         pub(super) fn run_contract_scenarios() {
+            #[cfg(unix)]
+            {
+                inventory_cache::publishes_cold_inventory_and_restores_before_the_next_child();
+                inventory_cache::refuses_invalid_inventory_without_publishing_child_artifacts();
+                inventory_cache::leaves_uncached_inventory_cold_without_publication();
+                inventory_cache::skips_cache_preparation_after_cancellation();
+                inventory_cache::skips_publication_when_cancellation_arrives_after_the_child();
+                super::run::admits_a_private_cache_parent_from_captured_inputs();
+                super::run::keeps_cache_admission_refusal_outside_the_verdict();
+            }
             source_proven_inventory_refusals_retain_the_completed_child();
             source_proven_inventory_refusals_cover_every_terminal_shape();
             mode_refusals_name_planning_and_preflight_stages();
             ordinary_preflight_and_discovery_refusals_use_exact_stages();
             cargo_workspace_probe_retains_its_request_and_process_refusal();
+        }
+    }
+
+    pub(super) mod run_cancellable {
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn exercise_private_cache(jobs: usize) {
+            use fixture_harness::workspace::REMOVED_VARIABLES;
+            use std::env::{current_exe, var_os};
+            use std::process::Command;
+
+            const CHILD_JOBS: &str = "RTI_PRIVATE_CACHE_CONTRACT_JOBS";
+            if let Some(child_jobs) = var_os(CHILD_JOBS) {
+                let child_limit = child_jobs
+                    .to_str()
+                    .expect("job text")
+                    .parse::<usize>()
+                    .expect("jobs");
+                exercise_public_cache(child_limit);
+                return;
+            }
+            let temporary = tempfile::tempdir().expect("private child temporary parent");
+            let mut command = Command::new(current_exe().expect("test binary"));
+            for name in REMOVED_VARIABLES {
+                if name != "LLVM_PROFILE_FILE" {
+                    command.env_remove(name);
+                }
+            }
+            let output = command
+                .args(["--exact", "pipeline::tests::run_cancellable::publishes_real_dependencies_from_public_composition", "--nocapture"])
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env("TMPDIR", temporary.path())
+                .env("CARGO_NET_OFFLINE", "true")
+                .env(CHILD_JOBS, jobs.to_string())
+                .output().expect("isolated public composition child");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        /// Checks cold publication and stable warm keys inside the isolated child.
+        #[cfg(unix)]
+        fn exercise_public_cache(jobs: usize) {
+            use crate::cli::Mode;
+            use crate::model::task::JobLimit;
+            use crate::pipeline::{Request, run_cancellable};
+            use crate::process::Cancellation;
+            use core::num::NonZeroUsize;
+            use fixture_harness::scratch::Repo;
+            use rustix::process::geteuid;
+            use std::collections::BTreeSet;
+            use std::env::temp_dir;
+            use std::fs;
+            use std::path::PathBuf;
+
+            const PASSED_SUMMARY: &str =
+                "rust-test-isolator: selector HEAD resolved to 1 task(s); verdict passed";
+            let repo = Repo::init().expect("repository");
+            repo.write_file("Cargo.toml", "[package]\nname='rti-private-cache-contract'\nversion='0.0.0'\nedition='2024'\n[dependencies]\nitoa='=1.0.18'\n").expect("manifest");
+            repo.write_file(
+                "rust-toolchain.toml",
+                include_str!("../rust-toolchain.toml"),
+            )
+            .expect("toolchain");
+            repo.write_file("src/lib.rs", "use itoa as _;\npub fn value() -> u8 { 7 }\n#[cfg(test)] mod tests { mod value { #[test] fn returns_current() { assert_eq!(crate::value(), 7); } } }\n").expect("source");
+            repo.commit_all("Add private inventory cache fixture")
+                .expect("commit");
+            let request = Request {
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
+                all_functions: false,
+                mode: Mode::Test.into(),
+                jobs: JobLimit::new(NonZeroUsize::new(jobs).expect("nonzero jobs"))
+                    .expect("bounded jobs"),
+                fail_fast: true,
+                verbose: false,
+            };
+            let cache = temp_dir().join(format!(
+                "rust-test-isolator-build-cache-{}",
+                geteuid().as_raw()
+            ));
+            assert!(
+                !cache.exists(),
+                "the child must start with its own cold cache"
+            );
+            let cold_report = run_cancellable(&request, repo.path(), &Cancellation::new())
+                .expect("cold public run");
+            assert_eq!(cold_report.summary.lines().next(), Some(PASSED_SUMMARY));
+            let snapshot = fs::read_dir(&cache)
+                .expect("public composition must admit its cache")
+                .map(|entry| entry.expect("cache entry").path())
+                .find(|path| path.join("rti-seed-manifest.json").is_file())
+                .expect("successful inventory must publish dependencies");
+            let manifest = snapshot.join("rti-seed-manifest.json");
+            let before = fs::read(&manifest).expect("completed seed");
+            let files: Vec<(PathBuf, u64)> =
+                serde_json::from_slice(&before).expect("manifest JSON");
+            assert!(
+                files.iter().any(|(path, _)| path
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")),
+                "the real seed must retain compiled dependency bytes"
+            );
+            let entries_before_warm: BTreeSet<_> = fs::read_dir(&cache)
+                .expect("cold cache entries")
+                .map(|entry| entry.expect("cache entry").path())
+                .collect();
+            assert_eq!(
+                entries_before_warm,
+                BTreeSet::from([cache.join("publication.lock"), snapshot]),
+                "the cold run must publish exactly one snapshot"
+            );
+            let warm_report = run_cancellable(&request, repo.path(), &Cancellation::new())
+                .expect("warm public run");
+            assert_eq!(warm_report.summary.lines().next(), Some(PASSED_SUMMARY));
+            assert_eq!(fs::read(manifest).expect("immutable seed"), before);
+            let entries_after_warm: BTreeSet<_> = fs::read_dir(&cache)
+                .expect("warm cache entries")
+                .map(|entry| entry.expect("cache entry").path())
+                .collect();
+            assert_eq!(
+                entries_after_warm, entries_before_warm,
+                "equal public inputs must keep the same cache key"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn publishes_real_dependencies_from_public_composition() {
+            exercise_private_cache(1);
+        }
+
+        #[test]
+        fn validates_public_requests_before_allocating_execution_roots() {
+            super::run::refuses_an_unbounded_embedding_request_before_evidence_or_root_creation();
         }
     }
 
@@ -15659,6 +16258,19 @@ fn main() {
                 .expect_err("the identity path must refuse composition");
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_existing_inventory_without_starting_a_child() {
+            exercise_inventory_preparation_refusal(b"foreign inventory");
+            exercise_inventory_preparation_refusal(b"");
+        }
+
+        /// Shares the inventory refusal scenario with the Run unit/property scopes.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn exercise_inventory_preparation_refusal(bytes: &[u8]) {
+            super::helper_boundaries::inventory_preparation_refusal(bytes);
         }
 
         #[test]
@@ -15880,8 +16492,55 @@ fn main() {
             {
                 run_with(StableProcess, request, directory)
             } else {
-                super::super::run(request, directory)
+                run_with(ProcessExecutor, request, directory)
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        pub(super) fn admits_a_private_cache_parent_from_captured_inputs() {
+            let repo = witness();
+            let parent = tempfile::tempdir().expect("cache parent");
+            let report = run_with_cancellation(
+                StableProcess,
+                &request(),
+                repo.path(),
+                &Cancellation::new(),
+                Some(parent.path()),
+            )
+            .expect("admitted cache must preserve verification");
+            assert_eq!(report.status, ExitStatus::Success);
+            let roots = fs::read_dir(parent.path())
+                .expect("cache parent entries")
+                .map(|entry| entry.expect("cache root entry").path())
+                .collect::<Vec<_>>();
+            assert_eq!(roots.len(), 1);
+            let root = roots.first().expect("admitted root");
+            assert!(root.is_dir());
+            let entries = fs::read_dir(root)
+                .expect("cache entries")
+                .map(|entry| entry.expect("cache entry").path())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, vec![root.join("publication.lock")]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        pub(super) fn keeps_cache_admission_refusal_outside_the_verdict() {
+            let repo = witness();
+            let parent = tempfile::tempdir().expect("parent");
+            let file = parent.path().join("file");
+            fs::write(&file, b"preserved").expect("invalid cache parent");
+            let report = run_with_cancellation(
+                StableProcess,
+                &request(),
+                repo.path(),
+                &Cancellation::new(),
+                Some(&file),
+            )
+            .expect("cache admission refusal must preserve verification");
+            assert_eq!(report.status, ExitStatus::Success);
+            assert_eq!(fs::read(file).expect("parent preserved"), b"preserved");
         }
 
         /// An injected boundary that strictly owns every coverage
@@ -16931,6 +17590,7 @@ fn main() {
                 repo.path(),
                 &cancellation,
                 Box::new(retain_owned_root),
+                None,
             )
             .expect_err("the cleanup refusal must fail the invocation");
             let root = outcome_root_evidence(&repo);
@@ -17091,6 +17751,7 @@ fn main() {
                 &coverage_request(),
                 repo.path(),
                 &cancellation,
+                None,
             )
             .expect_err("pre-plan interruption must return terminal evidence");
 
@@ -17474,6 +18135,64 @@ fn main() {
             );
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn runs_mutation_after_coverage_with_an_admitted_inventory_cache() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let parent = tempfile::tempdir().expect("private cache parent");
+
+            let report = run_with_cancellation(
+                PublicCoverage::default(),
+                &combined_request(),
+                repo.path(),
+                &Cancellation::new(),
+                Some(parent.path()),
+            )
+            .expect("the combined workflow with an admitted cache must complete");
+            let workflow: Value = serde_json::from_str(
+                report
+                    .events
+                    .lines()
+                    .last()
+                    .expect("workflow summary must be last"),
+            )
+            .expect("workflow summary must parse");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(workflow.pointer("/verdict"), Some(&Value::from("passed")));
+            assert_eq!(
+                workflow.pointer("/phases/0/state"),
+                Some(&Value::from("completed"))
+            );
+            assert_eq!(
+                workflow.pointer("/phases/1/state"),
+                Some(&Value::from("completed"))
+            );
+            assert_eq!(
+                workflow.pointer("/cleanup/state"),
+                Some(&Value::from("removed"))
+            );
+            assert!(!outcome_root_evidence(&repo).path.exists());
+            assert_eq!(
+                fs::read(repo.path().join(".cargo/listing-runs"))
+                    .expect("mutation listing must run after coverage"),
+                b"run\nrun\nrun\n"
+            );
+            let roots = fs::read_dir(parent.path())
+                .expect("cache parent entries")
+                .map(|entry| entry.expect("cache root entry").path())
+                .collect::<Vec<_>>();
+            assert_eq!(roots.len(), 1);
+            assert!(
+                roots
+                    .first()
+                    .expect("admitted cache root")
+                    .join("publication.lock")
+                    .is_file()
+            );
+        }
+
         #[test]
         fn combined_summary_names_every_selection_shape() {
             let mut request = combined_request();
@@ -17755,6 +18474,7 @@ fn main() {
                 repo.path(),
                 &cancellation,
                 Box::new(retain_owned_root),
+                None,
             )
             .expect_err("retained cleanup must fail the combined workflow");
             let report = error
@@ -17814,6 +18534,7 @@ fn main() {
                 cleanup_repo.path(),
                 &Cancellation::new(),
                 Box::new(retain_owned_root),
+                None,
             )
             .expect_err("retained cleanup must fail the generated combined run");
             let cleanup_report = cleanup_error
@@ -18212,7 +18933,8 @@ fn main() {
         }
 
         #[test]
-        fn refuses_an_unbounded_embedding_request_before_evidence_or_root_creation() {
+        pub(super) fn refuses_an_unbounded_embedding_request_before_evidence_or_root_creation() {
+            use crate::pipeline::run as public_run;
             let repo = witness();
             let mut function_request = request();
             function_request.selector = None;
@@ -18222,7 +18944,7 @@ fn main() {
             let expected_length = u64::try_from(MAX_FUNCTION_QUERY_BYTES + 1)
                 .expect("the first overflowing query length must fit in u64");
 
-            let error = run(&function_request, repo.path())
+            let error = public_run(&function_request, repo.path())
                 .expect_err("an unbounded embedding request must refuse at ingress");
 
             assert!(matches!(
@@ -18255,6 +18977,7 @@ fn main() {
                 Err(Error::OwnedRoot {
                     detail: "permission denied".to_owned(),
                 }),
+                None,
             )
             .expect_err("a root refusal must report before cleanup");
 
@@ -20721,6 +21444,50 @@ fn main() {
 )]
 mod proptests {
 
+    #[expect(clippy::expect_used, reason = "property fixture setup must succeed")]
+    mod run_cancellable {
+        const EXTRAS: usize = 50;
+        #[cfg(unix)]
+        const MAX_JOBS: usize = 4;
+        use crate::cli::Mode;
+        use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
+        use crate::model::task::JobLimit;
+        #[cfg(unix)]
+        use crate::pipeline::tests::run_cancellable::exercise_private_cache;
+        use crate::pipeline::{Error, Request, run_cancellable};
+        use crate::process::Cancellation;
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+        use std::path::Path;
+        proptest! {
+            #[test]
+            fn refuses_every_generated_oversized_request_at_public_ingress(extra in 1..EXTRAS) {
+                let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                let request = Request {
+                    selector: None,
+                    functions: vec!["a".repeat(length)],
+                    all_functions: false,
+                    mode: Mode::Test.into(),
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job"),
+                    fail_fast: false,
+                    verbose: false,
+                };
+                let refused = run_cancellable(&request, Path::new("/unused"), &Cancellation::new())
+                    .expect_err("oversized public request");
+                prop_assert!(matches!(refused, Error::Selection { source: SelectionError::TooLong { limit, length: found, .. } }
+                    if limit == u32::try_from(MAX_FUNCTION_QUERY_BYTES).expect("limit") && found == u64::try_from(length).expect("length")), "public ingress must preserve the exact query bounds");
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn publishes_private_dependencies_for_every_generated_job_limit(jobs in 1..=MAX_JOBS) {
+                exercise_private_cache(jobs);
+            }
+        }
+    }
     mod nextest_runner {
         mod task_runner {
             mod run {
@@ -20988,8 +21755,13 @@ mod proptests {
         reason = "the property fixture materializes a statically valid one-job limit"
     )]
     mod run {
+        #[cfg(unix)]
+        use crate::cargo::configuration::fixture_configuration_with_source;
+        use crate::cargo::configuration::{Error as ConfigurationError, InheritedEnvironment};
         use crate::cli::{Mode, Workflow};
         use crate::failure::{ExitStatus, FailureClass};
+        use crate::git::snapshot;
+        use crate::model::repository::AbsolutePath;
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
         #[cfg(unix)]
@@ -21000,8 +21772,9 @@ mod proptests {
         use crate::pipeline::tests::run::property_combined_render_failures;
         #[cfg(unix)]
         use crate::pipeline::tests::run::{
-            exercise_completed_listing_path_refusal, exercise_listing_cancellation_causes,
-            exercise_listing_cancellation_path_refusal, exercise_started_listing_cancellation,
+            exercise_completed_listing_path_refusal, exercise_inventory_preparation_refusal,
+            exercise_listing_cancellation_causes, exercise_listing_cancellation_path_refusal,
+            exercise_started_listing_cancellation,
         };
         #[cfg(unix)]
         use crate::pipeline::tests::run::{
@@ -21017,9 +21790,10 @@ mod proptests {
         };
         use crate::pipeline::{
             Error, MutationSkip, Request, RunFailure, before_report_preflight,
-            combined_selection_label, configuration_from, run, run_with_cleanup_and_root,
+            captured_cargo_inputs, cargo_configuration_inputs, combined_selection_label,
+            configuration_from, run, run_with_cleanup_and_root,
         };
-        use crate::process::{Cancellation, ProcessExecutor};
+        use crate::process::{Cancellation, ProcessExecutor, REMOVED_VARIABLES};
         use crate::source::config::Activity;
         use crate::source::index::Index;
         use core::cell::Cell;
@@ -21027,7 +21801,15 @@ mod proptests {
         use core::ops::Range;
         use proptest::collection::vec;
         use proptest::prelude::*;
+        #[cfg(unix)]
+        use std::ffi::OsString;
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
         use std::path::Path;
+        #[cfg(unix)]
+        use std::path::PathBuf;
+        use tempfile::tempdir;
 
         const MIN_JOBS: u8 = 1;
         const MIN_OVERFLOW: usize = 1;
@@ -21038,6 +21820,48 @@ mod proptests {
         const MIN_MUTATION_JOBS: usize = 1;
         #[cfg(unix)]
         const MAX_MUTATION_JOBS: usize = 2;
+
+        proptest! {
+            #[test]
+            fn preserves_every_relative_cargo_directory_refusal(name in "[a-z]{1,12}") {
+                let root = AbsolutePath::parse("/workspace").expect("absolute workspace");
+                let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES).expect("captured environment");
+                let error = cargo_configuration_inputs(Path::new(&name), &root, environment).expect_err("relative invocation directory");
+                prop_assert!(matches!(&error, snapshot::Error::Configuration { source: ConfigurationError::RelativeRoot { kind: "Cargo invocation directory", path } } if path.as_path() == Path::new(&name)), "the original relative-directory path and cause must survive");
+                prop_assert_eq!(error.class(), FailureClass::Repository);
+            }
+
+            #[test]
+            fn preserves_every_malformed_configuration_file(name in "[a-z]{1,12}") {
+                let workspace = tempdir().expect("workspace");
+                let config = workspace.path().join(".cargo/config.toml");
+                fs::create_dir_all(config.parent().expect("configuration parent")).expect("configuration directory");
+                let bytes = format!("{name} = [");
+                fs::write(&config, &bytes).expect("malformed configuration");
+                let root = AbsolutePath::parse(&workspace.path().to_string_lossy()).expect("absolute workspace");
+                let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES).expect("captured environment");
+                let error = cargo_configuration_inputs(workspace.path(), &root, environment).expect_err("malformed configuration");
+                prop_assert!(matches!(&error, snapshot::Error::Configuration { source: ConfigurationError::Malformed { path, .. } } if path == &config), "the malformed source path must survive");
+                prop_assert_eq!(error.class(), FailureClass::Repository);
+                prop_assert_eq!(fs::read_to_string(config).expect("preserved configuration"), bytes);
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn refuses_every_unrepresentable_cargo_identity_path(byte in 0x80..=u8::MAX) {
+                let path = PathBuf::from(OsString::from_vec(vec![b'/', b'a', byte]));
+                let configuration = fixture_configuration_with_source(path);
+                let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES).expect("captured environment");
+                let error = captured_cargo_inputs(configuration, environment, Vec::new()).expect_err("unrepresentable identity path");
+                prop_assert!(matches!(error, snapshot::Error::Configuration { source: ConfigurationError::NonUtf8IdentityPath { .. } }), "the unrepresentable identity must refuse");
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn preserves_every_existing_inventory_target_before_child_start(bytes in vec(any::<u8>(), 0..64)) {
+                exercise_inventory_preparation_refusal(&bytes);
+            }
+        }
 
         fn request(functions: Vec<String>) -> Request {
             Request {
@@ -21349,6 +22173,7 @@ mod proptests {
                     Err(Error::OwnedRoot {
                         detail: detail.clone(),
                     }),
+                    None,
                 );
                 let error = result.err();
 

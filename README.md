@@ -424,6 +424,58 @@ the scrubbed inherited environment, so the command neither creates nor
 silently updates the repository lockfile or continues after an ambient
 execution input changes.
 
+Successful pristine inventories may seed an owner-only dependency cache
+under the operating system's temporary directory. Cache keys separate the
+canonical workspace path, captured Cargo configuration, inherited build
+environment, lockfile, toolchain, target, profile, and features. Only dependencies
+under Cargo's registry source and Git checkout roots are treated as immutable
+and eligible. Workspace units,
+mutable path dependencies, procedural macros and their dependent units, and
+artifacts with captured target paths are rebuilt in each private target;
+packages with build scripts and their dependent units are also rebuilt.
+Incremental state, test results, generated outputs, and coverage profiles are
+excluded. The immutable source roots come from the captured Cargo home.
+Cargo still checks each retained unit's fingerprint, and all selected contracts
+still execute. Source bytes under the immutable roots are trusted and not
+rechecked: editing registry or Git sources there can leave cached units stale.
+Unsupported depinfo names, including spaces, backslashes, colons, embedded
+newlines, or other whitespace, cause a seed refusal or rebuild the affected
+unit. Seed build paths must exclude these bytes so rustc's raw rule targets
+cannot hide sources behind forged lines.
+Cache admission, restoration, and publication misses leave
+verification to a cold build without changing terminal diagnostics. Copies
+publish transactionally into an absent
+destination; preparation preserves and refuses an existing destination. Default
+tasks require a fresh target before running any child.
+
+Copies use independent files: macOS can share their storage through copy-on-write,
+while other supported systems copy bytes. Completion manifests reject partially
+reaped seeds by checking artifact presence and sizes. Empty seeds are refused.
+Restoration holds a shared publication lock, and control-file reads are bounded
+to 8 MiB. Oversized inputs fall back to cold builds.
+Publication uses a nonblocking lock and refuses new snapshots once
+the private root contains eight retained directories or the resulting retained
+bytes would exceed 2 GiB. Older and incomplete entries count toward these bounds;
+the cache performs no eviction. The eight-directory bound is shared across all
+workspaces and environments for this user. Each distinct workspace path or
+captured environment produces a separate key and can consume another directory.
+The directory bound is checked before copying;
+the byte bound is also checked after copying the candidate. A damaged snapshot
+for the same key can be replaced within the projected bounds. Temporary
+publication staging is additional disk usage.
+Links and special files in retained snapshots block publication until removed.
+The cache directory is `<tmp>/rust-test-isolator-build-cache-<uid>`.
+With RTI invocations stopped, deleting that directory safely resets the cache;
+the next invocation builds cold. Changing shell environment values can produce
+new keys and exhaust the directory bound even when dependencies are unchanged.
+Manifest changes can also leave a valid snapshot whose units Cargo no longer
+uses; reset the cache to publish the current units.
+Mutation targets remain fresh within their descriptor-confined artifact parents.
+Coverage and mutation preflight can reuse stable inventory dependencies.
+Coverage builds retain their normal cold targets and profile cleaning. The
+pinned nightly's nested build-output layout has not qualified for reuse, and
+compiler pins remain unchanged.
+
 Coverage has a separate pathname boundary: its adapter creates target and report
 directories by pathname and reads the JSON export from the reported path after the
 child succeeds. Coverage task roots are disjoint, but the current implementation
