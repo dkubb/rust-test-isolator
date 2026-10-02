@@ -96,8 +96,10 @@ Some `git fix-branch` versions can autosquash, rebase, and update other refs.
 Use `git fix-branch` only for history changes that the user approved.
 Do not use it as a verification step.
 
-Exit with small independently passing Git artifacts, no pending edits, and no
-unfinished fixups. Do not run coverage or mutation before this outcome.
+Before you start coverage or mutation, make sure that:
+
+- The commits are small and give satisfactory gate results independently.
+- There are no uncommitted changes or fixups to complete.
 
 ## Capture once, then stripe coverage
 
