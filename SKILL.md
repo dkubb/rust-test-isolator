@@ -286,9 +286,7 @@ Before you complete this step, make sure that:
 - There are no survivors, timeouts, or verification errors to repair.
 - Records give reasons for non-applicability.
 
-A combined
-`--coverage --mutate` invocation does not stripe coverage over the entire branch
-before beginning mutation.
+A combined `--coverage --mutate` command does not complete coverage on all commits before mutation tests.
 
 ## Review and publish
 
