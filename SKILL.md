@@ -91,7 +91,7 @@ Do fast applicable checks for each commit.
 While you divide changes into commits, do not change the Git tree for the completed work.
 
 Before coverage, complete the linear commit sequence, messages, and dates.
-Keep recovery and other non-target refs intact.
+Do not change refs outside that sequence.
 `git fix-branch` is not a metadata-only tool: legacy
 versions can autosquash, rebase, and update other refs. Do not invoke it as an
 implicit verification step.
