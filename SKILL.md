@@ -48,9 +48,11 @@ Identify that evidence as unit-only.
 RTI does not do doctests.
 If doctests are applicable, use the repository's doctest gate.
 
-Aim for feedback in about a minute. Separate setup, discovery compilation, and
-test execution time before diagnosing a slow test. Quiet output during a build
-does not mean the selected tests are slow. Simplify or optimize tests and code
+Try to get test results in approximately one minute.
+Record setup, discovery compilation, and test execution times independently.
+Before you change a test, find which part is slow.
+No output during a build does not show that the tests are slow.
+Simplify or optimize tests and code
 without weakening their effectiveness, scope, or timeout protection.
 
 Exit when the requested behavior works and the touched contracts pass; a green
