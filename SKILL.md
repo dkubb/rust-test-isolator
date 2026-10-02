@@ -1,96 +1,132 @@
 ---
 name: rust-test-isolator
 description: >-
-  Get fast feedback on touched Rust code, prepare small atomic commits, then
-  complete coverage across the commits before running mutation verification.
+  Get fast test results for changed Rust code. Prepare small atomic commits.
+  Complete coverage on all commits before mutation tests.
 ---
 
 # Rust Test Isolator
 
-Write working code, refine it, prepare atomic Git artifacts, complete coverage,
-then run mutation testing. Keep these passes separate. Each pass ends with a
-usable result; each check should make the next action clear.
-[README.md](README.md) defines RTI's CLI, tool pins, isolation, and evidence.
-Use the consumer repository's own acceptance gates; RTI's repository recipes
-apply when developing RTI itself.
+Use Rust Test Isolator (RTI) in these steps:
 
-## Write working code
+1. Write code that operates correctly.
+2. Make the code more correct and easier to read.
+3. Prepare small atomic commits.
+4. Complete coverage on all commits.
+5. Do mutation tests on all commits.
 
-Implement the requested behavior with fast, uninstrumented feedback for touched
-code. Fix failures after each useful step and iterate until feature complete.
-Run neither coverage nor mutation during this pass.
+Complete each step independently.
+[README.md](README.md) gives the RTI commands, tool versions, isolation, and evidence.
+An acceptance gate is a repository check that must give satisfactory results.
+Use the changed repository's gates. For RTI changes, use RTI repository gates.
+
+## Write code that operates correctly
+
+Write the code for the specified work.
+Use fast tests without instrumentation for changed code.
+Correct errors until the code does all specified work.
+Do not do coverage or mutation tests here.
 
 ```console
 rust-test-isolator HEAD --jobs 4 --fail-fast
 ```
 
-Dirty `HEAD` selects pending tracked and non-ignored untracked edits against
-`HEAD`; clean `HEAD` selects the current commit against its first parent.
-Repeat `--function` without a Git selector to check exact current owners across
-accumulated edits. Explicit ranges select committed changes while executing
-current checkout bytes, so they can miss newly edited owners. No commit is
-needed for working-code feedback. Use README's canonical function names.
+With uncommitted changes, `HEAD` selects functions from tracked and non-ignored untracked changes against `HEAD`.
+Without uncommitted changes, `HEAD` selects functions that the `HEAD` commit changed against its first parent.
+To select specified functions, give one `--function` option for each function.
+Do not give a Git selector.
+Use the canonical function names that README gives.
 
-Default RTI runs the selected unit and property contracts without instrumentation.
-There is no unit-only flag. For literal unit-only feedback, use the affected
-package's exact unit-test runner and label that evidence accordingly. Default
-RTI does not run doctests; use the repository's doctest gate when applicable.
+Git ranges select committed changes but use checkout bytes.
+They do not always select functions with uncommitted changes.
+A commit is not necessary for these tests.
 
-Aim for feedback in about a minute. Separate setup, discovery compilation, and
-test execution time before diagnosing a slow test. Quiet output during a build
-does not mean the selected tests are slow. Simplify or optimize tests and code
-without weakening their effectiveness, scope, or timeout protection.
+Without `--coverage` or `--mutate`, RTI does selected tests without instrumentation in isolated unit and property contract classes.
+RTI has no unit-only flag.
+For unit tests only, use the package's unit-test runner with the correct selection.
+Identify the results from this runner as unit-only.
+RTI does not do doctests.
+If doctests are applicable, use the repository's doctest gate.
 
-Exit when the requested behavior works and the touched contracts pass; a green
-test result alone does not establish feature completeness.
+Try to get test results in approximately one minute.
+Record setup, discovery compilation, and test execution times independently.
+Before you change a test, find which part is slow.
+No output during a build does not show that the tests are slow.
+Make tests and code faster or easier to read.
+Do not decrease scope, test coverage, defect detection, or timeout protection.
 
-## Refine the implementation
+Before you continue, make sure that:
 
-Improve correctness, readability, and unnecessary state while retaining the
-same fast feedback loop. Refactor code and tests separately so one remains the
-oracle for the other. Do not widen private visibility merely to make a helper
-RTI-selectable. Exit with feature complete code that is clear enough to review.
+- The code does all specified work.
+- The selected unit and property tests give satisfactory results.
 
-## Prepare atomic Git artifacts
+## Make the code more correct and easier to read
 
-Use `atomic-changes`, `git-factor` when useful, and `git-review` to extract and
-review the smallest coherent transformations. Default to one independent public
-symbol with its direct tests; keep a private helper with its first tested caller.
-Separate transformation verbs and order dependencies before dependents.
+Use the same fast tests.
+Remove state that is not necessary.
+Refactor code and tests in different changes.
+The part without changes shows whether the changed part is correct.
+Do not make the visibility of a private function wider only to let RTI select it.
+Continue with completed code that is clear.
 
-LLMs often stop splitting too early. Search within large symbols and related
-features before starting long verification. A failed cut proves that cut failed,
-not that every finer split is impossible. For a retained larger atom, identify
-the attempted boundary and the concrete dependency or gate it failed.
+## Prepare atomic commits
 
-Use fast uninstrumented touched-code tests while splitting, plus inexpensive
-checks relevant to each atom. Preserve the intended final tree. Finalize the
-linear commits, messages, and dates before coverage; keep recovery and other
-non-target refs intact. `git fix-branch` is not a metadata-only tool: legacy
-versions can autosquash, rebase, and update other refs. Do not invoke it as an
-implicit verification step.
+Use `atomic-changes` for the smallest atomic commits.
+An atomic commit contains one change that gives satisfactory gate results independently.
+If applicable, use `git-factor` to divide commits.
+Use `git-review` to examine the commits.
 
-Exit with small independently passing Git artifacts, no pending edits, and no
-unfinished fixups. Do not run coverage or mutation before this outcome.
+Where possible, put one public symbol and its tests in each commit.
+Keep a private function with its first caller and the tests of the caller.
+Put different transformation types in different commits.
+Put dependencies before their dependents.
 
-## Capture once, then stripe coverage
+Large language models frequently stop with commits that are too large.
+Before long verification, examine large symbols and related features for smaller commits.
+If you cannot divide a commit at one point, this result shows only that you cannot divide it there.
+Other smaller commits can be possible.
+For larger commits, record where you tried to divide them and the dependency or gate that stopped you.
 
-Use an already-qualified RTI executable, including an absolute local path.
-Retain its source/build provenance receipt: source revision, build inputs and
-artifact identity, or the verified installation record. A binary hash alone
-does not establish source provenance; RTI has no `--version` command. When RTI
-itself changes selection behavior, prove a local candidate outside the checkout;
-keep the global installation on `origin/main`.
+During this step, use fast tests without instrumentation for changed code.
+Do fast applicable checks for each commit.
+While you divide changes into commits, keep the Git tree that you want for the completed work.
+Git trees for commits before the last commit can be different.
 
-Reuse a reviewed capture runner that preserves checked identities, every
-attempt, exit status, and raw stdout/stderr. Follow user and repository language
-preferences; the Python driver below is an optional example. When substituting
-capture commands, retain the native rebase flags and sequence guards.
+Before coverage, complete the linear commit sequence, messages, and dates.
+Do not change refs outside the sequence.
+Some `git fix-branch` versions can autosquash, rebase, and update other refs.
+Use `git fix-branch` only for history changes that the user approved.
+Do not use it as a verification step.
 
-For this example, set up one evidence directory and driver outside the checkout.
-Replace the verifier and provenance paths with existing qualified artifacts.
-It preserves every attempt, including failed and incomplete runs. Embedding the
-driver lets a consumer use this document without cloning RTI.
+Before you start coverage or mutation, make sure that:
+
+- The commits are small and give satisfactory gate results independently.
+- There are no uncommitted changes or fixups to complete.
+
+## Record evidence and complete coverage
+
+Use a qualified verifier: RTI with satisfactory verification results and source/build provenance.
+An absolute local path is permitted.
+Keep its provenance record:
+
+- Source revision, build inputs, and build artifact identity, or
+- The installation record that you examined.
+
+A binary hash does not show source provenance.
+RTI has no `--version` command.
+If you change RTI function selection, do verification of a local candidate outside the checkout before you use it.
+Keep the global RTI installation on `origin/main`.
+
+Use an examined capture runner that records identities, all attempts, exit status, and stdout and stderr.
+Record stdout and stderr as RTI wrote them, with no changes.
+Obey user and repository programming-language instructions.
+The Python example is optional.
+If you use different capture commands, keep this example's rebase flags and commit-sequence check.
+
+For this example, put the evidence directory and capture runner outside the checkout.
+Replace the paths with the qualified verifier and its provenance record.
+The capture runner keeps attempts that have errors or that did not complete.
+An RTI clone is not necessary.
 
 ```bash
 export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
@@ -143,8 +179,8 @@ sys.exit(result.returncode or (0 if record["stable_checkout"] else 3))
 PY
 ```
 
-After a shell restart, restore these exports using the original paths. Resume
-the existing evidence directory; do not recreate the driver or evidence.
+After you start a new shell, set these exports to their initial paths.
+Do not make a new capture runner or evidence directory.
 
 ```console
 export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
@@ -153,9 +189,9 @@ export RTI_EVIDENCE=/absolute/path/to/existing/rti-evidence.directory
 export RTI_CAPTURE="$RTI_EVIDENCE/capture.py"
 ```
 
-Resolve the parent of the first atomic commit once, replacing `BASE` with that
-ref. Save its immutable SHA and reuse it for both passes; retain the ordered
-commit list.
+Replace `BASE` with the parent ref of the first atomic commit.
+Save its SHA and the commit sequence one time.
+Do not change the base SHA between coverage and mutation tests.
 
 ```console
 rti_base=$(git rev-parse --verify 'BASE^{commit}')
@@ -166,42 +202,65 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
   --exec 'python3 "$RTI_CAPTURE" coverage' "$rti_base"
 ```
 
-This is the safe native fallback for `rebase-verify`. Use the helper instead
-only when its installed version disables fork-point, preserves non-target refs,
-reschedules failed execs (by flag or `rebase.rescheduleFailedExec=true`), and
-performs no post-gate normalization or fetch. Legacy helpers do not meet
-that contract. A dedicated fresh base ref whose fork-point equals its intended
-SHA avoids one legacy hazard, but does not remove their other side effects.
-Keep verification separate from authorized history normalization.
+This command replaces `rebase-verify`.
+Before you use `rebase-verify`, make sure that its installed version has these properties:
 
-A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
-the attempt and repair work; use fast feedback for the owning change. After any
-in-pause artifact repair, return to authorized artifact preparation: finish the
-owning fixup/restack and metadata as a separate step, preserve the old sequence,
-refresh `$RTI_EVIDENCE/commits`, then redo affected coverage. Use auditable
-fixups, not content amends or implicit `git fix-branch`. Abort and restack when
-that is the safer repair path; do not skip a failed exec on continuation.
-Reuse unchanged prefix receipts through verified tree/patch/input mappings,
-retaining the original checked head. A receipt still marked `started` is
-incomplete, even if some output exists.
+- It disables fork-point.
+- It does not change refs outside the commit sequence.
+- It schedules failed execs again with a flag or `rebase.rescheduleFailedExec=true`.
+- It does not change history, content, or metadata after a gate.
+- It does not fetch after a gate.
 
-Qualified RTI exit 0 already certifies complete accounting, stable postflight,
-and successful cleanup. Its passed coverage verdict implies zero uncovered
-applicable functions, lines, regions, and branches in each required isolated
-class. Preserve the actual JSONL; when counters or reports were not retained,
-do not claim an independent offline counter check. Account for exclusions and
-non-applicability. `EMPTY` means no function was verified and cannot qualify
-a Rust behavior change, including a test-only regression. Use applicable
-repository gates for surfaces outside RTI's selected production functions.
-Check the recorded commit sequence remains unchanged after the pass.
+Some versions do not have these properties.
+A new base ref with the correct fork-point removes only the fork-point risk.
+Keep verification and approved history changes in different steps.
 
-## Complete coverage, then stripe mutation
+After a failed exec, Git stops the rebase.
+`--reschedule-failed-exec` tells Git to schedule the exec again.
+Keep repair work and capture evidence.
+Use fast tests for repairs.
 
-User and repository gate-order requirements take precedence. By default, finish
-the consumer repository's applicable coverage and other acceptance gates before
-mutation, so source or test repairs happen first. RTI development follows its
-[README protocol](README.md#development) for repository coverage here.
-Always complete coverage of all finalized commits before beginning mutation.
+A restack rebases commits onto changed dependencies.
+If you repair a commit while the rebase is stopped, do these steps:
+
+1. Make a fixup for the first commit in this sequence that contains the defect.
+2. Complete the approved fixup/restack and metadata in a different step.
+3. Keep a record of the initial commit sequence.
+4. Write the new commit sequence to `$RTI_EVIDENCE/commits`.
+5. Do coverage tests again for commits that the repair changed.
+
+Use fixups that a reviewer can examine.
+Do not use `git commit --amend` for content changes or `git fix-branch` during verification.
+If it is safer to abort, abort the rebase before you restack.
+When you continue the rebase, do not use `git rebase --skip` for a failed exec.
+
+If the repair did not change a commit, make sure that its receipt mapping to the new commit is correct.
+The mapping includes the tree, patch, and inputs.
+Then use the receipt again.
+Keep each receipt's recorded head.
+A receipt with `started` is not completed, with or without output.
+
+With a qualified verifier, exit 0 shows that all necessary tasks have satisfactory results or non-applicability that RTI recorded.
+It also shows correct cleanup and captured inputs that did not change.
+RTI exit 0 does not show a clean Git checkout.
+The capture runner makes sure that the checkout is clean before and after RTI operates.
+
+Coverage `passed` shows zero uncovered applicable functions, lines, regions, and branches for each necessary contract class.
+Keep the JSONL output.
+Without saved counters or reports, do not write that you did offline counter checks.
+Record exclusions and non-applicability.
+
+`EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
+This result gives no verification of a Rust change or test-only regression.
+For code outside selected production functions, use applicable gates.
+After coverage, make sure that the sequence did not change.
+
+## Complete coverage before mutation tests
+
+If the user or repository gives a gate sequence, obey the gate sequence.
+Without the instruction, complete applicable repository coverage and acceptance gates before mutation tests.
+For RTI changes, use the development procedure in [README.md](README.md#development) for repository coverage.
+Always complete coverage on all completed commits before mutation tests.
 
 ```console
 rti_base=$(cat "$RTI_EVIDENCE/base")
@@ -211,27 +270,42 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
   --exec 'python3 "$RTI_CAPTURE" mutate' "$rti_base"
 ```
 
-The same qualified verifier, base, and finalized commit sequence must be used.
-RTI invokes cargo-mutants for selected functions in isolated contract classes.
-Preserve exact mutant accounting and the fixed 120-second per-run timeout. A
-timeout may indicate an unintended loop, slow test, or implementation issue;
-it is not evidence that a mutant was caught.
+Use the same qualified verifier, base SHA, and commit sequence.
+RTI uses cargo-mutants for selected functions in isolated contract classes.
+Keep the accurate count of all mutant results.
 
-Repair survivors in the owning commit with effective assertions. Reestablish
-coverage for every affected artifact before resuming mutation. Exit with every
-applicable mutant accounted for and no unresolved survivor, timeout, or failed
-verification. Keep justified non-applicability honest. A combined
-`--coverage --mutate` invocation does not stripe coverage over the entire branch
-before beginning mutation.
+The timeout for each mutant is 120 seconds.
+Do not change it.
+A timeout can show an unwanted program loop, slow test, or defect.
+A timeout is not a `caught` result.
 
-## Review and publish
+For each survivor, add assertions that find the mutant.
+Put them in the first commit in this sequence that changes the mutated function.
+Before mutation continues, do coverage tests again for changed commits.
+Before you complete this step, make sure that:
 
-Review the final artifacts and receipts independently, complete applicable
-hosted checks, then publish or merge under the user's authorization. Reuse
-complete matching evidence; never rename old receipts to claim a new head.
-Keep the historical executed command separate from any normalized replay recipe.
-Metadata-only rewrites can reuse original receipts with a separately verified
-tree, patch, and input mapping; retain the originally checked head. Append
-completion receipts last, citing matching source evidence and explicit `EMPTY`
-or `N/A` where no Rust function verification ran.
-After merging RTI itself, install exact current `origin/main` globally.
+- All applicable mutants have recorded results.
+- There are no survivors, timeouts, or verification errors to repair.
+- Records give reasons for non-applicability.
+
+A combined `--coverage --mutate` command does not complete coverage on all commits before mutation tests.
+
+## Examine and push the commits
+
+Examine the commits and receipts independently.
+Complete applicable hosted checks.
+With the user's approval, push or merge the commits.
+If completed evidence agrees with the commits, use it again.
+Do not rename earlier receipts to show verification of a new head.
+
+Record the command that you used.
+Record a changed replay command in a different record.
+
+After metadata-only changes, make sure that each receipt's mapping to the new commit is correct before you use it again.
+Keep each receipt's recorded head.
+Write completion receipts last.
+Record the related source evidence.
+Where RTI did no Rust function verification, record `EMPTY` or `N/A`.
+
+After you merge RTI, fetch `origin/main`.
+Install the revision as the global RTI installation.
