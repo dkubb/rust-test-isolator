@@ -44,10 +44,11 @@ without weakening their effectiveness, scope, or timeout protection.
 Exit when the requested behavior works and the touched contracts pass; a green
 test result alone does not establish feature completeness.
 
-## Refine the implementation
+## Make the code more correct and easier to read
 
-Improve correctness, readability, and unnecessary state while retaining the
-same fast feedback loop. Refactor code and tests separately so one remains the
+Use the same fast tests.
+Remove state that is not necessary.
+Refactor code and tests separately so one remains the
 oracle for the other. Do not widen private visibility merely to make a helper
 RTI-selectable. Exit with feature complete code that is clear enough to review.
 
