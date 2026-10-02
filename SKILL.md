@@ -45,8 +45,8 @@ Without `--coverage` or `--mutate`, RTI does selected tests without instrumentat
 RTI has no unit-only flag.
 For unit tests only, use the package's unit-test runner with the correct selection.
 Identify that evidence as unit-only.
-Default
-RTI does not run doctests; use the repository's doctest gate when applicable.
+RTI does not do doctests.
+If doctests are applicable, use the repository's doctest gate.
 
 Aim for feedback in about a minute. Separate setup, discovery compilation, and
 test execution time before diagnosing a slow test. Quiet output during a build
