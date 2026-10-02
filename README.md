@@ -178,9 +178,15 @@ components.
 
 ### Coverage
 
-`--coverage` creates separate unit and property tasks for every changed
-function. Each task owns a disjoint Cargo target directory, raw profile, and
-report; profiles are never merged across targets or test classes. All Cargo
+`--coverage` creates a separate task for each applicable unit or property
+contract class of every changed function. Unit contracts always apply; an
+ordinary public function requires properties for any receiver or runtime
+parameter, including references. Without those inputs, authored properties still run, while absent
+ones are not invented. Private targets use the applicable public classes in
+their module; binary `main` always requires both process contract classes.
+
+Each task owns a disjoint Cargo target directory, raw profile, and report;
+profiles are never merged across targets or test classes. All Cargo
 children in one invocation share one invocation-owned lockfile, so isolation
 cannot split dependency resolution.
 
@@ -193,8 +199,8 @@ was covered independently.
 ### Mutation
 
 `--mutate` attributes cargo-mutants candidates to each changed function,
-round-trips one exact target-specific mutant set, and runs separate unit and
-property tasks against that same sealed set. Each class has its own exact test
+round-trips one exact target-specific mutant set, and runs separate tasks for
+each applicable unit or property class against that same sealed set. Each class has its own exact test
 filter, artifact root, and evidence; neither class may borrow an observation
 from the other. Public targets use their own contract modules, while private
 targets use same-module public contracts.
@@ -473,49 +479,48 @@ experience must justify an explicit change to the earlier decision.
 
 ## Development
 
-This section owns the repository development protocol. Work in small,
-independently useful commits. Verify the parent identity and cleanliness, and
-reuse complete matching evidence. Before each first-pass commit, run only the
-change-specific checks needed to establish that it is valid enough to commit.
-Do not run unrelated gates simply because they appear in the full gate below.
+Follow the [RTI usage skill](SKILL.md) for development phase ordering. This
+section defines the repository's additional acceptance gates and evidence
+requirements. Keep code creation, refinement, and Git artifact preparation
+separate: first make the implementation work, then refine it, then extract
+small independently useful atomic commits.
 
-For a Rust change, use affected-owner RTI diagnostics or focused tests to check
-the changed behavior. Repair failures before expensive validation. Run lint
-fixes and formatting when applicable, inspect their diff, and retain scoped
+While writing, refining, and splitting a Rust change, use uninstrumented
+affected-owner RTI diagnostics or focused unit tests to check changed behavior.
+Default RTI includes applicable property contracts; it has no unit-only flag.
+Run neither coverage nor mutation during these feedback loops. Aim for feedback
+in about a minute, investigating slow tests or compilation without weakening
+verification. Distinguish setup and discovery compilation from test execution;
+quiet build output does not establish a slow test. Repair failures before
+expensive validation. Run lint fixes and formatting when applicable, inspect their diff, and retain scoped
 changes. Record the working snapshot for diagnostic evidence. Use a qualified
 compatible verifier; build a draft only when new selection behavior requires it.
 
-Commit each first pass as a small atomic candidate, then run full gates at the
-end of a coherent stripe. Record parent, head, tree, affected owners, Cargo/cfg
-inputs, toolchains, and verifier source/build identity. If full gates fail,
-identify the commit that introduced the failure, fold the repair into that
-commit, and run full gates for the repaired commit and every following commit.
-Preserve rejected evidence and original recovery payloads.
+Once the implementation is feature complete and the atomic Git artifacts are
+finalized, stripe coverage over every commit against its own parent. The skill
+provides an external capture driver and safe native fallback for legacy
+`rebase-verify` installations. Repair missing coverage in the owning commits.
+Only after the entire pass reaches zero uncovered items and the repository
+coverage gates pass, run a separate mutation pass over those artifacts.
+Record parent, head, tree, affected owners, Cargo/cfg inputs, toolchains, and
+verifier source/build identity. Preserve rejected evidence and original
+recovery payloads; reverify artifacts affected by a repair.
 
-Use one fixed-parent range with literal `HEAD` as the endpoint for final RTI
-gates. Repeat default mode only if fixes changed executable behavior, the
-affected-owner set grew, the first pass was incomplete or failed, or changed
-default-mode behavior needs a final-verifier witness. Formatting alone does not
-require another default run. A valid matching first-pass receipt avoids
-repeating the dirty diagnostic.
+For each atomic commit, fix its own first parent and use literal `HEAD` as the
+endpoint for final RTI gates.
 
-For a clean single-commit stripe with the intended first-parent diff
-(use the parent of the first commit for a multi-commit stripe):
+Run these RTI repository checks on the clean final tip. The placement, formatting,
+and lint checks precede the coverage pass; the remaining checks complete
+repository coverage before mutation can begin:
 
 ```console
-cargo build --release --locked
-rti_gate_parent=$(git rev-parse HEAD^1)
-rti_gate_selector="$rti_gate_parent..HEAD"
-# Run default mode here only when the retry rule above requires it.
 just assert-inline-tests fmt-check lint
-target/release/rust-test-isolator "$rti_gate_selector" --coverage --mutate --jobs 4 --fail-fast
+# Complete the per-commit RTI coverage pass from SKILL.md.
 just test deny docs-lint assert-clean
+# Only then begin the per-commit RTI mutation pass from SKILL.md.
 ```
 
-Execute each command only after the preceding command succeeds. Reuse a proven
-exact-tree verifier instead of rebuilding it. The combined invocation runs
-Coverage before Mutation on the same selected snapshot; use `--mutate`, not
-`--mutation`.
+Execute each step only after the preceding step succeeds.
 Do not add successive focused, cumulative, or whole-tree campaigns to each
 atom. Function queries are useful for failure diagnosis; a successful subset
 does not qualify the complete change. Dirty `HEAD` selects working bytes;
@@ -541,11 +546,11 @@ gate must pass from a clean clone and leave it clean.
 
 Keep an external gate ledger with exact commands, input identities, start/end
 times, exits, receipt hashes, and accepted/failed/not-run status. Save JSONL
-and stderr for each RTI invocation. Combined acceptance requires successful
-exit, one final workflow summary, exact phase/task reconciliation, stable
-postflight, and successful cleanup. Account for coverage reports and every
-applicable mutant; preserve failures, skipped Mutation, and justified
-non-applicability explicitly.
+and stderr for each RTI invocation. Qualified RTI exit 0 certifies terminal
+accounting, stable postflight, and successful cleanup. Retain its actual
+coverage claims and mutant accounting; do not claim an independent offline
+counter check when counters or reports are absent. Preserve failures, skipped
+Mutation, and justified non-applicability explicitly.
 
 Reuse evidence only when revision or snapshot, selection, mode, relevant
 configuration, environment, toolchain, verifier provenance, exit, and terminal
@@ -555,10 +560,10 @@ tree-bound coverage/mutation receipts. On unchanged inputs, repeat only a failed
 or incomplete gate after resolving its cause. Never relabel old receipts as a
 new head. Do not clean caches or rebuild between modes.
 
-For a Markdown-only first-pass commit, run only `just docs-lint` (mado) before
+For a Markdown-only commit, run only `just docs-lint` (mado) before
 committing. Do not run Cargo, README contract tests, RTI, or formatting gates
-merely because Markdown changed. The stripe's full gates check executable
-documentation dependencies later. An empty RTI selection means no function
+merely because Markdown changed. Run executable documentation contract tests
+when the content they assert changes. An empty RTI selection means no function
 verification ran; it cannot qualify a Rust behavior change. Hosted Gates still
 run.
 
@@ -571,4 +576,7 @@ do not require another local campaign. Final exhaustive qualification remains
 a separate milestone requiring all three modes on one unchanged qualified tree.
 
 Required development tools beyond the verification pins are `just`,
-`cargo-deny`, `mado`, and `python3`.
+`cargo-deny`, `mado`, `python3`, and Git supporting the documented rebase flags.
+The optional `skill rebase-verify` helper must have the safe behavior described
+in the usage skill; legacy versions can update other refs or normalize after
+gates. `git fix-branch` is not required for the verification passes.

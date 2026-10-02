@@ -1,0 +1,237 @@
+---
+name: rust-test-isolator
+description: >-
+  Get fast feedback on touched Rust code, prepare small atomic commits, then
+  complete coverage across the commits before running mutation verification.
+---
+
+# Rust Test Isolator
+
+Write working code, refine it, prepare atomic Git artifacts, complete coverage,
+then run mutation testing. Keep these passes separate. Each pass ends with a
+usable result; each check should make the next action clear.
+[README.md](README.md) defines RTI's CLI, tool pins, isolation, and evidence.
+Use the consumer repository's own acceptance gates; RTI's repository recipes
+apply when developing RTI itself.
+
+## Write working code
+
+Implement the requested behavior with fast, uninstrumented feedback for touched
+code. Fix failures after each useful step and iterate until feature complete.
+Run neither coverage nor mutation during this pass.
+
+```console
+rust-test-isolator HEAD --jobs 4 --fail-fast
+```
+
+Dirty `HEAD` selects pending tracked and non-ignored untracked edits against
+`HEAD`; clean `HEAD` selects the current commit against its first parent.
+Repeat `--function` without a Git selector to check exact current owners across
+accumulated edits. Explicit ranges select committed changes while executing
+current checkout bytes, so they can miss newly edited owners. No commit is
+needed for working-code feedback. Use README's canonical function names.
+
+Default RTI runs the selected unit and property contracts without instrumentation.
+There is no unit-only flag. For literal unit-only feedback, use the affected
+package's exact unit-test runner and label that evidence accordingly. Default
+RTI does not run doctests; use the repository's doctest gate when applicable.
+
+Aim for feedback in about a minute. Separate setup, discovery compilation, and
+test execution time before diagnosing a slow test. Quiet output during a build
+does not mean the selected tests are slow. Simplify or optimize tests and code
+without weakening their effectiveness, scope, or timeout protection.
+
+Exit when the requested behavior works and the touched contracts pass; a green
+test result alone does not establish feature completeness.
+
+## Refine the implementation
+
+Improve correctness, readability, and unnecessary state while retaining the
+same fast feedback loop. Refactor code and tests separately so one remains the
+oracle for the other. Do not widen private visibility merely to make a helper
+RTI-selectable. Exit with feature complete code that is clear enough to review.
+
+## Prepare atomic Git artifacts
+
+Use `atomic-changes`, `git-factor` when useful, and `git-review` to extract and
+review the smallest coherent transformations. Default to one independent public
+symbol with its direct tests; keep a private helper with its first tested caller.
+Separate transformation verbs and order dependencies before dependents.
+
+LLMs often stop splitting too early. Search within large symbols and related
+features before starting long verification. A failed cut proves that cut failed,
+not that every finer split is impossible. For a retained larger atom, identify
+the attempted boundary and the concrete dependency or gate it failed.
+
+Use fast uninstrumented touched-code tests while splitting, plus inexpensive
+checks relevant to each atom. Preserve the intended final tree. Finalize the
+linear commits, messages, and dates before coverage; keep recovery and other
+non-target refs intact. `git fix-branch` is not a metadata-only tool: legacy
+versions can autosquash, rebase, and update other refs. Do not invoke it as an
+implicit verification step.
+
+Exit with small independently passing Git artifacts, no pending edits, and no
+unfinished fixups. Do not run coverage or mutation before this outcome.
+
+## Capture once, then stripe coverage
+
+Use an already-qualified RTI executable, including an absolute local path.
+Retain its source/build provenance receipt: source revision, build inputs and
+artifact identity, or the verified installation record. A binary hash alone
+does not establish source provenance; RTI has no `--version` command. When RTI
+itself changes selection behavior, prove a local candidate outside the checkout;
+keep the global installation on `origin/main`.
+
+Reuse a reviewed capture runner that preserves checked identities, every
+attempt, exit status, and raw stdout/stderr. Follow user and repository language
+preferences; the Python driver below is an optional example. When substituting
+capture commands, retain the native rebase flags and sequence guards.
+
+For this example, set up one evidence directory and driver outside the checkout.
+Replace the verifier and provenance paths with existing qualified artifacts.
+It preserves every attempt, including failed and incomplete runs. Embedding the
+driver lets a consumer use this document without cloning RTI.
+
+```bash
+export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
+export RTI_PROVENANCE=/absolute/path/to/verifier-build-receipt.json
+export RTI_EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/rti-evidence.XXXXXX")
+export RTI_CAPTURE="$RTI_EVIDENCE/capture.py"
+cat >"$RTI_CAPTURE" <<'PY'
+import hashlib, json, os, pathlib, subprocess, sys, tempfile, time
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+mode = sys.argv[1]
+assert mode in {"coverage", "mutate"}
+root = pathlib.Path(git("rev-parse", "--show-toplevel")).resolve()
+evidence = pathlib.Path(os.environ["RTI_EVIDENCE"]).resolve()
+assert root != evidence and root not in evidence.parents
+assert not git("status", "--porcelain")
+program = pathlib.Path(os.environ["RTI_VERIFIER"])
+provenance = pathlib.Path(os.environ["RTI_PROVENANCE"])
+assert program.is_absolute() and provenance.is_absolute()
+head = git("rev-parse", "HEAD")
+parent = git("rev-parse", "HEAD^1")
+tree = git("rev-parse", "HEAD^{tree}")
+attempt = pathlib.Path(tempfile.mkdtemp(prefix=f"{head[:12]}-{mode}-", dir=evidence))
+command = [str(program), f"{parent}..HEAD", f"--{mode}", "--jobs", "4", "--fail-fast"]
+record = dict(command=command, parent=parent, head=head, tree=tree,
+              verifier_sha256=digest(program), provenance=str(provenance),
+              provenance_sha256=digest(provenance), started_at=time.time(),
+              state="started", exit=None)
+receipt = attempt / "receipt.json"
+receipt.write_text(json.dumps(record, indent=2) + "\n")
+print(f"Starting {mode} {head[:12]}: {attempt}", file=sys.stderr)
+start = time.monotonic()
+with (attempt / "stdout.jsonl").open("wb") as out, (attempt / "stderr").open("wb") as err:
+    result = subprocess.run(command, stdout=out, stderr=err)
+record.update(state="completed", exit=result.returncode,
+              ended_at=time.time(),
+              wall_seconds=time.monotonic() - start,
+              stdout_sha256=digest(attempt / "stdout.jsonl"),
+              stderr_sha256=digest(attempt / "stderr"))
+record["stable_checkout"] = (head == git("rev-parse", "HEAD") and
+    tree == git("rev-parse", "HEAD^{tree}") and not git("status", "--porcelain"))
+receipt.write_text(json.dumps(record, indent=2) + "\n")
+print(f"Exit {result.returncode}: {receipt}", file=sys.stderr)
+sys.exit(result.returncode or (0 if record["stable_checkout"] else 3))
+PY
+```
+
+After a shell restart, restore these exports using the original paths. Resume
+the existing evidence directory; do not recreate the driver or evidence.
+
+```console
+export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
+export RTI_PROVENANCE=/absolute/path/to/verifier-build-receipt.json
+export RTI_EVIDENCE=/absolute/path/to/existing/rti-evidence.directory
+export RTI_CAPTURE="$RTI_EVIDENCE/capture.py"
+```
+
+Resolve the parent of the first atomic commit once, replacing `BASE` with that
+ref. Save its immutable SHA and reuse it for both passes; retain the ordered
+commit list.
+
+```console
+rti_base=$(git rev-parse --verify 'BASE^{commit}')
+printf '%s\n' "$rti_base" >"$RTI_EVIDENCE/base"
+git rev-list --reverse "$rti_base..HEAD" >"$RTI_EVIDENCE/commits"
+git rebase --no-force-rebase --no-fork-point --no-update-refs \
+  --no-autosquash --no-autostash --reschedule-failed-exec \
+  --exec 'python3 "$RTI_CAPTURE" coverage' "$rti_base"
+```
+
+This is the safe native fallback for `rebase-verify`. Use the helper instead
+only when its installed version disables fork-point, preserves non-target refs,
+reschedules failed execs (by flag or `rebase.rescheduleFailedExec=true`), and
+performs no post-gate normalization or fetch. Legacy helpers do not meet
+that contract. A dedicated fresh base ref whose fork-point equals its intended
+SHA avoids one legacy hazard, but does not remove their other side effects.
+Keep verification separate from authorized history normalization.
+
+A failed exec pauses the rebase and is rescheduled by the explicit flag. Preserve
+the attempt and repair work; use fast feedback for the owning change. After any
+in-pause artifact repair, return to authorized artifact preparation: finish the
+owning fixup/restack and metadata as a separate step, preserve the old sequence,
+refresh `$RTI_EVIDENCE/commits`, then redo affected coverage. Use auditable
+fixups, not content amends or implicit `git fix-branch`. Abort and restack when
+that is the safer repair path; do not skip a failed exec on continuation.
+Reuse unchanged prefix receipts through verified tree/patch/input mappings,
+retaining the original checked head. A receipt still marked `started` is
+incomplete, even if some output exists.
+
+Qualified RTI exit 0 already certifies complete accounting, stable postflight,
+and successful cleanup. Its passed coverage verdict implies zero uncovered
+applicable functions, lines, regions, and branches in each required isolated
+class. Preserve the actual JSONL; when counters or reports were not retained,
+do not claim an independent offline counter check. Account for exclusions and
+non-applicability. `EMPTY` means no function was verified and cannot qualify
+a Rust behavior change, including a test-only regression. Use applicable
+repository gates for surfaces outside RTI's selected production functions.
+Check the recorded commit sequence remains unchanged after the pass.
+
+## Complete coverage, then stripe mutation
+
+User and repository gate-order requirements take precedence. By default, finish
+the consumer repository's applicable coverage and other acceptance gates before
+mutation, so source or test repairs happen first. RTI development follows its
+[README protocol](README.md#development) for repository coverage here.
+Always complete coverage of all finalized commits before beginning mutation.
+
+```console
+rti_base=$(cat "$RTI_EVIDENCE/base")
+git rev-list --reverse "$rti_base..HEAD" | diff - "$RTI_EVIDENCE/commits" &&
+git rebase --no-force-rebase --no-fork-point --no-update-refs \
+  --no-autosquash --no-autostash --reschedule-failed-exec \
+  --exec 'python3 "$RTI_CAPTURE" mutate' "$rti_base"
+```
+
+The same qualified verifier, base, and finalized commit sequence must be used.
+RTI invokes cargo-mutants for selected functions in isolated contract classes.
+Preserve exact mutant accounting and the fixed 120-second per-run timeout. A
+timeout may indicate an unintended loop, slow test, or implementation issue;
+it is not evidence that a mutant was caught.
+
+Repair survivors in the owning commit with effective assertions. Reestablish
+coverage for every affected artifact before resuming mutation. Exit with every
+applicable mutant accounted for and no unresolved survivor, timeout, or failed
+verification. Keep justified non-applicability honest. A combined
+`--coverage --mutate` invocation does not stripe coverage over the entire branch
+before beginning mutation.
+
+## Review and publish
+
+Review the final artifacts and receipts independently, complete applicable
+hosted checks, then publish or merge under the user's authorization. Reuse
+complete matching evidence; never rename old receipts to claim a new head.
+Keep the historical executed command separate from any normalized replay recipe.
+Metadata-only rewrites can reuse original receipts with a separately verified
+tree, patch, and input mapping; retain the originally checked head. Append
+completion receipts last, citing matching source evidence and explicit `EMPTY`
+or `N/A` where no Rust function verification ran.
+After merging RTI itself, install exact current `origin/main` globally.
