@@ -2331,10 +2331,12 @@ where
                     ),
                 )
                 .and_then(|(discovery, run_selection)| {
+                    let configuration = snapshot.build_configuration().clone();
+                    let cargo = CargoExecutionContext::new(&versions, &configuration);
                     invocation_attempt_for_run(
                         executor,
                         &discovery,
-                        &versions,
+                        cargo,
                         &workspace.absolute,
                         &owned_root,
                         snapshot,
@@ -4813,7 +4815,7 @@ where
 fn invocation_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
@@ -4830,7 +4832,7 @@ where
         return mode_attempt_for_run(
             executor,
             captured,
-            versions,
+            cargo.versions,
             workspace,
             owned,
             snapshot,
@@ -4848,7 +4850,7 @@ where
     let coverage = mode_attempt_for_run(
         executor,
         captured,
-        versions,
+        cargo.versions,
         workspace,
         owned,
         snapshot.clone(),
@@ -4894,10 +4896,9 @@ where
         ));
     }
 
-    let configuration = snapshot.build_configuration().clone();
     let mutation_result = mutation_attempt_for_run(
         captured,
-        CargoExecutionContext::new(versions, &configuration),
+        cargo,
         workspace,
         owned,
         snapshot,
