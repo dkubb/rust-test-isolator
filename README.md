@@ -178,9 +178,15 @@ components.
 
 ### Coverage
 
-`--coverage` creates separate unit and property tasks for every changed
-function. Each task owns a disjoint Cargo target directory, raw profile, and
-report; profiles are never merged across targets or test classes. All Cargo
+`--coverage` creates a separate task for each applicable unit or property
+contract class of every changed function. Unit contracts always apply; an
+ordinary public function requires properties for any receiver or runtime
+parameter, including references. Without those inputs, authored properties still run, while absent
+ones are not invented. Private targets use the applicable public classes in
+their module; binary `main` always requires both process contract classes.
+
+Each task owns a disjoint Cargo target directory, raw profile, and report;
+profiles are never merged across targets or test classes. All Cargo
 children in one invocation share one invocation-owned lockfile, so isolation
 cannot split dependency resolution.
 
@@ -193,8 +199,8 @@ was covered independently.
 ### Mutation
 
 `--mutate` attributes cargo-mutants candidates to each changed function,
-round-trips one exact target-specific mutant set, and runs separate unit and
-property tasks against that same sealed set. Each class has its own exact test
+round-trips one exact target-specific mutant set, and runs separate tasks for
+each applicable unit or property class against that same sealed set. Each class has its own exact test
 filter, artifact root, and evidence; neither class may borrow an observation
 from the other. Public targets use their own contract modules, while private
 targets use same-module public contracts.
