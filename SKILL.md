@@ -86,8 +86,9 @@ Before long verification, examine large symbols and related features for smaller
 If you cannot divide a commit at one point, smaller commits can be possible.
 For larger commits, record where you tried to divide them and the dependency or gate that stopped you.
 
-Use fast uninstrumented touched-code tests while splitting, plus inexpensive
-checks relevant to each atom. Preserve the intended final tree. Finalize the
+During this step, use fast tests without instrumentation for changed code.
+Do fast applicable checks for each commit.
+Preserve the intended final tree. Finalize the
 linear commits, messages, and dates before coverage; keep recovery and other
 non-target refs intact. `git fix-branch` is not a metadata-only tool: legacy
 versions can autosquash, rebase, and update other refs. Do not invoke it as an
