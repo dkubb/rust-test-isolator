@@ -119,8 +119,7 @@ Use an examined capture runner that records identities, all attempts, exit statu
 Record stdout and stderr as RTI wrote them, with no changes.
 Obey user and repository programming-language instructions.
 The Python example is optional.
-When substituting
-capture commands, retain the native rebase flags and sequence guards.
+If you use different capture commands, keep this example's rebase flags and commit-sequence check.
 
 For this example, set up one evidence directory and driver outside the checkout.
 Replace the verifier and provenance paths with existing qualified artifacts.
