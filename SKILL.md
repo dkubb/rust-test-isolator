@@ -214,9 +214,12 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
 
 The same qualified verifier, base, and finalized commit sequence must be used.
 RTI invokes cargo-mutants for selected functions in isolated contract classes.
-Preserve exact mutant accounting and the fixed 120-second per-run timeout. A
-timeout may indicate an unintended loop, slow test, or implementation issue;
-it is not evidence that a mutant was caught.
+Preserve exact mutant accounting.
+
+The timeout for each mutant is 120 seconds.
+Do not change it.
+A timeout can show an unwanted program loop, slow test, or defect.
+A timeout is not a `caught` result.
 
 Repair survivors in the owning commit with effective assertions. Reestablish
 coverage for every affected artifact before resuming mutation. Exit with every
