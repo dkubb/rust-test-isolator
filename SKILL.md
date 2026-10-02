@@ -269,8 +269,8 @@ git rebase --no-force-rebase --no-fork-point --no-update-refs \
 ```
 
 Use the same qualified verifier, base SHA, and commit sequence.
-RTI invokes cargo-mutants for selected functions in isolated contract classes.
-Preserve exact mutant accounting.
+RTI uses cargo-mutants for selected functions in isolated contract classes.
+Keep the accurate count of all mutant results.
 
 The timeout for each mutant is 120 seconds.
 Do not change it.
