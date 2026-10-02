@@ -131,13 +131,14 @@ pub(crate) const CONFIGURED_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The environment variables removed from every child so an inherited
 /// value cannot redirect build output or repository access.
-pub const REMOVED_VARIABLES: [&str; 16] = [
+pub const REMOVED_VARIABLES: [&str; 17] = [
     "CARGO_LLVM_COV",
     "CARGO_LLVM_COV_BUILD_DIR",
     "CARGO_LLVM_COV_SHOW_ENV",
     "CARGO_LLVM_COV_TARGET_DIR",
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_BUILD_DIR",
     "CARGO_RESOLVER_LOCKFILE_PATH",
     "GIT_DIR",
     "GIT_INDEX_FILE",
@@ -6742,6 +6743,7 @@ mod tests {
                 "CARGO_LLVM_COV_TARGET_DIR",
                 "CARGO_TARGET_DIR",
                 "CARGO_BUILD_TARGET_DIR",
+                "CARGO_BUILD_BUILD_DIR",
                 "CARGO_RESOLVER_LOCKFILE_PATH",
                 "GIT_DIR",
                 "GIT_INDEX_FILE",
