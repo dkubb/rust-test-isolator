@@ -121,10 +121,10 @@ Obey user and repository programming-language instructions.
 The Python example is optional.
 If you use different capture commands, keep this example's rebase flags and commit-sequence check.
 
-For this example, set up one evidence directory and driver outside the checkout.
-Replace the verifier and provenance paths with existing qualified artifacts.
-It preserves every attempt, including failed and incomplete runs. Embedding the
-driver lets a consumer use this document without cloning RTI.
+For this example, put the evidence directory and capture runner outside the checkout.
+Replace the paths with the qualified verifier and its provenance record.
+The capture runner keeps attempts that have errors or that did not complete.
+An RTI clone is not necessary.
 
 ```bash
 export RTI_VERIFIER=/absolute/path/to/rust-test-isolator
