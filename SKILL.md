@@ -216,7 +216,7 @@ A new base ref with the correct fork-point removes only the fork-point risk.
 Keep verification and approved history changes in different steps.
 
 After a failed exec, Git stops the rebase.
-`--reschedule-failed-exec` tells Git to schedule that exec again.
+`--reschedule-failed-exec` tells Git to schedule the exec again.
 Keep repair work and capture evidence.
 Use fast tests for repairs.
 
