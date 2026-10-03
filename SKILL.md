@@ -33,9 +33,11 @@ rust-test-isolator HEAD --jobs 4 --fail-fast
 
 With uncommitted changes, `HEAD` selects functions from tracked and non-ignored untracked changes against `HEAD`.
 Without uncommitted changes, `HEAD` selects functions that the `HEAD` commit changed against its first parent.
-To select specified functions, give one `--function` option for each function.
-Do not give a Git selector.
+
+To select specified functions with or without Git changes, give one `--function` option for each function.
+No Git selector is necessary.
 Use the canonical function names that README gives.
+With a Git selector and `--function`, RTI selects only specified functions that the Git selector also selects.
 
 Git ranges select committed changes but use checkout bytes.
 They do not always select functions with uncommitted changes.
@@ -251,6 +253,9 @@ Without saved counters or reports, do not write that you did offline counter che
 Record exclusions and non-applicability.
 
 If you want uncovered-item counts for all contract classes, do not use `--fail-fast` for a diagnostic run.
+
+If you move or remove tests, RTI can select a production function that did not change.
+This can occur when a deletion point is at a boundary of the function.
 
 `EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
 This result gives no verification of a Rust change or test-only regression.
