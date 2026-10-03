@@ -118,6 +118,70 @@ mod pipeline {
                 assert_eq!(fs::read_dir(&parent)?.count(), 0);
                 Ok(())
             }
+
+            #[cfg(unix)]
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn admits_a_cargo_literal_alias_to_a_braced_parent() -> Result<(), Box<dyn Error>> {
+                use std::os::unix::fs::symlink;
+
+                let fixture = tempfile::tempdir()?;
+                let parent = fixture.path().join("{cargo-cache-home}");
+                fs::create_dir_all(&parent)?;
+                let alias = fixture.path().join("brace-free");
+                symlink(&parent, &alias)?;
+                let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
+                command
+                    .args(["HEAD...", "--jobs", "1"])
+                    .current_dir(fixture.path())
+                    .env("TMPDIR", &alias)
+                    .env("TMP", &alias)
+                    .env("TEMP", &alias);
+                let class = "selector";
+                let stage = "selector";
+                let detail = fixture::SELECTOR;
+                let jobs: usize = 1;
+                let schema_version: u8 = 13;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
+                )]
+                let expected = json!({
+                    "event": "invocation_failure",
+                    "fail_fast": false,
+                    "failure": {
+                        "cause": "open",
+                        "class": class,
+                        "detail": detail,
+                        "kind": "refusal",
+                        "stage": stage,
+                    },
+                    "jobs": jobs,
+                    "mode": "test",
+                    "phase": "pre_plan",
+                    "retained_artifacts": [],
+                    "schema_version": schema_version,
+                    "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
+                    "termination": "failed",
+                    "verbose": false,
+                });
+                let report = serde_json::to_string(&expected)?;
+                let stdout = format!("{report}\n").into_bytes();
+                let stderr = format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {detail}\n").into_bytes();
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::SELECTOR_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                assert_eq!(fs::read_link(&alias)?, parent);
+                Ok(())
+            }
         }
     }
 
