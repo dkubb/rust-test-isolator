@@ -455,16 +455,19 @@ is a verification failure. Default mode proves only that the selected public
 contracts pass and MUST NOT make a dynamic-reachability claim.
 
 A test module or leaf below the private function's own projected name MUST NOT
-become a contract surface. When a private function is unreachable through any
-genuine production same-module public interface, the repository owner MUST
-first prove that reachability is impossible, then remove it or refactor it
-behind a genuine production public contract. The tool MUST NOT recommend a
-test-only public API or a direct private-function contract as an escape hatch.
-An empty eligible-provider scope is a structural refusal, not proof that the
-private function is dead code. If the function is reachable only through a
-genuine production same-module public interface that is not eligible as a
-provider, the repository owner MUST refactor it behind an eligible provider
-and author that provider's exact contract.
+become a contract surface. An empty eligible-provider scope is a structural
+refusal, not proof that the private function is dead code. If the function is
+reachable only through genuine production entrypoints or public interfaces
+outside the eligible scope in a supported production configuration, including
+a child module's public interface or a binary entrypoint, the repository owner
+MUST refactor it so an eligible production public contract in the same Cargo
+target and logical module reaches it, and author that provider's exact
+contract. Before removing the private function, the repository owner MUST
+prove it unreachable through every genuine production entrypoint and public
+interface in every supported production configuration, including other
+logical modules. The tool MUST NOT recommend widening private visibility
+merely for RTI eligibility, a test-only public API, or a direct private-function
+contract as an escape hatch.
 
 If an eligible provider can reach the private function with a genuine
 production-valid input but its current exact contract does not, the repository
@@ -621,15 +624,22 @@ is a miss in that test class, because incidental mutation coverage is not
 permitted.
 
 For a private target function, each task MUST test in-scope mutants through the
-containing source module's eligible production-active public contract sets for
-that task's test class. A private function that cannot be reached through those
-contracts is a weak-contract, design, or dead-code signal: after proving it is
-unreachable through any genuine production same-module public interface, the
-repository owner MUST remove it or refactor it behind a genuine production
-public contract. The tool MUST NOT create a direct private-test convention or
-recommend a test-only public API to make it pass. A reachable surviving mutant
-remains a mutation failure under the ordinary policy below; this disposition
-does not excuse it.
+eligible production-active public contract sets in the same Cargo target and
+logical module for that task's test class. A private function that cannot be
+reached through those contracts is a weak-contract, design, or dead-code
+signal. If an eligible provider can reach it, the repository owner MUST
+strengthen that provider's exact contract in each failing class. If only
+genuine production entrypoints or public interfaces outside the eligible
+scope reach it in a supported production configuration, the owner MUST
+refactor it so an eligible production public contract in the same Cargo target
+and logical module reaches it, and author that provider's exact contract.
+Before removing it, the owner MUST prove it unreachable through every genuine
+production entrypoint and public interface in every supported production
+configuration, including other logical modules. The tool MUST NOT recommend
+widening private visibility merely for RTI eligibility, create a direct
+private-test convention, or recommend a test-only public API to make it pass.
+A reachable surviving mutant remains a mutation failure under the ordinary
+policy below; this disposition does not excuse it.
 
 Within each test class, every in-scope mutant MUST be accounted for as caught,
 unviable, timed out, or surviving according to an explicit policy. Surviving
