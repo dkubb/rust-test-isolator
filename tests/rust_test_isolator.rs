@@ -58,6 +58,42 @@ mod pipeline {
                 .env("TEMP", parent);
             command
         }
+
+        /// Arranges the complete public refusal record and diagnostic bytes.
+        pub(super) fn refusal(
+            class: &str,
+            stage: &str,
+            detail: &str,
+        ) -> Result<(Vec<u8>, Vec<u8>), serde_json::Error> {
+            use serde_json::json;
+            let jobs: usize = 1;
+            let schema_version: u8 = 13;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
+            )]
+            let expected = json!({
+                "event": "invocation_failure",
+                "fail_fast": false,
+                "failure": {
+                    "cause": "open",
+                    "class": class,
+                    "detail": detail,
+                    "kind": "refusal",
+                    "stage": stage,
+                },
+                "jobs": jobs,
+                "mode": "test",
+                "phase": "pre_plan",
+                "retained_artifacts": [],
+                "schema_version": schema_version,
+                "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
+                "termination": "failed",
+                "verbose": false,
+            });
+            let report = serde_json::to_string(&expected)?;
+            Ok((format!("{report}\n").into_bytes(), format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {detail}\n").into_bytes()))
+        }
     }
 
     mod tests {
@@ -66,7 +102,6 @@ mod pipeline {
             use crate::pipeline::fixture;
             use core::error::Error;
             use serde_json::Value;
-            use serde_json::json;
             use std::fs;
             use std::io;
 
@@ -97,37 +132,11 @@ mod pipeline {
                     })?;
                 assert_eq!(token.len(), 6);
                 assert!(token.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-                let class = "repository";
-                let stage = "preflight";
-                let expected_detail = format!("{prefix}{token} is not a usable absolute path");
-                let jobs: usize = 1;
-                let schema_version: u8 = 13;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
-                )]
-                let expected = json!({
-                    "event": "invocation_failure",
-                    "fail_fast": false,
-                    "failure": {
-                        "cause": "open",
-                        "class": class,
-                        "detail": expected_detail,
-                        "kind": "refusal",
-                        "stage": stage,
-                    },
-                    "jobs": jobs,
-                    "mode": "test",
-                    "phase": "pre_plan",
-                    "retained_artifacts": [],
-                    "schema_version": schema_version,
-                    "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
-                    "termination": "failed",
-                    "verbose": false,
-                });
-                let expected_report = serde_json::to_string(&expected)?;
-                let stdout = format!("{expected_report}\n").into_bytes();
-                let stderr = format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {expected_detail}\n").into_bytes();
+                let (stdout, stderr) = fixture::refusal(
+                    "repository",
+                    "preflight",
+                    &format!("{prefix}{token} is not a usable absolute path"),
+                )?;
                 assert_eq!(
                     (output.status.code(), output.stdout, output.stderr),
                     (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
@@ -149,37 +158,7 @@ mod pipeline {
                 let alias = fixture.path().join("brace-free");
                 symlink(&parent, &alias)?;
                 let mut command = fixture::command(&alias, fixture.path());
-                let class = "selector";
-                let stage = "selector";
-                let detail = fixture::SELECTOR;
-                let jobs: usize = 1;
-                let schema_version: u8 = 13;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
-                )]
-                let expected = json!({
-                    "event": "invocation_failure",
-                    "fail_fast": false,
-                    "failure": {
-                        "cause": "open",
-                        "class": class,
-                        "detail": detail,
-                        "kind": "refusal",
-                        "stage": stage,
-                    },
-                    "jobs": jobs,
-                    "mode": "test",
-                    "phase": "pre_plan",
-                    "retained_artifacts": [],
-                    "schema_version": schema_version,
-                    "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
-                    "termination": "failed",
-                    "verbose": false,
-                });
-                let report = serde_json::to_string(&expected)?;
-                let stdout = format!("{report}\n").into_bytes();
-                let stderr = format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {detail}\n").into_bytes();
+                let (stdout, stderr) = fixture::refusal("selector", "selector", fixture::SELECTOR)?;
 
                 let output = command.output()?;
 
@@ -201,7 +180,6 @@ mod pipeline {
             use proptest::test_runner::FileFailurePersistence;
             #[cfg(unix)]
             use serde_json::Value;
-            use serde_json::json;
             use std::fs;
             #[cfg(unix)]
             use std::io;
@@ -214,37 +192,7 @@ mod pipeline {
                 #[test]
                 fn admits_every_generated_literal_root(prefix in "[a-z]{0,12}", suffix in "[a-z]{0,12}") {
                     let (_fixture, parent, mut command) = fixture::setup(&format!("a{prefix}{suffix}"))?;
-                    let class = "selector";
-                    let stage = "selector";
-                    let detail = fixture::SELECTOR;
-                            let jobs: usize = 1;
-                    let schema_version: u8 = 13;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
-                    )]
-                    let expected = json!({
-                        "event": "invocation_failure",
-                        "fail_fast": false,
-                        "failure": {
-                            "cause": "open",
-                            "class": class,
-                            "detail": detail,
-                            "kind": "refusal",
-                            "stage": stage,
-                        },
-                        "jobs": jobs,
-                        "mode": "test",
-                        "phase": "pre_plan",
-                        "retained_artifacts": [],
-                        "schema_version": schema_version,
-                        "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
-                        "termination": "failed",
-                        "verbose": false,
-                    });
-                    let report = serde_json::to_string(&expected)?;
-                    let stdout = format!("{report}\n").into_bytes();
-                    let stderr = format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {detail}\n").into_bytes();
+                    let (stdout, stderr) = fixture::refusal("selector", "selector", fixture::SELECTOR)?;
 
                     let output = command.output()?;
 
@@ -271,37 +219,7 @@ mod pipeline {
                     let token = detail.strip_prefix(&expected_prefix).and_then(|rest| rest.strip_suffix(" is not a usable absolute path")).ok_or_else(|| io::Error::other("the refusal must retain its exact parent and cause"))?;
                     prop_assert_eq!(token.len(), 6);
                     prop_assert!(token.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-                    let class = "repository";
-                    let stage = "preflight";
-                    let expected_detail = format!("{expected_prefix}{token} is not a usable absolute path");
-                            let jobs: usize = 1;
-                    let schema_version: u8 = 13;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "serde_json's macro unwrap serializes only infallible scalar and object values"
-                    )]
-                    let expected = json!({
-                        "event": "invocation_failure",
-                        "fail_fast": false,
-                        "failure": {
-                            "cause": "open",
-                            "class": class,
-                            "detail": expected_detail,
-                            "kind": "refusal",
-                            "stage": stage,
-                        },
-                        "jobs": jobs,
-                        "mode": "test",
-                        "phase": "pre_plan",
-                        "retained_artifacts": [],
-                        "schema_version": schema_version,
-                        "selection": {"kind": "change", "queries": [], "selector": "HEAD..."},
-                        "termination": "failed",
-                        "verbose": false,
-                    });
-                    let expected_report = serde_json::to_string(&expected)?;
-                    let stdout = format!("{expected_report}\n").into_bytes();
-                    let stderr = format!("rust-test-isolator: invocation failed before planning\nrust-test-isolator: {expected_detail}\n").into_bytes();
+                    let (stdout, stderr) = fixture::refusal("repository", "preflight", &format!("{expected_prefix}{token} is not a usable absolute path"))?;
                     prop_assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(fixture::REPOSITORY_EXIT), stdout, stderr));
                     prop_assert_eq!(fs::read_dir(&parent)?.count(), 0);
                 }
