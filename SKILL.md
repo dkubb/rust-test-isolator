@@ -315,7 +315,11 @@ After metadata-only changes, make sure that each receipt's mapping to the new co
 Keep each receipt's recorded head.
 Write completion receipts last.
 Record the related source evidence.
-Where RTI did no Rust function verification, record `EMPTY` or `N/A`.
+
+An RTI exit that is not 0 shows an RTI failure.
+Do not record an RTI failure or refusal as `EMPTY` or `N/A`.
+Record `EMPTY` only for an RTI `empty_selection` result.
+Record `N/A` only with recorded data that shows the non-applicability.
 
 After you merge RTI, fetch `origin/main`.
 Install the revision as the global RTI installation.
