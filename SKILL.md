@@ -274,6 +274,9 @@ Use the same qualified verifier, base SHA, and commit sequence.
 RTI uses cargo-mutants for selected functions in isolated contract classes.
 Keep the accurate count of all mutant results.
 
+If all mutant results are `unviable`, record zero viable mutants and zero `caught` results.
+This result does not show that the tests find changes in how the code operates.
+
 The timeout for each mutant is 120 seconds.
 Do not change it.
 A timeout can show an unwanted program loop, slow test, or defect.
