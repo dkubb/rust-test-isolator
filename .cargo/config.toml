@@ -1,12 +1,16 @@
 [alias]
 clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tests"]
-# The gate runs UNIT tests only: property-test modules (consistently
-# named `proptests`) and integration-test binaries are excluded, so units carry the
-# zero-uncovered-count thresholds on their own and generators can never
-# mask a unit-oracle hole. `coverage-property` runs proptests across all
-# binaries with its own report; it carries no thresholds. `test-integration`
-# runs the remaining integration tests without instrumentation, including
-# the inline real-tool test that cannot nest cargo-llvm-cov inside itself.
+# The coverage gate selects unit-class `tests` contracts and excludes
+# property-test modules named `proptests`. Integration binaries are excluded
+# except for the public CLI unit contracts in the exact
+# `pipeline::tests::run_cancellable` namespace of `rust_test_isolator`.
+# These contracts reach private library root handling through the Cargo-built
+# CLI. Unit contracts carry the zero-uncovered thresholds without property
+# masking. `coverage-property` runs proptests across all binaries with its own
+# report and no thresholds. `test-integration` runs all non-property
+# integration tests without instrumentation. It reruns the public CLI
+# contracts and includes the inline real-tool test that cannot nest
+# cargo-llvm-cov inside itself.
 #
 # The ignore-filename-regex excludes the thin binary entrypoints, which
 # later stages exercise end to end through integration tests, and the
@@ -38,7 +42,7 @@ coverage = [
   "--success-output",
   "never",
   "-E",
-  "not kind(test) & not test(/::proptests::/) & not test(=pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile)",
+  "(not kind(test) | (package(=rust-test-isolator) & binary(=rust_test_isolator) & test(/^pipeline::tests::run_cancellable::/))) & not test(/::proptests::/) & not test(=pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile)",
 ]
 coverage-property = [
   "llvm-cov",

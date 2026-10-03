@@ -1304,6 +1304,10 @@ mod tests {
                         "/owned/task/target".to_owned(),
                     ),
                     (
+                        "CARGO_BUILD_BUILD_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
                         "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
                         "/owned/Cargo.lock".to_owned(),
                     ),
@@ -2114,6 +2118,10 @@ mod tests {
             environment: vec![
                 (
                     "CARGO_TARGET_DIR".to_owned(),
+                    owned.target_directory().to_string_lossy().into_owned(),
+                ),
+                (
+                    "CARGO_BUILD_BUILD_DIR".to_owned(),
                     owned.target_directory().to_string_lossy().into_owned(),
                 ),
                 (
@@ -5051,6 +5059,10 @@ mod proptests {
                     let expected = vec![
                         (
                             "CARGO_TARGET_DIR".to_owned(),
+                            format!("{task_root}/target"),
+                        ),
+                        (
+                            "CARGO_BUILD_BUILD_DIR".to_owned(),
                             format!("{task_root}/target"),
                         ),
                         (

@@ -5732,6 +5732,14 @@ mod tests {
                                 .into_owned(),
                         ),
                         (
+                            "CARGO_BUILD_BUILD_DIR".to_owned(),
+                            directory
+                                .path()
+                                .join("target")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
                             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
                             directory
                                 .path()
@@ -11871,6 +11879,7 @@ mod tests {
                     directory: PathBuf::from("/workspace"),
                     environment: vec![
                         ("CARGO_TARGET_DIR".to_owned(), format!("{root}/target")),
+                        ("CARGO_BUILD_BUILD_DIR".to_owned(), format!("{root}/target")),
                         (
                             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
                             format!("{owned_path}/Cargo.lock"),
@@ -14414,6 +14423,10 @@ mod proptests {
                         expected_child.environment = vec![
                             (
                                 "CARGO_TARGET_DIR".to_owned(),
+                                directory.path().join("target").to_string_lossy().into_owned(),
+                            ),
+                            (
+                                "CARGO_BUILD_BUILD_DIR".to_owned(),
                                 directory.path().join("target").to_string_lossy().into_owned(),
                             ),
                             (

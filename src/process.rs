@@ -162,6 +162,10 @@ pub(crate) fn cargo_environment(target_directory: &Path, lockfile: &Path) -> Vec
             target_directory.to_string_lossy().into_owned(),
         ),
         (
+            "CARGO_BUILD_BUILD_DIR".to_owned(),
+            target_directory.to_string_lossy().into_owned(),
+        ),
+        (
             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
             lockfile.to_string_lossy().into_owned(),
         ),
@@ -6730,7 +6734,6 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::Path;
 
     #[test]
     fn child_scrub_closes_every_build_and_repository_redirector() {
@@ -6758,26 +6761,272 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cargo_environment_separates_target_and_shared_lock_paths() {
-        let environment = super::cargo_environment(
-            Path::new("/owned/task/target"),
-            Path::new("/owned/cargo/Cargo.lock"),
-        );
+    mod cargo_environment {
+        use super::super::cargo_environment;
+        use std::path::Path;
 
-        assert_eq!(
-            environment,
-            vec![
-                (
-                    "CARGO_TARGET_DIR".to_owned(),
-                    "/owned/task/target".to_owned(),
-                ),
-                (
-                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                    "/owned/cargo/Cargo.lock".to_owned(),
-                ),
-            ]
-        );
+        #[cfg(unix)]
+        use core::error::Error;
+        #[cfg(unix)]
+        use std::io;
+        #[cfg(unix)]
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        use std::process::Command;
+
+        /// Arranges the native package and ambient directory without running Cargo.
+        #[cfg(unix)]
+        fn native_workspace() -> io::Result<(tempfile::TempDir, PathBuf)> {
+            use std::fs;
+            let owned = tempfile::tempdir()?;
+            let root = fs::canonicalize(owned.path())?;
+            let workspace = root.join("workspace");
+            let shared = root.join("ambient-intermediates");
+            fs::create_dir_all(workspace.join("src"))?;
+            fs::create_dir_all(&shared)?;
+            fs::write(shared.join("sentinel"), b"unchanged")?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname='private-build-dir-witness'\nversion='0.0.0'\nedition='2024'\n",
+            )?;
+            fs::write(workspace.join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n")?;
+            fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n[[package]]\nname = 'private-build-dir-witness'\nversion = '0.0.0'\n",
+            )?;
+            Ok((owned, root))
+        }
+
+        /// Configures native Cargo without inheriting host redirectors.
+        #[cfg(unix)]
+        fn native_command(workspace: &Path, target: &Path) -> Command {
+            use fixture_harness::workspace::{REMOVED_VARIABLES, STABLE_TOOLCHAIN};
+            let mut command = Command::new("cargo");
+            for variable in REMOVED_VARIABLES {
+                command.env_remove(variable);
+            }
+            command
+                .args([
+                    "build",
+                    "--lib",
+                    "--locked",
+                    "--offline",
+                    "--message-format=json",
+                    "--target-dir",
+                ])
+                .arg(target)
+                .current_dir(workspace)
+                .env("RUSTUP_TOOLCHAIN", STABLE_TOOLCHAIN);
+            command
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "exact isolation assertions follow fallible native process arrangement"
+        )]
+        fn confines_concurrent_builds_despite_an_ambient_intermediate_environment()
+        -> Result<(), Box<dyn Error>> {
+            use serde_json::Value;
+            use std::fs;
+            use std::io;
+            use std::thread;
+
+            let (_owned, root) = native_workspace()?;
+            let workspace = root.join("workspace");
+            let shared = root.join("ambient-intermediates");
+            let lockfile = root.join("Cargo.lock");
+
+            let targets = [root.join("unit/target"), root.join("property/target")];
+            let commands = targets.each_ref().map(|target| {
+                let mut command = native_command(&workspace, target);
+                command.env("CARGO_BUILD_BUILD_DIR", &shared);
+                command.envs(cargo_environment(target, &lockfile));
+                command
+            });
+
+            let outputs = thread::scope(|scope| {
+                let workers = commands.map(|mut command| scope.spawn(move || command.output()));
+                workers.map(|worker| {
+                    worker.join().map_err(|cause| {
+                        io::Error::other(format!("native worker panicked: {cause:?}"))
+                    })?
+                })
+            });
+
+            let inspected = targets
+                .iter()
+                .zip(outputs)
+                .map(|(target, completion)| {
+                    let output = completion?;
+                    let diagnostic = String::from_utf8(output.stderr)?;
+                    let events = String::from_utf8(output.stdout)?
+                        .lines()
+                        .map(serde_json::from_str::<Value>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let artifacts = events
+                        .iter()
+                        .filter(|event| {
+                            event.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                        })
+                        .collect::<Vec<_>>();
+                    let [artifact]: [&Value; 1] = artifacts.try_into().map_err(|unexpected| {
+                        io::Error::other(format!(
+                            "expected exactly one native artifact, observed {unexpected:?}; Cargo diagnostic: {diagnostic}"
+                        ))
+                    })?;
+                    let fresh = artifact
+                        .get("fresh")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| io::Error::other("artifact freshness is required"))?;
+                    let paths = artifact
+                        .get("filenames")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| io::Error::other("artifact paths are required"))?
+                        .iter()
+                        .map(|value| {
+                            let filename = value
+                                .as_str()
+                                .ok_or_else(|| io::Error::other("artifact path must be text"))?;
+                            Ok::<bool, io::Error>(Path::new(filename).starts_with(target))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok::<_, Box<dyn Error>>(((output.status.code(), fresh, paths), diagnostic))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (actual, diagnostics): (Vec<_>, Vec<_>) = inspected.into_iter().unzip();
+            let success: i32 = 0;
+            assert_eq!(
+                actual,
+                vec![
+                    (Some(success), false, vec![true, true]),
+                    (Some(success), false, vec![true, true])
+                ],
+                "Cargo diagnostics: {diagnostics:?}"
+            );
+            assert_eq!(fs::read_dir(&shared)?.count(), 1);
+            assert_eq!(fs::read(shared.join("sentinel"))?, b"unchanged");
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "exact isolation assertions follow fallible native process arrangement"
+        )]
+        fn confines_concurrent_builds_despite_an_ambient_intermediate_configuration()
+        -> Result<(), Box<dyn Error>> {
+            use alloc::collections::BTreeMap;
+            use serde_json::Value;
+            use std::{fs, io, thread};
+
+            let (_owned, root) = native_workspace()?;
+            let workspace = root.join("workspace");
+            let shared = root.join("ambient-intermediates");
+            fs::create_dir_all(workspace.join(".cargo"))?;
+            let configuration =
+                BTreeMap::from([("build", BTreeMap::from([("build-dir", &shared)]))]);
+            let configuration_file = workspace.join(".cargo/config.toml");
+            fs::write(configuration_file, toml::to_string(&configuration)?)?;
+            let targets = [root.join("unit/target"), root.join("property/target")];
+            let commands = targets.each_ref().map(|target| {
+                let mut command = native_command(&workspace, target);
+
+                command.envs(cargo_environment(target, &root.join("Cargo.lock")));
+                command
+            });
+
+            let outputs = thread::scope(|scope| {
+                let workers = commands.map(|mut command| scope.spawn(move || command.output()));
+                workers.map(|worker| {
+                    worker.join().map_err(|cause| {
+                        io::Error::other(format!("native worker panicked: {cause:?}"))
+                    })?
+                })
+            });
+
+            let inspected = targets
+                .iter()
+                .zip(outputs)
+                .map(|(target, completion)| {
+                    let output = completion?;
+                    let diagnostic = String::from_utf8(output.stderr)?;
+                    let events = String::from_utf8(output.stdout)?
+                        .lines()
+                        .map(serde_json::from_str::<Value>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let artifacts = events
+                        .iter()
+                        .filter(|event| {
+                            event.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                        })
+                        .collect::<Vec<_>>();
+                    let [artifact]: [&Value; 1] = artifacts.try_into().map_err(|unexpected| {
+                        io::Error::other(format!(
+                            "expected exactly one native artifact, observed {unexpected:?}; Cargo diagnostic: {diagnostic}"
+                        ))
+                    })?;
+                    let fresh = artifact
+                        .get("fresh")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| io::Error::other("artifact freshness is required"))?;
+                    let paths = artifact
+                        .get("filenames")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| io::Error::other("artifact paths are required"))?
+                        .iter()
+                        .map(|value| {
+                            let filename = value
+                                .as_str()
+                                .ok_or_else(|| io::Error::other("artifact path must be text"))?;
+                            Ok::<bool, io::Error>(Path::new(filename).starts_with(target))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok::<_, Box<dyn Error>>(((output.status.code(), fresh, paths), diagnostic))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (actual, diagnostics): (Vec<_>, Vec<_>) = inspected.into_iter().unzip();
+            let success: i32 = 0;
+            assert_eq!(
+                actual,
+                vec![
+                    (Some(success), false, vec![true, true]),
+                    (Some(success), false, vec![true, true])
+                ],
+                "Cargo diagnostics: {diagnostics:?}"
+            );
+            assert_eq!(fs::read_dir(&shared)?.count(), 1);
+            assert_eq!(fs::read(shared.join("sentinel"))?, b"unchanged");
+            Ok(())
+        }
+
+        #[test]
+        fn separates_private_builds_and_shared_lock_paths() {
+            let environment = cargo_environment(
+                Path::new("/owned/task/target"),
+                Path::new("/owned/cargo/Cargo.lock"),
+            );
+
+            assert_eq!(
+                environment,
+                vec![
+                    (
+                        "CARGO_TARGET_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
+                        "CARGO_BUILD_BUILD_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
+                        "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                        "/owned/cargo/Cargo.lock".to_owned(),
+                    ),
+                ]
+            );
+        }
     }
 
     /// Builds one path through the real root authority for contract-only tests.
@@ -17364,6 +17613,29 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    mod cargo_environment {
+        use crate::process::cargo_environment;
+        use proptest::prelude::*;
+        use std::path::Path;
+
+        proptest! {
+            #[test]
+            fn binds_every_generated_worker_to_private_builds_and_shared_resolution(
+                worker in "[a-z]{1,12}",
+                resolution in "[a-z]{1,12}",
+            ) {
+                let target = format!("/owned/{worker}/target");
+                let lockfile = format!("/owned/{resolution}/Cargo.lock");
+                let environment = cargo_environment(Path::new(&target), Path::new(&lockfile));
+                prop_assert_eq!(environment, vec![
+                    ("CARGO_TARGET_DIR".to_owned(), target.clone()),
+                    ("CARGO_BUILD_BUILD_DIR".to_owned(), target),
+                    ("CARGO_RESOLVER_LOCKFILE_PATH".to_owned(), lockfile),
+                ]);
+            }
+        }
+    }
+
     /// The `ArtifactCause` contracts.
     mod artifact_cause {
         /// The `fmt` trait contracts.
