@@ -27,10 +27,25 @@ use toml as _;
 #[cfg(test)]
 mod pipeline {
     mod fixture {
+        use std::path::Path;
+        use std::process::Command;
+
         #[cfg(unix)]
         pub(super) const REPOSITORY_EXIT: i32 = 3;
         pub(super) const SELECTOR_EXIT: i32 = 4;
         pub(super) const SELECTOR: &str = "Git selector is unusable: selector \"HEAD...\" is unsupported: three-dot ranges are outside the initial selector language";
+
+        /// Configures the executable from this exact Cargo compilation.
+        pub(super) fn command(parent: &Path, workspace: &Path) -> Command {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
+            command
+                .args(["HEAD...", "--jobs", "1"])
+                .current_dir(workspace)
+                .env("TMPDIR", parent)
+                .env("TMP", parent)
+                .env("TEMP", parent);
+            command
+        }
     }
 
     mod tests {
@@ -42,7 +57,6 @@ mod pipeline {
             use serde_json::json;
             use std::fs;
             use std::io;
-            use std::process::Command;
 
             #[cfg(unix)]
             #[test]
@@ -55,13 +69,7 @@ mod pipeline {
                 let fixture = tempfile::tempdir()?;
                 let parent = fixture.path().join("native\\segment");
                 fs::create_dir_all(&parent)?;
-                let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
-                command
-                    .args(["HEAD...", "--jobs", "1"])
-                    .current_dir(fixture.path())
-                    .env("TMPDIR", &parent)
-                    .env("TMP", &parent)
-                    .env("TEMP", &parent);
+                let mut command = fixture::command(&parent, fixture.path());
 
                 let output = command.output()?;
 
@@ -133,13 +141,7 @@ mod pipeline {
                 fs::create_dir_all(&parent)?;
                 let alias = fixture.path().join("brace-free");
                 symlink(&parent, &alias)?;
-                let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
-                command
-                    .args(["HEAD...", "--jobs", "1"])
-                    .current_dir(fixture.path())
-                    .env("TMPDIR", &alias)
-                    .env("TMP", &alias)
-                    .env("TEMP", &alias);
+                let mut command = fixture::command(&alias, fixture.path());
                 let class = "selector";
                 let stage = "selector";
                 let detail = fixture::SELECTOR;
@@ -196,7 +198,6 @@ mod pipeline {
             use std::fs;
             #[cfg(unix)]
             use std::io;
-            use std::process::Command;
 
             proptest! {
                 #![proptest_config(ProptestConfig {
@@ -208,10 +209,7 @@ mod pipeline {
                     let fixture = tempfile::tempdir()?;
                     let parent = fixture.path().join(format!("a{prefix}{suffix}"));
                     fs::create_dir_all(&parent)?;
-                    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
-                    command.args(["HEAD...", "--jobs", "1"])
-                        .current_dir(fixture.path())
-                        .env("TMPDIR", &parent).env("TMP", &parent).env("TEMP", &parent);
+                    let mut command = fixture::command(&parent, fixture.path());
                     let class = "selector";
                     let stage = "selector";
                     let detail = fixture::SELECTOR;
@@ -262,10 +260,7 @@ mod pipeline {
                     let fixture = tempfile::tempdir()?;
                     let parent = fixture.path().join(format!("a{prefix}\\{suffix}"));
                     fs::create_dir_all(&parent)?;
-                    let mut command = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"));
-                    command.args(["HEAD...", "--jobs", "1"])
-                        .current_dir(fixture.path())
-                        .env("TMPDIR", &parent).env("TMP", &parent).env("TEMP", &parent);
+                    let mut command = fixture::command(&parent, fixture.path());
 
                     let output = command.output()?;
 
