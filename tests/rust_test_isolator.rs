@@ -27,13 +27,25 @@ use toml as _;
 #[cfg(test)]
 mod pipeline {
     mod fixture {
-        use std::path::Path;
+        use std::fs;
+        use std::io;
+        use std::path::{Path, PathBuf};
         use std::process::Command;
+        use tempfile::{TempDir, tempdir};
 
         #[cfg(unix)]
         pub(super) const REPOSITORY_EXIT: i32 = 3;
         pub(super) const SELECTOR_EXIT: i32 = 4;
         pub(super) const SELECTOR: &str = "Git selector is unusable: selector \"HEAD...\" is unsupported: three-dot ranges are outside the initial selector language";
+
+        /// Arranges one private native parent and one configured public command.
+        pub(super) fn setup(segment: &str) -> io::Result<(TempDir, PathBuf, Command)> {
+            let fixture = tempdir()?;
+            let parent = fixture.path().join(segment);
+            fs::create_dir_all(&parent)?;
+            let command = command(&parent, fixture.path());
+            Ok((fixture, parent, command))
+        }
 
         /// Configures the executable from this exact Cargo compilation.
         pub(super) fn command(parent: &Path, workspace: &Path) -> Command {
@@ -66,10 +78,7 @@ mod pipeline {
             )]
             fn refuses_an_unrepresentable_temporary_root_before_preflight()
             -> Result<(), Box<dyn Error>> {
-                let fixture = tempfile::tempdir()?;
-                let parent = fixture.path().join("native\\segment");
-                fs::create_dir_all(&parent)?;
-                let mut command = fixture::command(&parent, fixture.path());
+                let (_fixture, parent, mut command) = fixture::setup("native\\segment")?;
 
                 let output = command.output()?;
 
@@ -136,9 +145,7 @@ mod pipeline {
             fn admits_a_cargo_literal_alias_to_a_braced_parent() -> Result<(), Box<dyn Error>> {
                 use std::os::unix::fs::symlink;
 
-                let fixture = tempfile::tempdir()?;
-                let parent = fixture.path().join("{cargo-cache-home}");
-                fs::create_dir_all(&parent)?;
+                let (fixture, parent, _) = fixture::setup("{cargo-cache-home}")?;
                 let alias = fixture.path().join("brace-free");
                 symlink(&parent, &alias)?;
                 let mut command = fixture::command(&alias, fixture.path());
@@ -206,10 +213,7 @@ mod pipeline {
                 })]
                 #[test]
                 fn admits_every_generated_literal_root(prefix in "[a-z]{0,12}", suffix in "[a-z]{0,12}") {
-                    let fixture = tempfile::tempdir()?;
-                    let parent = fixture.path().join(format!("a{prefix}{suffix}"));
-                    fs::create_dir_all(&parent)?;
-                    let mut command = fixture::command(&parent, fixture.path());
+                    let (_fixture, parent, mut command) = fixture::setup(&format!("a{prefix}{suffix}"))?;
                     let class = "selector";
                     let stage = "selector";
                     let detail = fixture::SELECTOR;
@@ -257,10 +261,7 @@ mod pipeline {
                 })]
                 #[test]
                 fn refuses_every_generated_unrepresentable_temporary_root(prefix in "[a-z]{0,12}", suffix in "[a-z]{0,12}") {
-                    let fixture = tempfile::tempdir()?;
-                    let parent = fixture.path().join(format!("a{prefix}\\{suffix}"));
-                    fs::create_dir_all(&parent)?;
-                    let mut command = fixture::command(&parent, fixture.path());
+                    let (_fixture, parent, mut command) = fixture::setup(&format!("a{prefix}\\{suffix}"))?;
 
                     let output = command.output()?;
 
