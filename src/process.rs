@@ -6730,7 +6730,6 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::Path;
 
     #[test]
     fn child_scrub_closes_every_build_and_repository_redirector() {
@@ -6758,26 +6757,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cargo_environment_separates_target_and_shared_lock_paths() {
-        let environment = super::cargo_environment(
-            Path::new("/owned/task/target"),
-            Path::new("/owned/cargo/Cargo.lock"),
-        );
+    mod cargo_environment {
+        use super::super::cargo_environment;
+        use std::path::Path;
 
-        assert_eq!(
-            environment,
-            vec![
-                (
-                    "CARGO_TARGET_DIR".to_owned(),
-                    "/owned/task/target".to_owned(),
-                ),
-                (
-                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                    "/owned/cargo/Cargo.lock".to_owned(),
-                ),
-            ]
-        );
+        #[test]
+        fn separates_private_builds_and_shared_lock_paths() {
+            let environment = cargo_environment(
+                Path::new("/owned/task/target"),
+                Path::new("/owned/cargo/Cargo.lock"),
+            );
+
+            assert_eq!(
+                environment,
+                vec![
+                    (
+                        "CARGO_TARGET_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
+                        "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                        "/owned/cargo/Cargo.lock".to_owned(),
+                    ),
+                ]
+            );
+        }
     }
 
     /// Builds one path through the real root authority for contract-only tests.
