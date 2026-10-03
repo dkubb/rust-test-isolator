@@ -3224,14 +3224,18 @@ struct OwnedRoot {
 impl OwnedRoot {
     /// Captures immutable root authority before cleanup can consume it.
     fn capture(directory: TempDir) -> Result<Self, Error> {
-        absolute_directory(directory.path())
-            .and_then(|absolute| {
-                OwnedRootIdentity::capture(absolute).map_err(artifact_executor_error)
-            })
-            .map(|identity| Self {
-                directory,
-                identity: Arc::new(identity),
-            })
+        let identity = absolute_directory(directory.path()).and_then(|absolute| {
+            OwnedRootIdentity::capture(absolute).map_err(artifact_executor_error)
+        })?;
+        if identity.path().to_string().contains(['{', '}']) {
+            return Err(Error::OwnedRoot {
+                detail: "the temporary directory path contains Cargo build-directory template braces; use a temporary directory without { or }".to_owned(),
+            });
+        }
+        Ok(Self {
+            directory,
+            identity: Arc::new(identity),
+        })
     }
 
     /// The invocation root's lexical path.

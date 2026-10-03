@@ -33,10 +33,10 @@ mod pipeline {
         use std::process::Command;
         use tempfile::{TempDir, tempdir};
 
-        #[cfg(unix)]
         pub(super) const REPOSITORY_EXIT: i32 = 3;
         pub(super) const SELECTOR_EXIT: i32 = 4;
         pub(super) const SELECTOR: &str = "Git selector is unusable: selector \"HEAD...\" is unsupported: three-dot ranges are outside the initial selector language";
+        pub(super) const BRACES: &str = "the invocation-owned output root could not be created: the temporary directory path contains Cargo build-directory template braces; use a temporary directory without { or }";
 
         /// Arranges one private native parent and one configured public command.
         pub(super) fn setup(segment: &str) -> io::Result<(TempDir, PathBuf, Command)> {
@@ -97,13 +97,133 @@ mod pipeline {
     }
 
     mod tests {
-        #[cfg(unix)]
         mod run_cancellable {
             use crate::pipeline::fixture;
             use core::error::Error;
             use serde_json::Value;
             use std::fs;
             use std::io;
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_cargo_cache_home_template_before_preflight() -> Result<(), Box<dyn Error>> {
+                let (_fixture, parent, mut command) = fixture::setup("{cargo-cache-home}")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_workspace_root_template_before_preflight() -> Result<(), Box<dyn Error>> {
+                let (_fixture, parent, mut command) = fixture::setup("{workspace-root}")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_workspace_path_hash_template_before_preflight() -> Result<(), Box<dyn Error>>
+            {
+                let (_fixture, parent, mut command) = fixture::setup("{workspace-path-hash}")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_unknown_template_before_preflight() -> Result<(), Box<dyn Error>> {
+                let (_fixture, parent, mut command) = fixture::setup("{other}")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_an_open_template_brace_before_preflight() -> Result<(), Box<dyn Error>> {
+                let (_fixture, parent, mut command) = fixture::setup("{")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
+
+            #[test]
+            #[expect(
+                clippy::panic_in_result_fn,
+                reason = "exact public result assertions follow fallible process arrangement"
+            )]
+            fn refuses_a_close_template_brace_before_preflight() -> Result<(), Box<dyn Error>> {
+                let (_fixture, parent, mut command) = fixture::setup("}")?;
+                let (stdout, stderr) =
+                    fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                let output = command.output()?;
+
+                assert_eq!(
+                    (output.status.code(), output.stdout, output.stderr),
+                    (Some(fixture::REPOSITORY_EXIT), stdout, stderr)
+                );
+                assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                Ok(())
+            }
 
             #[cfg(unix)]
             #[test]
@@ -181,7 +301,6 @@ mod pipeline {
             #[cfg(unix)]
             use serde_json::Value;
             use std::fs;
-            #[cfg(unix)]
             use std::io;
 
             proptest! {
@@ -197,6 +316,17 @@ mod pipeline {
                     let output = command.output()?;
 
                     prop_assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(fixture::SELECTOR_EXIT), stdout, stderr));
+                    prop_assert_eq!(fs::read_dir(&parent)?.count(), 0);
+                }
+
+                #[test]
+                fn refuses_every_generated_template_root(prefix in "[a-z]{0,12}", suffix in "[a-z]{0,12}", brace in prop_oneof![Just("{"), Just("}")]) {
+                    let (_fixture, parent, mut command) = fixture::setup(&format!("a{prefix}{brace}{suffix}"))?;
+                    let (stdout, stderr) = fixture::refusal("repository", "preflight", fixture::BRACES)?;
+
+                    let output = command.output()?;
+
+                    prop_assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(fixture::REPOSITORY_EXIT), stdout, stderr));
                     prop_assert_eq!(fs::read_dir(&parent)?.count(), 0);
                 }
             }

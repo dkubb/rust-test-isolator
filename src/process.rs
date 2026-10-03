@@ -162,6 +162,10 @@ pub(crate) fn cargo_environment(target_directory: &Path, lockfile: &Path) -> Vec
             target_directory.to_string_lossy().into_owned(),
         ),
         (
+            "CARGO_BUILD_BUILD_DIR".to_owned(),
+            target_directory.to_string_lossy().into_owned(),
+        ),
+        (
             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
             lockfile.to_string_lossy().into_owned(),
         ),
@@ -6773,6 +6777,10 @@ mod tests {
                 vec![
                     (
                         "CARGO_TARGET_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
+                        "CARGO_BUILD_BUILD_DIR".to_owned(),
                         "/owned/task/target".to_owned(),
                     ),
                     (
@@ -17368,6 +17376,29 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    mod cargo_environment {
+        use crate::process::cargo_environment;
+        use proptest::prelude::*;
+        use std::path::Path;
+
+        proptest! {
+            #[test]
+            fn binds_every_generated_worker_to_private_builds_and_shared_resolution(
+                worker in "[a-z]{1,12}",
+                resolution in "[a-z]{1,12}",
+            ) {
+                let target = format!("/owned/{worker}/target");
+                let lockfile = format!("/owned/{resolution}/Cargo.lock");
+                let environment = cargo_environment(Path::new(&target), Path::new(&lockfile));
+                prop_assert_eq!(environment, vec![
+                    ("CARGO_TARGET_DIR".to_owned(), target.clone()),
+                    ("CARGO_BUILD_BUILD_DIR".to_owned(), target),
+                    ("CARGO_RESOLVER_LOCKFILE_PATH".to_owned(), lockfile),
+                ]);
+            }
+        }
+    }
+
     /// The `ArtifactCause` contracts.
     mod artifact_cause {
         /// The `fmt` trait contracts.
