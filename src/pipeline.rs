@@ -4711,8 +4711,16 @@ where
         .mode
         .single_mode()
         .expect("mode-summary tests require a standalone workflow");
+    let configuration = snapshot.build_configuration().clone();
     mode_attempt_for_run(
-        executor, captured, versions, workspace, owned, snapshot, mode, control,
+        executor,
+        captured,
+        CargoExecutionContext::new(versions, &configuration),
+        workspace,
+        owned,
+        snapshot,
+        mode,
+        control,
     )
     .map(|attempt| attempt.summary)
     .map_err(RunFailure::into_primary)
@@ -4726,7 +4734,7 @@ where
 fn mode_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
@@ -4745,8 +4753,6 @@ where
     contract_namespace_preflight(&preflight_targets, captured.discovery().module_functions())
         .map_err(|source| Error::Contracts { source })
         .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
-    let configuration = snapshot.build_configuration().clone();
-    let cargo = CargoExecutionContext::new(versions, &configuration);
     let workspace_path = workspace.to_string();
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
@@ -4836,7 +4842,7 @@ where
         return mode_attempt_for_run(
             executor,
             captured,
-            cargo.versions,
+            cargo,
             workspace,
             owned,
             snapshot,
@@ -4850,7 +4856,7 @@ where
     let coverage = mode_attempt_for_run(
         executor,
         captured,
-        cargo.versions,
+        cargo,
         workspace,
         owned,
         snapshot.clone(),
@@ -11430,15 +11436,18 @@ mod tests {
             with_changed_discovery(|captured, root| {
                 let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
 
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                let configuration = snapshot.build_configuration().clone();
+
                 let error = mode_attempt_for_run(
                     InventoryProcess {
                         document: EMPTY_INVENTORY,
                     },
                     captured,
-                    &versions(),
+                    super::super::CargoExecutionContext::new(&versions(), &configuration),
                     root,
                     &owned,
-                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    snapshot,
                     Mode::Coverage,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
