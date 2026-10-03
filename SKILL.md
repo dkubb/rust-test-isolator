@@ -254,6 +254,9 @@ Record exclusions and non-applicability.
 
 If you want uncovered-item counts for all contract classes, do not use `--fail-fast` for a diagnostic run.
 
+If you move or remove tests, RTI can select a production function that did not change.
+This can occur when a deletion point is at a boundary of the function.
+
 `EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
 This result gives no verification of a Rust change or test-only regression.
 For code outside selected production functions, use applicable gates.
