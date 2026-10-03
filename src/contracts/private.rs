@@ -332,9 +332,9 @@ mod tests {
             let error = map_private(&target(), &private_only, &inventory)
                 .expect_err("an empty public scope must refuse");
 
-            assert!(
-                error.to_string().contains("exposes no public contract"),
-                "unexpected rendering: {error}"
+            assert_eq!(
+                error.to_string(),
+                "is_large is private and has no eligible public contract in its logical module "
             );
         }
 

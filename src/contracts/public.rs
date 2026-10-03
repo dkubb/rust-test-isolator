@@ -76,12 +76,12 @@ pub enum Error {
         /// The prefix that selected nothing.
         prefix: String,
     },
-    /// A private target's module exposes no public contract, so no
-    /// convention scope can reach it.
+    /// No eligible public contract exists in the private target's
+    /// Cargo target and logical module.
     EmptyPublicScope {
         /// The target's owner-qualified rendering.
         qualified: String,
-        /// The module that exposes nothing, rendered.
+        /// The target's logical module path, rendered; empty for the root module.
         module: String,
     },
     /// A required test is listed as ignored, so it would not run.
@@ -147,7 +147,7 @@ impl fmt::Display for Error {
             ),
             Self::EmptyPublicScope { qualified, module } => write!(
                 f,
-                "{qualified} is private and its module {module} exposes no public contract"
+                "{qualified} is private and has no eligible public contract in its logical module {module}"
             ),
             Self::IgnoredRequired { qualified, test } => write!(
                 f,
@@ -695,7 +695,7 @@ mod tests {
                         qualified: "run".to_owned(),
                         module: "root".to_owned(),
                     },
-                    "run is private and its module root exposes no public contract",
+                    "run is private and has no eligible public contract in its logical module root",
                 ),
                 (
                     Error::IgnoredRequired {
@@ -1331,7 +1331,7 @@ mod proptests {
                             let expected = match &error {
                                 Error::NotEntrypoint { qualified } => format!("{qualified} is not an admitted binary entrypoint"),
                                 Error::MissingClass { qualified, class, prefix } => format!("{qualified} has no {class} contract: no test lies below {prefix}"),
-                                Error::EmptyPublicScope { qualified, module } => format!("{qualified} is private and its module {module} exposes no public contract"),
+                                Error::EmptyPublicScope { qualified, module } => format!("{qualified} is private and has no eligible public contract in its logical module {module}"),
                                 Error::IgnoredRequired { qualified, test } => format!("the required contract test {test} of {qualified} is ignored and would not run"),
                                 Error::Model { source } => format!("the selected contract is invalid: {source}"),
                             };
