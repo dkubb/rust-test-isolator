@@ -4847,10 +4847,6 @@ where
         .map(|attempt| (attempt, None));
     }
 
-    let coverage_request = Request {
-        mode: Workflow::Coverage,
-        ..request.clone()
-    };
     let coverage = mode_attempt_for_run(
         executor,
         captured,
@@ -4859,7 +4855,7 @@ where
         owned,
         snapshot.clone(),
         Mode::Coverage,
-        RunControl::new(&coverage_request, cancellation),
+        RunControl::new(request, cancellation),
     )?;
     if !coverage.passed() {
         return Ok((
