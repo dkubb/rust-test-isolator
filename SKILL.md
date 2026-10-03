@@ -250,6 +250,8 @@ Keep the JSONL output.
 Without saved counters or reports, do not write that you did offline counter checks.
 Record exclusions and non-applicability.
 
+If you want uncovered-item counts for all contract classes, do not use `--fail-fast` for a diagnostic run.
+
 `EMPTY` records an RTI `empty_selection` result: RTI did no function verification.
 This result gives no verification of a Rust change or test-only regression.
 For code outside selected production functions, use applicable gates.
