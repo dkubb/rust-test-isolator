@@ -6767,6 +6767,31 @@ mod tests {
 
         #[cfg(unix)]
         use core::error::Error;
+        #[cfg(unix)]
+        use std::process::Command;
+
+        /// Configures native Cargo without inheriting host redirectors.
+        #[cfg(unix)]
+        fn native_command(workspace: &Path, target: &Path) -> Command {
+            use fixture_harness::workspace::{REMOVED_VARIABLES, STABLE_TOOLCHAIN};
+            let mut command = Command::new("cargo");
+            for variable in REMOVED_VARIABLES {
+                command.env_remove(variable);
+            }
+            command
+                .args([
+                    "build",
+                    "--lib",
+                    "--locked",
+                    "--offline",
+                    "--message-format=json",
+                    "--target-dir",
+                ])
+                .arg(target)
+                .current_dir(workspace)
+                .env("RUSTUP_TOOLCHAIN", STABLE_TOOLCHAIN);
+            command
+        }
 
         #[cfg(unix)]
         #[test]
@@ -6776,11 +6801,9 @@ mod tests {
         )]
         fn confines_concurrent_builds_despite_an_ambient_intermediate_environment()
         -> Result<(), Box<dyn Error>> {
-            use fixture_harness::workspace::{REMOVED_VARIABLES, STABLE_TOOLCHAIN};
             use serde_json::Value;
             use std::fs;
             use std::io;
-            use std::process::Command;
             use std::thread;
 
             let owned = tempfile::tempdir()?;
@@ -6803,16 +6826,7 @@ mod tests {
 
             let targets = [root.join("unit/target"), root.join("property/target")];
             let commands = targets.each_ref().map(|target| {
-                let mut command = Command::new("cargo");
-                for variable in REMOVED_VARIABLES {
-                    command.env_remove(variable);
-                }
-                command
-                    .args(["build", "--lib", "--locked", "--offline"])
-                    .args(["--message-format=json", "--target-dir"])
-                    .arg(target)
-                    .current_dir(&workspace)
-                    .env("RUSTUP_TOOLCHAIN", STABLE_TOOLCHAIN);
+                let mut command = native_command(&workspace, target);
                 command.env("CARGO_BUILD_BUILD_DIR", &shared);
                 command.envs(cargo_environment(target, &lockfile));
                 command
@@ -6891,9 +6905,8 @@ mod tests {
         fn confines_concurrent_builds_despite_an_ambient_intermediate_configuration()
         -> Result<(), Box<dyn Error>> {
             use alloc::collections::BTreeMap;
-            use fixture_harness::workspace::{REMOVED_VARIABLES, STABLE_TOOLCHAIN};
             use serde_json::Value;
-            use std::{fs, io, process::Command, thread};
+            use std::{fs, io, thread};
 
             let owned = tempfile::tempdir()?;
             let root = fs::canonicalize(owned.path())?;
@@ -6916,16 +6929,7 @@ mod tests {
             fs::write(configuration_file, toml::to_string(&configuration)?)?;
             let targets = [root.join("unit/target"), root.join("property/target")];
             let commands = targets.each_ref().map(|target| {
-                let mut command = Command::new("cargo");
-                for variable in REMOVED_VARIABLES {
-                    command.env_remove(variable);
-                }
-                command
-                    .args(["build", "--lib", "--locked", "--offline"])
-                    .args(["--message-format=json", "--target-dir"])
-                    .arg(target)
-                    .current_dir(&workspace)
-                    .env("RUSTUP_TOOLCHAIN", STABLE_TOOLCHAIN);
+                let mut command = native_command(&workspace, target);
 
                 command.envs(cargo_environment(target, &root.join("Cargo.lock")));
                 command
