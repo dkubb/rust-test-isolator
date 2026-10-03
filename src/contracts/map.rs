@@ -885,6 +885,70 @@ mod tests {
         }
 
         #[test]
+        fn reports_the_exact_empty_private_scope_refusal() {
+            use crate::contracts::map::Unmapped;
+
+            let inventory = inventory();
+            let root = key("beta", "private_helper");
+            let nested = FunctionKey {
+                module_path: ModulePath::parse("inner").expect("the nested module path must parse"),
+                ..root.clone()
+            };
+            let targets = [private(root.clone()), private(nested.clone())];
+            let module = [
+                (
+                    root,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    nested,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let error = map_all(&targets, &module, &inventory)
+                .expect_err("private targets without eligible providers must refuse");
+
+            assert_eq!(
+                error.targets(),
+                &[
+                    Unmapped {
+                        qualified: String::from("inner::private_helper"),
+                        detail: String::from(
+                            "inner::private_helper is private and has no eligible public contract in its logical module inner",
+                        ),
+                        remedy: concat!(
+                            "if a genuine production entrypoint or public interface reaches the private function ",
+                            "in a supported production configuration, refactor it so an eligible production public ",
+                            "contract in the same Cargo target and logical module reaches it; ",
+                            "remove it only after proving it unreachable through every genuine production entrypoint ",
+                            "and public interface in every supported production configuration, including other logical modules; ",
+                            "do not widen private visibility merely for RTI eligibility; ",
+                            "never add a test-only public API or a direct private-function contract",
+                        ),
+                    },
+                    Unmapped {
+                        qualified: String::from("private_helper"),
+                        detail: String::from(
+                            "private_helper is private and has no eligible public contract in its logical module ",
+                        ),
+                        remedy: concat!(
+                            "if a genuine production entrypoint or public interface reaches the private function ",
+                            "in a supported production configuration, refactor it so an eligible production public ",
+                            "contract in the same Cargo target and logical module reaches it; ",
+                            "remove it only after proving it unreachable through every genuine production entrypoint ",
+                            "and public interface in every supported production configuration, including other logical modules; ",
+                            "do not widen private visibility merely for RTI eligibility; ",
+                            "never add a test-only public API or a direct private-function contract",
+                        ),
+                    },
+                ]
+            );
+        }
+
+        #[test]
         fn reports_every_unmapped_target_in_one_pass() {
             let inventory = inventory();
             let targets = vec![

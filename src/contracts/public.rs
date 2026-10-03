@@ -76,12 +76,12 @@ pub enum Error {
         /// The prefix that selected nothing.
         prefix: String,
     },
-    /// A private target's module exposes no public contract, so no
-    /// convention scope can reach it.
+    /// No eligible public contract exists in the private target's
+    /// Cargo target and logical module.
     EmptyPublicScope {
         /// The target's owner-qualified rendering.
         qualified: String,
-        /// The module that exposes nothing, rendered.
+        /// The target's logical module path, rendered; empty for the root module.
         module: String,
     },
     /// A required test is listed as ignored, so it would not run.
@@ -114,9 +114,13 @@ impl Error {
             Self::NotEntrypoint { .. } => "select an admitted standard binary entrypoint",
             Self::MissingClass { .. } => "add at least one test below the reported contract prefix",
             Self::EmptyPublicScope { .. } => concat!(
-                "prove the private function unreachable through every genuine production ",
-                "same-module public interface, ",
-                "then remove it or refactor it behind a genuine production public contract",
+                "if a genuine production entrypoint or public interface reaches the private function ",
+                "in a supported production configuration, refactor it so an eligible production public ",
+                "contract in the same Cargo target and logical module reaches it; ",
+                "remove it only after proving it unreachable through every genuine production entrypoint ",
+                "and public interface in every supported production configuration, including other logical modules; ",
+                "do not widen private visibility merely for RTI eligibility; ",
+                "never add a test-only public API or a direct private-function contract",
             ),
             Self::IgnoredRequired { .. } => {
                 "remove the ignore attribute from the required contract test"
@@ -143,7 +147,7 @@ impl fmt::Display for Error {
             ),
             Self::EmptyPublicScope { qualified, module } => write!(
                 f,
-                "{qualified} is private and its module {module} exposes no public contract"
+                "{qualified} is private and has no eligible public contract in its logical module {module}"
             ),
             Self::IgnoredRequired { qualified, test } => write!(
                 f,
@@ -691,7 +695,7 @@ mod tests {
                         qualified: "run".to_owned(),
                         module: "root".to_owned(),
                     },
-                    "run is private and its module root exposes no public contract",
+                    "run is private and has no eligible public contract in its logical module root",
                 ),
                 (
                     Error::IgnoredRequired {
@@ -787,9 +791,13 @@ mod tests {
                     "select an admitted standard binary entrypoint",
                     "add at least one test below the reported contract prefix",
                     concat!(
-                        "prove the private function unreachable through every genuine production ",
-                        "same-module public interface, ",
-                        "then remove it or refactor it behind a genuine production public contract",
+                        "if a genuine production entrypoint or public interface reaches the private function ",
+                        "in a supported production configuration, refactor it so an eligible production public ",
+                        "contract in the same Cargo target and logical module reaches it; ",
+                        "remove it only after proving it unreachable through every genuine production entrypoint ",
+                        "and public interface in every supported production configuration, including other logical modules; ",
+                        "do not widen private visibility merely for RTI eligibility; ",
+                        "never add a test-only public API or a direct private-function contract",
                     ),
                     "remove the ignore attribute from the required contract test",
                     "correct the test convention the reported contract violates",
@@ -1323,7 +1331,7 @@ mod proptests {
                             let expected = match &error {
                                 Error::NotEntrypoint { qualified } => format!("{qualified} is not an admitted binary entrypoint"),
                                 Error::MissingClass { qualified, class, prefix } => format!("{qualified} has no {class} contract: no test lies below {prefix}"),
-                                Error::EmptyPublicScope { qualified, module } => format!("{qualified} is private and its module {module} exposes no public contract"),
+                                Error::EmptyPublicScope { qualified, module } => format!("{qualified} is private and has no eligible public contract in its logical module {module}"),
                                 Error::IgnoredRequired { qualified, test } => format!("the required contract test {test} of {qualified} is ignored and would not run"),
                                 Error::Model { source } => format!("the selected contract is invalid: {source}"),
                             };
@@ -1405,9 +1413,13 @@ mod proptests {
                         "add at least one test below the reported contract prefix"
                     }
                     Error::EmptyPublicScope { .. } => concat!(
-                        "prove the private function unreachable through every genuine production ",
-                        "same-module public interface, ",
-                        "then remove it or refactor it behind a genuine production public contract",
+                        "if a genuine production entrypoint or public interface reaches the private function ",
+                        "in a supported production configuration, refactor it so an eligible production public ",
+                        "contract in the same Cargo target and logical module reaches it; ",
+                        "remove it only after proving it unreachable through every genuine production entrypoint ",
+                        "and public interface in every supported production configuration, including other logical modules; ",
+                        "do not widen private visibility merely for RTI eligibility; ",
+                        "never add a test-only public API or a direct private-function contract",
                     ),
                     Error::IgnoredRequired { .. } => {
                         "remove the ignore attribute from the required contract test"

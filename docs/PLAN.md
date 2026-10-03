@@ -380,10 +380,16 @@ Acceptance:
 - private targets select contract sets owned by eligible production-active
   public provider functions in their source module and never invent a private
   contract module;
-- when a private target is unreachable through any genuine production
-  same-module public interface, the repository owner proves that impossibility
-  and removes it or refactors it behind a genuine production public contract
-  instead of adding a test-only public API or direct private contract;
+- when a private target is reachable only through genuine production
+  entrypoints or public interfaces outside the eligible scope in a supported
+  production configuration, the owner refactors it so an eligible production
+  public contract in the same Cargo target and logical module reaches it and
+  authors that provider's exact contract;
+- before removing a private target, the owner proves it unreachable through
+  every genuine production entrypoint and public interface in every supported
+  production configuration, including other logical modules;
+- widening private visibility merely for RTI eligibility, a test-only public
+  API, or a direct private contract is never a repair;
 - same-named ambiguous methods refuse;
 - default and ignored filters cannot silently remove a required test; and
 - zero matches is detected before execution.
@@ -1490,15 +1496,19 @@ private scopes are separate post-migration hardening debt; they do not gate
 Stage 11 delivery. A missing class below an existing eligible
 production-active public provider is repaired only beneath its exact
 owner-qualified namespace; it is not an empty private scope. An empty private
-scope means production discovery found no eligible production-active
-same-module public provider. That structural refusal is not proof that the
-private function is dead code. If the function is unreachable through every
-genuine production same-module public interface, the repository owner proves
-that impossibility and then removes it or refactors it behind a genuine
-production public contract. If the function is reachable only through an
-interface that is not eligible as a provider, the owner refactors it behind an
-eligible provider and authors that provider's exact contract. A direct private
-contract or test-only public API is not a repair.
+scope means production discovery found no eligible production-active public
+provider in the same Cargo target and logical module. That structural refusal
+is not proof that the private function is dead code. If the function is
+reachable only through genuine production entrypoints or public interfaces
+outside the eligible scope in a supported production configuration, including
+a child module's public interface or a binary entrypoint, the owner refactors
+it so an eligible production public contract in the same Cargo target and
+logical module reaches it and authors that provider's exact contract. Before
+removing it, the owner proves it unreachable through every genuine production
+entrypoint and public interface in every supported production configuration,
+including other logical modules. Widening private visibility merely for RTI
+eligibility, a direct private contract, or a test-only public API is not a
+repair.
 
 If an eligible provider can reach the function with a genuine production-valid
 input but its current exact contract does not, the owner strengthens that

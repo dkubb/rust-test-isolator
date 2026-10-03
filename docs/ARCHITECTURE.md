@@ -650,17 +650,18 @@ tests below an existing provider's prefix are instead a missing-class refusal
 and are repaired only below that provider's exact owner-qualified namespace.
 
 A test module or leaf below the private function's own projected name is not a
-contract and does not enter either class. If the private function is
-unreachable through any genuine production same-module public interface, the
-corrective path is to prove that impossibility and then remove it or refactor
-it behind a genuine production public contract, never to expose a test-only
-public API or admit a direct private-function contract module.
-
-An empty eligible-provider scope is a structural refusal, not proof of dead
-code. If the private function is reachable only through a genuine production
-same-module public interface that is not eligible as a provider, it must be
-refactored behind an eligible provider and that provider's exact contract must
-be authored.
+contract and does not enter either class. An empty eligible-provider scope is
+a structural refusal, not proof of dead code. If the private function is
+reachable only through genuine production entrypoints or public interfaces
+outside the eligible scope in a supported production configuration, including
+a child module's public interface or a binary entrypoint, it must be
+refactored so an eligible production public contract in the same Cargo target
+and logical module reaches it, and that provider's exact contract must be
+authored. Before removing it, the owner must prove it unreachable through
+every genuine production entrypoint and public interface in every supported
+production configuration, including other logical modules. Widening private
+visibility merely for RTI eligibility, a test-only public API, or a direct
+private-function contract module is never a repair.
 
 If an eligible provider can reach the private function with a genuine
 production-valid input but its current exact contract does not, that
