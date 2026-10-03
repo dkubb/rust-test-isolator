@@ -6768,7 +6768,34 @@ mod tests {
         #[cfg(unix)]
         use core::error::Error;
         #[cfg(unix)]
+        use std::io;
+        #[cfg(unix)]
+        use std::path::PathBuf;
+        #[cfg(unix)]
         use std::process::Command;
+
+        /// Arranges the native package and ambient directory without running Cargo.
+        #[cfg(unix)]
+        fn native_workspace() -> io::Result<(tempfile::TempDir, PathBuf)> {
+            use std::fs;
+            let owned = tempfile::tempdir()?;
+            let root = fs::canonicalize(owned.path())?;
+            let workspace = root.join("workspace");
+            let shared = root.join("ambient-intermediates");
+            fs::create_dir_all(workspace.join("src"))?;
+            fs::create_dir_all(&shared)?;
+            fs::write(shared.join("sentinel"), b"unchanged")?;
+            fs::write(
+                workspace.join("Cargo.toml"),
+                "[package]\nname='private-build-dir-witness'\nversion='0.0.0'\nedition='2024'\n",
+            )?;
+            fs::write(workspace.join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n")?;
+            fs::write(
+                root.join("Cargo.lock"),
+                "version = 4\n[[package]]\nname = 'private-build-dir-witness'\nversion = '0.0.0'\n",
+            )?;
+            Ok((owned, root))
+        }
 
         /// Configures native Cargo without inheriting host redirectors.
         #[cfg(unix)]
@@ -6806,22 +6833,9 @@ mod tests {
             use std::io;
             use std::thread;
 
-            let owned = tempfile::tempdir()?;
-            let root = fs::canonicalize(owned.path())?;
+            let (_owned, root) = native_workspace()?;
             let workspace = root.join("workspace");
             let shared = root.join("ambient-intermediates");
-            fs::create_dir_all(workspace.join("src"))?;
-            fs::create_dir_all(&shared)?;
-            fs::write(shared.join("sentinel"), b"unchanged")?;
-            fs::write(
-                workspace.join("Cargo.toml"),
-                "[package]\nname='private-build-dir-witness'\nversion='0.0.0'\nedition='2024'\n",
-            )?;
-            fs::write(workspace.join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n")?;
-            fs::write(
-                root.join("Cargo.lock"),
-                "version = 4\n[[package]]\nname = 'private-build-dir-witness'\nversion = '0.0.0'\n",
-            )?;
             let lockfile = root.join("Cargo.lock");
 
             let targets = [root.join("unit/target"), root.join("property/target")];
@@ -6908,20 +6922,9 @@ mod tests {
             use serde_json::Value;
             use std::{fs, io, thread};
 
-            let owned = tempfile::tempdir()?;
-            let root = fs::canonicalize(owned.path())?;
+            let (_owned, root) = native_workspace()?;
             let workspace = root.join("workspace");
             let shared = root.join("ambient-intermediates");
-            fs::create_dir_all(workspace.join("src"))?;
-            fs::create_dir_all(&shared)?;
-            fs::write(shared.join("sentinel"), b"unchanged")?;
-            let manifest =
-                "[package]\nname='private-build-dir-witness'\nversion='0.0.0'\nedition='2024'\n";
-            fs::write(workspace.join("Cargo.toml"), manifest)?;
-            fs::write(workspace.join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n")?;
-            let resolution =
-                "version = 4\n[[package]]\nname = 'private-build-dir-witness'\nversion = '0.0.0'\n";
-            fs::write(root.join("Cargo.lock"), resolution)?;
             fs::create_dir_all(workspace.join(".cargo"))?;
             let configuration =
                 BTreeMap::from([("build", BTreeMap::from([("build-dir", &shared)]))]);
