@@ -33,9 +33,11 @@ rust-test-isolator HEAD --jobs 4 --fail-fast
 
 With uncommitted changes, `HEAD` selects functions from tracked and non-ignored untracked changes against `HEAD`.
 Without uncommitted changes, `HEAD` selects functions that the `HEAD` commit changed against its first parent.
-To select specified functions, give one `--function` option for each function.
-Do not give a Git selector.
+
+To select specified functions with or without Git changes, give one `--function` option for each function.
+No Git selector is necessary.
 Use the canonical function names that README gives.
+With a Git selector and `--function`, RTI selects only specified functions that the Git selector also selects.
 
 Git ranges select committed changes but use checkout bytes.
 They do not always select functions with uncommitted changes.
