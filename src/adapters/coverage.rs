@@ -45,6 +45,7 @@
 use crate::adapters::nextest;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
+use crate::dependency_seed::Artifacts;
 use crate::failure::FailureClass;
 use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
@@ -66,8 +67,8 @@ use crate::scheduler::run_all;
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -412,6 +413,8 @@ pub(crate) struct CoverageRunner<E> {
     execution: CoverageExecution,
     /// The child boundary every task runs through.
     executor: E,
+    /// A completed instrumented build, never raw profiles or verification results.
+    dependencies: Option<Artifacts>,
     /// Completed human reports keyed by canonical task identity.
     reports: Mutex<BTreeMap<TaskId, TaskReport>>,
 }
@@ -471,10 +474,15 @@ impl<E> CoverageRunner<E> {
             reason = "the pipeline is the sole coverage-runner owner"
         )
     )]
-    pub(crate) const fn new(execution: CoverageExecution, executor: E) -> Self {
+    pub(crate) const fn new(
+        execution: CoverageExecution,
+        executor: E,
+        dependencies: Option<Artifacts>,
+    ) -> Self {
         Self {
             execution,
             executor,
+            dependencies,
             reports: Mutex::new(BTreeMap::new()),
         }
     }
@@ -518,6 +526,10 @@ impl<E: Executor + Sync> CoverageRunner<E> {
 }
 
 impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
+    #[expect(
+        clippy::create_dir,
+        reason = "a dependency clone requires a new private task parent"
+    )]
     fn run(
         &self,
         task: &Task,
@@ -529,6 +541,21 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
                 "a coverage task owns no execution input",
             )
         })?;
+        if let Some(dependencies) = &self.dependencies {
+            if cancellation.requested() {
+                return Ok(TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                });
+            }
+            fs::create_dir(&context.task_root).map_err(|source| {
+                let refusal = Error::Directory {
+                    directory: context.task_root.clone(),
+                    detail: source.to_string(),
+                };
+                RunnerFailure::new(refusal.class(), &refusal.to_string())
+            })?;
+            let _copied = dependencies.copy_to(&context.target_directory());
+        }
         match verified_run(
             &self.executor,
             context,
@@ -591,6 +618,80 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
 }
 
 impl CoverageExecution {
+    /// Builds instrumented dependencies once for this sealed execution.
+    /// Failures leave the ordinary cold worker path authoritative.
+    pub(crate) fn prepare_dependencies<E>(
+        &self,
+        executor: &E,
+        immutable_roots: &[PathBuf],
+        cancellation: &Cancellation,
+    ) -> Option<Artifacts>
+    where
+        E: Executor,
+    {
+        let (context, _span) = self.inputs.values().next()?;
+        if cancellation.requested() {
+            return None;
+        }
+        let planned = self.plan.plan().tasks();
+        let target = context.lockfile.with_file_name("coverage-build-seed");
+        if fs::symlink_metadata(&target).is_ok() {
+            return None;
+        }
+        let mut arguments = vec![
+            "llvm-cov".to_owned(),
+            "nextest".to_owned(),
+            "--locked".to_owned(),
+            "--no-report".to_owned(),
+            "--no-cfg-coverage".to_owned(),
+            "--no-cfg-coverage-nightly".to_owned(),
+            "--branch".to_owned(),
+            "--target".to_owned(),
+            context.configuration.target.text().to_owned(),
+            "--cargo-profile".to_owned(),
+            context.configuration.profile.name().to_owned(),
+            "--config-file".to_owned(),
+            context
+                .nextest_configuration()
+                .to_string_lossy()
+                .into_owned(),
+            IGNORE_DEFAULT_FILTER.to_owned(),
+            "--no-tests".to_owned(),
+            "pass".to_owned(),
+            "-E".to_owned(),
+            "none()".to_owned(),
+        ];
+        let packages = planned
+            .iter()
+            .map(|task| &task.target().key().target.package)
+            .collect::<BTreeSet<_>>();
+        for package in packages {
+            arguments.extend(["--package".to_owned(), package.to_string()]);
+        }
+        let mut environment = cargo_environment(&target, &context.lockfile);
+        environment.push((TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()));
+        let request = ChildRequest {
+            program: PROGRAM.to_owned(),
+            arguments,
+            directory: context.workspace.clone(),
+            environment,
+            stdout_capture: StdoutCapture::Diagnostic,
+        };
+        let ChildExecution::Completed(child) =
+            execute_cancellable(executor, &request, cancellation).ok()?
+        else {
+            return None;
+        };
+        if !matches!(child.completion, Completion::Succeeded) || cancellation.requested() {
+            return None;
+        }
+        Some(Artifacts::new(
+            target,
+            context.workspace.clone(),
+            immutable_roots.to_vec(),
+        ))
+    }
+
     /// Derives every task input from one exact captured after tree.
     ///
     /// # Errors
@@ -2835,12 +2936,14 @@ mod tests {
                 let expected_execution = execution(root.path(), concurrency);
                 let input_execution = execution(root.path(), concurrency);
 
-                let runner = CoverageRunner::new(input_execution, expected_executor);
+                let runner = CoverageRunner::new(input_execution, expected_executor, None);
                 let CoverageRunner {
                     execution,
                     executor,
                     reports,
+                    dependencies,
                 } = runner;
+                assert!(dependencies.is_none());
 
                 assert_eq!(execution, expected_execution);
                 assert_eq!(executor, expected_executor);
@@ -2892,7 +2995,7 @@ mod tests {
                 let execution = CoverageExecution::new(after_tree, plan, entries)
                     .expect("the execution must build");
                 let executor = Concurrent::recording(COVERED);
-                let runner = CoverageRunner::new(execution, executor);
+                let runner = CoverageRunner::new(execution, executor, None);
                 let cancellation = Cancellation::new();
                 cancellation.interrupt();
 
@@ -2975,7 +3078,7 @@ mod tests {
                     .expect("the execution must build");
                 (
                     root,
-                    CoverageRunner::new(execution, ProcessExecutor),
+                    CoverageRunner::new(execution, ProcessExecutor, None),
                     task_ids,
                 )
             }
@@ -3072,6 +3175,210 @@ mod tests {
                 use crate::scheduler::{RunnerFailure, TaskRunner};
                 use std::collections::BTreeMap;
 
+                use super::super::super::coverage_execution::{
+                    COVERED, dependency_copy_fixture, fallback_fixture,
+                };
+                use crate::model::task::{TerminalState, Withheld};
+                use rustix::io::Errno;
+                use std::collections::BTreeSet;
+                use std::ffi::OsString;
+                use std::fs;
+                use std::io::{self, ErrorKind};
+                #[test]
+                fn copies_dependencies_without_profiles() {
+                    let fixture = dependency_copy_fixture();
+                    let expected_requests = vec![fixture.expected_request.clone()];
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                    assert_eq!(result.expect("coverage"), fixture.expected_state);
+                    assert_eq!(
+                        fixture.runner.reports().expect("reports"),
+                        fixture.expected_reports
+                    );
+                    assert_eq!(
+                        &*fixture.runner.executor.requests.lock().expect("requests"),
+                        &expected_requests
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(
+                            fixture
+                                .target
+                                .join("debug/deps/dependency-000000000000abcd.profraw")
+                        )
+                        .expect_err("profiles stay excluded")
+                        .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, bytes) in &fixture.files {
+                        assert!(fs::symlink_metadata(path).expect("file kind").is_file());
+                        assert_eq!(&fs::read(path).expect("file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.directories {
+                        assert!(fs::symlink_metadata(path).expect("directory kind").is_dir());
+                        assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                }
+
+                #[test]
+                fn withholds_before_dependency_copy() {
+                    let fixture = fallback_fixture();
+                    let cancellation = Cancellation::new();
+                    cancellation.request();
+                    let expected = TerminalState::Withheld {
+                        reason: Withheld::Cancelled,
+                    };
+
+                    let result = TaskRunner::run(&fixture.runner, &fixture.task, &cancellation);
+
+                    assert_eq!(result.expect("withheld"), expected);
+                    assert!(fixture.runner.reports().expect("reports").is_empty());
+                    assert!(
+                        fixture
+                            .runner
+                            .executor
+                            .requests
+                            .lock()
+                            .expect("requests")
+                            .is_empty()
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("cancelled target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        fs::read_dir(fixture.root.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
+                }
+
+                #[test]
+                fn refuses_a_preexisting_dependency_parent() {
+                    let fixture = fallback_fixture();
+                    fs::create_dir_all(&fixture.task_root).expect("preexisting task parent");
+                    let expected = RunnerFailure::new(
+                        FailureClass::Tooling,
+                        &format!(
+                            "the coverage directory {} could not be created: {}",
+                            fixture.task_root.display(),
+                            io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())
+                        ),
+                    );
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                    assert_eq!(result, Err(expected));
+                    assert!(fixture.runner.reports().expect("reports").is_empty());
+                    assert!(
+                        fixture
+                            .runner
+                            .executor
+                            .requests
+                            .lock()
+                            .expect("requests")
+                            .is_empty()
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("refused target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    assert!(
+                        fs::symlink_metadata(&fixture.task_root)
+                            .expect("existing parent kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        fs::read_dir(&fixture.task_root)
+                            .expect("existing parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
+                    assert_eq!(
+                        fs::read_dir(fixture.root.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("property")])
+                    );
+                }
+
+                #[test]
+                fn keeps_cold_fallback_authoritative() {
+                    let fixture = fallback_fixture();
+                    let expected_requests = vec![fixture.expected_request.clone()];
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                    assert_eq!(result.expect("cold coverage"), fixture.expected_state);
+                    assert_eq!(
+                        fixture.runner.reports().expect("reports"),
+                        fixture.expected_reports
+                    );
+                    assert_eq!(
+                        &*fixture.runner.executor.requests.lock().expect("requests"),
+                        &expected_requests
+                    );
+                    assert!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect("target kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        fs::read_dir(&fixture.target)
+                            .expect("cold target")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
+                    assert!(
+                        fs::symlink_metadata(&fixture.report)
+                            .expect("report kind")
+                            .is_file()
+                    );
+                    assert_eq!(
+                        fs::read(&fixture.report).expect("export"),
+                        COVERED.as_bytes()
+                    );
+                    assert_eq!(
+                        fs::read_dir(fixture.report.parent().expect("report parent"))
+                            .expect("reports")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("coverage.json")])
+                    );
+                    assert_eq!(
+                        fs::read_dir(&fixture.task_root)
+                            .expect("task parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("target"), OsString::from("report")])
+                    );
+                    assert_eq!(
+                        fs::read_dir(fixture.root.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("property")])
+                    );
+                }
+
                 #[test]
                 fn preserves_every_terminal_scenario() {
                     assert_eq!(task_runner_scenario_matrix(false), 7);
@@ -3086,7 +3393,7 @@ mod tests {
                         plan: plan(),
                         inputs: BTreeMap::new(),
                     };
-                    let runner = CoverageRunner::new(execution, ProcessExecutor);
+                    let runner = CoverageRunner::new(execution, ProcessExecutor, None);
                     let task = task(true);
                     let expected = RunnerFailure::new(
                         FailureClass::Internal,
@@ -3410,6 +3717,866 @@ mod tests {
     }
 
     pub(in crate::adapters::coverage) mod coverage_execution {
+        #[cfg(unix)]
+        pub(in crate::adapters::coverage) mod preparation_fixture {
+            use super::super::super::{Context, CoverageExecution};
+            use super::super::{absolute, configuration};
+            use crate::adapters::coverage::BRANCH_TOOLCHAIN;
+            use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+            use crate::contracts::map::map_all;
+            use crate::coverage::TargetSpan;
+            use crate::dependency_seed::{fixture_unit, seed};
+            use crate::model::function::{
+                CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+                ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
+                TargetName, Visibility,
+            };
+            use crate::model::repository::{AbsolutePath, BuildConfiguration, ToolVersions};
+            use crate::model::repository::{
+                ObjectId, RepositoryPath, ToolName, ToolProbe, Version,
+            };
+            use crate::model::task::{FailedExit, JobLimit, Observation};
+            use crate::plan::CoveragePlan;
+            use crate::plan::plan_coverage;
+            use crate::process::{
+                CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+                Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
+            };
+            use core::cell::RefCell;
+            use core::num::{NonZeroU8, NonZeroUsize};
+            use core::slice::from_ref;
+            use std::collections::BTreeSet;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::path::{Path, PathBuf};
+            use tempfile::TempDir;
+
+            #[derive(Clone, Copy, Debug)]
+            pub(in crate::adapters::coverage) enum Case {
+                Succeeded,
+                DriverFailed,
+                SpawnFailed,
+                CancelDuring,
+                CancelAfter,
+            }
+
+            #[derive(Debug)]
+            pub(in crate::adapters::coverage) struct Compiler {
+                pub case: Case,
+                pub donor: PathBuf,
+                pub immutable: PathBuf,
+                pub requests: RefCell<Vec<(ChildRequest, bool)>>,
+                pub workspace: PathBuf,
+            }
+
+            impl Executor for Compiler {
+                #[expect(
+                    clippy::unwrap_in_result,
+                    reason = "the deterministic compiler fixture must fail loudly on setup errors"
+                )]
+                fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                    if matches!(self.case, Case::SpawnFailed) {
+                        return Err(ProcessError::Spawn {
+                            command: request.rendered(),
+                            detail: "unavailable".to_owned(),
+                        });
+                    }
+                    let target = request
+                        .environment
+                        .iter()
+                        .find(|(name, _)| name == "CARGO_TARGET_DIR")
+                        .map(|(_, value)| PathBuf::from(value))
+                        .expect("target");
+                    let restored = target
+                        .join("debug/deps/libdependency-000000000000abcd.rlib")
+                        .is_file();
+                    self.requests.borrow_mut().push((request.clone(), restored));
+                    if !restored {
+                        seed(
+                            &self.donor,
+                            &target,
+                            &self.workspace,
+                            from_ref(&self.immutable),
+                        )
+                        .expect("compiler dependencies");
+                    }
+                    Ok(ChildResult {
+                        completion: if matches!(self.case, Case::DriverFailed) {
+                            Completion::Failed {
+                                exit: FailedExit::Code {
+                                    code: NonZeroU8::MIN,
+                                },
+                            }
+                        } else {
+                            Completion::Succeeded
+                        },
+                        observation: Observation::blank(),
+                    })
+                }
+
+                fn execute_cancellable(
+                    &self,
+                    request: &ChildRequest,
+                    cancellation: &Cancellation,
+                ) -> Result<CancellableChildExecution, ProcessError> {
+                    if matches!(self.case, Case::CancelDuring) {
+                        cancellation.request();
+                    }
+                    let result = default_execute_cancellable(self, request, cancellation);
+                    if matches!(self.case, Case::CancelAfter) {
+                        cancellation.request();
+                    }
+                    result
+                }
+            }
+
+            #[derive(Debug)]
+            pub(in crate::adapters::coverage) struct PreparationFixture {
+                pub _temporary: TempDir,
+                pub _owned_directory: TempDir,
+                pub _owned: AbsolutePath,
+                pub target: PathBuf,
+                pub donor: PathBuf,
+                pub immutable: TempDir,
+                pub immutable_roots: Vec<PathBuf>,
+                pub _configuration: BuildConfiguration,
+                pub tools: ToolVersions,
+                pub execution: CoverageExecution,
+                pub _workspace_directory: TempDir,
+                pub cancellation: Cancellation,
+                pub frame: DependencyFrame,
+                pub owned_frame: (PathBuf, bool, BTreeSet<OsString>),
+                pub expected_request: ChildRequest,
+            }
+
+            impl PreparationFixture {
+                /// Arranges the expected private copy and its immediate parent name.
+                pub(in crate::adapters::coverage) fn arrange_private_dependency_frame(&mut self) {
+                    let cloned = cloned_dependency_frame(&self.donor, &self.target);
+                    self.frame.files.extend(cloned.files);
+                    self.frame.directories.extend(cloned.directories);
+                    self.owned_frame
+                        .2
+                        .insert(OsString::from("coverage-build-seed"));
+                }
+
+                /// Configures the fake child; the owning leaf calls the genuine adapter operation.
+                pub(in crate::adapters::coverage) fn compiler(
+                    &self,
+                    case: Case,
+                    workspace: &AbsolutePath,
+                ) -> Compiler {
+                    Compiler {
+                        case,
+                        donor: self.donor.clone(),
+                        immutable: self.immutable.path().to_path_buf(),
+                        requests: RefCell::new(Vec::new()),
+                        workspace: PathBuf::from(workspace.to_string()),
+                    }
+                }
+                /// Arranges the valid zero-task execution without an invocation Context.
+                pub(in crate::adapters::coverage) fn empty_execution(&self) -> CoverageExecution {
+                    let runner = Version::parse(SUPPORTED_RUNNER).expect("runner version");
+                    let inventory = parse(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
+                        .expect("empty inventory");
+                    let contracts = map_all(&[], &[], &inventory).expect("empty contracts");
+                    let plan = plan_coverage(
+                        &[],
+                        &contracts,
+                        &self.tools,
+                        JobLimit::new(NonZeroUsize::MIN).expect("jobs"),
+                        false,
+                    )
+                    .expect("empty plan");
+                    CoverageExecution::new(
+                        ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("tree"),
+                        plan,
+                        Vec::new(),
+                    )
+                    .expect("sealed empty execution")
+                }
+            }
+
+            /// Constructs the independent expected driver request from arranged paths.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn preparation_request(
+                configuration: &BuildConfiguration,
+                owned: &Path,
+                target: &Path,
+                workspace: &AbsolutePath,
+            ) -> ChildRequest {
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec![
+                        "llvm-cov",
+                        "nextest",
+                        "--locked",
+                        "--no-report",
+                        "--no-cfg-coverage",
+                        "--no-cfg-coverage-nightly",
+                        "--branch",
+                        "--target",
+                        configuration.target.text(),
+                        "--cargo-profile",
+                        configuration.profile.name(),
+                        "--config-file",
+                        &owned
+                            .join("rust-test-isolator-nextest.toml")
+                            .to_string_lossy(),
+                        "--ignore-default-filter",
+                        "--no-tests",
+                        "pass",
+                        "-E",
+                        "none()",
+                        "--package",
+                        "witness",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    directory: PathBuf::from(workspace.to_string()),
+                    environment: vec![
+                        (
+                            "CARGO_TARGET_DIR".to_owned(),
+                            target.to_string_lossy().into_owned(),
+                        ),
+                        (
+                            "CARGO_BUILD_BUILD_DIR".to_owned(),
+                            target.to_string_lossy().into_owned(),
+                        ),
+                        (
+                            "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                            owned.join("Cargo.lock").to_string_lossy().into_owned(),
+                        ),
+                        ("RUSTUP_TOOLCHAIN".to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+                    ],
+                    stdout_capture: StdoutCapture::Diagnostic,
+                }
+            }
+
+            /// Keeps the private source, donor and task roots alive for one adapter Act.
+            pub(in crate::adapters::coverage) fn with_preparation_fixture<T>(
+                leaf: impl FnOnce(&mut PreparationFixture, &AbsolutePath) -> T,
+            ) -> T {
+                let tools = versions();
+                let configuration = configuration();
+                let temporary = tempfile::tempdir().expect("root");
+                let donor = temporary.path().join("donor");
+                let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+                let lockfile = temporary.path().join("Cargo.lock");
+                fs::write(&lockfile, b"locked resolution").expect("lock");
+                let workspace_directory = tempfile::tempdir().expect("workspace");
+                let workspace = absolute(workspace_directory.path());
+                let owned_directory = tempfile::tempdir_in(temporary.path()).expect("owned");
+                let immutable_roots = vec![immutable.path().to_path_buf()];
+                let owned = absolute(owned_directory.path());
+                let owned_lockfile = owned_directory.path().join("Cargo.lock");
+                fs::write(&owned_lockfile, b"locked resolution").expect("owned lock");
+                let target = owned_directory.path().join("coverage-build-seed");
+                let mut frame = dependency_frame(&donor, immutable.path());
+                frame
+                    .files
+                    .push((lockfile, true, b"locked resolution".to_vec()));
+                frame
+                    .files
+                    .push((owned_lockfile, true, b"locked resolution".to_vec()));
+                let expected_request = preparation_request(
+                    &configuration,
+                    owned_directory.path(),
+                    &target,
+                    &workspace,
+                );
+                let owned_frame = (
+                    owned_directory.path().to_path_buf(),
+                    true,
+                    BTreeSet::from([OsString::from("Cargo.lock")]),
+                );
+                let execution = preparation_execution(&tools, &workspace, &owned, &configuration);
+                let mut fixture = PreparationFixture {
+                    _temporary: temporary,
+                    _owned_directory: owned_directory,
+                    _owned: owned,
+                    target,
+                    donor,
+                    immutable,
+                    immutable_roots,
+                    _configuration: configuration,
+                    tools,
+                    execution,
+                    _workspace_directory: workspace_directory,
+                    cancellation: Cancellation::new(),
+                    frame,
+                    owned_frame,
+                    expected_request,
+                };
+                leaf(&mut fixture, &workspace)
+            }
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn versions() -> ToolVersions {
+                ToolVersions::from_probes(vec![
+                    ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
+                        .expect("the Cargo probe must parse"),
+                    ToolProbe::parse(
+                        ToolName::CargoBranchCoverage,
+                        "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)",
+                    )
+                    .expect("the branch Cargo probe must parse"),
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
+                        .expect("the compiler probe must parse"),
+                    ToolProbe::parse(
+                        ToolName::CargoNextest,
+                        "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                    )
+                    .expect("the runner probe must parse"),
+                    ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                        .expect("the coverage probe must parse"),
+                    ToolProbe::parse(
+                        ToolName::RustcBranchCoverage,
+                        "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
+                    )
+                    .expect("the branch compiler probe must parse"),
+                ])
+                .expect("the tool table must build")
+            }
+
+            /// Independent expected dependency bytes, kinds and complete directory name sets.
+            /// Filesystem entry order is unspecified; the fixed names and bytes are exact.
+            #[cfg(unix)]
+            #[derive(Debug)]
+            pub(in crate::adapters::coverage) struct DependencyFrame {
+                pub files: Vec<(PathBuf, bool, Vec<u8>)>,
+                pub directories: Vec<(PathBuf, bool, BTreeSet<OsString>)>,
+            }
+
+            #[cfg(unix)]
+            fn dependency_entries(donor: &Path, root: &Path) -> DependencyFrame {
+                let fingerprint = "dependency-000000000000abcd";
+                let fingerprint_directory = PathBuf::from("debug/.fingerprint").join(fingerprint);
+                let deps = PathBuf::from("debug/deps");
+                let files = [
+                    fingerprint_directory.join("lib-dependency"),
+                    fingerprint_directory.join("lib-dependency.json"),
+                    deps.join(format!("{fingerprint}.d")),
+                    deps.join(format!("lib{fingerprint}.rlib")),
+                ]
+                .map(|relative| {
+                    let bytes = fs::read(donor.join(&relative)).expect("arranged donor bytes");
+                    (root.join(relative), true, bytes)
+                })
+                .to_vec();
+                let directories = [
+                    ("", vec!["debug"]),
+                    ("debug", vec![".fingerprint", "deps"]),
+                    ("debug/.fingerprint", vec![fingerprint]),
+                    (
+                        "debug/.fingerprint/dependency-000000000000abcd",
+                        vec!["lib-dependency", "lib-dependency.json"],
+                    ),
+                    (
+                        "debug/deps",
+                        vec![
+                            "dependency-000000000000abcd.d",
+                            "libdependency-000000000000abcd.rlib",
+                        ],
+                    ),
+                ]
+                .map(|(relative, names)| {
+                    (
+                        root.join(relative),
+                        true,
+                        names
+                            .into_iter()
+                            .map(OsString::from)
+                            .collect::<BTreeSet<_>>(),
+                    )
+                })
+                .to_vec();
+                DependencyFrame { files, directories }
+            }
+
+            #[cfg(unix)]
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn dependency_frame(donor: &Path, immutable: &Path) -> DependencyFrame {
+                let mut frame = dependency_entries(donor, donor);
+                frame.files.push((
+                    immutable.join("lib.rs"),
+                    true,
+                    b"pub fn value() -> u8 { 7 }".to_vec(),
+                ));
+                frame.directories.push((
+                    immutable.to_path_buf(),
+                    true,
+                    BTreeSet::from([OsString::from("lib.rs")]),
+                ));
+                frame
+            }
+
+            #[cfg(unix)]
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            pub(in crate::adapters::coverage) fn cloned_dependency_frame(
+                donor: &Path,
+                target: &Path,
+            ) -> DependencyFrame {
+                let mut frame = dependency_entries(donor, target);
+                frame.files.push((
+                    target.join("CACHEDIR.TAG"),
+                    true,
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+                ));
+                let (_, _, names) = frame.directories.first_mut().expect("arranged target root");
+                names.insert(OsString::from("CACHEDIR.TAG"));
+                frame
+            }
+
+            /// The same two selected contract classes in the witness package.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn preparation_plan(tools: &ToolVersions) -> CoveragePlan {
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: FunctionKey {
+                            target: CargoTarget {
+                                package: PackageName::parse("witness").expect("package"),
+                                name: TargetName::parse("witness").expect("target"),
+                                kind: TargetKind::Library,
+                            },
+                            module_path: ModulePath::default(),
+                            owner: Owner::Free,
+                            name: Identifier::parse("double").expect("function"),
+                        },
+                        file: RepositoryPath::parse("src/lib.rs").expect("source path"),
+                        span: SourceRange::new(
+                            0,
+                            u32::try_from(SOURCE.len()).expect("bounded fixture source"),
+                        )
+                        .expect("function span"),
+                    },
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("target");
+                let runner = Version::parse(SUPPORTED_RUNNER).expect("runner version");
+                let inventory = parse(r#"{"test-count":2,"rust-suites":{"witness":{"package-name":"witness","binary-id":"witness","binary-name":"witness","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double::doubles_every_small_value":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#, &runner).expect("inventory");
+                let contracts = map_all(from_ref(&target), &[], &inventory).expect("contracts");
+                plan_coverage(
+                    from_ref(&target),
+                    &contracts,
+                    tools,
+                    JobLimit::new(NonZeroUsize::MIN).expect("jobs"),
+                    false,
+                )
+                .expect("plan")
+            }
+
+            const SOURCE: &str = "pub fn double(value: u64) -> u64 { value * 2 }";
+
+            /// Every context has the same invocation axes; only private task roots vary.
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn preparation_execution(
+                tools: &ToolVersions,
+                workspace: &AbsolutePath,
+                owned: &AbsolutePath,
+                configuration: &BuildConfiguration,
+            ) -> CoverageExecution {
+                let plan = preparation_plan(tools);
+                let entries = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, task)| {
+                        let root = absolute(
+                            PathBuf::from(owned.to_string()).join(format!("task-{index}")),
+                        );
+                        let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
+                        let context = Context::new(workspace, &root, &lockfile, configuration)
+                            .expect("equal invocation axes and disjoint task root");
+                        let target = TargetSpan::of(
+                            absolute(PathBuf::from(workspace.to_string()).join("src/lib.rs")),
+                            SOURCE,
+                            task.target().id().span,
+                        )
+                        .expect("source span");
+                        (task.id().clone(), context, target)
+                    })
+                    .collect();
+                CoverageExecution::new(
+                    ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("tree"),
+                    plan,
+                    entries,
+                )
+                .expect("sealed execution")
+            }
+        }
+        #[cfg(unix)]
+        mod prepare_dependencies {
+            use super::preparation_fixture::{Case, with_preparation_fixture};
+            use std::collections::BTreeSet;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::io::ErrorKind;
+            #[cfg(unix)]
+            #[test]
+            fn prepares_completed_cold_instrumented_dependencies() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.arrange_private_dependency_frame();
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_some());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_preparation_without_tasks() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let empty_execution = fixture.empty_execution();
+                    let expected_requests = Vec::new();
+
+                    let prepared = empty_execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("preparation target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_preparation_before_a_cancelled_child() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.cancellation.request();
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = Vec::new();
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("preparation target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_publication_after_a_failed_child() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.arrange_private_dependency_frame();
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::DriverFailed, workspace);
+                    let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_publication_after_spawn_refusal() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::SpawnFailed, workspace);
+                    let expected_requests = Vec::new();
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("preparation target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_preparation_when_cancelled_during_admission() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::CancelDuring, workspace);
+                    let expected_requests = Vec::new();
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("preparation target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn withholds_instrumented_publication_when_cancelled_after_the_child() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.arrange_private_dependency_frame();
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::CancelAfter, workspace);
+                    let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(fixture.cancellation.requested());
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn retains_an_existing_instrumented_preparation_target() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fs::create_dir_all(&fixture.target).expect("preexisting target");
+                    fixture
+                        .frame
+                        .directories
+                        .push((fixture.target.clone(), true, BTreeSet::new()));
+                    fixture
+                        .owned_frame
+                        .2
+                        .insert(OsString::from("coverage-build-seed"));
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = Vec::new();
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+        }
+
+        use super::super::TaskReport;
         use super::super::{
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
         };
@@ -3418,10 +4585,12 @@ mod tests {
             plan_with_jobs, task,
         };
         use crate::coverage::TargetSpan;
+        use crate::dependency_seed::{Artifacts, fixture_unit};
         use crate::failure::FailureClass;
         use crate::git::blob::TreeSources;
         use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
         use crate::model::repository::{AbsolutePath, MAX_PATH_BYTES, ObjectId, RepositoryPath};
+        use crate::model::task::CoverageClaim;
         use crate::model::task::{
             Diagnostic, FailedExit, Task, TaskFailure, TaskId, TerminalState, Withheld,
         };
@@ -3434,13 +4603,15 @@ mod tests {
         use core::fmt;
         use core::num::{NonZeroI32, NonZeroU8, NonZeroUsize};
         use std::collections::BTreeSet;
+        use std::ffi::OsString;
         use std::fs;
+        use std::io::ErrorKind;
         use std::path::{Path, PathBuf};
         use std::sync::{Barrier, Mutex};
         use std::thread;
         use tempfile::{TempDir, tempdir};
 
-        pub(super) const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
+        pub(in crate::adapters::coverage) const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
             "expansions":[],"filename":"/workspace/src/lib.rs",
             "segments":[[1,1,1,true,true,false]],"summary":{}}],"functions":[{
             "branches":[],"mcdc_records":[],"count":1,
@@ -3683,7 +4854,8 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution = CoverageExecution::new(after_tree(), plan, entries)
                 .expect("the execution must build");
-            let runner = CoverageRunner::new(execution, CoverageFixtureExecutor { result, export });
+            let runner =
+                CoverageRunner::new(execution, CoverageFixtureExecutor { result, export }, None);
             (root, runner, task(true))
         }
 
@@ -3713,6 +4885,316 @@ mod tests {
                 scenario();
             }
             total
+        }
+
+        #[derive(Debug)]
+        pub(in crate::adapters::coverage) struct PreparedDependencies {
+            pub executor: CoverageFixtureExecutor,
+            pub target: PathBuf,
+            pub requests: Mutex<Vec<ChildRequest>>,
+        }
+
+        impl Executor for PreparedDependencies {
+            #[expect(
+                clippy::panic_in_result_fn,
+                clippy::unwrap_in_result,
+                reason = "the child seam checks copying before the child and writes only its private dependency"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let private = self
+                    .target
+                    .join("debug/deps/libdependency-000000000000abcd.rlib");
+                assert_eq!(
+                    fs::read(&private).expect("dependency before first child"),
+                    b"dependency"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(
+                        self.target
+                            .join("debug/deps/dependency-000000000000abcd.profraw")
+                    )
+                    .expect_err("profiles stay excluded before child")
+                    .kind(),
+                    ErrorKind::NotFound
+                );
+                self.requests
+                    .lock()
+                    .expect("requests")
+                    .push(request.clone());
+                fs::write(private, b"private update").expect("worker write");
+                self.executor.execute(request)
+            }
+
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        #[derive(Debug)]
+        pub(in crate::adapters::coverage) struct RecordingCoverage {
+            pub executor: CoverageFixtureExecutor,
+            pub requests: Mutex<Vec<ChildRequest>>,
+        }
+
+        impl Executor for RecordingCoverage {
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "the deterministic child request sink must remain readable"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.requests
+                    .lock()
+                    .expect("requests")
+                    .push(request.clone());
+                self.executor.execute(request)
+            }
+
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        #[derive(Debug)]
+        pub(in crate::adapters::coverage) struct DependencyCopyFixture {
+            pub _root: TempDir,
+            pub _immutable: TempDir,
+            pub runner: CoverageRunner<PreparedDependencies>,
+            pub task: Task,
+            pub target: PathBuf,
+            pub files: Vec<(PathBuf, Vec<u8>)>,
+            pub directories: Vec<(PathBuf, BTreeSet<OsString>)>,
+            pub expected_request: ChildRequest,
+            pub expected_state: TerminalState,
+            pub expected_reports: Vec<(TaskId, TaskReport)>,
+        }
+
+        /// Arranges exact fingerprint bytes and one dependency payload at a fixed root.
+        fn dependency_files(donor: &Path, root: &Path, payload: &[u8]) -> Vec<(PathBuf, Vec<u8>)> {
+            let fingerprint = "dependency-000000000000abcd";
+            let relative_paths = [
+                format!("debug/.fingerprint/{fingerprint}/lib-dependency"),
+                format!("debug/.fingerprint/{fingerprint}/lib-dependency.json"),
+                format!("debug/deps/{fingerprint}.d"),
+            ];
+            let mut files = relative_paths
+                .into_iter()
+                .map(|relative| {
+                    let bytes = fs::read(donor.join(&relative)).expect("arranged donor bytes");
+                    (root.join(relative), bytes)
+                })
+                .collect::<Vec<_>>();
+            files.push((
+                root.join("debug/deps/libdependency-000000000000abcd.rlib"),
+                payload.to_vec(),
+            ));
+            files
+        }
+
+        /// Arranges exact directory names for the fixed dependency fixture layout.
+        fn dependency_directories(
+            root: &Path,
+            root_names: &[&str],
+            dependency_names: &[&str],
+        ) -> Vec<(PathBuf, BTreeSet<OsString>)> {
+            [
+                ("", root_names),
+                ("debug", &[".fingerprint", "deps"]),
+                ("debug/.fingerprint", &["dependency-000000000000abcd"]),
+                (
+                    "debug/.fingerprint/dependency-000000000000abcd",
+                    &["lib-dependency", "lib-dependency.json"],
+                ),
+                ("debug/deps", dependency_names),
+            ]
+            .into_iter()
+            .map(|(relative, names)| {
+                (
+                    root.join(relative),
+                    names.iter().map(OsString::from).collect(),
+                )
+            })
+            .collect()
+        }
+
+        /// Arranges the same successful child, coverage state and report for both fixtures.
+        fn successful_coverage(
+            context: &Context,
+            task: &Task,
+        ) -> (ChildRequest, TerminalState, Vec<(TaskId, TaskReport)>) {
+            let request = expected_request(context, "tests::double::doubles_two");
+            let state = TerminalState::Passed {
+                observation: observation()
+                    .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
+            };
+            let reports = vec![(
+                task.id().clone(),
+                TaskReport::new(
+                    request.rendered(),
+                    context.report_path(),
+                    COVERED_SUMMARY.to_owned(),
+                ),
+            )];
+            (request, state, reports)
+        }
+
+        /// Arranges a dependency donor and exact expected copy/report effects.
+        pub(in crate::adapters::coverage) fn dependency_copy_fixture() -> DependencyCopyFixture {
+            let result = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (root, mut runner, task) = fixture_runner(result, Some(COVERED));
+            let donor = root.path().join("donor");
+            let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            fs::write(
+                donor.join("debug/deps/dependency-000000000000abcd.profraw"),
+                b"old profile",
+            )
+            .expect("old profile");
+            runner.dependencies = Some(Artifacts::new(
+                donor.clone(),
+                root.path().to_path_buf(),
+                vec![immutable.path().to_path_buf()],
+            ));
+            let context = &runner.execution.input(task.id()).expect("input").0;
+            let target = context.target_directory();
+            let (expected_request, expected_state, expected_reports) =
+                successful_coverage(context, &task);
+            let mut files = dependency_files(&donor, &donor, b"dependency");
+            files.extend(dependency_files(&donor, &target, b"private update"));
+            files.extend([
+                (
+                    donor.join("debug/deps/dependency-000000000000abcd.profraw"),
+                    b"old profile".to_vec(),
+                ),
+                (
+                    target.join("CACHEDIR.TAG"),
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+                ),
+                (
+                    immutable.path().join("lib.rs"),
+                    b"pub fn value() -> u8 { 7 }".to_vec(),
+                ),
+                (context.report_path(), COVERED.as_bytes().to_vec()),
+            ]);
+            let mut directories = dependency_directories(
+                &donor,
+                &["debug"],
+                &[
+                    "dependency-000000000000abcd.d",
+                    "libdependency-000000000000abcd.rlib",
+                    "dependency-000000000000abcd.profraw",
+                ],
+            );
+            directories.extend(dependency_directories(
+                &target,
+                &["CACHEDIR.TAG", "debug"],
+                &[
+                    "dependency-000000000000abcd.d",
+                    "libdependency-000000000000abcd.rlib",
+                ],
+            ));
+            directories.extend([
+                (
+                    root.path().to_path_buf(),
+                    BTreeSet::from([OsString::from("donor"), OsString::from("property")]),
+                ),
+                (
+                    context.task_root.clone(),
+                    BTreeSet::from([OsString::from("target"), OsString::from("report")]),
+                ),
+                (
+                    context.report_directory(),
+                    BTreeSet::from([OsString::from("coverage.json")]),
+                ),
+                (
+                    immutable.path().to_path_buf(),
+                    BTreeSet::from([OsString::from("lib.rs")]),
+                ),
+            ]);
+            let prepared = CoverageRunner {
+                execution: runner.execution,
+                executor: PreparedDependencies {
+                    executor: runner.executor,
+                    target: target.clone(),
+                    requests: Mutex::new(Vec::new()),
+                },
+                dependencies: runner.dependencies,
+                reports: runner.reports,
+            };
+            DependencyCopyFixture {
+                _root: root,
+                _immutable: immutable,
+                runner: prepared,
+                task,
+                target,
+                files,
+                directories,
+                expected_request,
+                expected_state,
+                expected_reports,
+            }
+        }
+
+        #[derive(Debug)]
+        pub(in crate::adapters::coverage) struct FallbackFixture {
+            pub root: TempDir,
+            pub runner: CoverageRunner<RecordingCoverage>,
+            pub task: Task,
+            pub task_root: PathBuf,
+            pub target: PathBuf,
+            pub report: PathBuf,
+            pub expected_request: ChildRequest,
+            pub expected_state: TerminalState,
+            pub expected_reports: Vec<(TaskId, TaskReport)>,
+        }
+
+        /// Configures the same cold child for cancellation, refusal and fallback leaves.
+        pub(in crate::adapters::coverage) fn fallback_fixture() -> FallbackFixture {
+            let result = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (root, mut runner, task) = fixture_runner(result, Some(COVERED));
+            runner.dependencies = Some(Artifacts::new(
+                root.path().join("missing"),
+                root.path().to_path_buf(),
+                Vec::new(),
+            ));
+            let context = &runner.execution.input(task.id()).expect("input").0;
+            let target = context.target_directory();
+            let task_root = context.task_root.clone();
+            let report = context.report_path();
+            let (expected_request, expected_state, expected_reports) =
+                successful_coverage(context, &task);
+            let recording = CoverageRunner {
+                execution: runner.execution,
+                executor: RecordingCoverage {
+                    executor: runner.executor,
+                    requests: Mutex::new(Vec::new()),
+                },
+                dependencies: runner.dependencies,
+                reports: runner.reports,
+            };
+            FallbackFixture {
+                root,
+                runner: recording,
+                task,
+                task_root,
+                target,
+                report,
+                expected_request,
+                expected_state,
+                expected_reports,
+            }
         }
 
         #[test]
@@ -4151,7 +5633,7 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(execution, ());
+            let runner = CoverageRunner::new(execution, (), None);
 
             let reports = runner.reports().expect("the reports must remain readable");
 
@@ -4168,7 +5650,7 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(execution, Concurrent::recording(COVERED));
+            let runner = CoverageRunner::new(execution, Concurrent::recording(COVERED), None);
 
             let outcomes = runner.run_all();
             let reports = runner.reports().expect("the reports must remain readable");
@@ -4235,6 +5717,7 @@ mod tests {
                     exit,
                     requests: Mutex::new(Vec::new()),
                 },
+                None,
             );
             let task = task(true);
             let context = &runner
@@ -4275,7 +5758,7 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(execution, Concurrent::recording("{}"));
+            let runner = CoverageRunner::new(execution, Concurrent::recording("{}"), None);
             let task = task(true);
             let context = &runner
                 .execution
@@ -4334,6 +5817,7 @@ mod tests {
                     requests: Mutex::new(Vec::new()),
                     overlap: Some(Barrier::new(2)),
                 },
+                None,
             );
 
             let outcomes = runner.run_all();
@@ -4578,6 +6062,357 @@ mod proptests {
     }
 
     pub(super) mod coverage_execution {
+        #[cfg(unix)]
+        mod prepare_dependencies {
+            use crate::adapters::coverage::tests::coverage_execution::preparation_fixture::{
+                Case, with_preparation_fixture,
+            };
+            use proptest::prelude::*;
+            use std::collections::BTreeSet;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::io::ErrorKind;
+            // Each fixed-case independent property leaf retains cap4.
+            #[cfg(unix)]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn preserves_prepares_completed_cold_instrumented_dependencies(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.arrange_private_dependency_frame();
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_some());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_preparation_without_tasks(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let empty_execution = fixture.empty_execution();
+                    let expected_requests = Vec::new();
+
+                        let prepared = empty_execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("preparation target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_preparation_before_a_cancelled_child(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.cancellation.request();
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let expected_requests = Vec::new();
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("preparation target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_publication_after_a_failed_child(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.arrange_private_dependency_frame();
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::DriverFailed, workspace);
+                        let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_publication_after_spawn_refusal(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::SpawnFailed, workspace);
+                        let expected_requests = Vec::new();
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("preparation target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_preparation_when_cancelled_during_admission(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::CancelDuring, workspace);
+                        let expected_requests = Vec::new();
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("preparation target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_withholds_instrumented_publication_when_cancelled_after_the_child(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.arrange_private_dependency_frame();
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::CancelAfter, workspace);
+                        let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(fixture.cancellation.requested());
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_retains_an_existing_instrumented_preparation_target(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fs::create_dir_all(&fixture.target).expect("preexisting target");
+                        fixture
+                            .frame
+                            .directories
+                            .push((fixture.target.clone(), true, BTreeSet::new()));
+                        fixture
+                            .owned_frame
+                            .2
+                            .insert(OsString::from("coverage-build-seed"));
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let expected_requests = Vec::new();
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_none());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+
         /// The `from_snapshot` contract over every captured-input scenario.
         mod from_snapshot {
             use super::super::super::tests::plan_with_jobs;
@@ -5454,7 +7289,214 @@ mod proptests {
             mod run {
                 use super::super::super::super::tests::coverage_execution::task_runner_scenario_matrix;
                 use proptest::prelude::{any, prop_assert_eq, proptest};
+                use proptest::strategy::Just;
                 use proptest::test_runner::Config;
+
+                use crate::adapters::coverage::tests::coverage_execution::{
+                    COVERED, dependency_copy_fixture, fallback_fixture,
+                };
+                use crate::failure::FailureClass;
+                use crate::model::task::{TerminalState, Withheld};
+                use crate::process::Cancellation;
+                use crate::scheduler::{RunnerFailure, TaskRunner};
+                use proptest::prelude::prop_assert;
+                use rustix::io::Errno;
+                use std::collections::BTreeSet;
+                use std::ffi::OsString;
+                use std::fs;
+                use std::io::{self, ErrorKind};
+                // These fixed lifecycle scenarios use singleton inputs and retain cap4.
+                proptest! {
+                    #![proptest_config(Config::with_cases(4))]
+                    #[test]
+                    fn preserves_copies_dependencies_without_profiles(_fixed in Just(())) {
+                        let fixture = dependency_copy_fixture();
+                        let expected_requests = vec![fixture.expected_request.clone()];
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                        prop_assert_eq!(result.expect("coverage"), fixture.expected_state);
+                        prop_assert_eq!(
+                            fixture.runner.reports().expect("reports"),
+                            fixture.expected_reports
+                        );
+                        prop_assert_eq!(
+                            &*fixture.runner.executor.requests.lock().expect("requests"),
+                            &expected_requests
+                        );
+                        prop_assert_eq!(
+                            fs::symlink_metadata(
+                                fixture
+                                    .target
+                                    .join("debug/deps/dependency-000000000000abcd.profraw")
+                            )
+                            .expect_err("profiles stay excluded")
+                            .kind(),
+                            ErrorKind::NotFound
+                        );
+                        for (path, bytes) in &fixture.files {
+                            prop_assert!(fs::symlink_metadata(path).expect("file kind").is_file());
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), bytes);
+                        }
+                        for (path, names) in &fixture.directories {
+                            prop_assert!(fs::symlink_metadata(path).expect("directory kind").is_dir());
+                            prop_assert_eq!(
+                                &fs::read_dir(path)
+                                    .expect("directory")
+                                    .map(|entry| entry.expect("entry").file_name())
+                                    .collect::<BTreeSet<_>>(),
+                                names
+                            );
+                        }
+                    }
+                    #[test]
+                    fn preserves_withholds_before_dependency_copy(_fixed in Just(())) {
+                        let fixture = fallback_fixture();
+                        let cancellation = Cancellation::new();
+                        cancellation.request();
+                        let expected = TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        };
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.task, &cancellation);
+
+                        prop_assert_eq!(result.expect("withheld"), expected);
+                        prop_assert!(fixture.runner.reports().expect("reports").is_empty());
+                        prop_assert!(
+                            fixture
+                                .runner
+                                .executor
+                                .requests
+                                .lock()
+                                .expect("requests")
+                                .is_empty()
+                        );
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("cancelled target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(fixture.root.path())
+                                .expect("owned parent")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
+                    }
+                    #[test]
+                    fn preserves_refuses_a_preexisting_dependency_parent(_fixed in Just(())) {
+                        let fixture = fallback_fixture();
+                        fs::create_dir_all(&fixture.task_root).expect("preexisting task parent");
+                        let expected = RunnerFailure::new(
+                            FailureClass::Tooling,
+                            &format!(
+                                "the coverage directory {} could not be created: {}",
+                                fixture.task_root.display(),
+                                io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())
+                            ),
+                        );
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                        prop_assert_eq!(result, Err(expected));
+                        prop_assert!(fixture.runner.reports().expect("reports").is_empty());
+                        prop_assert!(
+                            fixture
+                                .runner
+                                .executor
+                                .requests
+                                .lock()
+                                .expect("requests")
+                                .is_empty()
+                        );
+                        prop_assert_eq!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect_err("refused target remains absent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                        prop_assert!(
+                            fs::symlink_metadata(&fixture.task_root)
+                                .expect("existing parent kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.task_root)
+                                .expect("existing parent")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(fixture.root.path())
+                                .expect("owned parent")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("property")])
+                        );
+                    }
+                    #[test]
+                    fn preserves_keeps_cold_fallback_authoritative(_fixed in Just(())) {
+                        let fixture = fallback_fixture();
+                        let expected_requests = vec![fixture.expected_request.clone()];
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.task, &Cancellation::new());
+
+                        prop_assert_eq!(result.expect("cold coverage"), fixture.expected_state);
+                        prop_assert_eq!(
+                            fixture.runner.reports().expect("reports"),
+                            fixture.expected_reports
+                        );
+                        prop_assert_eq!(
+                            &*fixture.runner.executor.requests.lock().expect("requests"),
+                            &expected_requests
+                        );
+                        prop_assert!(
+                            fs::symlink_metadata(&fixture.target)
+                                .expect("target kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.target)
+                                .expect("cold target")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
+                        prop_assert!(
+                            fs::symlink_metadata(&fixture.report)
+                                .expect("report kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(
+                            fs::read(&fixture.report).expect("export"),
+                            COVERED.as_bytes()
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(fixture.report.parent().expect("report parent"))
+                                .expect("reports")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("coverage.json")])
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.task_root)
+                                .expect("task parent")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("target"), OsString::from("report")])
+                        );
+                        prop_assert_eq!(
+                            fs::read_dir(fixture.root.path())
+                                .expect("owned parent")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("property")])
+                        );
+                    }
+                }
 
                 proptest! {
                     #![proptest_config(Config::with_cases(4))]

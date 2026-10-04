@@ -4266,7 +4266,7 @@ fn coverage_dispatch_for_run<E>(
     snapshot: &TreeSources<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
-    configuration: &BuildConfiguration,
+    cargo: CargoExecutionContext<'_>,
     plan: CoveragePlan,
     cancellation: &Cancellation,
 ) -> DispatchAttempt
@@ -4275,20 +4275,27 @@ where
 {
     let planned = plan.plan().tasks().to_vec();
     let tasks = planned.iter().map(|task| task.id().clone()).collect();
-    let execution =
-        match CoverageExecution::from_snapshot(plan, snapshot, workspace, owned, configuration) {
-            Ok(execution) => execution,
-            Err(source) => {
-                let primary = coverage_error(source);
-                return DispatchAttempt::refused(
-                    Mode::Coverage,
-                    refused_outcomes(&planned, &primary),
-                    primary,
-                );
-            }
-        };
+    let execution = match CoverageExecution::from_snapshot(
+        plan,
+        snapshot,
+        workspace,
+        owned,
+        cargo.configuration,
+    ) {
+        Ok(execution) => execution,
+        Err(source) => {
+            let primary = coverage_error(source);
+            return DispatchAttempt::refused(
+                Mode::Coverage,
+                refused_outcomes(&planned, &primary),
+                primary,
+            );
+        }
+    };
     let after_tree = execution.after_tree();
-    let runner = CoverageRunner::new(execution, executor);
+    let dependencies =
+        execution.prepare_dependencies(&executor, cargo.immutable_roots, cancellation);
+    let runner = CoverageRunner::new(execution, executor, dependencies);
     let outcomes = runner.run_all_with_cancellation(cancellation);
     finish_coverage_attempt(after_tree, tasks, outcomes, runner.reports())
 }
@@ -4350,7 +4357,7 @@ where
 {
     let execution = prepared.map_err(coverage_error)?;
     let after_tree = execution.after_tree();
-    let runner = CoverageRunner::new(execution, executor);
+    let runner = CoverageRunner::new(execution, executor, None);
     let outcomes = runner.run_all_with_cancellation(cancellation);
     finish_coverage_dispatch(after_tree, tasks, outcomes, runner.reports())
 }
@@ -4434,7 +4441,7 @@ where
         captured.snapshot(),
         workspace,
         owned,
-        cargo.configuration,
+        cargo,
         plan,
         control.cancellation,
     ))
@@ -16568,6 +16575,104 @@ fn main() {
                     .expect("the request lock must remain usable")
                     .clone()
             }
+
+            /// Accepts only the empty instrumented preparation command. No
+            /// dependency payload or test verdict is manufactured by this fake.
+            #[expect(
+                clippy::panic,
+                reason = "the fixture rejects malformed preparation commands"
+            )]
+            fn preparation(request: &ChildRequest) -> ChildResult {
+                let [
+                    llvm_cov,
+                    nextest,
+                    locked,
+                    no_report,
+                    no_cfg,
+                    no_nightly_cfg,
+                    branch,
+                    target_flag,
+                    target,
+                    profile_flag,
+                    profile,
+                    config_flag,
+                    config,
+                    ignore_filter,
+                    no_tests,
+                    action,
+                    expression,
+                    filter,
+                    package_flag,
+                    package,
+                ] = request.arguments.as_slice()
+                else {
+                    panic!("unexpected preparation command: {}", request.rendered());
+                };
+                assert_eq!(
+                    [
+                        llvm_cov.as_str(),
+                        nextest.as_str(),
+                        locked.as_str(),
+                        no_report.as_str(),
+                        no_cfg.as_str(),
+                        no_nightly_cfg.as_str(),
+                        branch.as_str(),
+                        target_flag.as_str(),
+                        profile_flag.as_str(),
+                        profile.as_str(),
+                        config_flag.as_str(),
+                        ignore_filter.as_str(),
+                        no_tests.as_str(),
+                        action.as_str(),
+                        expression.as_str(),
+                        filter.as_str(),
+                        package_flag.as_str(),
+                        package.as_str()
+                    ],
+                    [
+                        "llvm-cov",
+                        "nextest",
+                        "--locked",
+                        "--no-report",
+                        "--no-cfg-coverage",
+                        "--no-cfg-coverage-nightly",
+                        "--branch",
+                        "--target",
+                        "--cargo-profile",
+                        "test",
+                        "--config-file",
+                        "--ignore-default-filter",
+                        "--no-tests",
+                        "pass",
+                        "-E",
+                        "none()",
+                        "--package",
+                        "witness"
+                    ]
+                );
+                TargetTriple::parse(target).expect("the preparation target must parse");
+                let configuration = Path::new(config);
+                assert!(configuration.is_absolute());
+                assert!(configuration.is_file());
+                let owned = configuration.parent().expect("owned configuration parent");
+                let private_target = owned.join("coverage-build-seed");
+                assert!(private_target.is_absolute());
+                for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                    let value = request
+                        .environment
+                        .iter()
+                        .find(|(key, _value)| key == name)
+                        .map(|(_key, value)| value)
+                        .expect("the preparation build directory must be explicit");
+                    assert_eq!(Path::new(value), private_target);
+                }
+                assert!(request.environment.iter().any(
+                    |(name, value)| name == "RUSTUP_TOOLCHAIN" && value == "nightly-2026-09-03"
+                ));
+                assert!(request.directory.is_absolute());
+                assert_ne!(request.directory, owned);
+                success("")
+            }
         }
 
         impl Executor for PublicCoverage {
@@ -16588,6 +16693,9 @@ fn main() {
                     || request.arguments.first().map(String::as_str) != Some("llvm-cov")
                 {
                     return StableProcess.execute(request);
+                }
+                if request.arguments.get(1).map(String::as_str) == Some("nextest") {
+                    return Ok(Self::preparation(request));
                 }
                 let [
                     llvm_cov,
@@ -16738,7 +16846,7 @@ fn main() {
                     && request
                         .arguments
                         .iter()
-                        .any(|argument| argument == "--locked")
+                        .any(|argument| argument == "--json")
             }
         }
 
