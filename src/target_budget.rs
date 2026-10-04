@@ -67,7 +67,7 @@ impl<'root> TargetBudget<'root> {
                 "budget paths must not contain parent components",
             ));
         }
-        let bytes = read_control(path)?;
+        let bytes = read_control_file(path)?;
         self.controls = self
             .controls
             .checked_sub(bytes.len())
@@ -143,7 +143,7 @@ impl<'root> TargetBudget<'root> {
     clippy::return_and_then,
     reason = "open and bounded-read errors retain their original cause through composition"
 )]
-fn read_control(path: &Path) -> io::Result<Vec<u8>> {
+fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("control must be a regular file"));
