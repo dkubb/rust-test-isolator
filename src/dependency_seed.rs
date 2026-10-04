@@ -56,12 +56,18 @@ pub(crate) fn seed(
     let mut hashes = BTreeSet::new();
     let mut tainted = BTreeSet::new();
     for profile in profiles {
-        let deps = profile.join("deps");
-        let fingerprints = profile.join(".fingerprint");
+        let modern_hash = modern_profile_hash(&profile);
+        let deps = profile.join(if modern_hash.is_some() { "out" } else { "deps" });
+        let fingerprints = profile.join(if modern_hash.is_some() {
+            "fingerprint"
+        } else {
+            ".fingerprint"
+        });
         profile_fingerprints(
             &profile,
             &deps,
             &fingerprints,
+            modern_hash,
             source,
             &canonical_source,
             &mut budget,
@@ -89,6 +95,9 @@ pub(crate) fn seed(
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                     {
                         continue;
+                    }
+                    if modern_hash.is_some_and(|unit| unit != hash) {
+                        return Err(invalid("Cargo artifact disagrees with its enclosing unit"));
                     }
                     if !hashes.insert(hash.to_owned()) {
                         return Err(invalid("duplicate Cargo unit hash"));
@@ -265,6 +274,7 @@ fn profile_fingerprints(
     profile: &Path,
     deps: &Path,
     fingerprints: &Path,
+    modern_hash: Option<&str>,
     source: &Path,
     canonical_source: &Path,
     budget: &mut TargetBudget<'_>,
@@ -276,7 +286,17 @@ fn profile_fingerprints(
         [profile, deps, fingerprints]
             .into_iter()
             .try_for_each(|directory| canonical_directory(directory, source, canonical_source))
-            .and_then(|()| unit_fingerprints(fingerprints, budget).map(Some))
+            .and_then(|()| {
+                modern_hash.map_or_else(
+                    || unit_fingerprints(fingerprints, budget).map(Some),
+                    |hash| {
+                        Ok(Some(BTreeMap::from([(
+                            hash.to_owned(),
+                            Some(fingerprints.to_path_buf()),
+                        )])))
+                    },
+                )
+            })
     })
 }
 
@@ -503,10 +523,12 @@ fn dependency_profiles(
     paired_containers(&root.join("deps"), &root.join(".fingerprint")).and_then(|present| {
         if present {
             profiles.push(root.to_path_buf());
-            return Ok(());
         }
         budget.read_directory(root).and_then(|entries| {
             entries.into_iter().try_for_each(|entry| {
+                if entry.file_name() == "build" {
+                    return modern_profiles(&entry.path(), profiles, budget);
+                }
                 if matches!(
                     entry.file_name().to_str(),
                     Some(
@@ -551,13 +573,7 @@ fn unit_fingerprints(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.rsplit_once('-'))
-                .filter(|pair| {
-                    pair.1.len() == 16
-                        && pair
-                            .1
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
+                .filter(|pair| is_unit_hash(pair.1))
             else {
                 continue;
             };
@@ -568,6 +584,127 @@ fn unit_fingerprints(
         }
         roots
     })
+}
+
+/// Binds a modern unit to the hashed build/package/unit enclosure.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed binds the paired modern containers"
+)]
+fn modern_profile_hash(profile: &Path) -> Option<&str> {
+    profile
+        .file_name()
+        .and_then(|component| component.to_str())
+        .filter(|name| {
+            is_unit_hash(name)
+                && profile
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .is_some_and(|component| component == "build")
+        })
+}
+
+/// Finds only modern hashed package units, without entering generated build trees.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the profile traversal owns modern package admission"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn modern_profiles(
+    build: &Path,
+    profiles: &mut Vec<PathBuf>,
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<()> {
+    fs::symlink_metadata(build).and_then(|metadata| {
+        if metadata.is_dir() {
+            budget.read_directory(build).and_then(|packages| {
+                packages
+                    .into_iter()
+                    .try_for_each(|package| modern_package(&package, profiles, budget))
+            })
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Traverses real package directories without interpreting unrelated package entries.
+#[expect(
+    clippy::single_call_fn,
+    reason = "modern profile traversal owns each package"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn modern_package(
+    package: &fs::DirEntry,
+    profiles: &mut Vec<PathBuf>,
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<()> {
+    package.file_type().and_then(|kind| {
+        if kind.is_dir() {
+            budget.read_directory(&package.path()).and_then(|units| {
+                units
+                    .into_iter()
+                    .try_for_each(|unit| modern_unit(&unit, profiles))
+            })
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Retains only hashed unit directories with real or absent paired containers.
+#[expect(
+    clippy::single_call_fn,
+    reason = "modern package traversal owns each unit"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn modern_unit(unit: &fs::DirEntry, profiles: &mut Vec<PathBuf>) -> io::Result<()> {
+    unit.file_type().and_then(|kind| {
+        if !kind.is_dir()
+            || unit
+                .file_name()
+                .to_str()
+                .is_none_or(|name| !is_unit_hash(name))
+        {
+            return Ok(());
+        }
+        ["out", "fingerprint"]
+            .into_iter()
+            .try_for_each(|container| {
+                fs::symlink_metadata(unit.path().join(container)).map_or_else(
+                    |error| {
+                        (error.kind() == io::ErrorKind::NotFound)
+                            .then_some(())
+                            .ok_or(error)
+                    },
+                    |metadata| {
+                        metadata
+                            .is_dir()
+                            .then_some(())
+                            .ok_or_else(|| invalid("Cargo unit container must be a real directory"))
+                    },
+                )
+            })
+            .map(|()| profiles.push(unit.path()))
+    })
+}
+
+/// Recognizes Cargo's complete lowercase hexadecimal unit identity.
+fn is_unit_hash(name: &str) -> bool {
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Reads Cargo's four-field dependency tuples without assuming unknown layouts.
@@ -1009,18 +1146,31 @@ mod tests {
             pub origin: tempfile::TempDir,
             pub root: PathBuf,
         }
+
+        pub(in crate::dependency_seed) struct ModernFixture {
+            pub _alias: Option<tempfile::TempDir>,
+            pub _source: tempfile::TempDir,
+            pub _temporary: tempfile::TempDir,
+            pub _unit: PathBuf,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub immutable: Vec<PathBuf>,
+            pub root: PathBuf,
+        }
         fn seed_admission_input_frames(
             fixture: &AdmissionFixture,
             donor: &Path,
             controls: &[OsString],
+            extra_debug_entries: &[&str],
             extra_fingerprints: &[&str],
         ) -> SeedInputFrames {
             let stem = format!("dependency-{HASH:016x}");
             let deps = donor.join("debug/deps");
             let fingerprint = donor.join("debug/.fingerprint").join(&stem);
             let mut frames = seed_donor_input_frames(donor, fixture.source.path());
-            let debug_names =
+            let mut debug_names =
                 BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]);
+            debug_names.extend(extra_debug_entries.iter().copied().map(OsString::from));
             let mut fingerprint_names = BTreeSet::from([OsString::from(stem.as_str())]);
             fingerprint_names.extend(extra_fingerprints.iter().copied().map(OsString::from));
             let files = [
@@ -1068,10 +1218,6 @@ mod tests {
             )
         }
 
-        #[expect(
-            clippy::single_call_fn,
-            reason = "the leaf fixture owns this Arrange data"
-        )]
         fn seed_worker_output_frames(fixture: &AdmissionFixture) -> SeedInputFrames {
             let stem = format!("dependency-{HASH:016x}");
             let fingerprint = format!("debug/.fingerprint/{stem}");
@@ -3512,6 +3658,7 @@ mod tests {
                     OsString::from("lib-dependency"),
                     OsString::from("lib-dependency.json"),
                 ],
+                &[],
                 &[
                     "unrelated",
                     "dependency-ddddddddddddddd",
@@ -3612,6 +3759,7 @@ mod tests {
                     OsString::from("lib-dependency.json"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -3684,6 +3832,7 @@ mod tests {
                     OsString::from("lib-dependency.json"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -3755,6 +3904,7 @@ mod tests {
                 &fixture,
                 &fixture.donor,
                 &[OsString::from("test-lib-dependency")],
+                &[],
                 &[],
             );
             frames.directories.push((
@@ -3836,6 +3986,7 @@ mod tests {
                     OsString::from("test-lib-dependency"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -3906,6 +4057,7 @@ mod tests {
                     OsString::from("test-lib-dependency.json"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -3975,6 +4127,7 @@ mod tests {
                     OsString::from("test-lib-dependency.json"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -4042,6 +4195,7 @@ mod tests {
                     OsString::from("lib-dependency"),
                     OsString::from("lib-dependency.json"),
                 ],
+                &[],
                 &[],
             );
             frames.directories.push((
@@ -4129,6 +4283,7 @@ mod tests {
                     OsString::from("lib-dependency.json"),
                 ],
                 &[],
+                &[],
             );
             frames.directories.push((
                 fixture.owned.path().to_path_buf(),
@@ -4206,6 +4361,7 @@ mod tests {
                     OsString::from("lib-dependency"),
                     OsString::from("lib-dependency.json"),
                 ],
+                &[],
                 &[],
             );
             frames.directories.push((
@@ -4307,6 +4463,7 @@ mod tests {
                     OsString::from("test-lib-dependency"),
                     OsString::from("test-lib-dependency.json"),
                 ],
+                &[],
                 &[],
             );
             frames.directories.push((
@@ -4568,6 +4725,395 @@ mod tests {
                 assert_eq!(
                     &fs::read_link(path).expect("retained link target"),
                     expected_target
+                );
+            }
+        }
+
+        #[test]
+        fn ignores_modern_unit_without_output_container() {
+            let fixture = copies_bound_modern_dependency_fixture();
+            let unit = fixture.donor.join("debug/build/package/000000000000abcd");
+            fs::remove_dir_all(unit.join("out")).expect("missing modern output container");
+            let identity = unit.join("fingerprint/lib-dependency");
+            let retained = fs::read(&identity).expect("donor identity");
+
+            let mut frames = seed_donor_input_frames(
+                &fixture.donor,
+                fixture
+                    .immutable
+                    .first()
+                    .expect("captured immutable source"),
+            );
+            frames.directories.push((
+                fixture.root.clone(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+            let unit_inputs = seed_input_frames(
+                vec![
+                    unit.join("fingerprint/lib-dependency"),
+                    unit.join("fingerprint/lib-dependency.json"),
+                ],
+                vec![
+                    (
+                        fixture.donor.join("debug"),
+                        BTreeSet::from([OsString::from(".fingerprint"), OsString::from("build")]),
+                    ),
+                    (fixture.donor.join("debug/.fingerprint"), BTreeSet::from([])),
+                    (
+                        fixture.donor.join("debug/build"),
+                        BTreeSet::from([OsString::from("package")]),
+                    ),
+                    (
+                        fixture.donor.join("debug/build/package"),
+                        BTreeSet::from([OsString::from("000000000000abcd")]),
+                    ),
+                    (
+                        unit.clone(),
+                        BTreeSet::from([OsString::from("fingerprint")]),
+                    ),
+                    (
+                        unit.join("fingerprint"),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                ],
+                vec![],
+            );
+            frames.files.extend(unit_inputs.files);
+            frames.directories.extend(unit_inputs.directories);
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.destination,
+                &fixture.root,
+                &fixture.immutable,
+            )
+            .expect_err("incomplete modern unit remains cold");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "no relocatable dependency units");
+            assert_eq!(fs::read(identity).expect("unchanged identity"), retained);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.destination)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn ignores_modern_unit_without_fingerprint_container() {
+            let fixture = copies_bound_modern_dependency_fixture();
+            let unit = fixture.donor.join("debug/build/package/000000000000abcd");
+            fs::remove_dir_all(unit.join("fingerprint"))
+                .expect("missing modern fingerprint container");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let retained = fs::read(&depinfo).expect("donor depinfo");
+
+            let mut frames = seed_donor_input_frames(
+                &fixture.donor,
+                fixture
+                    .immutable
+                    .first()
+                    .expect("captured immutable source"),
+            );
+            frames.directories.push((
+                fixture.root.clone(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+            let unit_inputs = seed_input_frames(
+                vec![
+                    unit.join("out/dependency-000000000000abcd.d"),
+                    unit.join("out/libdependency-000000000000abcd.rlib"),
+                ],
+                vec![
+                    (
+                        fixture.donor.join("debug"),
+                        BTreeSet::from([OsString::from(".fingerprint"), OsString::from("build")]),
+                    ),
+                    (fixture.donor.join("debug/.fingerprint"), BTreeSet::from([])),
+                    (
+                        fixture.donor.join("debug/build"),
+                        BTreeSet::from([OsString::from("package")]),
+                    ),
+                    (
+                        fixture.donor.join("debug/build/package"),
+                        BTreeSet::from([OsString::from("000000000000abcd")]),
+                    ),
+                    (unit.clone(), BTreeSet::from([OsString::from("out")])),
+                    (
+                        unit.join("out"),
+                        BTreeSet::from([
+                            OsString::from("dependency-000000000000abcd.d"),
+                            OsString::from("libdependency-000000000000abcd.rlib"),
+                        ]),
+                    ),
+                ],
+                vec![],
+            );
+            frames.files.extend(unit_inputs.files);
+            frames.directories.extend(unit_inputs.directories);
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.destination,
+                &fixture.root,
+                &fixture.immutable,
+            )
+            .expect_err("incomplete modern unit remains cold");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "no relocatable dependency units");
+            assert_eq!(fs::read(depinfo).expect("unchanged depinfo"), retained);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.destination)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn ignores_regular_file_build_container() {
+            let fixture = admission_fixture(HASH);
+            let build = fixture.donor.join("debug/build");
+            fs::write(&build, b"unrelated build entry").expect("file build container");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &["build"],
+                &[],
+            );
+            frames
+                .files
+                .push((build.clone(), b"unrelated build entry".to_vec()));
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor"), OsString::from("worker")]),
+            ));
+            let worker_frames = seed_worker_output_frames(&fixture);
+            frames.files.extend(worker_frames.files);
+            frames.directories.extend(worker_frames.directories);
+
+            seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect("legacy unit survives unrelated build entry");
+
+            assert_eq!(
+                fs::read(build).expect("unchanged donor entry"),
+                b"unrelated build entry"
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .worker
+                        .join(format!("debug/deps/libdependency-{HASH:016x}.rlib"))
+                )
+                .expect("private library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("debug/build"))
+                    .expect_err("unrelated entry not copied")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn ignores_unrecognized_modern_package_entries() {
+            let fixture = admission_fixture(HASH);
+            let build = fixture.donor.join("debug/build");
+            fs::create_dir_all(build.join("package/invalid-hash"))
+                .expect("unrecognized modern unit directory");
+            fs::write(build.join("package-file"), b"package entry").expect("package file");
+            fs::write(build.join("package/unit-file"), b"unit entry").expect("unit file");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &["build"],
+                &[],
+            );
+            frames.files.extend([
+                (build.join("package-file"), b"package entry".to_vec()),
+                (build.join("package/unit-file"), b"unit entry".to_vec()),
+            ]);
+            frames.directories.extend([
+                (
+                    build.clone(),
+                    BTreeSet::from([OsString::from("package"), OsString::from("package-file")]),
+                ),
+                (
+                    build.join("package"),
+                    BTreeSet::from([OsString::from("invalid-hash"), OsString::from("unit-file")]),
+                ),
+                (build.join("package/invalid-hash"), BTreeSet::from([])),
+            ]);
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor"), OsString::from("worker")]),
+            ));
+            let worker_frames = seed_worker_output_frames(&fixture);
+            frames.files.extend(worker_frames.files);
+            frames.directories.extend(worker_frames.directories);
+
+            seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect("legacy unit survives unrelated modern entries");
+
+            assert_eq!(
+                fs::read(build.join("package-file")).expect("unchanged package entry"),
+                b"package entry"
+            );
+            assert_eq!(
+                fs::read(build.join("package/unit-file")).expect("unchanged unit entry"),
+                b"unit entry"
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .worker
+                        .join(format!("debug/deps/libdependency-{HASH:016x}.rlib"))
+                )
+                .expect("private library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("debug/build"))
+                    .expect_err("unrelated entries not copied")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
                 );
             }
         }
@@ -12157,6 +12703,478 @@ mod tests {
                 b"dependency"
             );
         }
+
+        pub(in crate::dependency_seed) fn copies_bound_modern_dependency_fixture() -> ModernFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let unit = donor.join("debug/build/package/000000000000abcd");
+            fs::create_dir_all(&unit).expect("modern unit");
+            fs::rename(donor.join("debug/deps"), unit.join("out")).expect("modern outputs");
+            fs::rename(
+                donor.join("debug/.fingerprint/dependency-000000000000abcd"),
+                unit.join("fingerprint"),
+            )
+            .expect("modern controls");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug/deps").display().to_string(),
+                    &unit.join("out").display().to_string(),
+                ),
+            )
+            .expect("modern producers");
+            let alias: Option<tempfile::TempDir> = None;
+            {}
+            let mut immutable = vec![source.path().to_path_buf()];
+            immutable.extend(alias.as_ref().map(|owner| owner.path().to_path_buf()));
+
+            ModernFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _source: source,
+                _unit: unit,
+                _alias: alias,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_modern_enclosing_hash_mismatch_fixture()
+        -> ModernFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let unit = donor.join("debug/build/package/000000000000abcd");
+            fs::create_dir_all(&unit).expect("modern unit");
+            fs::rename(donor.join("debug/deps"), unit.join("out")).expect("modern outputs");
+            fs::rename(
+                donor.join("debug/.fingerprint/dependency-000000000000abcd"),
+                unit.join("fingerprint"),
+            )
+            .expect("modern controls");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug/deps").display().to_string(),
+                    &unit.join("out").display().to_string(),
+                ),
+            )
+            .expect("modern producers");
+            let alias: Option<tempfile::TempDir> = None;
+
+            fs::rename(
+                unit.join("out/dependency-000000000000abcd.d"),
+                unit.join("out/dependency-000000000000abce.d"),
+            )
+            .expect("mismatched artifact");
+            fs::rename(
+                unit.join("out/libdependency-000000000000abcd.rlib"),
+                unit.join("out/libdependency-000000000000abce.rlib"),
+            )
+            .expect("matching payload producer");
+            let changed = unit.join("out/dependency-000000000000abce.d");
+            fs::write(
+                &changed,
+                fs::read_to_string(&changed)
+                    .expect("depinfo")
+                    .replace("dependency-000000000000abcd", "dependency-000000000000abce"),
+            )
+            .expect("matching depinfo producer");
+            let mut immutable = vec![source.path().to_path_buf()];
+            immutable.extend(alias.as_ref().map(|owner| owner.path().to_path_buf()));
+
+            ModernFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _source: source,
+                _unit: unit,
+                _alias: alias,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_modern_nonlibrary_control_fixture()
+        -> ModernFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let unit = donor.join("debug/build/package/000000000000abcd");
+            fs::create_dir_all(&unit).expect("modern unit");
+            fs::rename(donor.join("debug/deps"), unit.join("out")).expect("modern outputs");
+            fs::rename(
+                donor.join("debug/.fingerprint/dependency-000000000000abcd"),
+                unit.join("fingerprint"),
+            )
+            .expect("modern controls");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug/deps").display().to_string(),
+                    &unit.join("out").display().to_string(),
+                ),
+            )
+            .expect("modern producers");
+            let alias: Option<tempfile::TempDir> = None;
+
+            fs::rename(
+                unit.join("fingerprint/lib-dependency.json"),
+                unit.join("fingerprint/test-lib-dependency.json"),
+            )
+            .expect("non-library fingerprint");
+            fs::rename(
+                unit.join("fingerprint/lib-dependency"),
+                unit.join("fingerprint/test-lib-dependency"),
+            )
+            .expect("non-library identity");
+            let mut immutable = vec![source.path().to_path_buf()];
+            immutable.extend(alias.as_ref().map(|owner| owner.path().to_path_buf()));
+
+            ModernFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _source: source,
+                _unit: unit,
+                _alias: alias,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_modern_non_directory_control_fixture()
+        -> ModernFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let unit = donor.join("debug/build/package/000000000000abcd");
+            fs::create_dir_all(&unit).expect("modern unit");
+            fs::rename(donor.join("debug/deps"), unit.join("out")).expect("modern outputs");
+            fs::rename(
+                donor.join("debug/.fingerprint/dependency-000000000000abcd"),
+                unit.join("fingerprint"),
+            )
+            .expect("modern controls");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug/deps").display().to_string(),
+                    &unit.join("out").display().to_string(),
+                ),
+            )
+            .expect("modern producers");
+            let alias: Option<tempfile::TempDir> = None;
+
+            fs::remove_dir_all(unit.join("fingerprint")).expect("remove container");
+            fs::write(unit.join("fingerprint"), b"not a directory").expect("malformed container");
+            let mut immutable = vec![source.path().to_path_buf()];
+            immutable.extend(alias.as_ref().map(|owner| owner.path().to_path_buf()));
+
+            ModernFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _source: source,
+                _unit: unit,
+                _alias: alias,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_mixed_partial_modern_library_fixture()
+        -> ModernFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let unit = donor.join("debug/build/package/000000000000abcd");
+            fs::create_dir_all(&unit).expect("modern unit");
+            fs::rename(donor.join("debug/deps"), unit.join("out")).expect("modern outputs");
+            fs::rename(
+                donor.join("debug/.fingerprint/dependency-000000000000abcd"),
+                unit.join("fingerprint"),
+            )
+            .expect("modern controls");
+            let depinfo = unit.join("out/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug/deps").display().to_string(),
+                    &unit.join("out").display().to_string(),
+                ),
+            )
+            .expect("modern producers");
+            let alias = {
+                Some({
+                    let alias =
+                        fixture_unit(&donor, "alias", "000000000000abce", &["dependency"], false);
+                    fs::copy(
+                        unit.join("fingerprint/lib-dependency"),
+                        donor.join("debug/.fingerprint/alias-000000000000abce/lib-alias"),
+                    )
+                    .expect("identity alias");
+                    fs::remove_file(unit.join("fingerprint/lib-dependency.json"))
+                        .expect("incomplete library");
+                    alias
+                })
+            };
+            {}
+            let mut immutable = vec![source.path().to_path_buf()];
+            immutable.extend(alias.as_ref().map(|owner| owner.path().to_path_buf()));
+
+            ModernFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _source: source,
+                _unit: unit,
+                _alias: alias,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_modern_workspace_test_identity_alias_fixture()
+        -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {
+                let origin_control = donor.join("debug/.fingerprint/origin-cccccccccccccccc");
+                for suffix in ["", ".json"] {
+                    fs::rename(
+                        origin_control.join(format!("lib-origin{suffix}")),
+                        origin_control.join(format!("test-lib-origin{suffix}")),
+                    )
+                    .expect("excluded mutable test unit identity alias");
+                }
+            }
+
+            modern_mutable_alias(&donor);
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        /// Retains the exact mutable-unit identity while changing its Cargo layout.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "the mixed-layout alias oracle owns this conversion"
+        )]
+        fn modern_mutable_alias(donor: &Path) {
+            let modern = donor.join("debug/build/package/cccccccccccccccc");
+            let outputs = modern.join("out");
+            fs::create_dir_all(&outputs).expect("modern mutable unit");
+            for name in [
+                "origin-cccccccccccccccc.d",
+                "liborigin-cccccccccccccccc.rlib",
+            ] {
+                fs::rename(donor.join("debug/deps").join(name), outputs.join(name))
+                    .expect("modern mutable output");
+            }
+            fs::rename(
+                donor.join("debug/.fingerprint/origin-cccccccccccccccc"),
+                modern.join("fingerprint"),
+            )
+            .expect("modern non-library controls");
+            let depinfo = outputs.join("origin-cccccccccccccccc.d");
+            fs::write(
+                &depinfo,
+                fs::read_to_string(&depinfo)
+                    .expect("original producer")
+                    .replace(
+                        &donor.join("debug/deps").display().to_string(),
+                        &outputs.display().to_string(),
+                    ),
+            )
+            .expect("modern producer binding");
+        }
+
+        #[test]
+        fn copies_bound_modern_dependency() {
+            let fixture = copies_bound_modern_dependency_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            let result = seed(&donor, &destination, &root, &immutable);
+            {
+                result.expect("bound modern dependency");
+                assert_eq!(
+                    fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n"
+                );
+                let library =
+                    "debug/build/package/000000000000abcd/out/libdependency-000000000000abcd.rlib";
+                assert_eq!(
+                    fs::read(destination.join(library)).expect("private library"),
+                    b"dependency"
+                );
+                fs::write(destination.join(library), b"private").expect("private write");
+                assert_eq!(
+                    fs::read(donor.join(library)).expect("preserved donor"),
+                    b"dependency"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_modern_enclosing_hash_mismatch() {
+            let fixture = refuses_modern_enclosing_hash_mismatch_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            let result = seed(&donor, &destination, &root, &immutable);
+            {
+                result.expect_err("foreign input is refused");
+                assert_eq!(
+                    fs::symlink_metadata(destination)
+                        .expect_err("no published entry")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_modern_nonlibrary_control() {
+            let fixture = refuses_modern_nonlibrary_control_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            let result = seed(&donor, &destination, &root, &immutable);
+            {
+                result.expect_err("foreign input is refused");
+                assert_eq!(
+                    fs::symlink_metadata(destination)
+                        .expect_err("no published entry")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_modern_non_directory_control() {
+            let fixture = refuses_modern_non_directory_control_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            let result = seed(&donor, &destination, &root, &immutable);
+            {
+                result.expect_err("foreign input is refused");
+                assert_eq!(
+                    fs::symlink_metadata(destination)
+                        .expect_err("no published entry")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_mixed_partial_modern_library() {
+            let fixture = refuses_mixed_partial_modern_library_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            let result = seed(&donor, &destination, &root, &immutable);
+            {
+                result.expect_err("foreign input is refused");
+                assert_eq!(
+                    fs::symlink_metadata(destination)
+                        .expect_err("no published entry")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_modern_workspace_test_identity_alias() {
+            let fixture = refuses_modern_workspace_test_identity_alias_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -14206,6 +15224,8 @@ mod proptests {
         const CASE_6: u8 = 6;
         const CASE_7: u8 = 7;
         const CASE_8: u8 = 8;
+
+        const CASE_9: u8 = 9;
         proptest! {
             #![proptest_config(Config::with_cases(16))]
             #[test]
@@ -15597,6 +16617,147 @@ mod proptests {
                     fs::write(destination.join(&library), b"private").expect("private write");
                     assert_eq!(
                         fs::read(donor.join(&library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+                 #![proptest_config(Config::with_cases(4))]
+                 #[test]
+                 fn copies_bound_modern_dependency_for_each_generated_input(_case in CASE_0..CASE_1) {
+                let fixture = copies_bound_modern_dependency_fixture();
+                let root = fixture.root.clone();
+                let donor = fixture.donor.clone();
+                let destination = fixture.destination.clone();
+                let immutable = fixture.immutable;
+
+                let result = seed(&donor, &destination, &root, &immutable);
+                            {
+                                result.expect("bound modern dependency");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                let library =
+                                    "debug/build/package/000000000000abcd/out/libdependency-000000000000abcd.rlib";
+                                assert_eq!(
+                                    fs::read(destination.join(library)).expect("private library"),
+                                    b"dependency"
+                                );
+                                fs::write(destination.join(library), b"private").expect("private write");
+                                assert_eq!(
+                                    fs::read(donor.join(library)).expect("preserved donor"),
+                                    b"dependency"
+                                );
+                            }
+
+                 }
+                }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(4))]
+         #[test]
+         fn refuses_modern_enclosing_hash_mismatch_for_each_generated_input(_case in CASE_1..CASE_2) {
+        let fixture = refuses_modern_enclosing_hash_mismatch_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        let result = seed(&donor, &destination, &root, &immutable);
+                    {
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    }
+
+         }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(4))]
+         #[test]
+         fn refuses_modern_nonlibrary_control_for_each_generated_input(_case in CASE_2..CASE_3) {
+        let fixture = refuses_modern_nonlibrary_control_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        let result = seed(&donor, &destination, &root, &immutable);
+                    {
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    }
+
+         }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(4))]
+         #[test]
+         fn refuses_modern_non_directory_control_for_each_generated_input(_case in CASE_3..CASE_4) {
+        let fixture = refuses_modern_non_directory_control_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        let result = seed(&donor, &destination, &root, &immutable);
+                    {
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    }
+
+         }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(4))]
+         #[test]
+         fn refuses_mixed_partial_modern_library_for_each_generated_input(_case in CASE_4..CASE_5) {
+        let fixture = refuses_mixed_partial_modern_library_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        let result = seed(&donor, &destination, &root, &immutable);
+                    {
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    }
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_modern_workspace_test_identity_alias_for_each_generated_input(_case in CASE_8..CASE_9) {
+        let fixture = refuses_modern_workspace_test_identity_alias_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
                         b"dependency"
                     );
 
