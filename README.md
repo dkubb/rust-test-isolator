@@ -414,6 +414,13 @@ invocation-local donor into their private target directory. The
 application and mutated crate are rebuilt. Baseline and mutant outcomes are
 collected anew; survivor accounting and the 120-second timeout remain unchanged.
 
+Coverage prepares an invocation-local dependency donor with the pinned branch
+coverage toolchain, captured target, and profile. Each coverage worker receives
+private copies of compatible immutable dependencies. Preparation runs no tests
+and supplies no coverage evidence; the worker still runs its selected contracts
+and produces a fresh report. An unavailable or refused donor leaves the normal
+cold build authoritative.
+
 ## Artifacts, Cleanup, and Trust
 
 Each invocation owns one unique mode-0700 temporary root outside the repository;
