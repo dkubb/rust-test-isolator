@@ -116,6 +116,7 @@ pub(crate) fn seed(
                             stem,
                             &canonical_workspace,
                             &canonical_source,
+                            source,
                             immutable,
                             &mut budget,
                         )?
@@ -142,6 +143,7 @@ pub(crate) fn seed(
                         stem,
                         &canonical_workspace,
                         &canonical_source,
+                        source,
                         immutable,
                         &mut budget,
                     )? {
@@ -606,6 +608,7 @@ fn immutable_sources(
     stem: &str,
     workspace: &Path,
     source: &Path,
+    logical_source: &Path,
     immutable: &[PathBuf],
     budget: &mut TargetBudget<'_>,
 ) -> io::Result<bool> {
@@ -622,9 +625,27 @@ fn immutable_sources(
         canonical_parent.join(format!("lib{stem}.rmeta")),
     ];
     let mut saw_source = false;
+    let seed_paths = [
+        source
+            .to_str()
+            .ok_or_else(|| invalid("non-Unicode seed path"))?,
+        logical_source
+            .to_str()
+            .ok_or_else(|| invalid("non-Unicode seed path"))?,
+    ];
     for line in document.split('\n').filter(|line| !line.is_empty()) {
+        if let Some(environment) = line.strip_prefix("# env-dep:") {
+            if environment.split_once('=').is_some_and(|(_name, value)| {
+                seed_paths.into_iter().any(|seed| value.contains(seed))
+            }) {
+                return Ok(false);
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
         if line.contains('\\')
-            || line.starts_with('#')
             || line
                 .chars()
                 .any(|character| character.is_whitespace() && character != ' ')
@@ -948,6 +969,16 @@ mod tests {
             pub destination: PathBuf,
             pub donor: PathBuf,
             pub workspace: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct EnvironmentFixture {
+            pub _temporary: tempfile::TempDir,
+            pub depinfo: PathBuf,
+            pub destination: PathBuf,
+            pub document: String,
+            pub donor: PathBuf,
+            pub origin: tempfile::TempDir,
+            pub root: PathBuf,
         }
         fn seed_admission_input_frames(
             fixture: &AdmissionFixture,
@@ -4034,6 +4065,183 @@ mod tests {
                 assert_eq!(
                     &fs::read(path).expect("retained file bytes"),
                     expected_bytes
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refuses_non_unicode_canonical_donor_path() {
+            let fixture = admission_fixture(HASH);
+            let donor = fixture
+                .owned
+                .path()
+                .join(OsString::from_vec(b"donor-\xff".to_vec()));
+            fs::rename(&fixture.donor, &donor).expect("non-Unicode donor root");
+            let depinfo = donor.join(format!("debug/deps/dependency-{HASH:016x}.d"));
+            let retained = fs::read(&depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from_vec(b"donor-\xff".to_vec())]),
+            ));
+
+            let error = seed(
+                &donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("non-Unicode canonical donor spelling");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "non-Unicode seed path");
+            assert_eq!(fs::read(depinfo).expect("unchanged depinfo"), retained);
+            assert_eq!(
+                fs::read(donor.join(format!("debug/deps/libdependency-{HASH:016x}.rlib")))
+                    .expect("unchanged donor artifact"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refuses_non_unicode_logical_donor_path() {
+            let fixture = admission_fixture(HASH);
+            let alias = fixture
+                .owned
+                .path()
+                .join(OsString::from_vec(b"alias-\xff".to_vec()));
+            symlink(fixture.owned.path(), &alias).expect("non-Unicode ancestor alias");
+            let donor = alias.join("donor");
+            let depinfo = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([
+                    OsString::from("donor"),
+                    OsString::from_vec(b"alias-\xff".to_vec()),
+                ]),
+            ));
+            frames
+                .links
+                .push((alias.clone(), fixture.owned.path().to_path_buf()));
+
+            let error = seed(
+                &donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("non-Unicode logical donor spelling");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "non-Unicode seed path");
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read_link(alias).expect("unchanged alias"),
+                fixture.owned.path()
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+            for frame in &frames.links {
+                let path = &frame.0;
+                let expected_target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                assert_eq!(
+                    &fs::read_link(path).expect("retained link target"),
+                    expected_target
                 );
             }
         }
@@ -7412,7 +7620,7 @@ mod tests {
             );
             let error = result.expect_err("invalid control");
             assert_eq!(error.kind(), ErrorKind::InvalidData);
-            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(error.to_string(), "depinfo contains no source rules");
             assert_eq!(
                 fs::symlink_metadata(&fixture.worker)
                     .expect_err("no published entry")
@@ -11071,6 +11279,210 @@ mod tests {
                 b"dependency"
             );
         }
+
+        pub(in crate::dependency_seed) fn copies_stable_environment_records_fixture()
+        -> EnvironmentFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            #[cfg(unix)]
+            let donor = {
+                use std::os::unix::fs::symlink;
+                let alias = root.join("alias");
+                symlink(&root, &alias).expect("ancestor alias");
+                alias.join("donor")
+            };
+            #[cfg(not(unix))]
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let depinfo = donor.join("debug/deps/origin-cccccccccccccccc.d");
+            let mut document = fs::read_to_string(&depinfo).expect("depinfo");
+            document.push_str("# stable Cargo control comment\n# env-dep:ABSENT\n");
+            document.push_str("# env-dep:VALUE=");
+            document.push_str(&{ "stable".to_owned() });
+            document.push('\n');
+            fs::write(&depinfo, &document).expect("environment controls");
+
+            EnvironmentFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                depinfo,
+                document,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_logical_donor_environment_fixture()
+        -> EnvironmentFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            #[cfg(unix)]
+            let donor = {
+                use std::os::unix::fs::symlink;
+                let alias = root.join("alias");
+                symlink(&root, &alias).expect("ancestor alias");
+                alias.join("donor")
+            };
+            #[cfg(not(unix))]
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let depinfo = donor.join("debug/deps/origin-cccccccccccccccc.d");
+            let mut document = fs::read_to_string(&depinfo).expect("depinfo");
+            document.push_str("# stable Cargo control comment\n# env-dep:ABSENT\n");
+            document.push_str("# env-dep:VALUE=");
+            document.push_str(&{ donor.display().to_string() });
+            document.push('\n');
+            fs::write(&depinfo, &document).expect("environment controls");
+
+            EnvironmentFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                depinfo,
+                document,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_canonical_donor_environment_fixture()
+        -> EnvironmentFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            #[cfg(unix)]
+            let donor = {
+                use std::os::unix::fs::symlink;
+                let alias = root.join("alias");
+                symlink(&root, &alias).expect("ancestor alias");
+                alias.join("donor")
+            };
+            #[cfg(not(unix))]
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let depinfo = donor.join("debug/deps/origin-cccccccccccccccc.d");
+            let mut document = fs::read_to_string(&depinfo).expect("depinfo");
+            document.push_str("# stable Cargo control comment\n# env-dep:ABSENT\n");
+            document.push_str("# env-dep:VALUE=");
+            document.push_str(&{
+                fs::canonicalize(&donor)
+                    .expect("canonical donor")
+                    .display()
+                    .to_string()
+            });
+            document.push('\n');
+            fs::write(&depinfo, &document).expect("environment controls");
+
+            EnvironmentFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                depinfo,
+                document,
+            }
+        }
+
+        #[test]
+        fn copies_stable_environment_records() {
+            let fixture = copies_stable_environment_records_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let depinfo = fixture.depinfo.clone();
+            let document = fixture.document.clone();
+
+            let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect("relocatable environment controls");
+            assert_eq!(
+                fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::read(destination.join(library)).expect("retained library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::read_to_string(destination.join("debug/deps/origin-cccccccccccccccc.d"))
+                    .expect("copied exact controls"),
+                document
+            );
+            assert_eq!(
+                fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                document
+            );
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_logical_donor_environment() {
+            let fixture = refuses_logical_donor_environment_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let depinfo = fixture.depinfo.clone();
+            let document = fixture.document.clone();
+
+            let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                document
+            );
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_canonical_donor_environment() {
+            let fixture = refuses_canonical_donor_environment_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let depinfo = fixture.depinfo.clone();
+            let document = fixture.document.clone();
+
+            let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                document
+            );
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -12748,7 +13160,7 @@ mod proptests {
             let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
             let error = result.expect_err("invalid control");
             assert_eq!(error.kind(), ErrorKind::InvalidData);
-            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(error.to_string(), "depinfo contains no source rules");
             assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
             for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
             assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
@@ -14272,5 +14684,98 @@ mod proptests {
 
                  }
                 }
+
+        proptest! {
+                 #[test]
+                 fn copies_stable_environment_records_for_each_generated_input(_case in CASE_0..CASE_1) {
+                let fixture = copies_stable_environment_records_fixture();
+                let root = fixture.root.clone();
+                let donor = fixture.donor.clone();
+                let destination = fixture.destination.clone();
+                let origin = &fixture.origin;
+                let depinfo = fixture.depinfo.clone();
+                let document = fixture.document.clone();
+
+                let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+                            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                                result.expect("relocatable environment controls");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                assert_eq!(
+                                    fs::read(destination.join(library)).expect("retained library"),
+                                    b"dependency"
+                                );
+                                assert_eq!(
+                                    fs::read_to_string(destination.join("debug/deps/origin-cccccccccccccccc.d"))
+                                        .expect("copied exact controls"),
+                                    document
+                                );
+                            assert_eq!(
+                                fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                                document
+                            );
+                            assert_eq!(
+                                fs::read(donor.join(library)).expect("unchanged donor"),
+                                b"dependency"
+                            );
+
+                 }
+                }
+
+        proptest! {
+         #[test]
+         fn refuses_logical_donor_environment_for_each_generated_input(_case in CASE_1..CASE_2) {
+        let fixture = refuses_logical_donor_environment_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let depinfo = fixture.depinfo.clone();
+        let document = fixture.document.clone();
+
+        let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+                    let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                        document
+                    );
+                    assert_eq!(
+                        fs::read(donor.join(library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_canonical_donor_environment_for_each_generated_input(_case in CASE_2..CASE_3) {
+        let fixture = refuses_canonical_donor_environment_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let depinfo = fixture.depinfo.clone();
+        let document = fixture.document.clone();
+
+        let result = seed(&donor, &destination, &root, &[origin.path().to_path_buf()]);
+                    let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read_to_string(&depinfo).expect("unchanged donor controls"),
+                        document
+                    );
+                    assert_eq!(
+                        fs::read(donor.join(library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
     }
 }
