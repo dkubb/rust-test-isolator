@@ -23,6 +23,46 @@ use std::fs::{self, File, FileTimes, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A completed dependency build read by workers through independent copies.
+#[derive(Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "only the private pipeline and runners share this donor"
+)]
+pub(crate) struct Artifacts {
+    /// Captured immutable Cargo source roots.
+    immutable_roots: Vec<PathBuf>,
+    /// The completed, invocation-owned donor target.
+    source: PathBuf,
+    /// The checkout whose writable units must always rebuild.
+    workspace: PathBuf,
+}
+
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "donor construction precedes worker copying"
+)]
+impl Artifacts {
+    /// Binds a completed donor to the checkout and captured immutable sources.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        source: PathBuf,
+        workspace: PathBuf,
+        immutable_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            immutable_roots,
+            source,
+            workspace,
+        }
+    }
+    /// Copies admitted dependencies into a fresh worker target.
+    pub(crate) fn copy_to(&self, target: &Path) -> io::Result<()> {
+        seed(&self.source, target, &self.workspace, &self.immutable_roots)
+    }
+}
+
 /// Resolves immutable Cargo sources from the invocation's captured Cargo home.
 pub(crate) fn immutable_roots(home: &Path) -> Vec<PathBuf> {
     [home.join("registry/src"), home.join("git/checkouts")]
@@ -978,6 +1018,65 @@ fn fixture_identity(name: &str) -> u64 {
     reason = "direct inline filesystem contracts fail loudly on fixture errors"
 )]
 mod tests {
+    mod artifacts {
+        mod new {
+            use super::super::super::Artifacts;
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn keeps_the_donor_and_captured_roots_together() {
+                let artifacts = Artifacts::new(
+                    PathBuf::from("donor"),
+                    PathBuf::from("workspace"),
+                    vec![PathBuf::from("immutable")],
+                );
+                assert_eq!(artifacts.source, Path::new("donor"));
+                assert_eq!(artifacts.workspace, Path::new("workspace"));
+                assert_eq!(artifacts.immutable_roots, vec![PathBuf::from("immutable")]);
+            }
+        }
+
+        mod copy_to {
+            use super::super::super::{Artifacts, fixture_unit};
+            use std::{fs, thread};
+
+            #[test]
+            fn gives_concurrent_workers_independent_writable_artifacts() {
+                let root = tempfile::tempdir().expect("root");
+                let target = root.path().join("donor");
+                let immutable = fixture_unit(&target, "dependency", "000000000000abcd", &[], false);
+                let artifacts = Artifacts::new(
+                    target.clone(),
+                    root.path().to_path_buf(),
+                    vec![immutable.path().to_path_buf()],
+                );
+                let workers = [root.path().join("unit"), root.path().join("property")];
+                thread::scope(|scope| {
+                    let handles = workers
+                        .iter()
+                        .map(|worker| scope.spawn(|| artifacts.copy_to(worker)))
+                        .collect::<Vec<_>>();
+                    for handle in handles {
+                        handle.join().expect("worker").expect("private copy");
+                    }
+                });
+                let relative = "debug/deps/libdependency-000000000000abcd.rlib";
+                fs::write(
+                    workers.first().expect("unit").join(relative),
+                    b"worker update",
+                )
+                .expect("write");
+                assert_eq!(
+                    fs::read(workers.last().expect("property").join(relative)).expect("property"),
+                    b"dependency"
+                );
+                assert_eq!(
+                    fs::read(target.join(relative)).expect("donor"),
+                    b"dependency"
+                );
+            }
+        }
+    }
     mod immutable_roots {
         use std::fs;
 
@@ -13318,6 +13417,47 @@ mod tests {
     reason = "generated caller contracts fail loudly on fixture errors"
 )]
 mod proptests {
+    mod artifacts {
+        mod new {
+            use super::super::super::Artifacts;
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_captured_donor(name in "[a-z]{1,20}") {
+                    let source = PathBuf::from(&name);
+                    let artifacts = Artifacts::new(source.clone(), PathBuf::from("workspace"), Vec::new());
+                    prop_assert_eq!(artifacts.source, source);
+                    prop_assert!(artifacts.immutable_roots.is_empty());
+                }
+            }
+        }
+
+        mod copy_to {
+            use super::super::super::{Artifacts, fixture_unit};
+            use proptest::prelude::*;
+            use std::fs;
+
+            proptest! {
+                #[test]
+                fn copies_every_dependency_payload_without_shared_writes(bytes in prop::collection::vec(any::<u8>(), 0..100)) {
+                    let root = tempfile::tempdir().expect("root");
+                    let target = root.path().join("donor");
+                    let immutable = fixture_unit(&target, "dependency", "000000000000abcd", &[], false);
+                    let relative = "debug/deps/libdependency-000000000000abcd.rlib";
+                    fs::write(target.join(relative), &bytes).expect("donor bytes");
+                    let artifacts = Artifacts::new(target.clone(), root.path().to_path_buf(), vec![immutable.path().to_path_buf()]);
+                    let worker = root.path().join("worker");
+                    artifacts.copy_to(&worker).expect("copy");
+                    let copied = fs::read(worker.join(relative)).expect("copied");
+                    prop_assert_eq!(copied.as_slice(), bytes.as_slice());
+                    fs::write(worker.join(relative), b"worker mutation").expect("private write");
+                    prop_assert_eq!(fs::read(target.join(relative)).expect("donor"), bytes);
+                }
+            }
+        }
+    }
     mod immutable_roots {
         use proptest::prelude::*;
         use std::fs;

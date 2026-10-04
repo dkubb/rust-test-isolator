@@ -4554,8 +4554,21 @@ fn compose_mutation_attempt_for_run(
     .map_err(|source| Error::Plan { source })
     .map_err(|primary| before_report_refusal(PlanlessStage::Planning, primary))?;
     let planned = plan.plan().tasks().to_vec();
+    let owned = plan
+        .selections()
+        .source()
+        .attributed()
+        .listing()
+        .artifact()
+        .path()
+        .root();
+    let dependencies = dependency_seed::Artifacts::new(
+        PathBuf::from(owned.to_string()).join("inventory"),
+        PathBuf::from(workspace.to_string()),
+        cargo.immutable_roots.to_vec(),
+    );
     Ok(
-        prepared_mutation_runner(&planned, MutationRunner::new(plan, executor))
+        prepared_mutation_runner(&planned, MutationRunner::new(plan, executor, dependencies))
             .execute(cancellation),
     )
 }

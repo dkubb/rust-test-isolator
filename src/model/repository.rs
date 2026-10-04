@@ -356,6 +356,8 @@ pub(crate) enum InvocationArtifactPath {
     TargetMutationProjection(u64),
     /// One task's complete cargo-mutants outcome document.
     MutationOutcome(Digest),
+    /// The zero-byte input admitting one private dependency-copy parent.
+    MutationDependencySeed(Digest),
 }
 
 impl RepositoryPath {
@@ -398,6 +400,10 @@ impl RepositoryPath {
                     segment("mutants.out".to_owned()),
                     segment("outcomes.json".to_owned()),
                 ],
+            ),
+            InvocationArtifactPath::MutationDependencySeed(digest) => (
+                segment(format!("task-{digest}")),
+                vec![segment("dependency-seed".to_owned())],
             ),
             InvocationArtifactPath::TargetMutationProjection(index) => (
                 segment(format!("mutation-projection-target-{index}.diff")),
@@ -2434,6 +2440,10 @@ mod tests {
                     (
                         InvocationArtifactPath::MutationOutcome(digest),
                         format!("task-{digest}/output/mutants.out/outcomes.json"),
+                    ),
+                    (
+                        InvocationArtifactPath::MutationDependencySeed(digest),
+                        format!("task-{digest}/dependency-seed"),
                     ),
                 ];
 
@@ -5549,6 +5559,12 @@ mod proptests {
                             InvocationArtifactPath::MutationOutcome(digest)
                         ).to_string(),
                         format!("task-{digest}/output/mutants.out/outcomes.json"),
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::MutationDependencySeed(digest)
+                        ).to_string(),
+                        format!("task-{digest}/dependency-seed"),
                     );
                 }
             }

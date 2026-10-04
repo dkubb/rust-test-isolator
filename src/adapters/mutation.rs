@@ -14,6 +14,7 @@
 use crate::adapters::nextest;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER};
 use crate::coverage::TargetSpan;
+use crate::dependency_seed::Artifacts;
 use crate::failure::FailureClass;
 use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
@@ -1666,6 +1667,8 @@ pub(crate) struct MutationRunner {
     executor: ProcessArtifactExecutor,
     /// The sole repository derived from every retained listing child.
     workspace: AbsolutePath,
+    /// Completed immutable dependencies copied into fresh private task targets.
+    dependencies: Artifacts,
     /// Completed analyses keyed by canonical task identity.
     analyses: Mutex<BTreeMap<TaskId, Analysis>>,
 }
@@ -1726,6 +1729,7 @@ impl MutationRunner {
     pub(crate) fn new(
         plan: MutationPlan,
         executor: ProcessArtifactExecutor,
+        dependencies: Artifacts,
     ) -> Result<Self, Error> {
         let aggregate_limit = executor.aggregate_limit().get();
         if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
@@ -1760,6 +1764,7 @@ impl MutationRunner {
             plan,
             executor,
             workspace,
+            dependencies,
             analyses: Mutex::new(BTreeMap::new()),
         })
     }
@@ -1808,6 +1813,7 @@ impl MutationRunner {
             plan,
             executor,
             workspace: _workspace,
+            dependencies: _dependencies,
             analyses,
         } = self;
         let completed_analyses = take_analyses(analyses).map_err(|source| MutationRunFailure {
@@ -1830,6 +1836,24 @@ fn run_mutation_task(
     cancellation: &Cancellation,
 ) -> Result<TerminalState, RunnerFailure> {
     let input = execution_input(&runner.plan, task.id()).map_err(|error| runner_failure(&error))?;
+    if input.selection.execution_projection().is_some() {
+        let directory = task_root_name(task.id());
+        // Register the task parent through the executor that owns its later
+        // evidence. A zero-byte input charges no report budget and never
+        // authorizes reuse of an existing unowned parent.
+        let relative = RepositoryPath::invocation_artifact(
+            InvocationArtifactPath::MutationDependencySeed(task_root_digest(task.id())),
+        );
+        if let Ok(marker) = runner
+            .executor
+            .write_input(relative, &[], OUTCOME_ARTIFACT_LIMIT)
+        {
+            let target = PathBuf::from(marker.root().to_string())
+                .join(directory)
+                .join("target");
+            let _copied = runner.dependencies.copy_to(&target);
+        }
+    }
     let analysis = match input.run_and_analyze(&runner.executor, &runner.workspace, cancellation) {
         Ok(ChildExecution::Completed(analysis)) => analysis,
         Ok(ChildExecution::Cancelled(evidence)) => {
@@ -3785,6 +3809,20 @@ struct RawPosition {
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
+    /// Arranges an absent donor under the real listing authority for cold fallback.
+    pub(super) fn cold_dependencies(plan: &MutationPlan) -> Artifacts {
+        let root = PathBuf::from(
+            plan.selections()
+                .source()
+                .attributed()
+                .listing()
+                .artifact()
+                .path()
+                .root()
+                .to_string(),
+        );
+        Artifacts::new(root.join("missing-dependency-donor"), root, Vec::new())
+    }
     fn global_projection(selection: &Selection) -> Option<&OwnedArtifactPath> {
         match &selection.proof {
             SelectionProof::Empty => None,
@@ -3800,6 +3838,7 @@ mod tests {
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
     use crate::contracts::public::Contracts;
+    use crate::dependency_seed::Artifacts;
     use crate::git::blob::TreeSources;
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
@@ -3811,7 +3850,7 @@ mod tests {
         TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
     };
     use crate::model::task::{Capture, FailedExit, JobLimit, Observation, TerminalState};
-    use crate::plan::plan_mutation;
+    use crate::plan::{MutationPlan, plan_mutation};
     use crate::process::{
         ArtifactCancellation, ArtifactCause, ArtifactExecutor, ArtifactRequest, ArtifactResult,
         CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
@@ -9476,9 +9515,443 @@ mod tests {
     }
 
     #[cfg(unix)]
+    pub(in crate::adapters::mutation) mod run_mutation_task {
+        use super::plan_mutation::{cargo_alias_workspace, mutation_plan_setup_on};
+        use super::{artifact_executor, target};
+        use crate::adapters::mutation::{LISTING_AGGREGATE_LIMIT_BYTES, OUTCOME_ARTIFACT_LIMIT};
+        use crate::dependency_seed::{fixture_unit, seed};
+        use crate::failure::FailureClass;
+        use crate::model::function::{Identifier, PackageName};
+        use crate::model::mutation::MutationCandidate;
+        use crate::model::repository::{InvocationArtifactPath, RepositoryPath};
+        use crate::model::task::{
+            Capture, Diagnostic, ExternalCommand, MutationEvidence, Observation, SourceLocation,
+            SourcePosition, TaskFailure, TaskId, TerminalState,
+        };
+        use crate::plan::{MutationPlan, task_root_digest, task_root_name};
+        use crate::process::{ProcessArtifactExecutor, cargo_environment};
+        use std::collections::BTreeSet;
+        use std::ffi::OsString;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        #[derive(Debug)]
+        pub(in crate::adapters::mutation) struct DependencyFixture {
+            pub workspace: TempDir,
+            pub owned: TempDir,
+            pub executor: ProcessArtifactExecutor,
+            pub plan: MutationPlan,
+            pub donor: TempDir,
+            pub immutable: TempDir,
+            pub donor_file: PathBuf,
+            pub frame_files: Vec<(PathBuf, Vec<u8>)>,
+            pub frame_directories: Vec<(PathBuf, BTreeSet<OsString>)>,
+            pub expected_owned_names: BTreeSet<OsString>,
+            pub cargo_stderr: Capture,
+        }
+
+        /// Arranges listings, a completed dependency donor and immutable input frames.
+        pub(in crate::adapters::mutation) fn dependency_fixture(
+            function: &str,
+            payload: &[u8],
+        ) -> DependencyFixture {
+            let workspace = cargo_alias_workspace();
+            let (owned, executor) = artifact_executor(LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target(function)];
+            let plan = mutation_plan_setup_on(&targets, &executor, workspace.path());
+            let (cargo_stderr, lockfile) = native_alias_stderr(workspace.path());
+            fs::write(owned.path().join("Cargo.lock"), &lockfile).expect("arranged owned lockfile");
+            let donor = tempfile::tempdir().expect("private donor");
+            let immutable =
+                fixture_unit(donor.path(), "dependency", "000000000000abcd", &[], false);
+            let donor_file = donor
+                .path()
+                .join("debug/deps/libdependency-000000000000abcd.rlib");
+            fs::write(&donor_file, payload).expect("donor payload");
+            let fingerprint = "dependency-000000000000abcd";
+            let mut frame_files = [
+                format!("debug/.fingerprint/{fingerprint}/lib-dependency"),
+                format!("debug/.fingerprint/{fingerprint}/lib-dependency.json"),
+                format!("debug/deps/{fingerprint}.d"),
+                format!("debug/deps/lib{fingerprint}.rlib"),
+            ]
+            .into_iter()
+            .map(|relative| {
+                let path = donor.path().join(relative);
+                let bytes = fs::read(&path).expect("arranged donor bytes");
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+            frame_files.push((owned.path().join("Cargo.lock"), lockfile));
+            frame_files.push((
+                immutable.path().join("lib.rs"),
+                b"pub fn value() -> u8 { 7 }".to_vec(),
+            ));
+            frame_files.extend(
+                [
+                    "Cargo.toml",
+                    ".cargo/config.toml",
+                    ".cargo/listing.json",
+                    ".cargo/outcomes.json",
+                    "src/bin/fixture_mutants.rs",
+                ]
+                .map(|relative| {
+                    let path = workspace.path().join(relative);
+                    let bytes = fs::read(&path).expect("arranged workspace input");
+                    (path, bytes)
+                }),
+            );
+            let frame_directories = [
+                (donor.path().to_path_buf(), vec!["debug"]),
+                (donor.path().join("debug"), vec![".fingerprint", "deps"]),
+                (donor.path().join("debug/.fingerprint"), vec![fingerprint]),
+                (
+                    donor
+                        .path()
+                        .join("debug/.fingerprint/dependency-000000000000abcd"),
+                    vec!["lib-dependency", "lib-dependency.json"],
+                ),
+                (
+                    donor.path().join("debug/deps"),
+                    vec![
+                        "dependency-000000000000abcd.d",
+                        "libdependency-000000000000abcd.rlib",
+                    ],
+                ),
+                (immutable.path().to_path_buf(), vec!["lib.rs"]),
+            ]
+            .into_iter()
+            .map(|(path, names)| {
+                (
+                    path,
+                    names
+                        .into_iter()
+                        .map(OsString::from)
+                        .collect::<BTreeSet<_>>(),
+                )
+            })
+            .collect();
+            let expected_owned_names = fs::read_dir(owned.path())
+                .expect("arranged owned parent")
+                .map(|entry| entry.expect("arranged entry").file_name())
+                .collect();
+            DependencyFixture {
+                workspace,
+                owned,
+                executor,
+                plan,
+                donor,
+                immutable,
+                donor_file,
+                frame_files,
+                frame_directories,
+                expected_owned_names,
+                cargo_stderr,
+            }
+        }
+
+        /// Configures the real alias child to check then overwrite only its private dependency.
+        /// The existing shared Cargo alias factory and its baseline consumers stay unchanged.
+        pub(in crate::adapters::mutation) fn arrange_private_worker(
+            fixture: &mut DependencyFixture,
+            payload: &[u8],
+        ) {
+            let alias = fixture.workspace.path().join("src/bin/fixture_mutants.rs");
+            let original = fs::read_to_string(&alias).expect("arranged alias source");
+            let marker = "    let jobs = arguments\n";
+            let child_write = r#"    let private = std::path::PathBuf::from(env::var_os("CARGO_TARGET_DIR").expect("private target"))
+        .join("debug/deps/libdependency-000000000000abcd.rlib");
+    assert_eq!(fs::read(&private).expect("dependency before child"), fs::read(".cargo/expected-dependency").expect("expected dependency"));
+    fs::write(private, fs::read(".cargo/private-worker-payload").expect("worker payload")).expect("private worker write");
+"#;
+            let (before, after) = original
+                .split_once(marker)
+                .expect("fixed alias child marker");
+            let configured = format!("{before}{child_write}{marker}{after}");
+            fs::write(&alias, configured.as_bytes()).expect("configured alias");
+            fixture
+                .frame_files
+                .last_mut()
+                .expect("alias source frame")
+                .1 = configured.into_bytes();
+            let expected = fixture.workspace.path().join(".cargo/expected-dependency");
+            let changed = fixture
+                .workspace
+                .path()
+                .join(".cargo/private-worker-payload");
+            let worker = [payload, b"worker"].concat();
+            fs::write(&expected, payload).expect("expected dependency");
+            fs::write(&changed, &worker).expect("worker payload");
+            fixture
+                .frame_files
+                .extend([(expected, payload.to_vec()), (changed, worker)]);
+        }
+
+        /// Arranges an actual failed alias child with a complete baseline refusal document.
+        pub(in crate::adapters::mutation) fn arrange_failed_child(fixture: &mut DependencyFixture) {
+            let alias = fixture.workspace.path().join("src/bin/fixture_mutants.rs");
+            let alias_source = fs::read_to_string(&alias).expect("arranged alias source");
+            let (before, after) = alias_source
+                .rsplit_once("\n}")
+                .expect("fixed alias main end");
+            let configured = format!("{before}\n    process::exit(7);\n}}{after}");
+            assert_ne!(
+                configured, alias_source,
+                "the fixed completion marker must exist"
+            );
+            fs::write(&alias, configured.as_bytes()).expect("failed alias source");
+            let outcomes = fixture.workspace.path().join(".cargo/outcomes.json");
+            let outcome_document = fs::read_to_string(&outcomes).expect("arranged outcomes");
+            let refused =
+                outcome_document.replace("\"summary\":\"Success\"", "\"summary\":\"Unviable\"");
+            assert_ne!(refused, outcome_document, "the fixed baseline must exist");
+            fs::write(&outcomes, refused.as_bytes()).expect("refused baseline fixture");
+            let alias_bytes = &mut fixture
+                .frame_files
+                .iter_mut()
+                .find(|input| input.0 == alias)
+                .expect("exact alias frame")
+                .1;
+            *alias_bytes = configured.into_bytes();
+            let outcome_bytes = &mut fixture
+                .frame_files
+                .iter_mut()
+                .find(|input| input.0 == outcomes)
+                .expect("exact outcome frame")
+                .1;
+            *outcome_bytes = refused.into_bytes();
+        }
+
+        /// Reconstructs the prior copied/overwritten parent without executing a mutation task.
+        pub(in crate::adapters::mutation) fn arrange_existing_parent(
+            fixture: &DependencyFixture,
+            task: &TaskId,
+            payload: &[u8],
+        ) {
+            let root = fixture.owned.path().join(task_root_name(task));
+            let relative = RepositoryPath::invocation_artifact(
+                InvocationArtifactPath::MutationDependencySeed(task_root_digest(task)),
+            );
+            fixture
+                .executor
+                .write_input(relative, &[], OUTCOME_ARTIFACT_LIMIT)
+                .expect("arranged registered parent");
+            let private = root.join("target");
+            seed(
+                fixture.donor.path(),
+                &private,
+                fixture.workspace.path(),
+                &[fixture.immutable.path().to_path_buf()],
+            )
+            .expect("arranged private dependency");
+            fs::write(
+                private.join("debug/deps/libdependency-000000000000abcd.rlib"),
+                [payload, b"worker"].concat(),
+            )
+            .expect("arranged worker bytes");
+            fs::write(root.join("dependency-seed"), b"existing marker").expect("arranged marker");
+        }
+
+        /// Arranges the existing first private copy and the new second copy independently.
+        pub(in crate::adapters::mutation) fn existing_private_frames(
+            owned: &Path,
+            tasks: &[TaskId],
+            payload: &[u8],
+        ) -> [(PathBuf, Vec<u8>, Vec<u8>); 2] {
+            [
+                (
+                    owned.join(task_root_name(tasks.first().expect("first task"))),
+                    [payload, b"worker"].concat(),
+                    b"existing marker".to_vec(),
+                ),
+                (
+                    owned.join(task_root_name(tasks.get(1).expect("second task"))),
+                    payload.to_vec(),
+                    Vec::new(),
+                ),
+            ]
+        }
+
+        /// Independent fixed mutant identity, including both complete spans.
+        fn caught_candidate() -> MutationCandidate {
+            MutationCandidate::new(
+                RepositoryPath::parse("alpha/src/lib.rs").expect("file"),
+                Identifier::parse("double_until").expect("function"),
+                SourceLocation::new(
+                    SourcePosition::new(1, 1).expect("start"),
+                    SourcePosition::new(3, 2).expect("end"),
+                )
+                .expect("function span"),
+                "FnValue".to_owned(),
+                SourceLocation::new(
+                    SourcePosition::new(2, 5).expect("start"),
+                    SourcePosition::new(2, 6).expect("end"),
+                )
+                .expect("mutation span"),
+                "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0".to_owned(),
+                PackageName::parse("alpha").expect("package"),
+                "0".to_owned(),
+                "-> u64".to_owned(),
+            )
+        }
+
+        /// Captures native Cargo diagnostics independently before immutable fixture snapshots.
+        fn native_alias_stderr(workspace: &Path) -> (Capture, Vec<u8>) {
+            let probe = tempfile::tempdir().expect("private native listing probe");
+            let output = Command::new("cargo")
+                .args(["mutants", "--list", "--json"])
+                .current_dir(workspace)
+                .envs(cargo_environment(
+                    &probe.path().join("target"),
+                    &probe.path().join("Cargo.lock"),
+                ))
+                .env("RUSTUP_TOOLCHAIN", "1.98.1")
+                .output()
+                .expect("native fixture listing must run");
+            assert!(
+                output.status.success(),
+                "native fixture listing must succeed"
+            );
+            assert_eq!(
+                output.stdout,
+                fs::read(workspace.join(".cargo/listing.json")).expect("fixed listing bytes")
+            );
+            let diagnostic = String::from_utf8(output.stderr).expect("Cargo diagnostic text");
+            let capture = Capture::new(
+                &diagnostic,
+                u64::try_from(diagnostic.len()).expect("diagnostic byte count"),
+            )
+            .expect("complete bounded Cargo diagnostic");
+            (
+                capture,
+                fs::read(probe.path().join("Cargo.lock")).expect("independent probe lockfile"),
+            )
+        }
+
+        /// Arranges the exact completed child command independently of production builders.
+        fn completed_command(task: &TaskId, owned: &Path, test: &str) -> ExternalCommand {
+            let root = owned.join(task_root_name(task));
+            let arguments = vec![
+                "mutants".to_owned(),
+                "--no-config".to_owned(),
+                "--profile".to_owned(),
+                "test".to_owned(),
+                "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
+                "--cargo-arg=--locked".to_owned(),
+                "--jobs".to_owned(),
+                "1".to_owned(),
+                "--package".to_owned(),
+                "alpha".to_owned(),
+                "--test-tool".to_owned(),
+                "nextest".to_owned(),
+                "--timeout".to_owned(),
+                "120".to_owned(),
+                "--output".to_owned(),
+                root.join("output").to_string_lossy().into_owned(),
+                "--file".to_owned(),
+                "alpha/src/lib.rs".to_owned(),
+                "--re".to_owned(),
+                r"^(?:alpha/src/lib\.rs:2:5: replace double_until \-> u64 with 0)$".to_owned(),
+                "--in-diff".to_owned(),
+                owned
+                    .join("mutation-projection-target-0.diff")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--".to_owned(),
+                "--config-file".to_owned(),
+                owned
+                    .join("rust-test-isolator-nextest.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--ignore-default-filter".to_owned(),
+                "--max-fail=1:immediate".to_owned(),
+                "-E".to_owned(),
+                format!("package(=alpha) & ((binary_id(=alpha) & test(={test})))"),
+            ];
+            ExternalCommand::new("cargo".to_owned(), arguments)
+        }
+
+        /// Arranges complete terminal evidence from fixed arguments, not a production request builder.
+        pub(in crate::adapters::mutation) fn completed_state(
+            task: &TaskId,
+            owned: &Path,
+            test: &str,
+            cargo_stderr: &Capture,
+        ) -> TerminalState {
+            TerminalState::Passed {
+                observation: Observation::captured(Capture::empty(), cargo_stderr.clone())
+                    .with_command(completed_command(task, owned, test))
+                    .with_mutation_evidence(MutationEvidence::new(
+                        vec![caught_candidate()],
+                        Vec::new(),
+                    )),
+            }
+        }
+
+        /// The fixed unit/property contract order and complete expected class evidence.
+        pub(in crate::adapters::mutation) fn completed_outcomes(
+            plan: &MutationPlan,
+            owned: &Path,
+            cargo_stderr: &Capture,
+        ) -> Vec<(TaskId, TerminalState)> {
+            plan.plan()
+                .tasks()
+                .iter()
+                .zip([
+                    "tests::double_until::example",
+                    "proptests::double_until::holds",
+                ])
+                .map(|(task, test)| {
+                    (
+                        task.id().clone(),
+                        completed_state(task.id(), owned, test, cargo_stderr),
+                    )
+                })
+                .collect()
+        }
+
+        /// Arranges the exact baseline-refusal states while retaining each real child command.
+        pub(in crate::adapters::mutation) fn failed_outcomes(
+            plan: &MutationPlan,
+            owned: &Path,
+            cargo_stderr: &Capture,
+        ) -> Vec<(TaskId, TerminalState)> {
+            plan.plan()
+                .tasks()
+                .iter()
+                .zip([
+                    "tests::double_until::example",
+                    "proptests::double_until::holds",
+                ])
+                .map(|(task, test)| {
+                    (
+                        task.id().clone(),
+                        TerminalState::Failed {
+                            observation: Observation::captured(Capture::empty(), cargo_stderr.clone())
+                                .with_command(completed_command(task.id(), owned, test)),
+                            failure: TaskFailure::RunnerFailure {
+                                class: FailureClass::Tooling,
+                                detail: Diagnostic::bounded(
+                                    "mutation outcome accounting failed: the baseline did not report Success",
+                                ),
+                            },
+                        },
+                    )
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
     pub(in crate::adapters::mutation) mod mutation_runner {
         pub(in crate::adapters::mutation) mod execute_with_cancellation {
             use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_setup_on};
+            use super::super::run_mutation_task::{
+                arrange_existing_parent, arrange_failed_child, arrange_private_worker,
+                completed_outcomes, dependency_fixture, existing_private_frames, failed_outcomes,
+            };
             use super::super::{
                 artifact_executor, execution_input, exercise_observed_error_projection, target,
             };
@@ -9486,14 +9959,711 @@ mod tests {
                 Error as MutationError, ExecutionCancellation, GeneratedExecution, MutationRun,
                 MutationRunner,
             };
+            use crate::dependency_seed::Artifacts;
+            use crate::failure::FailureClass;
             use crate::model::mutation::MutationCandidate;
             use crate::model::repository::AbsolutePath;
+            use crate::model::task::Withheld;
             use crate::model::task::{MutationApplicability, Observation, TaskId, TerminalState};
+            use crate::plan::task_root_name;
             use crate::process::{
                 Cancellation, ChildExecution, ChildResult, Completion, Error as ProcessError,
                 GeneratedArtifactCancellation, GeneratedArtifactRequest, GeneratedArtifactResult,
                 ProcessArtifactExecutor,
             };
+            use crate::scheduler::RunnerFailure;
+            use std::collections::BTreeSet;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::io::ErrorKind;
+            use std::thread;
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one public Act retains the complete independent request and filesystem frame inline"
+            )]
+            fn retains_mutation_evidence_and_private_dependency_writes() {
+                let mut fixture = dependency_fixture("double_until", b"dependency");
+                arrange_private_worker(&mut fixture, b"dependency");
+                fixture.expected_owned_names.extend(
+                    fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| OsString::from(task_root_name(task.id()))),
+                );
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let expected =
+                    completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                let runner = MutationRunner::new(
+                    fixture.plan,
+                    fixture.executor,
+                    Artifacts::new(
+                        fixture.donor.path().to_path_buf(),
+                        fixture.workspace.path().to_path_buf(),
+                        vec![fixture.immutable.path().to_path_buf()],
+                    ),
+                )
+                .expect("complete invocation authority");
+
+                let run = runner
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("every admitted task must complete");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    run.analyses()
+                        .iter()
+                        .map(|analysis| analysis.task().clone())
+                        .collect::<Vec<_>>(),
+                    expected_tasks
+                );
+                for task in &expected_tasks {
+                    let target = fixture
+                        .owned
+                        .path()
+                        .join(task_root_name(task))
+                        .join("target");
+                    assert!(
+                        fs::symlink_metadata(
+                            target.join("debug/deps/libdependency-000000000000abcd.rlib")
+                        )
+                        .expect("private dependency kind")
+                        .is_file()
+                    );
+                    assert_eq!(
+                        fs::read(target.join("debug/deps/libdependency-000000000000abcd.rlib"))
+                            .expect("private worker bytes"),
+                        b"dependencyworker"
+                    );
+                    assert_eq!(
+                        fs::read(&fixture.donor_file).expect("unchanged donor"),
+                        b"dependency"
+                    );
+                }
+                assert_eq!(
+                    fs::read(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect("child ledger"),
+                    b"run\nrun\n"
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn retains_mutation_evidence_with_a_missing_dependency_donor() {
+                let mut fixture = dependency_fixture("double_until", b"dependency");
+                fixture.expected_owned_names.extend(
+                    fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| OsString::from(task_root_name(task.id()))),
+                );
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let expected =
+                    completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                let runner = MutationRunner::new(
+                    fixture.plan,
+                    fixture.executor,
+                    Artifacts::new(
+                        fixture.owned.path().join("missing-dependency-donor"),
+                        fixture.workspace.path().to_path_buf(),
+                        vec![fixture.immutable.path().to_path_buf()],
+                    ),
+                )
+                .expect("complete invocation authority");
+
+                let run = runner
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("every admitted task must complete");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    run.analyses()
+                        .iter()
+                        .map(|analysis| analysis.task().clone())
+                        .collect::<Vec<_>>(),
+                    expected_tasks
+                );
+                for task in &expected_tasks {
+                    assert_eq!(
+                        fs::symlink_metadata(
+                            fixture
+                                .owned
+                                .path()
+                                .join(task_root_name(task))
+                                .join("target/debug/deps/libdependency-000000000000abcd.rlib")
+                        )
+                        .expect_err("cold fallback does not fabricate a dependency")
+                        .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+                assert_eq!(
+                    fs::read(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect("child ledger"),
+                    b"run\nrun\n"
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn retains_empty_mutation_evidence_without_a_task_parent() {
+                let fixture = dependency_fixture("untouched", b"dependency");
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let expected = expected_tasks
+                    .iter()
+                    .map(|task| {
+                        (
+                            task.clone(),
+                            TerminalState::NotApplicable {
+                                reason: MutationApplicability::NoGeneratedMutants,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let runner = MutationRunner::new(
+                    fixture.plan,
+                    fixture.executor,
+                    Artifacts::new(
+                        fixture.donor.path().to_path_buf(),
+                        fixture.workspace.path().to_path_buf(),
+                        vec![fixture.immutable.path().to_path_buf()],
+                    ),
+                )
+                .expect("complete invocation authority");
+
+                let run = runner
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("every admitted task must complete");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    run.analyses()
+                        .iter()
+                        .map(|analysis| analysis.task().clone())
+                        .collect::<Vec<_>>(),
+                    expected_tasks
+                );
+                for task in &expected_tasks {
+                    assert_eq!(
+                        fs::symlink_metadata(fixture.owned.path().join(task_root_name(task)))
+                            .expect_err("empty projection creates no task parent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+                assert_eq!(
+                    fs::symlink_metadata(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect_err("empty projection starts no child")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn retains_mutation_evidence_after_dependency_copy_refusal() {
+                let mut fixture = dependency_fixture("double_until", b"dependency");
+                fixture.expected_owned_names.extend(
+                    fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| OsString::from(task_root_name(task.id()))),
+                );
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let expected =
+                    completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                let runner = MutationRunner::new(
+                    fixture.plan,
+                    fixture.executor,
+                    Artifacts::new(
+                        fixture.donor.path().join("missing"),
+                        fixture.workspace.path().to_path_buf(),
+                        vec![fixture.immutable.path().to_path_buf()],
+                    ),
+                )
+                .expect("complete invocation authority");
+
+                let run = runner
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("every admitted task must complete");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    run.analyses()
+                        .iter()
+                        .map(|analysis| analysis.task().clone())
+                        .collect::<Vec<_>>(),
+                    expected_tasks
+                );
+                for task in &expected_tasks {
+                    assert_eq!(
+                        fs::symlink_metadata(
+                            fixture
+                                .owned
+                                .path()
+                                .join(task_root_name(task))
+                                .join("target/debug/deps/libdependency-000000000000abcd.rlib")
+                        )
+                        .expect_err("cold fallback does not fabricate a dependency")
+                        .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+                assert_eq!(
+                    fs::read(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect("child ledger"),
+                    b"run\nrun\n"
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn withholds_mutation_before_dependency_copy() {
+                let fixture = dependency_fixture("double_until", b"dependency");
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let dependencies = Artifacts::new(
+                    fixture.donor.path().to_path_buf(),
+                    fixture.workspace.path().to_path_buf(),
+                    vec![fixture.immutable.path().to_path_buf()],
+                );
+                let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies)
+                    .expect("listing executor binds mutation run");
+                let cancellation = Cancellation::new();
+                cancellation.request();
+
+                let run = runner
+                    .execute_with_cancellation(&cancellation)
+                    .expect("every admitted task has a terminal result");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected_tasks
+                        .iter()
+                        .map(|task| (
+                            task.clone(),
+                            TerminalState::Withheld {
+                                reason: Withheld::Unstarted
+                            }
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                assert!(run.analyses().is_empty());
+                for task in &expected_tasks {
+                    assert_eq!(
+                        fs::symlink_metadata(fixture.owned.path().join(task_root_name(task)))
+                            .expect_err("no task folder, marker, or copy")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+                assert_eq!(
+                    fs::symlink_metadata(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect_err("no child")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn retains_copied_dependencies_after_child_failure() {
+                let mut fixture = dependency_fixture("double_until", b"dependency");
+                arrange_failed_child(&mut fixture);
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                fixture.expected_owned_names.extend(
+                    expected_tasks
+                        .iter()
+                        .map(|task| OsString::from(task_root_name(task))),
+                );
+                let expected =
+                    failed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                let dependencies = Artifacts::new(
+                    fixture.donor.path().to_path_buf(),
+                    fixture.workspace.path().to_path_buf(),
+                    vec![fixture.immutable.path().to_path_buf()],
+                );
+                let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies)
+                    .expect("listing executor binds mutation run");
+                let cancellation = Cancellation::new();
+
+                let run = runner
+                    .execute_with_cancellation(&cancellation)
+                    .expect("every admitted task has a terminal result");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(run.analyses().is_empty());
+                for task in &expected_tasks {
+                    let root = fixture.owned.path().join(task_root_name(task));
+                    let private =
+                        root.join("target/debug/deps/libdependency-000000000000abcd.rlib");
+                    assert!(
+                        fs::symlink_metadata(&private)
+                            .expect("private dependency kind")
+                            .is_file()
+                    );
+                    assert_eq!(
+                        fs::read(&private)
+                            .expect("retained copied bytes")
+                            .as_slice(),
+                        b"dependency"
+                    );
+                    assert_eq!(
+                        fs::read(root.join("dependency-seed")).expect("retained zero byte marker"),
+                        b""
+                    );
+                }
+                assert_eq!(
+                    fs::read(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect("two actual children"),
+                    b"run\nrun\n"
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
+
+            #[test]
+            fn retains_existing_private_dependencies_during_public_execution() {
+                let mut fixture = dependency_fixture("double_until", b"dependency");
+                let expected_tasks = fixture
+                    .plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect::<Vec<_>>();
+                let first = expected_tasks.first().expect("first arranged task");
+                arrange_existing_parent(&fixture, first, b"dependency");
+                fixture.expected_owned_names.extend(
+                    expected_tasks
+                        .iter()
+                        .map(|task| OsString::from(task_root_name(task))),
+                );
+                let expected =
+                    completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                let expected_private_frames =
+                    existing_private_frames(fixture.owned.path(), &expected_tasks, b"dependency");
+                let dependencies = Artifacts::new(
+                    fixture.donor.path().to_path_buf(),
+                    fixture.workspace.path().to_path_buf(),
+                    vec![fixture.immutable.path().to_path_buf()],
+                );
+                let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies)
+                    .expect("listing executor binds mutation run");
+                let cancellation = Cancellation::new();
+
+                let run = runner
+                    .execute_with_cancellation(&cancellation)
+                    .expect("every admitted task has a terminal result");
+
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    run.analyses()
+                        .iter()
+                        .map(|analysis| analysis.task().clone())
+                        .collect::<Vec<_>>(),
+                    expected_tasks.clone()
+                );
+                for (root, expected_bytes, marker_bytes) in &expected_private_frames {
+                    let private =
+                        root.join("target/debug/deps/libdependency-000000000000abcd.rlib");
+                    assert!(
+                        fs::symlink_metadata(&private)
+                            .expect("private dependency kind")
+                            .is_file()
+                    );
+                    assert_eq!(
+                        &fs::read(&private).expect("retained worker bytes"),
+                        expected_bytes
+                    );
+                    assert_eq!(
+                        &fs::read(root.join("dependency-seed")).expect("retained marker"),
+                        marker_bytes
+                    );
+                }
+                assert_eq!(
+                    fs::read(fixture.workspace.path().join(".cargo/outcome-runs"))
+                        .expect("two actual children"),
+                    b"run\nrun\n"
+                );
+                for (path, bytes) in &fixture.frame_files {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame file kind")
+                            .is_file()
+                    );
+                    assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                }
+                for (path, names) in &fixture.frame_directories {
+                    assert!(
+                        fs::symlink_metadata(path)
+                            .expect("frame directory kind")
+                            .is_dir()
+                    );
+                    assert_eq!(
+                        &fs::read_dir(path)
+                            .expect("frame directory")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        names
+                    );
+                }
+                assert_eq!(
+                    fs::read_dir(fixture.owned.path())
+                        .expect("owned parent")
+                        .map(|entry| entry.expect("entry").file_name())
+                        .collect::<BTreeSet<_>>(),
+                    fixture.expected_owned_names
+                );
+            }
 
             #[test]
             fn retains_timeout_guidance_and_total_outcome_accounting() {
@@ -9507,6 +10677,7 @@ mod tests {
                 CancelledBeforeRequest,
                 CancelledGenerated,
                 ProcessFailure,
+                PoisonedStore,
             }
 
             #[expect(
@@ -9624,6 +10795,7 @@ mod tests {
             }
 
             fn execute_for(target_name: &str) -> (MutationRun, Vec<TaskId>) {
+                use crate::adapters::mutation::tests::cold_dependencies;
                 let workspace = cargo_alias_workspace();
                 let (_owned, executor) =
                     artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -9635,7 +10807,8 @@ mod tests {
                     .iter()
                     .map(|task| task.id().clone())
                     .collect();
-                let run = MutationRunner::new(plan, executor)
+                let dependencies = cold_dependencies(&plan);
+                let run = MutationRunner::new(plan, executor, dependencies)
                     .expect("the complete invocation authority must bind")
                     .execute_with_cancellation(&Cancellation::new())
                     .expect("the admitted run must complete");
@@ -9688,6 +10861,51 @@ mod tests {
                 }
             }
 
+            #[expect(
+                clippy::panic,
+                reason = "the test must poison the runner store to exercise finalization refusal"
+            )]
+            fn exercise_poisoned_store() {
+                use crate::adapters::mutation::tests::cold_dependencies;
+                let workspace = cargo_alias_workspace();
+                let (_owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let targets = vec![target("double_until")];
+                let plan = mutation_plan_setup_on(&targets, &executor, workspace.path());
+                let dependencies = cold_dependencies(&plan);
+                let runner = MutationRunner::new(plan, executor, dependencies)
+                    .expect("the listing executor must bind the mutation run");
+                thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let _guard = runner
+                                .analyses
+                                .lock()
+                                .expect("the analysis lock must begin usable");
+                            panic!("poison the runner analysis lock");
+                        })
+                        .join()
+                        .expect_err("the arranged worker must panic");
+                });
+                let expected = RunnerFailure::new(
+                    FailureClass::Internal,
+                    "the mutation analysis lock was poisoned",
+                );
+
+                let error = runner
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect_err("a poisoned runner store must refuse finalization");
+
+                let (outcomes, source) = error.into_parts();
+                assert_eq!(source, expected);
+                assert_eq!(outcomes.len(), 2);
+                assert!(
+                    outcomes
+                        .iter()
+                        .all(|outcome| matches!(outcome.state, TerminalState::Refused { .. }))
+                );
+            }
+
             fn exercise_case(case: ExecutionCase) {
                 match case {
                     ExecutionCase::Empty => exercise_empty(),
@@ -9695,6 +10913,7 @@ mod tests {
                     ExecutionCase::CancelledBeforeRequest => exercise_cancellation(true),
                     ExecutionCase::CancelledGenerated => exercise_cancellation(false),
                     ExecutionCase::ProcessFailure => exercise_process_failure(),
+                    ExecutionCase::PoisonedStore => exercise_poisoned_store(),
                 }
             }
 
@@ -9705,6 +10924,7 @@ mod tests {
                     ExecutionCase::CancelledBeforeRequest,
                     ExecutionCase::CancelledGenerated,
                     ExecutionCase::ProcessFailure,
+                    ExecutionCase::PoisonedStore,
                 ];
                 if reverse {
                     cases.reverse();
@@ -9770,7 +10990,9 @@ mod tests {
                 executor: ProcessArtifactExecutor,
                 expected_error: Option<MutationError>,
             ) {
-                let result = MutationRunner::new(plan, executor);
+                use crate::adapters::mutation::tests::cold_dependencies;
+                let dependencies = cold_dependencies(&plan);
+                let result = MutationRunner::new(plan, executor, dependencies);
                 match expected_error {
                     Some(error) => {
                         assert_eq!(
@@ -10308,6 +11530,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn runs_every_class_with_the_listing_executor_once() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (_owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -10330,7 +11553,8 @@ mod tests {
                 .artifact()
                 .path()
                 .clone();
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
@@ -10412,6 +11636,7 @@ mod tests {
             reason = "the real affine projection oracle asserts one closed end-to-end state"
         )]
         fn projects_one_completed_run_without_discarding_its_authority() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -10425,7 +11650,8 @@ mod tests {
                 .iter()
                 .map(|task| task.id().clone())
                 .collect::<Vec<_>>();
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
@@ -10565,12 +11791,14 @@ mod tests {
             reason = "a completed-analysis fixture becoming empty is an invariant failure"
         )]
         fn derives_a_completed_task_report_without_consuming_analysis() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (_owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
@@ -10736,6 +11964,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn refuses_listing_repository_drift_before_scheduling() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             for boundary in [
                 ListingBoundary::Initial,
                 ListingBoundary::Global,
@@ -10775,7 +12004,8 @@ mod tests {
                     false,
                 )
                 .expect("the drifted plan must remain structurally sealed");
-                let error = MutationRunner::new(plan, executor)
+                let dependencies = cold_dependencies(&plan);
+                let error = MutationRunner::new(plan, executor, dependencies)
                     .expect_err("listing repository drift must refuse before scheduling");
 
                 assert_eq!(error, expected);
@@ -10791,6 +12021,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn refuses_a_symlink_spelling_for_one_listing_repository() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let alias_root = tempdir().expect("the alias root must build");
             let alias = alias_root.path().join("workspace");
@@ -10821,7 +12052,8 @@ mod tests {
                 false,
             )
             .expect("the aliased plan must remain structurally sealed");
-            let error = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let error = MutationRunner::new(plan, executor, dependencies)
                 .expect_err("symlink spelling drift must refuse before scheduling");
 
             assert_eq!(error, expected);
@@ -10885,7 +12117,8 @@ mod tests {
             let (_owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
             let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
-            let mut runner = MutationRunner::new(plan, executor)
+            let dependencies = super::cold_dependencies(&plan);
+            let mut runner = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run");
             let task = runner
                 .plan
@@ -11008,53 +12241,9 @@ mod tests {
         }
 
         #[cfg(unix)]
-        #[expect(
-            clippy::panic,
-            reason = "the test must poison the runner store to exercise finalization refusal"
-        )]
-        #[test]
-        fn refuses_to_finalize_a_runner_with_a_poisoned_analysis_store() {
-            let workspace = cargo_alias_workspace();
-            let (_owned, executor) =
-                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-            let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
-            let runner = MutationRunner::new(plan, executor)
-                .expect("the listing executor must bind the mutation run");
-            thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let _guard = runner
-                            .analyses
-                            .lock()
-                            .expect("the analysis lock must begin usable");
-                        panic!("poison the runner analysis lock");
-                    })
-                    .join()
-                    .expect_err("the arranged worker must panic");
-            });
-            let expected = RunnerFailure::new(
-                FailureClass::Internal,
-                "the mutation analysis lock was poisoned",
-            );
-
-            let error = runner
-                .execute()
-                .expect_err("a poisoned runner store must refuse finalization");
-
-            let (outcomes, source) = error.into_parts();
-            assert_eq!(source, expected);
-            assert_eq!(outcomes.len(), 2);
-            assert!(
-                outcomes
-                    .iter()
-                    .all(|outcome| matches!(outcome.state, TerminalState::Refused { .. }))
-            );
-        }
-
-        #[cfg(unix)]
         #[test]
         fn seals_empty_classes_without_minting_task_paths() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -11069,7 +12258,8 @@ mod tests {
                 .collect::<Vec<_>>();
             let listing_bytes = executor.used_bytes();
 
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
@@ -11132,6 +12322,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn refuses_a_reopened_listing_executor_before_scheduling() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (owned, proving_executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -11148,7 +12339,8 @@ mod tests {
             )
             .expect("the physical root must reopen independently");
 
-            let error = MutationRunner::new(plan, reopened)
+            let dependencies = cold_dependencies(&plan);
+            let error = MutationRunner::new(plan, reopened, dependencies)
                 .expect_err("a fresh executor must not acquire proven listing authority");
 
             assert!(matches!(error, MutationError::ArtifactPath { detail }
@@ -11159,6 +12351,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn refuses_a_split_aggregate_budget_before_scheduling() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let (owned, proving_executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
@@ -11174,7 +12367,8 @@ mod tests {
             )
             .expect("the physical root must reopen independently");
 
-            let error = MutationRunner::new(plan, split)
+            let dependencies = cold_dependencies(&plan);
+            let error = MutationRunner::new(plan, split, dependencies)
                 .expect_err("a split budget must not enter scheduling");
 
             assert!(
@@ -11188,6 +12382,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn fail_fast_stops_after_the_first_decisive_class() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let missed = String::from_utf8(ONE_OUTCOME.to_vec())
                 .expect("the outcome fixture must be UTF-8")
@@ -11215,7 +12410,8 @@ mod tests {
                 .map(|task| task.id().clone())
                 .collect::<Vec<_>>();
 
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the fail-fast mutation run must complete");
@@ -11281,6 +12477,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn continue_mode_retains_every_failed_class_analysis() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let workspace = cargo_alias_workspace();
             let missed = String::from_utf8(ONE_OUTCOME.to_vec())
                 .expect("the outcome fixture must be UTF-8")
@@ -11308,7 +12505,8 @@ mod tests {
                 .map(|task| task.id().clone())
                 .collect::<Vec<_>>();
 
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the continuing mutation run must complete");
@@ -13106,6 +14304,7 @@ fn main() {
         #[cfg(unix)]
         #[test]
         fn all_tasks_without_generated_mutants_report_not_applicable() {
+            use crate::adapters::mutation::tests::cold_dependencies;
             let targets = vec![target("untouched")];
             let listing_workspace = cargo_alias_workspace();
             fs::write(listing_workspace.path().join(".cargo/listing.json"), "[]")
@@ -13117,7 +14316,8 @@ fn main() {
             let snapshot = mutation_snapshot(listing_workspace.path(), owned.path(), tree);
             let expected_inventory = initial_listing_root_inventory();
 
-            let run = MutationRunner::new(plan, executor)
+            let dependencies = cold_dependencies(&plan);
+            let run = MutationRunner::new(plan, executor, dependencies)
                 .expect("the empty listing authority must bind the mutation run")
                 .execute()
                 .expect("the non-applicable mutation run must complete");
@@ -14671,9 +15871,563 @@ mod proptests {
     #[cfg(unix)]
     mod mutation_runner {
         mod execute_with_cancellation {
+            use crate::adapters::mutation::MutationRunner;
             use crate::adapters::mutation::tests::mutation_runner::execute_with_cancellation::exercise;
             use crate::adapters::mutation::tests::plan_mutation::exercise_accounting;
+            use crate::adapters::mutation::tests::run_mutation_task::{
+                arrange_existing_parent, arrange_failed_child, arrange_private_worker,
+                completed_outcomes, dependency_fixture, existing_private_frames, failed_outcomes,
+            };
+            use crate::dependency_seed::Artifacts;
+            use crate::model::task::{MutationApplicability, TerminalState, Withheld};
+            use crate::plan::task_root_name;
+            use crate::process::Cancellation;
+            use proptest::collection::vec;
             use proptest::prelude::*;
+            use std::collections::BTreeSet;
+            use std::ffi::OsString;
+            use std::fs;
+            use std::io::ErrorKind;
+
+            // Each leaf generates 1..32 payload bytes with cap 4.
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_mutation_evidence_and_private_dependency_writes(payload in vec(any::<u8>(), 1..32)) {
+                    let mut fixture = dependency_fixture("double_until", &payload);
+                    arrange_private_worker(&mut fixture, &payload);
+                    fixture.expected_owned_names.extend(
+                        fixture
+                            .plan
+                            .plan()
+                            .tasks()
+                            .iter()
+                            .map(|task| OsString::from(task_root_name(task.id()))),
+                    );
+                    let expected_tasks = fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| task.id().clone())
+                        .collect::<Vec<_>>();
+                    let expected = completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                    let runner = MutationRunner::new(
+                        fixture.plan,
+                        fixture.executor,
+                        Artifacts::new(
+                            fixture.donor.path().to_path_buf(),
+                            fixture.workspace.path().to_path_buf(),
+                            vec![fixture.immutable.path().to_path_buf()],
+                        ),
+                    )
+                    .expect("complete invocation authority");
+
+                    let run = runner
+                        .execute_with_cancellation(&Cancellation::new())
+                        .expect("every admitted task must complete");
+
+                    prop_assert_eq!(
+                        run.outcomes()
+                            .iter()
+                            .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    let actual_analysis_tasks = run.analyses()
+                            .iter()
+                            .map(|analysis| analysis.task().clone())
+                            .collect::<Vec<_>>();
+                    prop_assert_eq!(&actual_analysis_tasks, &expected_tasks);
+                    for task in &expected_tasks {
+                        let target = fixture
+                            .owned
+                            .path()
+                            .join(task_root_name(task))
+                            .join("target");
+                        prop_assert!(
+                            fs::symlink_metadata(target.join("debug/deps/libdependency-000000000000abcd.rlib"))
+                                .expect("private dependency kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(
+                            fs::read(target.join("debug/deps/libdependency-000000000000abcd.rlib"))
+                                .expect("private worker bytes"),
+                            [payload.as_slice(), b"worker"].concat()
+                        );
+                        let actual_dependency_bytes = fs::read(&fixture.donor_file)
+                                .expect("unchanged donor");
+                        prop_assert_eq!(actual_dependency_bytes.as_slice(), payload.as_slice());
+                    }
+                    prop_assert_eq!(
+                        fs::read(fixture.workspace.path().join(".cargo/outcome-runs")).expect("child ledger"),
+                        b"run\nrun\n"
+                    );
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_mutation_evidence_with_a_missing_dependency_donor(payload in vec(any::<u8>(), 1..32)) {
+                    let mut fixture = dependency_fixture("double_until", &payload);
+                    fixture.expected_owned_names.extend(
+                        fixture
+                            .plan
+                            .plan()
+                            .tasks()
+                            .iter()
+                            .map(|task| OsString::from(task_root_name(task.id()))),
+                    );
+                    let expected_tasks = fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| task.id().clone())
+                        .collect::<Vec<_>>();
+                    let expected = completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                    let runner = MutationRunner::new(fixture.plan, fixture.executor, Artifacts::new(fixture.owned.path().join("missing-dependency-donor"), fixture.workspace.path().to_path_buf(), vec![fixture.immutable.path().to_path_buf()]))
+                        .expect("complete invocation authority");
+
+                    let run = runner
+                        .execute_with_cancellation(&Cancellation::new())
+                        .expect("every admitted task must complete");
+
+                    prop_assert_eq!(
+                        run.outcomes()
+                            .iter()
+                            .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    let actual_analysis_tasks = run.analyses()
+                            .iter()
+                            .map(|analysis| analysis.task().clone())
+                            .collect::<Vec<_>>();
+                    prop_assert_eq!(&actual_analysis_tasks, &expected_tasks);
+                    for task in &expected_tasks {
+                        prop_assert_eq!(
+                            fs::symlink_metadata(
+                                fixture
+                                    .owned
+                                    .path()
+                                    .join(task_root_name(task))
+                                    .join("target/debug/deps/libdependency-000000000000abcd.rlib")
+                            )
+                            .expect_err("cold fallback does not fabricate a dependency")
+                            .kind(),
+                            ErrorKind::NotFound
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read(fixture.workspace.path().join(".cargo/outcome-runs")).expect("child ledger"),
+                        b"run\nrun\n"
+                    );
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_empty_mutation_evidence_without_a_task_parent(payload in vec(any::<u8>(), 1..32)) {
+                    let fixture = dependency_fixture("untouched", &payload);
+                    let expected_tasks = fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| task.id().clone())
+                        .collect::<Vec<_>>();
+                    let expected = expected_tasks
+                        .iter()
+                        .map(|task| {
+                            (
+                                task.clone(),
+                                TerminalState::NotApplicable {
+                                    reason: MutationApplicability::NoGeneratedMutants,
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let runner = MutationRunner::new(
+                        fixture.plan,
+                        fixture.executor,
+                        Artifacts::new(
+                            fixture.donor.path().to_path_buf(),
+                            fixture.workspace.path().to_path_buf(),
+                            vec![fixture.immutable.path().to_path_buf()],
+                        ),
+                    )
+                    .expect("complete invocation authority");
+
+                    let run = runner
+                        .execute_with_cancellation(&Cancellation::new())
+                        .expect("every admitted task must complete");
+
+                    prop_assert_eq!(
+                        run.outcomes()
+                            .iter()
+                            .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    let actual_analysis_tasks = run.analyses()
+                            .iter()
+                            .map(|analysis| analysis.task().clone())
+                            .collect::<Vec<_>>();
+                    prop_assert_eq!(&actual_analysis_tasks, &expected_tasks);
+                    for task in &expected_tasks {
+                        prop_assert_eq!(
+                            fs::symlink_metadata(fixture.owned.path().join(task_root_name(task)))
+                                .expect_err("empty projection creates no task parent")
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::symlink_metadata(fixture.workspace.path().join(".cargo/outcome-runs"))
+                            .expect_err("empty projection starts no child")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_mutation_evidence_after_dependency_copy_refusal(payload in vec(any::<u8>(), 1..32)) {
+                    let mut fixture = dependency_fixture("double_until", &payload);
+                    fixture.expected_owned_names.extend(
+                        fixture
+                            .plan
+                            .plan()
+                            .tasks()
+                            .iter()
+                            .map(|task| OsString::from(task_root_name(task.id()))),
+                    );
+                    let expected_tasks = fixture
+                        .plan
+                        .plan()
+                        .tasks()
+                        .iter()
+                        .map(|task| task.id().clone())
+                        .collect::<Vec<_>>();
+                    let expected = completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                    let runner = MutationRunner::new(
+                        fixture.plan,
+                        fixture.executor,
+                        Artifacts::new(
+                            fixture.donor.path().join("missing"),
+                            fixture.workspace.path().to_path_buf(),
+                            vec![fixture.immutable.path().to_path_buf()],
+                        ),
+                    )
+                    .expect("complete invocation authority");
+
+                    let run = runner
+                        .execute_with_cancellation(&Cancellation::new())
+                        .expect("every admitted task must complete");
+
+                    prop_assert_eq!(
+                        run.outcomes()
+                            .iter()
+                            .map(|outcome| (outcome.task.id().clone(), outcome.state.clone()))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    let actual_analysis_tasks = run.analyses()
+                            .iter()
+                            .map(|analysis| analysis.task().clone())
+                            .collect::<Vec<_>>();
+                    prop_assert_eq!(&actual_analysis_tasks, &expected_tasks);
+                    for task in &expected_tasks {
+                        prop_assert_eq!(
+                            fs::symlink_metadata(
+                                fixture
+                                    .owned
+                                    .path()
+                                    .join(task_root_name(task))
+                                    .join("target/debug/deps/libdependency-000000000000abcd.rlib")
+                            )
+                            .expect_err("cold fallback does not fabricate a dependency")
+                            .kind(),
+                            ErrorKind::NotFound
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read(fixture.workspace.path().join(".cargo/outcome-runs")).expect("child ledger"),
+                        b"run\nrun\n"
+                    );
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_withholds_mutation_before_dependency_copy(payload in vec(any::<u8>(), 1..32)) {
+                    let fixture = dependency_fixture("double_until", payload.as_slice());
+                    let expected_tasks = fixture.plan.plan().tasks().iter().map(|task| task.id().clone()).collect::<Vec<_>>();
+                    let dependencies = Artifacts::new(fixture.donor.path().to_path_buf(), fixture.workspace.path().to_path_buf(), vec![fixture.immutable.path().to_path_buf()]);
+                    let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies).expect("listing executor binds mutation run");
+                    let cancellation = Cancellation::new();
+                    cancellation.request();
+
+                    let run = runner.execute_with_cancellation(&cancellation).expect("every admitted task has a terminal result");
+
+                    prop_assert_eq!(run.outcomes().iter().map(|outcome| (outcome.task.id().clone(), outcome.state.clone())).collect::<Vec<_>>(), expected_tasks.iter().map(|task| (task.clone(), TerminalState::Withheld { reason: Withheld::Unstarted })).collect::<Vec<_>>());
+                    prop_assert!(run.analyses().is_empty());
+                    for task in &expected_tasks {
+                        prop_assert_eq!(fs::symlink_metadata(fixture.owned.path().join(task_root_name(task))).expect_err("no task folder, marker, or copy").kind(), ErrorKind::NotFound);
+                    }
+                    prop_assert_eq!(fs::symlink_metadata(fixture.workspace.path().join(".cargo/outcome-runs")).expect_err("no child").kind(), ErrorKind::NotFound);
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_copied_dependencies_after_child_failure(payload in vec(any::<u8>(), 1..32)) {
+                    let mut fixture = dependency_fixture("double_until", payload.as_slice());
+                    arrange_failed_child(&mut fixture);
+                    let expected_tasks = fixture.plan.plan().tasks().iter().map(|task| task.id().clone()).collect::<Vec<_>>();
+                    fixture.expected_owned_names.extend(expected_tasks.iter().map(|task| OsString::from(task_root_name(task))));
+                    let expected = failed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                    let dependencies = Artifacts::new(fixture.donor.path().to_path_buf(), fixture.workspace.path().to_path_buf(), vec![fixture.immutable.path().to_path_buf()]);
+                    let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies).expect("listing executor binds mutation run");
+                    let cancellation = Cancellation::new();
+
+                    let run = runner.execute_with_cancellation(&cancellation).expect("every admitted task has a terminal result");
+
+                    prop_assert_eq!(run.outcomes().iter().map(|outcome| (outcome.task.id().clone(), outcome.state.clone())).collect::<Vec<_>>(), expected);
+                    prop_assert!(run.analyses().is_empty());
+                    for task in &expected_tasks {
+                        let root = fixture.owned.path().join(task_root_name(task));
+                        let private = root.join("target/debug/deps/libdependency-000000000000abcd.rlib");
+                        prop_assert!(fs::symlink_metadata(&private).expect("private dependency kind").is_file());
+                        let copied = fs::read(&private).expect("retained copied bytes");
+                        prop_assert_eq!(copied.as_slice(), payload.as_slice());
+                        prop_assert_eq!(fs::read(root.join("dependency-seed")).expect("retained zero byte marker"), b"");
+                    }
+                    prop_assert_eq!(fs::read(fixture.workspace.path().join(".cargo/outcome-runs")).expect("two actual children"), b"run\nrun\n");
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+                #[test]
+                #[expect(clippy::expect_used, reason = "the property owns exact arranged filesystem and mutation-driver observations")]
+                fn preserves_retains_existing_private_dependencies_during_public_execution(payload in vec(any::<u8>(), 1..32)) {
+                    let mut fixture = dependency_fixture("double_until", payload.as_slice());
+                    let expected_tasks = fixture.plan.plan().tasks().iter().map(|task| task.id().clone()).collect::<Vec<_>>();
+                    let first = expected_tasks.first().expect("first arranged task");
+                    arrange_existing_parent(&fixture, first, payload.as_slice());
+                    fixture.expected_owned_names.extend(expected_tasks.iter().map(|task| OsString::from(task_root_name(task))));
+                    let expected = completed_outcomes(&fixture.plan, fixture.owned.path(), &fixture.cargo_stderr);
+                    let expected_private_frames = existing_private_frames(fixture.owned.path(), &expected_tasks, payload.as_slice());
+                    let dependencies = Artifacts::new(fixture.donor.path().to_path_buf(), fixture.workspace.path().to_path_buf(), vec![fixture.immutable.path().to_path_buf()]);
+                    let runner = MutationRunner::new(fixture.plan, fixture.executor, dependencies).expect("listing executor binds mutation run");
+                    let cancellation = Cancellation::new();
+
+                    let run = runner.execute_with_cancellation(&cancellation).expect("every admitted task has a terminal result");
+
+                    prop_assert_eq!(run.outcomes().iter().map(|outcome| (outcome.task.id().clone(), outcome.state.clone())).collect::<Vec<_>>(), expected);
+                    prop_assert_eq!(run.analyses().iter().map(|analysis| analysis.task().clone()).collect::<Vec<_>>(), expected_tasks.clone());
+                    for (root, expected_bytes, marker_bytes) in &expected_private_frames {
+                        let private = root.join("target/debug/deps/libdependency-000000000000abcd.rlib");
+                        prop_assert!(fs::symlink_metadata(&private).expect("private dependency kind").is_file());
+                        prop_assert_eq!(&fs::read(&private).expect("retained worker bytes"), expected_bytes);
+                        prop_assert_eq!(&fs::read(root.join("dependency-seed")).expect("retained marker"), marker_bytes);
+                    }
+                    prop_assert_eq!(fs::read(fixture.workspace.path().join(".cargo/outcome-runs")).expect("two actual children"), b"run\nrun\n");
+                    for (path, bytes) in &fixture.frame_files {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame file kind")
+                                .is_file()
+                        );
+                        prop_assert_eq!(&fs::read(path).expect("frame file bytes"), bytes);
+                    }
+                    for (path, names) in &fixture.frame_directories {
+                        prop_assert!(
+                            fs::symlink_metadata(path)
+                                .expect("frame directory kind")
+                                .is_dir()
+                        );
+                        prop_assert_eq!(
+                            &fs::read_dir(path)
+                                .expect("frame directory")
+                                .map(|entry| entry.expect("entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            names
+                        );
+                    }
+                    prop_assert_eq!(
+                        fs::read_dir(fixture.owned.path())
+                            .expect("owned parent")
+                            .map(|entry| entry.expect("entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        fixture.expected_owned_names
+                    );
+                }
+            }
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(2))]
