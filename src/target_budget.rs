@@ -19,6 +19,9 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
+/// Per-file ceiling shared by bounded reading and byte admission.
+const CONTROL_READ_LIMIT: u64 = 8 * 1024 * 1024;
+
 /// Finite filesystem and control work for one dependency target or cache snapshot.
 #[derive(Debug)]
 pub(crate) struct TargetBudget<'root> {
@@ -144,19 +147,26 @@ impl<'root> TargetBudget<'root> {
     reason = "open and bounded-read errors retain their original cause through composition"
 )]
 fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
-    const LIMIT: u64 = 8 * 1024 * 1024;
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("control must be a regular file"));
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
-        .and_then(|_length| {
-            if !u64::try_from(bytes.len()).is_ok_and(|length| length <= LIMIT) {
-                return Err(invalid("control exceeds read bound"));
-            }
-            Ok(bytes)
-        })
+        .and_then(|file| file.take(CONTROL_READ_LIMIT + 1).read_to_end(&mut bytes))
+        .and_then(|_length| bounded_control_bytes(bytes))
+}
+
+/// Keeps opaque control bytes within the reader's admission limit.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the file reader owns control byte admission"
+)]
+fn bounded_control_bytes(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if u64::try_from(bytes.len()).is_ok_and(|length| length <= CONTROL_READ_LIMIT) {
+        Ok(bytes)
+    } else {
+        Err(invalid("control exceeds read bound"))
+    }
 }
 
 /// Carries a bounded admission refusal with the original I/O category.
