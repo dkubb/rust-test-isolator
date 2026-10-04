@@ -216,13 +216,6 @@ impl Seed {
     clippy::redundant_pub_crate,
     reason = "the pipeline consumes this private cache lifecycle operation"
 )]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "inventory is the first cache lifecycle consumer"
-    )
-)]
 pub(crate) fn reuse_dependencies<T, E>(
     seed: Option<&Seed>,
     target: &Path,

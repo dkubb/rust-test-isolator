@@ -2368,7 +2368,8 @@ where
                         &git,
                         &executor,
                         &workspace_path,
-                        DiscoveryContext::new(&root, &owned_root, snapshot.build_configuration()),
+                        DiscoveryContext::new(&root, &owned_root, snapshot.build_configuration())
+                            .with_seed(seed.as_ref()),
                         inputs.checkout(),
                         selection,
                         cancellation,
@@ -3872,6 +3873,8 @@ struct DiscoveryContext<'invocation> {
     owned: &'invocation AbsolutePath,
     /// The effective Cargo axes whose compiler cfg is discovered.
     build: &'invocation BuildConfiguration,
+    /// Optional pristine dependency authority for compiler configuration discovery.
+    seed: Option<&'invocation build_cache::Seed>,
 }
 
 /// Returns one source while retaining the first source-reader refusal.
@@ -3904,7 +3907,15 @@ impl<'invocation> DiscoveryContext<'invocation> {
             repository,
             owned,
             build,
+            seed: None,
         }
+    }
+    /// Attaches the admitted cache without changing discovery's source authority.
+    #[inline]
+    #[must_use]
+    const fn with_seed(mut self, seed: Option<&'invocation build_cache::Seed>) -> Self {
+        self.seed = seed;
+        self
     }
 }
 
@@ -4079,7 +4090,7 @@ fn current_inventory_from_inputs<'runner>(
 /// Acquires one final discovery and its normalized schema-V9 selection.
 #[expect(
     clippy::return_and_then,
-    reason = "selection arms compose their own fallible discovery without an intermediate partial state"
+    reason = "the unchanged source projection chain retains its refusal ordering inside the cache operation"
 )]
 fn selected_discovery_for_run<'runner>(
     git: &'runner dyn Runner,
@@ -4090,77 +4101,85 @@ fn selected_discovery_for_run<'runner>(
     resolved_selection: ResolvedTargetSelection,
     cancellation: &Cancellation,
 ) -> Result<(CapturedDiscovery<'runner>, RunSelection), RunFailure> {
-    let inputs = acquire_discovery_inputs(executor, directory, context, cancellation)?;
-    match resolved_selection {
-        ResolvedTargetSelection::AllFunctions => {
-            current_inventory_from_inputs(git, checkout, &inputs.targets, &inputs.configurations)
-                .and_then(|(current, snapshot)| {
-                    current
-                        .select_all()
-                        .map_err(before_report_current_projection)
-                        .map(|all| {
-                            let evidence = RunSelection::AllFunctions {
-                                selected: all.selected.clone(),
-                                excluded: all.excluded.clone(),
-                            };
-                            (
-                                CapturedDiscovery {
-                                    discovery: all.discovery,
-                                    snapshot,
-                                },
-                                evidence,
-                            )
-                        })
-                })
-        }
-        ResolvedTargetSelection::Change { selector, change } => {
-            changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
-                .map(|captured| (captured, RunSelection::change(selector)))
-        }
-        ResolvedTargetSelection::Functions { functions } => current_functions_from_inputs(
-            git,
-            checkout,
-            &inputs.targets,
-            &inputs.configurations,
-            &functions,
-        )
-        .map(|(current, resolved, snapshot)| {
-            let function_selection = select_current(&current, resolved);
-            let evidence = RunSelection::functions(&function_selection);
-            (
-                CapturedDiscovery {
-                    discovery: function_selection.discovery().clone(),
-                    snapshot,
-                },
-                evidence,
+    let cache = context.seed;
+    let target = PathBuf::from(context.owned.to_string()).join("configuration-target");
+    build_cache::reuse_dependencies(cache, &target, cancellation, |_prepared| {
+        let inputs = acquire_discovery_inputs(executor, directory, context, cancellation)?;
+        match resolved_selection {
+            ResolvedTargetSelection::AllFunctions => current_inventory_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
             )
-        }),
-        ResolvedTargetSelection::ChangedFunctions {
-            selector,
-            functions,
-            change,
-        } => current_functions_from_inputs(
-            git,
-            checkout,
-            &inputs.targets,
-            &inputs.configurations,
-            &functions,
-        )
-        .and_then(|(_current, resolved, _current_snapshot)| {
-            changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
-                .map(|changed| {
-                    let function_selection = intersect_changed(changed.discovery(), resolved);
-                    let evidence = RunSelection::changed_functions(selector, &function_selection);
-                    (
-                        CapturedDiscovery {
-                            discovery: function_selection.discovery().clone(),
-                            snapshot: changed.snapshot,
-                        },
-                        evidence,
-                    )
-                })
-        }),
-    }
+            .and_then(|(current, snapshot)| {
+                current
+                    .select_all()
+                    .map_err(before_report_current_projection)
+                    .map(|all| {
+                        let evidence = RunSelection::AllFunctions {
+                            selected: all.selected.clone(),
+                            excluded: all.excluded.clone(),
+                        };
+                        (
+                            CapturedDiscovery {
+                                discovery: all.discovery,
+                                snapshot,
+                            },
+                            evidence,
+                        )
+                    })
+            }),
+            ResolvedTargetSelection::Change { selector, change } => {
+                changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
+                    .map(|captured| (captured, RunSelection::change(selector)))
+            }
+            ResolvedTargetSelection::Functions { functions } => current_functions_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
+                &functions,
+            )
+            .map(|(current, resolved, snapshot)| {
+                let function_selection = select_current(&current, resolved);
+                let evidence = RunSelection::functions(&function_selection);
+                (
+                    CapturedDiscovery {
+                        discovery: function_selection.discovery().clone(),
+                        snapshot,
+                    },
+                    evidence,
+                )
+            }),
+            ResolvedTargetSelection::ChangedFunctions {
+                selector,
+                functions,
+                change,
+            } => current_functions_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
+                &functions,
+            )
+            .and_then(|(_current, resolved, _current_snapshot)| {
+                changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
+                    .map(|changed| {
+                        let function_selection = intersect_changed(changed.discovery(), resolved);
+                        let evidence =
+                            RunSelection::changed_functions(selector, &function_selection);
+                        (
+                            CapturedDiscovery {
+                                discovery: function_selection.discovery().clone(),
+                                snapshot: changed.snapshot,
+                            },
+                            evidence,
+                        )
+                    })
+            }),
+        }
+    })
 }
 
 /// Preserves one module-graph refusal with its path-specific Git acquisition.
