@@ -1,4 +1,4 @@
-//! Copies recognized immutable leaf libraries into private Cargo targets.
+//! Copies recognized immutable dependency libraries into private Cargo targets.
 #![expect(
     clippy::implicit_return,
     clippy::question_mark_used,
@@ -31,11 +31,11 @@ pub(crate) fn immutable_roots(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Copies only fixed-layout, immutable leaf library units into a fresh target.
+/// Copies only fixed-layout, immutable library dependency closures into a fresh target.
 /// Unknown formats remain cold; the donor is never a writable worker target.
 #[expect(
     clippy::too_many_lines,
-    reason = "one complete leaf admission precedes atomic publication"
+    reason = "one complete dependency closure admission precedes atomic publication"
 )]
 #[expect(
     clippy::return_and_then,
@@ -87,8 +87,9 @@ pub(crate) fn seed(
     let mut budget = TargetBudget::new(source, 2 * 1024 * 1024 * 1024);
     let mut profiles = Vec::new();
     dependency_profiles(source, &mut profiles, &mut budget)?;
-    let mut payloads = Vec::new();
+    let mut units = BTreeMap::new();
     let mut hashes = BTreeSet::new();
+    let mut identities = BTreeSet::new();
     for profile in profiles {
         let deps = profile.join("deps");
         let fingerprints = profile.join(".fingerprint");
@@ -131,6 +132,39 @@ pub(crate) fn seed(
                                 .then_some(())
                                 .ok_or_else(|| invalid("fingerprint must be a real directory"))
                         })?;
+                        let control = fingerprint.join(format!("lib-{crate_name}.json"));
+                        // A workspace test/binary unit has no library control to decode.
+                        // Unknown immutable units still refuse the entire seed.
+                        if fs::symlink_metadata(&control)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            && fs::symlink_metadata(fingerprint.join(format!("lib-{crate_name}")))
+                                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            && !immutable_sources(
+                                &deps,
+                                stem,
+                                workspace,
+                                source,
+                                immutable,
+                                &mut budget,
+                            )?
+                        {
+                            let identity = non_library_identity(fingerprint, &mut budget)?;
+                            if !identities.insert(identity) {
+                                return Err(invalid("ambiguous Cargo dependency identity"));
+                            }
+                            continue;
+                        }
+                        let dependencies = fingerprint_dependencies(&control, &mut budget)?;
+                        let identity = fingerprint_value(&control, &mut budget)?;
+                        if !identities.insert(identity) {
+                            return Err(invalid("ambiguous Cargo dependency identity"));
+                        }
+                        if ["so", "dylib", "dll"]
+                            .iter()
+                            .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
+                        {
+                            continue;
+                        }
                         if !immutable_sources(
                             &deps,
                             stem,
@@ -139,32 +173,6 @@ pub(crate) fn seed(
                             immutable,
                             &mut budget,
                         )? {
-                            continue;
-                        }
-                        let control = fingerprint.join(format!("lib-{crate_name}.json"));
-                        let json: serde_json::Value =
-                            serde_json::from_slice(&budget.read_control(&control)?)
-                                .map_err(|_source| invalid("malformed Cargo fingerprint"))?;
-                        if json
-                            .get("deps")
-                            .and_then(serde_json::Value::as_array)
-                            .is_none_or(|dependencies| !dependencies.is_empty())
-                        {
-                            continue;
-                        }
-                        let identity =
-                            budget.read_control(&fingerprint.join(format!("lib-{crate_name}")))?;
-                        if identity.len() != 16
-                            || !identity
-                                .iter()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-                        {
-                            continue;
-                        }
-                        if ["so", "dylib", "dll"]
-                            .iter()
-                            .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
-                        {
                             continue;
                         }
                         let mut unit = vec![path.clone()];
@@ -200,7 +208,7 @@ pub(crate) fn seed(
                                 budget.read_control(&file)?;
                                 unit.push(file);
                             }
-                            payloads.extend(unit);
+                            units.insert(identity, (dependencies, unit));
                             Ok(())
                         })?;
                     }
@@ -209,6 +217,27 @@ pub(crate) fn seed(
             },
         )?;
     }
+    loop {
+        let excluded = units
+            .iter()
+            .filter_map(|(identity, unit)| {
+                unit.0
+                    .iter()
+                    .any(|dependency| !units.contains_key(dependency))
+                    .then_some(*identity)
+            })
+            .collect::<Vec<_>>();
+        if excluded.is_empty() {
+            break;
+        }
+        for identity in excluded {
+            units.remove(&identity);
+        }
+    }
+    let payloads = units
+        .into_values()
+        .flat_map(|(_dependencies, files)| files)
+        .collect::<Vec<_>>();
     if payloads.is_empty() {
         return Err(invalid("no relocatable dependency units"));
     }
@@ -293,6 +322,60 @@ fn canonical_directory(directory: &Path) -> io::Result<()> {
                 .then_some(())
                 .ok_or_else(|| invalid("leaf containers must be canonical real directories"))
         })
+}
+
+/// Recognizes one workspace non-library control before decoding its graph and identity.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed owns exclusion of workspace unit identities"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn non_library_identity(fingerprint: &Path, budget: &mut TargetBudget<'_>) -> io::Result<u64> {
+    budget.read_directory(fingerprint).and_then(|entries| {
+        let controls = entries
+            .into_iter()
+            .map(|control_entry| control_entry.path())
+            .filter(|control_path| {
+                control_path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect::<Vec<_>>();
+        let mut candidates = controls.iter();
+        let excluded = candidates
+            .next()
+            .ok_or_else(|| invalid("unknown non-library unit control"))?;
+        if candidates.next().is_some() {
+            return Err(invalid("ambiguous non-library unit control"));
+        }
+        let name = excluded
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("unknown non-library unit control"))?;
+        if ![
+            "test-lib-",
+            "bin-",
+            "test-bin-",
+            "test-integration-test-",
+            "example-",
+        ]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|target| {
+                !target.is_empty()
+                    && target
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+        }) {
+            return Err(invalid("unknown non-library unit control"));
+        }
+        fingerprint_dependencies(excluded, budget)?;
+        fingerprint_value(excluded, budget)
+    })
 }
 
 /// Refuses links and special nodes at both admission and late copy validation.
@@ -422,8 +505,58 @@ fn unit_fingerprints(
     })
 }
 
+/// Reads Cargo's four-field dependency tuples without assuming unknown layouts.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "the four Cargo tuple fields are borrowed; the paired ref-patterns lint forbids explicit ref bindings"
+)]
+fn fingerprint_dependencies(path: &Path, budget: &mut TargetBudget<'_>) -> io::Result<Vec<u64>> {
+    let json: serde_json::Value = serde_json::from_slice(&budget.read_control(path)?)
+        .map_err(|_error| invalid("malformed Cargo fingerprint JSON"))?;
+    let dependencies = json
+        .get("deps")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| invalid("missing Cargo dependency graph"))?;
+    dependencies
+        .iter()
+        .map(|dependency| {
+            let tuple = dependency
+                .as_array()
+                .ok_or_else(|| invalid("malformed Cargo dependency"))?;
+            let [package, name, public, fingerprint] = tuple.as_slice() else {
+                return Err(invalid("unknown Cargo dependency shape"));
+            };
+            if !package.is_u64() || !name.is_string() || !public.is_boolean() {
+                return Err(invalid("unknown Cargo dependency shape"));
+            }
+            fingerprint
+                .as_u64()
+                .ok_or_else(|| invalid("unknown Cargo dependency shape"))
+        })
+        .collect()
+}
+
+/// Reads the unit fingerprint paired with Cargo's JSON dependency graph.
+fn fingerprint_value(path: &Path, budget: &mut TargetBudget<'_>) -> io::Result<u64> {
+    let value = String::from_utf8(budget.read_control(&path.with_extension(""))?)
+        .map_err(|_source| invalid("non-Unicode Cargo unit fingerprint"))?;
+    if value.len() != 16 {
+        return Err(invalid("unknown Cargo fingerprint encoding"));
+    }
+    value
+        .bytes()
+        .try_fold(0, |fingerprint: u64, byte| {
+            let digit = match byte {
+                b'0'..=b'9' => byte.wrapping_sub(b'0'),
+                b'a'..=b'f' => byte.wrapping_sub(b'a').wrapping_add(10),
+                _ => return Err(invalid("unknown Cargo fingerprint encoding")),
+            };
+            Ok(fingerprint.wrapping_shl(4) | u64::from(digit))
+        })
+        .map(u64::swap_bytes)
+}
+
 /// Refuses unknown depinfo syntax rather than guessing source authority.
-#[expect(clippy::single_call_fn, reason = "seed is the sole admission boundary")]
 fn immutable_sources(
     parent: &Path,
     stem: &str,
@@ -637,13 +770,15 @@ mod tests {
         use std::env::temp_dir;
         use std::ffi::OsString;
         use std::fs;
+        use std::io;
         #[cfg(unix)]
         use std::io::Error;
         use std::io::ErrorKind;
+        #[cfg(target_os = "linux")]
+        use std::os::unix::ffi::OsStringExt;
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
         use std::path::{Path, PathBuf};
-
         const HASH: u64 = 0xdddd_dddd_dddd_dddd;
         pub(in crate::dependency_seed) struct SeedInputFrames {
             pub directories: Vec<(PathBuf, BTreeSet<OsString>)>,
@@ -723,6 +858,30 @@ mod tests {
             pub root: PathBuf,
             pub worker: PathBuf,
             pub workspace: tempfile::TempDir,
+        }
+
+        pub(in crate::dependency_seed) struct GraphFixture {
+            pub _temporary: tempfile::TempDir,
+            pub consumer: tempfile::TempDir,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub expected: Vec<u8>,
+            pub fingerprint: PathBuf,
+            pub origin: tempfile::TempDir,
+            pub root: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct ClosureFixture {
+            pub _indirect: tempfile::TempDir,
+            pub _middle: tempfile::TempDir,
+            pub _missing: tempfile::TempDir,
+            pub _origin: tempfile::TempDir,
+            pub _plain: tempfile::TempDir,
+            pub _temporary: tempfile::TempDir,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub immutable: Vec<PathBuf>,
+            pub root: PathBuf,
         }
 
         pub(in crate::dependency_seed) struct UnknownFixture {
@@ -2273,7 +2432,7 @@ mod tests {
             seed_refusal_fixture(
                 admission,
                 workspace,
-                &Error::new(ErrorKind::InvalidData, "malformed Cargo fingerprint"),
+                &Error::new(ErrorKind::InvalidData, "malformed Cargo fingerprint JSON"),
                 frames,
             )
         }
@@ -2337,7 +2496,7 @@ mod tests {
             seed_refusal_fixture(
                 admission,
                 workspace,
-                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                &Error::new(ErrorKind::InvalidData, "missing Cargo dependency graph"),
                 frames,
             )
         }
@@ -2397,7 +2556,7 @@ mod tests {
             seed_refusal_fixture(
                 admission,
                 workspace,
-                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                &Error::new(ErrorKind::InvalidData, "unknown Cargo fingerprint encoding"),
                 frames,
             )
         }
@@ -2461,7 +2620,7 @@ mod tests {
             seed_refusal_fixture(
                 admission,
                 workspace,
-                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                &Error::new(ErrorKind::InvalidData, "unknown Cargo fingerprint encoding"),
                 frames,
             )
         }
@@ -3480,6 +3639,375 @@ mod tests {
             assert_eq!(
                 fs::symlink_metadata(parent)
                     .expect_err("parent remains absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_non_library_unit_without_json_control() {
+            let fixture = admission_fixture(HASH);
+            let identity = fixture.control.join("lib-dependency");
+            let retained = fs::read(&identity).expect("unit identity");
+            fs::rename(&identity, fixture.control.join("test-lib-dependency"))
+                .expect("workspace identity");
+            fs::remove_file(fixture.control.join("lib-dependency.json"))
+                .expect("missing JSON control");
+            let depinfo = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[OsString::from("test-lib-dependency")],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(&fixture.donor, &fixture.worker, fixture.source.path(), &[])
+                .expect_err("unknown workspace unit control");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unknown non-library unit control");
+            assert_eq!(
+                fs::read(fixture.control.join("test-lib-dependency")).expect("unchanged identity"),
+                retained
+            );
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refuses_non_unicode_non_library_control_name() {
+            let fixture = admission_fixture(HASH);
+            let unknown = fixture
+                .control
+                .join(OsString::from_vec(b"test-lib-\xff.json".to_vec()));
+            let json = fs::read(fixture.control.join("lib-dependency.json"))
+                .expect("donor dependency graph");
+            fs::rename(fixture.control.join("lib-dependency.json"), &unknown)
+                .expect("non-Unicode workspace control");
+            fs::rename(
+                fixture.control.join("lib-dependency"),
+                fixture.control.join("test-lib-dependency"),
+            )
+            .expect("workspace identity");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from_vec(b"test-lib-\xff.json".to_vec()),
+                    OsString::from("test-lib-dependency"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(&fixture.donor, &fixture.worker, fixture.source.path(), &[])
+                .expect_err("unknown workspace unit name");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unknown non-library unit control");
+            assert_eq!(fs::read(unknown).expect("unchanged control"), json);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_non_library_unit_with_malformed_dependency_graph() {
+            let fixture = admission_fixture(HASH);
+            let json = fixture.control.join("test-lib-dependency.json");
+            let malformed = b"{\"deps\":[[1,\"dependency\",false]]}";
+            fs::rename(fixture.control.join("lib-dependency.json"), &json)
+                .expect("workspace dependency graph");
+            fs::write(&json, malformed).expect("malformed dependency tuple");
+            fs::rename(
+                fixture.control.join("lib-dependency"),
+                fixture.control.join("test-lib-dependency"),
+            )
+            .expect("workspace identity");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("test-lib-dependency"),
+                    OsString::from("test-lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(&fixture.donor, &fixture.worker, fixture.source.path(), &[])
+                .expect_err("unknown workspace dependency shape");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unknown Cargo dependency shape");
+            assert_eq!(fs::read(json).expect("unchanged control"), malformed);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_non_library_unit_with_malformed_depinfo() {
+            let fixture = admission_fixture(HASH);
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    fixture.control.join(format!("lib-dependency{suffix}")),
+                    fixture.control.join(format!("test-lib-dependency{suffix}")),
+                )
+                .expect("workspace control");
+            }
+            let malformed = b"missing-rule-delimiter";
+            fs::write(&fixture.depinfo, malformed).expect("malformed depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("test-lib-dependency"),
+                    OsString::from("test-lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(&fixture.donor, &fixture.worker, fixture.source.path(), &[])
+                .expect_err("unknown workspace source authority");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "missing rule delimiter");
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                malformed
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_non_unicode_unit_identity() {
+            let fixture = admission_fixture(HASH);
+            let identity = fixture.control.join("lib-dependency");
+            let mut malformed = [b'0'; 16];
+            *malformed.last_mut().expect("last fingerprint byte") = 0xff;
+            fs::write(&identity, malformed).expect("non-Unicode fingerprint");
+            let depinfo = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("non-Unicode unit fingerprint");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "non-Unicode Cargo unit fingerprint");
+            assert_eq!(fs::read(identity).expect("unchanged identity"), malformed);
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .donor
+                        .join(format!("debug/deps/libdependency-{HASH:016x}.rlib"))
+                )
+                .expect("unchanged donor artifact"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
                     .kind(),
                 ErrorKind::NotFound
             );
@@ -6103,6 +6631,721 @@ mod tests {
             }
         }
 
+        pub(in crate::dependency_seed) fn excludes_workspace_test_library_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "test-lib-workspace";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn excludes_workspace_binary_fixture() -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "bin-dashed-target";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn excludes_workspace_test_binary_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "test-bin-dashed-target";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn excludes_workspace_integration_test_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "test-integration-test-interrupt";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn excludes_workspace_example_fixture() -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "example-demo";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_unknown_workspace_target_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "unknown-workspace";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_ambiguous_workspace_target_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "test-lib-workspace";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+
+            fs::write(control_root.join("bin-extra.json"), b"{}").expect("ambiguous control");
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_short_dependency_tuple_fixture() -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::write(
+                    fingerprint.join("lib-consumer.json"),
+                    b"{\"deps\":[[1,\"origin\",false]]}",
+                )
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_nonnumeric_dependency_reference_fixture()
+        -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::write(
+                    fingerprint.join("lib-consumer.json"),
+                    b"{\"deps\":[[1,\"origin\",false,\"unknown\"]]}",
+                )
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_invalid_unit_identity_fixture() -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            { fs::write(fingerprint.join("lib-consumer"), b"invalid") }
+                .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_macro_identity_alias_fixture() -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], true);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_mutable_identity_alias_fixture() -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_partial_mutable_library_alias_fixture()
+        -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+
+            fs::remove_file(
+                donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin.json"),
+            )
+            .expect("incomplete mutable library control");
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_workspace_test_identity_alias_fixture()
+        -> GraphFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {
+                let origin_control = donor.join("debug/.fingerprint/origin-cccccccccccccccc");
+                for suffix in ["", ".json"] {
+                    fs::rename(
+                        origin_control.join(format!("lib-origin{suffix}")),
+                        origin_control.join(format!("test-lib-origin{suffix}")),
+                    )
+                    .expect("excluded mutable test unit identity alias");
+                }
+            }
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn copies_immutable_dependency_closure_fixture()
+        -> ClosureFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let middle = fixture_unit(&donor, "middle", "bbbbbbbbbbbbbbbb", &["origin"], false);
+            let indirect = fixture_unit(&donor, "indirect", "aaaaaaaaaaaaaaaa", &["middle"], false);
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let missing = fixture_unit(&donor, "missing", "eeeeeeeeeeeeeeee", &["absent"], false);
+            let mut immutable = vec![
+                middle.path().to_path_buf(),
+                indirect.path().to_path_buf(),
+                plain.path().to_path_buf(),
+                missing.path().to_path_buf(),
+            ];
+
+            immutable.push(origin.path().to_path_buf());
+
+            ClosureFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _origin: origin,
+                _middle: middle,
+                _indirect: indirect,
+                _plain: plain,
+                _missing: missing,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn prunes_mutable_dependency_closure_fixture()
+        -> ClosureFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let middle = fixture_unit(&donor, "middle", "bbbbbbbbbbbbbbbb", &["origin"], false);
+            let indirect = fixture_unit(&donor, "indirect", "aaaaaaaaaaaaaaaa", &["middle"], false);
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let missing = fixture_unit(&donor, "missing", "eeeeeeeeeeeeeeee", &["absent"], false);
+            let immutable = vec![
+                middle.path().to_path_buf(),
+                indirect.path().to_path_buf(),
+                plain.path().to_path_buf(),
+                missing.path().to_path_buf(),
+            ];
+            {}
+
+            ClosureFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _origin: origin,
+                _middle: middle,
+                _indirect: indirect,
+                _plain: plain,
+                _missing: missing,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn prunes_macro_dependency_closure_fixture() -> ClosureFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], true);
+            let middle = fixture_unit(&donor, "middle", "bbbbbbbbbbbbbbbb", &["origin"], false);
+            let indirect = fixture_unit(&donor, "indirect", "aaaaaaaaaaaaaaaa", &["middle"], false);
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let missing = fixture_unit(&donor, "missing", "eeeeeeeeeeeeeeee", &["absent"], false);
+            let mut immutable = vec![
+                middle.path().to_path_buf(),
+                indirect.path().to_path_buf(),
+                plain.path().to_path_buf(),
+                missing.path().to_path_buf(),
+            ];
+
+            immutable.push(origin.path().to_path_buf());
+
+            ClosureFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _origin: origin,
+                _middle: middle,
+                _indirect: indirect,
+                _plain: plain,
+                _missing: missing,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn prunes_mutable_macro_dependency_closure_fixture()
+        -> ClosureFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], true);
+            let middle = fixture_unit(&donor, "middle", "bbbbbbbbbbbbbbbb", &["origin"], false);
+            let indirect = fixture_unit(&donor, "indirect", "aaaaaaaaaaaaaaaa", &["middle"], false);
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let missing = fixture_unit(&donor, "missing", "eeeeeeeeeeeeeeee", &["absent"], false);
+            let immutable = vec![
+                middle.path().to_path_buf(),
+                indirect.path().to_path_buf(),
+                plain.path().to_path_buf(),
+                missing.path().to_path_buf(),
+            ];
+            {}
+
+            ClosureFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _origin: origin,
+                _middle: middle,
+                _indirect: indirect,
+                _plain: plain,
+                _missing: missing,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn unknown_non_library_fixture(
+            bytes: &[u8],
+        ) -> UnknownFixture {
+            let fixture = admission_fixture(0xabcd);
+            fs::write(
+                fixture
+                    .donor
+                    .join("debug/deps/libdependency-000000000000abcd.rlib"),
+                bytes,
+            )
+            .expect("payload");
+            let independent = fixture_unit(
+                &fixture.donor,
+                "independent",
+                "000000000000abcf",
+                &[],
+                false,
+            );
+            // Keep the second immutable source alive together with the primary donor owner.
+            let control = fixture.control.clone();
+            fs::rename(
+                control.join("lib-dependency"),
+                control.join("test-lib-dependency"),
+            )
+            .expect("test identity");
+            fs::rename(
+                control.join("lib-dependency.json"),
+                control.join("test-lib-dependency.json"),
+            )
+            .expect("test control");
+            UnknownFixture {
+                fixture,
+                independent,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_duplicate_unit_identity_fixture() -> GraphFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
         #[cfg(unix)]
         #[test]
         fn refuses_non_unicode_depinfo() {
@@ -7222,6 +8465,7 @@ mod tests {
                     .is_dir()
             );
         }
+
         #[cfg(unix)]
         #[test]
         fn refuses_symlinked_library_control() {
@@ -7276,6 +8520,7 @@ mod tests {
                     .is_symlink()
             );
         }
+
         #[test]
         fn refuses_exact_control_aggregate_exhaustion() {
             let fixture = control_budget_fixture(0);
@@ -7332,6 +8577,7 @@ mod tests {
                 ErrorKind::NotFound
             );
         }
+
         #[test]
         fn refuses_individual_control_ceiling_plus_one() {
             let fixture = control_budget_fixture(1);
@@ -7388,6 +8634,7 @@ mod tests {
                 ErrorKind::NotFound
             );
         }
+
         #[test]
         fn admits_exact_aggregate_control_bytes() {
             let bytes: &[u8] = b"control";
@@ -7486,6 +8733,7 @@ mod tests {
                 ErrorKind::NotFound
             );
         }
+
         #[test]
         fn refuses_aggregate_control_byte_after_ceiling() {
             let bytes: &[u8] = b"control";
@@ -7566,7 +8814,7 @@ mod tests {
             identity_bytes.push(b'x');
             let remaining = 0;
             let json_length = limit
-                .checked_sub(depinfo.len())
+                .checked_sub(0)
                 .expect("depinfo charge")
                 .checked_sub(remaining)
                 .expect("identity remainder");
@@ -7636,6 +8884,7 @@ mod tests {
                     .is_dir()
             );
         }
+
         #[test]
         fn refuses_identity_control_with_one_byte_short_aggregate() {
             let bytes: &[u8] = b"control";
@@ -7651,7 +8900,7 @@ mod tests {
                 .checked_sub(1)
                 .expect("nonempty identity");
             let json_length = limit
-                .checked_sub(depinfo.len())
+                .checked_sub(0)
                 .expect("depinfo charge")
                 .checked_sub(remaining)
                 .expect("identity remainder");
@@ -7721,6 +8970,7 @@ mod tests {
                     .is_dir()
             );
         }
+
         #[test]
         fn refuses_a_missing_indexed_fingerprint() {
             let fixture = admission_fixture(HASH);
@@ -8027,233 +9277,64 @@ mod tests {
             );
         }
 
-        pub(in crate::dependency_seed) fn excludes_workspace_test_library_fixture()
-        -> WorkspaceFixture {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let worker = root.join("worker");
-            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
-            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(
-                &donor,
-                "consumer",
-                "aaaaaaaaaaaaaaaa",
-                &["workspace"],
-                false,
-            );
-            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
-            let name = "test-lib-workspace";
-            for suffix in ["", ".json"] {
-                fs::rename(
-                    control_root.join(format!("lib-workspace{suffix}")),
-                    control_root.join(format!("{name}{suffix}")),
-                )
-                .expect("workspace target control");
-            }
-            {}
-
-            WorkspaceFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                worker,
-                plain,
-                workspace,
-                consumer,
-                control_root,
-                name,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn excludes_workspace_binary_fixture() -> WorkspaceFixture {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let worker = root.join("worker");
-            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
-            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(
-                &donor,
-                "consumer",
-                "aaaaaaaaaaaaaaaa",
-                &["workspace"],
-                false,
-            );
-            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
-            let name = "bin-dashed-target";
-            for suffix in ["", ".json"] {
-                fs::rename(
-                    control_root.join(format!("lib-workspace{suffix}")),
-                    control_root.join(format!("{name}{suffix}")),
-                )
-                .expect("workspace target control");
-            }
-            {}
-
-            WorkspaceFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                worker,
-                plain,
-                workspace,
-                consumer,
-                control_root,
-                name,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn excludes_workspace_test_binary_fixture()
-        -> WorkspaceFixture {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let worker = root.join("worker");
-            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
-            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(
-                &donor,
-                "consumer",
-                "aaaaaaaaaaaaaaaa",
-                &["workspace"],
-                false,
-            );
-            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
-            let name = "test-bin-dashed-target";
-            for suffix in ["", ".json"] {
-                fs::rename(
-                    control_root.join(format!("lib-workspace{suffix}")),
-                    control_root.join(format!("{name}{suffix}")),
-                )
-                .expect("workspace target control");
-            }
-            {}
-
-            WorkspaceFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                worker,
-                plain,
-                workspace,
-                consumer,
-                control_root,
-                name,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn excludes_workspace_integration_test_fixture()
-        -> WorkspaceFixture {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let worker = root.join("worker");
-            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
-            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(
-                &donor,
-                "consumer",
-                "aaaaaaaaaaaaaaaa",
-                &["workspace"],
-                false,
-            );
-            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
-            let name = "test-integration-test-interrupt";
-            for suffix in ["", ".json"] {
-                fs::rename(
-                    control_root.join(format!("lib-workspace{suffix}")),
-                    control_root.join(format!("{name}{suffix}")),
-                )
-                .expect("workspace target control");
-            }
-            {}
-
-            WorkspaceFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                worker,
-                plain,
-                workspace,
-                consumer,
-                control_root,
-                name,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn excludes_workspace_example_fixture() -> WorkspaceFixture {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let worker = root.join("worker");
-            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
-            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(
-                &donor,
-                "consumer",
-                "aaaaaaaaaaaaaaaa",
-                &["workspace"],
-                false,
-            );
-            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
-            let name = "example-demo";
-            for suffix in ["", ".json"] {
-                fs::rename(
-                    control_root.join(format!("lib-workspace{suffix}")),
-                    control_root.join(format!("{name}{suffix}")),
-                )
-                .expect("workspace target control");
-            }
-            {}
-
-            WorkspaceFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                worker,
-                plain,
-                workspace,
-                consumer,
-                control_root,
-                name,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn unknown_non_library_fixture(
-            bytes: &[u8],
-        ) -> UnknownFixture {
-            let fixture = admission_fixture(0xabcd);
-            fs::write(
-                fixture
-                    .donor
-                    .join("debug/deps/libdependency-000000000000abcd.rlib"),
-                bytes,
-            )
-            .expect("payload");
-            let independent = fixture_unit(
-                &fixture.donor,
-                "independent",
-                "000000000000abcf",
-                &[],
-                false,
-            );
-            // Keep the second immutable source alive together with the primary donor owner.
-            let control = fixture.control.clone();
+        #[test]
+        fn refuses_an_empty_known_non_library_target() {
+            let fixture = admission_fixture(HASH);
+            let rejected = fixture.control.join("bin-.json");
+            fs::rename(fixture.control.join("lib-dependency.json"), &rejected)
+                .expect("non-library control");
             fs::rename(
-                control.join("lib-dependency"),
-                control.join("test-lib-dependency"),
+                fixture.control.join("lib-dependency"),
+                rejected.with_extension(""),
             )
-            .expect("test identity");
+            .expect("non-library digest");
+            let before = fs::read(&rejected).expect("control before refusal");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[]);
+            assert_eq!(
+                result.expect_err("refused admission").to_string(),
+                "unknown non-library unit control"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(&rejected).expect("control retained"), before);
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+        }
+
+        #[test]
+        fn refuses_an_invalid_known_non_library_target() {
+            let fixture = admission_fixture(HASH);
+            let rejected = fixture.control.join("test-bin-a.b.json");
+            fs::rename(fixture.control.join("lib-dependency.json"), &rejected)
+                .expect("non-library control");
             fs::rename(
-                control.join("lib-dependency.json"),
-                control.join("test-lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                rejected.with_extension(""),
             )
-            .expect("test control");
-            UnknownFixture {
-                fixture,
-                independent,
-            }
+            .expect("non-library digest");
+            let before = fs::read(&rejected).expect("control before refusal");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[]);
+            assert_eq!(
+                result.expect_err("refused admission").to_string(),
+                "unknown non-library unit control"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(&rejected).expect("control retained"), before);
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
         }
 
         #[test]
@@ -8512,6 +9593,446 @@ mod tests {
         }
 
         #[test]
+        fn refuses_unknown_workspace_target() {
+            let fixture = refuses_unknown_workspace_target_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let worker = fixture.worker.clone();
+            let plain = &fixture.plain;
+            let workspace = &fixture.workspace;
+            let consumer = &fixture.consumer;
+            let control_root = fixture.control_root.clone();
+            let name = fixture.name;
+
+            let result = seed(
+                &donor,
+                &worker,
+                &root,
+                &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+            );
+
+            assert_eq!(result.expect_err("refused control").to_string(), {
+                "unknown non-library unit control"
+            });
+            assert_eq!(
+                fs::symlink_metadata(worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(workspace.path().join("lib.rs").exists());
+            assert!(control_root.join(format!("{name}.json")).exists());
+        }
+
+        #[test]
+        fn refuses_ambiguous_workspace_target() {
+            let fixture = refuses_ambiguous_workspace_target_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let worker = fixture.worker.clone();
+            let plain = &fixture.plain;
+            let workspace = &fixture.workspace;
+            let consumer = &fixture.consumer;
+            let control_root = fixture.control_root.clone();
+            let name = fixture.name;
+
+            let result = seed(
+                &donor,
+                &worker,
+                &root,
+                &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+            );
+
+            assert_eq!(result.expect_err("refused control").to_string(), {
+                "ambiguous non-library unit control"
+            });
+            assert_eq!(
+                fs::symlink_metadata(worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(workspace.path().join("lib.rs").exists());
+            assert!(control_root.join(format!("{name}.json")).exists());
+        }
+
+        #[test]
+        fn refuses_short_dependency_tuple() {
+            let fixture = refuses_short_dependency_tuple_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_nonnumeric_dependency_reference() {
+            let fixture = refuses_nonnumeric_dependency_reference_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_invalid_unit_identity() {
+            let fixture = refuses_invalid_unit_identity_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_macro_identity_alias() {
+            let fixture = refuses_macro_identity_alias_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_mutable_identity_alias() {
+            let fixture = refuses_mutable_identity_alias_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_partial_mutable_library_alias() {
+            let fixture = refuses_partial_mutable_library_alias_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn refuses_workspace_test_identity_alias() {
+            let fixture = refuses_workspace_test_identity_alias_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn copies_immutable_dependency_closure() {
+            let fixture = copies_immutable_dependency_closure_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            seed(&donor, &destination, &root, &immutable).expect("safe closure");
+            for (name, hash) in [
+                ("origin", "cccccccccccccccc"),
+                ("middle", "bbbbbbbbbbbbbbbb"),
+                ("indirect", "aaaaaaaaaaaaaaaa"),
+            ] {
+                let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                assert!(destination.join(library).exists());
+            }
+            assert_eq!(
+                fs::symlink_metadata(
+                    destination.join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")
+                )
+                .expect_err("no published entry")
+                .kind(),
+                ErrorKind::NotFound
+            );
+            let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+            assert_eq!(
+                fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                b"dependency"
+            );
+            fs::write(destination.join(plain_library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn prunes_mutable_dependency_closure() {
+            let fixture = prunes_mutable_dependency_closure_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            seed(&donor, &destination, &root, &immutable).expect("safe closure");
+            for (name, hash) in [
+                ("origin", "cccccccccccccccc"),
+                ("middle", "bbbbbbbbbbbbbbbb"),
+                ("indirect", "aaaaaaaaaaaaaaaa"),
+            ] {
+                let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                assert!(!destination.join(library).exists());
+            }
+            assert_eq!(
+                fs::symlink_metadata(
+                    destination.join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")
+                )
+                .expect_err("no published entry")
+                .kind(),
+                ErrorKind::NotFound
+            );
+            let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+            assert_eq!(
+                fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                b"dependency"
+            );
+            fs::write(destination.join(plain_library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn prunes_macro_dependency_closure() {
+            let fixture = prunes_macro_dependency_closure_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            seed(&donor, &destination, &root, &immutable).expect("safe closure");
+            for (name, hash) in [
+                ("origin", "cccccccccccccccc"),
+                ("middle", "bbbbbbbbbbbbbbbb"),
+                ("indirect", "aaaaaaaaaaaaaaaa"),
+            ] {
+                let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                assert!(!destination.join(library).exists());
+            }
+            assert_eq!(
+                fs::symlink_metadata(
+                    destination.join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")
+                )
+                .expect_err("no published entry")
+                .kind(),
+                ErrorKind::NotFound
+            );
+            let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+            assert_eq!(
+                fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                b"dependency"
+            );
+            fs::write(destination.join(plain_library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn prunes_mutable_macro_dependency_closure() {
+            let fixture = prunes_mutable_macro_dependency_closure_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let immutable = fixture.immutable;
+
+            seed(&donor, &destination, &root, &immutable).expect("safe closure");
+            for (name, hash) in [
+                ("origin", "cccccccccccccccc"),
+                ("middle", "bbbbbbbbbbbbbbbb"),
+                ("indirect", "aaaaaaaaaaaaaaaa"),
+            ] {
+                let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                assert!(!destination.join(library).exists());
+            }
+            assert_eq!(
+                fs::symlink_metadata(
+                    destination.join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")
+                )
+                .expect_err("no published entry")
+                .kind(),
+                ErrorKind::NotFound
+            );
+            let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+            assert_eq!(
+                fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                b"dependency"
+            );
+            fs::write(destination.join(plain_library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
         fn refuses_unknown_immutable_non_library() {
             let bytes: &[u8] = b"original";
             let fixture = unknown_non_library_fixture(bytes);
@@ -8554,6 +10075,802 @@ mod tests {
                 )
                 .expect("primary donor"),
                 bytes
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_floating_zero_in_the_unsigned_package_field() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[0.0,"",false,0]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("unknown Cargo dependency shape")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_floating_zero_in_the_unsigned_fingerprint_field() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[0,"",false,0.0]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("unknown Cargo dependency shape")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_a_negative_integer_in_the_unsigned_package_field() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[-1,"",false,0]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("unknown Cargo dependency shape")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_a_negative_integer_in_the_unsigned_fingerprint_field() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[0,"",false,-1]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("unknown Cargo dependency shape")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_a_five_element_array_in_the_fingerprint_field() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[0,"",false,[0,0,0,0,0]]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("unknown Cargo dependency shape")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_a_nonarray_dependency_before_a_valid_tuple() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[0,[0,"",false,0]]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("malformed Cargo dependency")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "direct seed assertions follow fallible filesystem arrangement"
+        )]
+        fn refuses_a_nonarray_dependency_after_a_valid_tuple() -> io::Result<()> {
+            let fixture = admission_fixture(0);
+            let source = fixture.source.path();
+            let owned = fixture.owned.path();
+            let control = fixture.control.join("lib-dependency.json");
+            let expected_control = br#"{"deps":[[0,"",false,0],0]}"#;
+            let expected_tag = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+            fs::write(&control, expected_control)?;
+            fs::write(fixture.donor.join("CACHEDIR.TAG"), expected_tag)?;
+            let expected_depinfo = fs::read(&fixture.depinfo)?;
+            let expected_identity = fs::read(fixture.control.join("lib-dependency"))?;
+            let paths = [
+                "debug/deps/dependency-0000000000000000.d",
+                "debug/deps/libdependency-0000000000000000.rlib",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency.json",
+                "debug/.fingerprint/dependency-0000000000000000/lib-dependency",
+                "CACHEDIR.TAG",
+            ];
+            let expected_bytes = [
+                expected_depinfo,
+                b"dependency".to_vec(),
+                expected_control.to_vec(),
+                expected_identity,
+                expected_tag.to_vec(),
+            ];
+            let directories = [
+                ("", 2),
+                ("debug", 2),
+                ("debug/deps", 2),
+                ("debug/.fingerprint", 1),
+                ("debug/.fingerprint/dependency-0000000000000000", 2),
+            ];
+            let immutable = [source.to_path_buf()];
+
+            let result = seed(&fixture.donor, &fixture.worker, owned, &immutable);
+
+            let error = result.expect_err("the malformed dependency tuple refuses publication");
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (
+                    ErrorKind::InvalidData,
+                    String::from("malformed Cargo dependency")
+                ),
+            );
+            let observed = paths
+                .iter()
+                .map(|relative| {
+                    let path = fixture.donor.join(relative);
+                    Ok((fs::read(&path)?, fs::symlink_metadata(path)?.is_file()))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            let expected = expected_bytes
+                .into_iter()
+                .map(|bytes| (bytes, true))
+                .collect::<Vec<_>>();
+            assert_eq!(observed, expected);
+            let tree = directories
+                .iter()
+                .map(|&(relative, _)| {
+                    let path = fixture.donor.join(relative);
+                    Ok((
+                        fs::symlink_metadata(&path)?.is_dir(),
+                        fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?.len(),
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(tree, directories.map(|(_, count)| (true, count)));
+            assert_eq!(fs::canonicalize(&fixture.donor)?, fixture.donor);
+            let source_file = source.join("lib.rs");
+            assert_eq!(
+                (
+                    fs::read(&source_file)?,
+                    fs::symlink_metadata(source_file)?.is_file()
+                ),
+                (b"pub fn value() -> u8 { 7 }".to_vec(), true),
+            );
+            assert!(fs::symlink_metadata(source)?.is_dir());
+            assert_eq!(fs::canonicalize(source)?, source);
+            let source_entries = fs::read_dir(source)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(source_entries, [OsString::from("lib.rs")]);
+            let owned_entries = fs::read_dir(owned)?
+                .map(|entry| entry.map(|directory_entry| directory_entry.file_name()))
+                .collect::<io::Result<Vec<_>>>()?;
+            assert_eq!(owned_entries, [OsString::from("donor")]);
+            assert!(fs::symlink_metadata(owned)?.is_dir());
+            assert_eq!(fs::canonicalize(owned)?, owned);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no published worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        fn refuses_duplicate_unit_identity() {
+            let fixture = refuses_duplicate_unit_identity_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
+                b"dependency"
             );
         }
     }
@@ -9984,7 +12301,7 @@ mod proptests {
             let mut identity_bytes = bytes;
             identity_bytes.push(b'x');
             let remaining = 0;
-            let json_length = limit.checked_sub(depinfo.len()).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
+            let json_length = limit.checked_sub(0).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
             let mut json = vec![b' '; json_length];
             let prefix = b"{\"deps\":[]}";
             json.get_mut(..prefix.len()).expect("JSON room").copy_from_slice(prefix);
@@ -10006,6 +12323,7 @@ mod proptests {
             assert!(fs::symlink_metadata(fixture.owned.path()).expect("workspace retained").is_dir());
             }
         }
+
         proptest! {
             #![proptest_config(Config::with_cases(16))]
             #[test]
@@ -10018,7 +12336,7 @@ mod proptests {
             let mut identity_bytes = bytes;
             identity_bytes.push(b'x');
             let remaining = identity_bytes.len().checked_sub(1).expect("nonempty identity");
-            let json_length = limit.checked_sub(depinfo.len()).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
+            let json_length = limit.checked_sub(0).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
             let mut json = vec![b' '; json_length];
             let prefix = b"{\"deps\":[]}";
             json.get_mut(..prefix.len()).expect("JSON room").copy_from_slice(prefix);
@@ -10040,6 +12358,7 @@ mod proptests {
             assert!(fs::symlink_metadata(fixture.owned.path()).expect("workspace retained").is_dir());
             }
         }
+
         proptest! {
          #![proptest_config(Config::with_cases(16))]
          #[test]
@@ -10125,6 +12444,7 @@ mod proptests {
             assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
             }
         }
+
         proptest! {
             #![proptest_config(Config::with_cases(16))]
             #[test]
@@ -10183,6 +12503,7 @@ mod proptests {
             assert!(fs::symlink_metadata(control).expect("control kind retained").is_dir());
             }
         }
+
         #[cfg(unix)]
         proptest! {
             #![proptest_config(Config::with_cases(16))]
@@ -10212,6 +12533,7 @@ mod proptests {
             assert!(fs::symlink_metadata(control).expect("control kind retained").is_symlink());
             }
         }
+
         #[cfg(unix)]
         proptest! {
             #![proptest_config(Config::with_cases(16))]
@@ -10625,6 +12947,15 @@ mod proptests {
             }
         }
 
+        const CASE_0: u8 = 0;
+        const CASE_1: u8 = 1;
+        const CASE_2: u8 = 2;
+        const CASE_3: u8 = 3;
+        const CASE_4: u8 = 4;
+        const CASE_5: u8 = 5;
+        const CASE_6: u8 = 6;
+        const CASE_7: u8 = 7;
+        const CASE_8: u8 = 8;
         proptest! {
             #![proptest_config(Config::with_cases(16))]
             #[test]
@@ -10888,12 +13219,41 @@ mod proptests {
          }
         }
 
-        const CASE_0: u8 = 0;
-        const CASE_1: u8 = 1;
-        const CASE_2: u8 = 2;
-        const CASE_3: u8 = 3;
-        const CASE_4: u8 = 4;
-        const CASE_5: u8 = 5;
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_an_empty_known_non_library_target(hash in any::<u64>()) {
+                let fixture = super::super::tests::seed::admission_fixture(hash);
+                let rejected = fixture.control.join("bin-.json");
+                fs::rename(fixture.control.join("lib-dependency.json"), &rejected).expect("non-library control");
+                fs::rename(fixture.control.join("lib-dependency"), rejected.with_extension(""))
+                    .expect("non-library digest");
+                let before = fs::read(&rejected).expect("control before refusal");
+                let result = super::super::seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[]);
+                assert_eq!(result.expect_err("refused admission").to_string(), "unknown non-library unit control");
+                assert_eq!(fs::symlink_metadata(fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                assert_eq!(fs::read(&rejected).expect("control retained"), before);
+                assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_an_invalid_known_non_library_target(suffix in "[a-z]{1,8}") {
+                let fixture = super::super::tests::seed::admission_fixture(HASH);
+                let rejected = fixture.control.join(format!("test-bin-{suffix}.invalid.json"));
+                fs::rename(fixture.control.join("lib-dependency.json"), &rejected).expect("non-library control");
+                fs::rename(fixture.control.join("lib-dependency"), rejected.with_extension(""))
+                    .expect("non-library digest");
+                let before = fs::read(&rejected).expect("control before refusal");
+                let result = super::super::seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[]);
+                assert_eq!(result.expect_err("refused admission").to_string(), "unknown non-library unit control");
+                assert_eq!(fs::symlink_metadata(fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                assert_eq!(fs::read(&rejected).expect("control retained"), before);
+                assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            }
+        }
 
         proptest! {
                  #![proptest_config(Config::with_cases(7))]
@@ -11136,6 +13496,467 @@ mod proptests {
                 }
 
         proptest! {
+         #![proptest_config(Config::with_cases(7))]
+         #[test]
+         fn refuses_unknown_workspace_target_for_each_generated_input(_case in CASE_5..CASE_6) {
+        let fixture = refuses_unknown_workspace_target_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let worker = fixture.worker.clone();
+        let plain = &fixture.plain;
+        let workspace = &fixture.workspace;
+        let consumer = &fixture.consumer;
+        let control_root = fixture.control_root.clone();
+        let name = fixture.name;
+
+        let result = seed(
+                        &donor,
+                        &worker,
+                        &root,
+                        &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+                    );
+
+                        assert_eq!(
+                            result.expect_err("refused control").to_string(),
+                            {
+                                "unknown non-library unit control"
+                            }
+                        );
+                        assert_eq!(fs::symlink_metadata(worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert!(workspace.path().join("lib.rs").exists());
+                    assert!(control_root.join(format!("{name}.json")).exists());
+
+         }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(7))]
+         #[test]
+         fn refuses_ambiguous_workspace_target_for_each_generated_input(_case in CASE_6..CASE_7) {
+        let fixture = refuses_ambiguous_workspace_target_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let worker = fixture.worker.clone();
+        let plain = &fixture.plain;
+        let workspace = &fixture.workspace;
+        let consumer = &fixture.consumer;
+        let control_root = fixture.control_root.clone();
+        let name = fixture.name;
+
+        let result = seed(
+                        &donor,
+                        &worker,
+                        &root,
+                        &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+                    );
+
+                        assert_eq!(
+                            result.expect_err("refused control").to_string(),
+                            {
+                                "ambiguous non-library unit control"
+                            }
+                        );
+                        assert_eq!(fs::symlink_metadata(worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert!(workspace.path().join("lib.rs").exists());
+                    assert!(control_root.join(format!("{name}.json")).exists());
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_short_dependency_tuple_for_each_generated_input(_case in CASE_0..CASE_1) {
+        let fixture = refuses_short_dependency_tuple_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_nonnumeric_dependency_reference_for_each_generated_input(_case in CASE_1..CASE_2) {
+        let fixture = refuses_nonnumeric_dependency_reference_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_invalid_unit_identity_for_each_generated_input(_case in CASE_2..CASE_3) {
+        let fixture = refuses_invalid_unit_identity_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_macro_identity_alias_for_each_generated_input(_case in CASE_4..CASE_5) {
+        let fixture = refuses_macro_identity_alias_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_mutable_identity_alias_for_each_generated_input(_case in CASE_5..CASE_6) {
+        let fixture = refuses_mutable_identity_alias_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_partial_mutable_library_alias_for_each_generated_input(_case in CASE_6..CASE_7) {
+        let fixture = refuses_partial_mutable_library_alias_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_workspace_test_identity_alias_for_each_generated_input(_case in CASE_7..CASE_8) {
+        let fixture = refuses_workspace_test_identity_alias_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn copies_immutable_dependency_closure_for_each_generated_input(_origin_immutable in prop::sample::select(vec![true]), _dynamic in prop::sample::select(vec![false])) {
+        let fixture = copies_immutable_dependency_closure_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        seed(&donor, &destination, &root, &immutable).expect("safe closure");
+                    for (name, hash) in [
+                        ("origin", "cccccccccccccccc"),
+                        ("middle", "bbbbbbbbbbbbbbbb"),
+                        ("indirect", "aaaaaaaaaaaaaaaa"),
+                    ] {
+                        let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                        assert!(
+                            destination.join(library).exists()
+                        );
+                    }
+                    assert_eq!(fs::symlink_metadata(destination
+                            .join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+                    assert_eq!(
+                        fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                        b"dependency"
+                    );
+                    fs::write(destination.join(plain_library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn prunes_mutable_dependency_closure_for_each_generated_input(_origin_immutable in prop::sample::select(vec![false]), _dynamic in prop::sample::select(vec![false])) {
+        let fixture = prunes_mutable_dependency_closure_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        seed(&donor, &destination, &root, &immutable).expect("safe closure");
+                    for (name, hash) in [
+                        ("origin", "cccccccccccccccc"),
+                        ("middle", "bbbbbbbbbbbbbbbb"),
+                        ("indirect", "aaaaaaaaaaaaaaaa"),
+                    ] {
+                        let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                        assert!(
+                            !destination.join(library).exists()
+                        );
+                    }
+                    assert_eq!(fs::symlink_metadata(destination
+                            .join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+                    assert_eq!(
+                        fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                        b"dependency"
+                    );
+                    fs::write(destination.join(plain_library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn prunes_macro_dependency_closure_for_each_generated_input(_origin_immutable in prop::sample::select(vec![true]), _dynamic in prop::sample::select(vec![true])) {
+        let fixture = prunes_macro_dependency_closure_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        seed(&donor, &destination, &root, &immutable).expect("safe closure");
+                    for (name, hash) in [
+                        ("origin", "cccccccccccccccc"),
+                        ("middle", "bbbbbbbbbbbbbbbb"),
+                        ("indirect", "aaaaaaaaaaaaaaaa"),
+                    ] {
+                        let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                        assert!(
+                            !destination.join(library).exists()
+                        );
+                    }
+                    assert_eq!(fs::symlink_metadata(destination
+                            .join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+                    assert_eq!(
+                        fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                        b"dependency"
+                    );
+                    fs::write(destination.join(plain_library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn prunes_mutable_macro_dependency_closure_for_each_generated_input(_origin_immutable in prop::sample::select(vec![false]), _dynamic in prop::sample::select(vec![true])) {
+        let fixture = prunes_mutable_macro_dependency_closure_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let immutable = fixture.immutable;
+
+        seed(&donor, &destination, &root, &immutable).expect("safe closure");
+                    for (name, hash) in [
+                        ("origin", "cccccccccccccccc"),
+                        ("middle", "bbbbbbbbbbbbbbbb"),
+                        ("indirect", "aaaaaaaaaaaaaaaa"),
+                    ] {
+                        let library = format!("debug/deps/lib{name}-{hash}.rlib");
+                        assert!(
+                            !destination.join(library).exists()
+                        );
+                    }
+                    assert_eq!(fs::symlink_metadata(destination
+                            .join("debug/deps/libmissing-eeeeeeeeeeeeeeee.rlib")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    let plain_library = "debug/deps/libplain-dddddddddddddddd.rlib";
+                    assert_eq!(
+                        fs::read(destination.join(plain_library)).expect("retained independent leaf"),
+                        b"dependency"
+                    );
+                    fs::write(destination.join(plain_library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(plain_library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
          #[test]
          fn refuses_unknown_immutable_non_library_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
         let fixture = unknown_non_library_fixture(&bytes);
@@ -11148,6 +13969,42 @@ mod proptests {
         assert_eq!(fs::symlink_metadata(&fixture.fixture.worker).expect_err("worker absent").kind(), ErrorKind::NotFound);
         assert_eq!(fs::read(fixture.fixture.donor.join("debug/deps/libindependent-000000000000abcf.rlib")).expect("independent donor"), b"dependency");
         assert_eq!(fs::read(fixture.fixture.donor.join("debug/deps/libdependency-000000000000abcd.rlib")).expect("primary donor"), bytes);
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_duplicate_unit_identity_for_each_generated_input(_case in CASE_3..CASE_4) {
+        let fixture = refuses_duplicate_unit_identity_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let consumer = &fixture.consumer;
+        let fingerprint = fixture.fingerprint.clone();
+        let expected = fixture.expected.clone();
+
+        let result = seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &{
+                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                        },
+                    );
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                        expected
+                    );
+                    assert_eq!(
+                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                            .expect("unchanged donor"),
+                        b"dependency"
+                    );
 
          }
         }
