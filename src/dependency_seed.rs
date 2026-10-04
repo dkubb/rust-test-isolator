@@ -8027,6 +8027,45 @@ mod tests {
             );
         }
 
+        pub(in crate::dependency_seed) fn excludes_workspace_test_library_fixture()
+        -> WorkspaceFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let plain = fixture_unit(&donor, "plain", "dddddddddddddddd", &[], false);
+            let workspace = fixture_unit(&donor, "workspace", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(
+                &donor,
+                "consumer",
+                "aaaaaaaaaaaaaaaa",
+                &["workspace"],
+                false,
+            );
+            let control_root = donor.join("debug/.fingerprint/workspace-cccccccccccccccc");
+            let name = "test-lib-workspace";
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    control_root.join(format!("lib-workspace{suffix}")),
+                    control_root.join(format!("{name}{suffix}")),
+                )
+                .expect("workspace target control");
+            }
+            {}
+
+            WorkspaceFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                plain,
+                workspace,
+                consumer,
+                control_root,
+                name,
+            }
+        }
+
         pub(in crate::dependency_seed) fn excludes_workspace_binary_fixture() -> WorkspaceFixture {
             let temporary = tempfile::tempdir().expect("fixture");
             let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
@@ -8215,6 +8254,57 @@ mod tests {
                 fixture,
                 independent,
             }
+        }
+
+        #[test]
+        fn excludes_workspace_test_library() {
+            let fixture = excludes_workspace_test_library_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let worker = fixture.worker.clone();
+            let plain = &fixture.plain;
+            let workspace = &fixture.workspace;
+            let consumer = &fixture.consumer;
+            let control_root = fixture.control_root.clone();
+            let name = fixture.name;
+
+            let result = seed(
+                &donor,
+                &worker,
+                &root,
+                &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+            );
+
+            result.expect("independent dependency retained");
+            assert_eq!(
+                fs::read(worker.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::read(worker.join("debug/deps/libplain-dddddddddddddddd.rlib"))
+                    .expect("plain dependency"),
+                b"dependency"
+            );
+            for artifact in ["workspace-cccccccccccccccc", "consumer-aaaaaaaaaaaaaaaa"] {
+                assert_eq!(
+                    fs::symlink_metadata(worker.join(format!("debug/deps/lib{artifact}.rlib")))
+                        .expect_err("no published entry")
+                        .kind(),
+                    ErrorKind::NotFound
+                );
+            }
+            fs::write(
+                worker.join("debug/deps/libplain-dddddddddddddddd.rlib"),
+                b"private",
+            )
+            .expect("private write");
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libplain-dddddddddddddddd.rlib"))
+                    .expect("donor preserved"),
+                b"dependency"
+            );
+            assert!(workspace.path().join("lib.rs").exists());
+            assert!(control_root.join(format!("{name}.json")).exists());
         }
 
         #[test]
@@ -10798,11 +10888,60 @@ mod proptests {
          }
         }
 
+        const CASE_0: u8 = 0;
         const CASE_1: u8 = 1;
         const CASE_2: u8 = 2;
         const CASE_3: u8 = 3;
         const CASE_4: u8 = 4;
         const CASE_5: u8 = 5;
+
+        proptest! {
+                 #![proptest_config(Config::with_cases(7))]
+                 #[test]
+                 fn excludes_workspace_test_library_for_each_generated_input(_case in CASE_0..CASE_1) {
+                let fixture = excludes_workspace_test_library_fixture();
+                let root = fixture.root.clone();
+                let donor = fixture.donor.clone();
+                let worker = fixture.worker.clone();
+                let plain = &fixture.plain;
+                let workspace = &fixture.workspace;
+                let consumer = &fixture.consumer;
+                let control_root = fixture.control_root.clone();
+                let name = fixture.name;
+
+                let result = seed(
+                                &donor,
+                                &worker,
+                                &root,
+                                &[plain.path().to_path_buf(), consumer.path().to_path_buf()],
+                            );
+
+                                result.expect("independent dependency retained");
+        assert_eq!(fs::read(worker.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                assert_eq!(
+                                    fs::read(worker.join("debug/deps/libplain-dddddddddddddddd.rlib"))
+                                        .expect("plain dependency"),
+                                    b"dependency"
+                                );
+                                for artifact in ["workspace-cccccccccccccccc", "consumer-aaaaaaaaaaaaaaaa"] {
+                                    assert_eq!(fs::symlink_metadata(worker
+                                            .join(format!("debug/deps/lib{artifact}.rlib"))).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                                }
+                                fs::write(
+                                    worker.join("debug/deps/libplain-dddddddddddddddd.rlib"),
+                                    b"private",
+                                )
+                                .expect("private write");
+                                assert_eq!(
+                                    fs::read(donor.join("debug/deps/libplain-dddddddddddddddd.rlib"))
+                                        .expect("donor preserved"),
+                                    b"dependency"
+                                );
+                            assert!(workspace.path().join("lib.rs").exists());
+                            assert!(control_root.join(format!("{name}.json")).exists());
+
+                 }
+                }
 
         proptest! {
                  #![proptest_config(Config::with_cases(7))]
