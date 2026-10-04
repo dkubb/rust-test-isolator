@@ -382,6 +382,33 @@ nonzero classes are:
 | 8 | `tooling` | missing or unsupported tool/schema, child, or tool output |
 | 70 | `internal` | violated invariant in an already validated plan |
 
+## Dependency Build Reuse
+
+RTI keeps a bounded dependency cache under the temporary directory in
+`rust-test-isolator-build-cache-<uid>`. Completed snapshots are immutable.
+Tasks in the default mode receive independent writable files through native
+copy-on-write copies where supported, with ordinary copies as a fallback.
+Concurrent tasks never share writable artifacts. RTI binds both final and intermediate Cargo
+build artifacts to each private target directory, overriding inherited build
+directory configuration and environment values. A cache miss or refused copy
+leaves the normal Cargo build authoritative. Clearing this directory disables reuse
+until the next successful build; invocation cleanup still removes private
+copies and reports.
+
+Compatibility includes the canonical workspace, captured lockfile and Cargo
+configuration graph, inherited child environment, Cargo and rustc build
+identities, target, profile, and feature configuration. Cargo fingerprints
+additionally validate the concrete
+dependency graph and compilation inputs. Workspace source, mutable path
+sources, procedural macros, build-script outputs and their dependent units
+are always rebuilt. Registry and Git dependency source roots are treated as
+Cargo's immutable inputs; clear the cache after manually editing those roots.
+Changing application source never reuses an application binary or verdict.
+
+Preparation and cache hits never count as verification evidence, and
+cancellation, exact selection, task timeouts, and report validation remain
+unchanged. The cache retains at most eight snapshots and two GiB of payloads.
+
 ## Artifacts, Cleanup, and Trust
 
 Each invocation owns one unique mode-0700 temporary root outside the repository;
