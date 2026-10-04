@@ -409,6 +409,11 @@ Preparation and cache hits never count as verification evidence, and
 cancellation, exact selection, task timeouts, and report validation remain
 unchanged. The cache retains at most eight snapshots and two GiB of payloads.
 
+Mutation workers also copy compatible immutable dependencies from the
+invocation-local donor into their private target directory. The
+application and mutated crate are rebuilt. Baseline and mutant outcomes are
+collected anew; survivor accounting and the 120-second timeout remain unchanged.
+
 ## Artifacts, Cleanup, and Trust
 
 Each invocation owns one unique mode-0700 temporary root outside the repository;
