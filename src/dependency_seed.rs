@@ -54,7 +54,7 @@ pub(crate) fn seed(
     dependency_profiles(source, &mut profiles, &mut budget)?;
     let mut units = BTreeMap::new();
     let mut hashes = BTreeSet::new();
-    let mut identities = BTreeSet::new();
+    let mut tainted = BTreeSet::new();
     for profile in profiles {
         let deps = profile.join("deps");
         let fingerprints = profile.join(".fingerprint");
@@ -122,20 +122,16 @@ pub(crate) fn seed(
                         )?
                     {
                         let identity = non_library_identity(fingerprint, &mut budget)?;
-                        if !identities.insert(identity) {
-                            return Err(invalid("ambiguous Cargo dependency identity"));
-                        }
+                        tainted.insert(identity);
                         continue;
                     }
                     let dependencies = fingerprint_dependencies(&control, &mut budget)?;
                     let identity = fingerprint_value(&control, &mut budget)?;
-                    if !identities.insert(identity) {
-                        return Err(invalid("ambiguous Cargo dependency identity"));
-                    }
                     if ["so", "dylib", "dll"]
                         .iter()
                         .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
                     {
+                        tainted.insert(identity);
                         continue;
                     }
                     if !immutable_sources(
@@ -147,6 +143,7 @@ pub(crate) fn seed(
                         immutable,
                         &mut budget,
                     )? {
+                        tainted.insert(identity);
                         continue;
                     }
                     let mut unit = vec![path.clone()];
@@ -159,6 +156,7 @@ pub(crate) fn seed(
                         }
                     }
                     if unit.len() == 1 {
+                        tainted.insert(identity);
                         continue;
                     }
                     budget.read_directory(fingerprint).and_then(|controls| {
@@ -182,7 +180,7 @@ pub(crate) fn seed(
                             budget.read_control(&file)?;
                             unit.push(file);
                         }
-                        units.insert(identity, (dependencies, unit));
+                        units.insert(hash.to_owned(), (identity, dependencies, unit));
                         Ok(())
                     })?;
                 }
@@ -190,26 +188,26 @@ pub(crate) fn seed(
             })
         })?;
     }
+    let identities = units.values().map(|unit| unit.0).collect::<BTreeSet<_>>();
     loop {
-        let excluded = units
-            .iter()
-            .filter_map(|(identity, unit)| {
-                unit.0
-                    .iter()
-                    .any(|dependency| !units.contains_key(dependency))
-                    .then_some(*identity)
-            })
-            .collect::<Vec<_>>();
-        if excluded.is_empty() {
-            break;
+        let before = tainted.len();
+        for unit in units.values() {
+            if unit
+                .1
+                .iter()
+                .any(|dependency| !identities.contains(dependency) || tainted.contains(dependency))
+            {
+                tainted.insert(unit.0);
+            }
         }
-        for identity in excluded {
-            units.remove(&identity);
+        if before == tainted.len() {
+            break;
         }
     }
     let payloads = units
         .into_values()
-        .flat_map(|(_dependencies, files)| files)
+        .filter(|unit| !tainted.contains(&unit.0))
+        .flat_map(|(_identity, _dependencies, files)| files)
         .collect::<Vec<_>>();
     if payloads.is_empty() {
         return Err(invalid("no relocatable dependency units"));
@@ -4246,6 +4244,76 @@ mod tests {
             }
         }
 
+        #[test]
+        fn refuses_non_library_unit_with_invalid_identity() {
+            let fixture = admission_fixture(HASH);
+            for suffix in ["", ".json"] {
+                fs::rename(
+                    fixture.control.join(format!("lib-dependency{suffix}")),
+                    fixture.control.join(format!("test-lib-dependency{suffix}")),
+                )
+                .expect("workspace control");
+            }
+            let identity = fixture.control.join("test-lib-dependency");
+            let malformed = b"000000000000000";
+            fs::write(&identity, malformed).expect("short workspace fingerprint");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("test-lib-dependency"),
+                    OsString::from("test-lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(&fixture.donor, &fixture.worker, fixture.source.path(), &[])
+                .expect_err("invalid excluded unit identity");
+
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unknown Cargo fingerprint encoding");
+            assert_eq!(fs::read(identity).expect("unchanged identity"), malformed);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
         #[cfg(unix)]
         #[test]
         fn refuses_destination_without_parent_without_input_changes() {
@@ -7461,40 +7529,6 @@ mod tests {
             UnknownFixture {
                 fixture,
                 independent,
-            }
-        }
-
-        pub(in crate::dependency_seed) fn refuses_duplicate_unit_identity_fixture() -> GraphFixture
-        {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
-            let donor = root.join("donor");
-            let destination = root.join("destination");
-            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
-            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
-            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
-            {
-                fs::copy(
-                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
-                    fingerprint.join("lib-consumer"),
-                )
-                .map(|_bytes| ())
-            }
-            .expect("invalid control fixture");
-            {}
-            {}
-            {}
-            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
-
-            GraphFixture {
-                _temporary: temporary,
-                root,
-                donor,
-                destination,
-                origin,
-                consumer,
-                fingerprint,
-                expected,
             }
         }
 
@@ -10993,39 +11027,6 @@ mod tests {
             Ok(())
         }
 
-        #[test]
-        fn refuses_duplicate_unit_identity() {
-            let fixture = refuses_duplicate_unit_identity_fixture();
-            let root = fixture.root.clone();
-            let donor = fixture.donor.clone();
-            let destination = fixture.destination.clone();
-            let origin = &fixture.origin;
-            let consumer = &fixture.consumer;
-            let fingerprint = fixture.fingerprint.clone();
-            let expected = fixture.expected.clone();
-
-            let result = seed(&donor, &destination, &root, &{
-                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
-            });
-
-            result.expect_err("foreign input is refused");
-            assert_eq!(
-                fs::symlink_metadata(destination)
-                    .expect_err("no published entry")
-                    .kind(),
-                ErrorKind::NotFound
-            );
-            assert_eq!(
-                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
-                expected
-            );
-            assert_eq!(
-                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
-                    .expect("unchanged donor"),
-                b"dependency"
-            );
-        }
-
         #[cfg(unix)]
         pub(in crate::dependency_seed) fn admits_logical_ancestor_alias_fixture() -> AliasFixture {
             let temporary = tempfile::tempdir().expect("fixture");
@@ -11480,6 +11481,82 @@ mod tests {
             );
             assert_eq!(
                 fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        pub(in crate::dependency_seed) fn admits_immutable_identity_aliases_fixture() -> GraphFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let consumer = fixture_unit(&donor, "consumer", "aaaaaaaaaaaaaaaa", &["origin"], false);
+            let fingerprint = donor.join("debug/.fingerprint/consumer-aaaaaaaaaaaaaaaa");
+            {
+                fs::copy(
+                    donor.join("debug/.fingerprint/origin-cccccccccccccccc/lib-origin"),
+                    fingerprint.join("lib-consumer"),
+                )
+                .map(|_bytes| ())
+            }
+            .expect("invalid control fixture");
+            {}
+            {}
+            {}
+            let expected = fs::read(fingerprint.join("lib-consumer")).expect("donor identity");
+
+            GraphFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                consumer,
+                fingerprint,
+                expected,
+            }
+        }
+
+        #[test]
+        fn admits_immutable_identity_aliases() {
+            let fixture = admits_immutable_identity_aliases_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let consumer = &fixture.consumer;
+            let fingerprint = fixture.fingerprint.clone();
+            let expected = fixture.expected.clone();
+
+            let result = seed(&donor, &destination, &root, &{
+                vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+            });
+            {
+                result.expect("immutable identity aliases");
+                assert_eq!(
+                    fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n"
+                );
+                for library in [
+                    "liborigin-cccccccccccccccc.rlib",
+                    "libconsumer-aaaaaaaaaaaaaaaa.rlib",
+                ] {
+                    assert_eq!(
+                        fs::read(destination.join("debug/deps").join(library))
+                            .expect("retained immutable aliases"),
+                        b"dependency"
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                expected
+            );
+            assert_eq!(
+                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                    .expect("unchanged donor"),
                 b"dependency"
             );
         }
@@ -14547,42 +14624,6 @@ mod proptests {
          }
         }
 
-        proptest! {
-         #[test]
-         fn refuses_duplicate_unit_identity_for_each_generated_input(_case in CASE_3..CASE_4) {
-        let fixture = refuses_duplicate_unit_identity_fixture();
-        let root = fixture.root.clone();
-        let donor = fixture.donor.clone();
-        let destination = fixture.destination.clone();
-        let origin = &fixture.origin;
-        let consumer = &fixture.consumer;
-        let fingerprint = fixture.fingerprint.clone();
-        let expected = fixture.expected.clone();
-
-        let result = seed(
-                        &donor,
-                        &destination,
-                        &root,
-                        &{
-                            vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
-                        },
-                    );
-
-                        result.expect_err("foreign input is refused");
-                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
-                    assert_eq!(
-                        fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
-                        expected
-                    );
-                    assert_eq!(
-                        fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
-                            .expect("unchanged donor"),
-                        b"dependency"
-                    );
-
-         }
-        }
-
         #[cfg(unix)]
         proptest! {
                  #[test]
@@ -14777,5 +14818,52 @@ mod proptests {
 
          }
         }
+
+        proptest! {
+                 #[test]
+                 fn admits_immutable_identity_aliases_for_each_generated_input(_case in CASE_3..CASE_4) {
+                let fixture = admits_immutable_identity_aliases_fixture();
+                let root = fixture.root.clone();
+                let donor = fixture.donor.clone();
+                let destination = fixture.destination.clone();
+                let origin = &fixture.origin;
+                let consumer = &fixture.consumer;
+                let fingerprint = fixture.fingerprint.clone();
+                let expected = fixture.expected.clone();
+
+                let result = seed(
+                                &donor,
+                                &destination,
+                                &root,
+                                &{
+                                    vec![origin.path().to_path_buf(), consumer.path().to_path_buf()]
+                                },
+                            );
+                            {
+                                result.expect("immutable identity aliases");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                for library in [
+                                    "liborigin-cccccccccccccccc.rlib",
+                                    "libconsumer-aaaaaaaaaaaaaaaa.rlib",
+                                ] {
+                                    assert_eq!(
+                                        fs::read(destination.join("debug/deps").join(library))
+                                            .expect("retained immutable aliases"),
+                                        b"dependency"
+                                    );
+                                }
+                            }
+                            assert_eq!(
+                                fs::read(fingerprint.join("lib-consumer")).expect("unchanged identity"),
+                                expected
+                            );
+                            assert_eq!(
+                                fs::read(donor.join("debug/deps/libconsumer-aaaaaaaaaaaaaaaa.rlib"))
+                                    .expect("unchanged donor"),
+                                b"dependency"
+                            );
+
+                 }
+                }
     }
 }
