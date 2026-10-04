@@ -53,30 +53,39 @@ pub(crate) fn seed(
     let destination_name = destination
         .file_name()
         .ok_or_else(|| invalid("destination has no name"))?;
-    [source, workspace, parent]
-        .into_iter()
-        .try_for_each(|root| {
-            fs::canonicalize(root).and_then(|canonical| {
-                if canonical != root {
-                    return Err(invalid("leaf copying requires canonical real roots"));
-                }
-                fs::symlink_metadata(root).and_then(|metadata| {
-                    if !metadata.is_dir()
-                        || root
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .iter()
-                            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b':' | b'\\'))
-                    {
-                        Err(invalid("leaf copying requires canonical real roots"))
-                    } else {
-                        Ok(())
-                    }
-                })
-            })
-        })?;
-    let resolved_destination = parent.join(destination_name);
-    if source.starts_with(&resolved_destination) || resolved_destination.starts_with(source) {
+    let canonical_source = fs::canonicalize(source)?;
+    let canonical_workspace = fs::canonicalize(workspace)?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    [
+        source,
+        workspace,
+        parent,
+        &canonical_source,
+        &canonical_workspace,
+        &canonical_parent,
+    ]
+    .into_iter()
+    .try_for_each(|root| {
+        fs::symlink_metadata(root).and_then(|metadata| {
+            if !metadata.is_dir()
+                || root
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b':' | b'\\'))
+            {
+                Err(invalid(
+                    "copying requires real roots with supported path syntax",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    })?;
+    let resolved_destination = canonical_parent.join(destination_name);
+    if canonical_source.starts_with(&resolved_destination)
+        || resolved_destination.starts_with(&canonical_source)
+    {
         return Err(invalid("dependency seed roots must be disjoint"));
     }
     match fs::symlink_metadata(destination) {
@@ -93,129 +102,135 @@ pub(crate) fn seed(
     for profile in profiles {
         let deps = profile.join("deps");
         let fingerprints = profile.join(".fingerprint");
-        profile_fingerprints(&profile, &deps, &fingerprints, &mut budget).and_then(
-            |admitted_roots| {
-                let Some(fingerprint_roots) = admitted_roots else {
-                    return Ok(());
-                };
-                budget.read_directory(&deps).and_then(|entries| {
-                    for entry in entries {
-                        let path = entry.path();
-                        if path.extension().is_none_or(|extension| extension != "d") {
-                            continue;
-                        }
-                        let stem = path
-                            .file_stem()
-                            .and_then(|name| name.to_str())
-                            .ok_or_else(|| invalid("non-Unicode depinfo name"))?;
-                        let Some((crate_name, hash)) = stem.rsplit_once('-') else {
-                            continue;
-                        };
-                        if hash.len() != 16
-                            || !hash
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                        {
-                            continue;
-                        }
-                        if !hashes.insert(hash.to_owned()) {
-                            return Err(invalid("duplicate Cargo unit hash"));
-                        }
-                        let fingerprint = fingerprint_roots
-                            .get(hash)
-                            .ok_or_else(|| invalid("missing Cargo fingerprint"))?
-                            .as_ref()
-                            .ok_or_else(|| invalid("ambiguous Cargo fingerprint"))?;
-                        fs::symlink_metadata(fingerprint).and_then(|metadata| {
-                            metadata
-                                .is_dir()
-                                .then_some(())
-                                .ok_or_else(|| invalid("fingerprint must be a real directory"))
-                        })?;
-                        let control = fingerprint.join(format!("lib-{crate_name}.json"));
-                        // A workspace test/binary unit has no library control to decode.
-                        // Unknown immutable units still refuse the entire seed.
-                        if fs::symlink_metadata(&control)
+        profile_fingerprints(
+            &profile,
+            &deps,
+            &fingerprints,
+            source,
+            &canonical_source,
+            &mut budget,
+        )
+        .and_then(|admitted_roots| {
+            let Some(fingerprint_roots) = admitted_roots else {
+                return Ok(());
+            };
+            budget.read_directory(&deps).and_then(|entries| {
+                for entry in entries {
+                    let path = entry.path();
+                    if path.extension().is_none_or(|extension| extension != "d") {
+                        continue;
+                    }
+                    let stem = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .ok_or_else(|| invalid("non-Unicode depinfo name"))?;
+                    let Some((crate_name, hash)) = stem.rsplit_once('-') else {
+                        continue;
+                    };
+                    if hash.len() != 16
+                        || !hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        continue;
+                    }
+                    if !hashes.insert(hash.to_owned()) {
+                        return Err(invalid("duplicate Cargo unit hash"));
+                    }
+                    let fingerprint = fingerprint_roots
+                        .get(hash)
+                        .ok_or_else(|| invalid("missing Cargo fingerprint"))?
+                        .as_ref()
+                        .ok_or_else(|| invalid("ambiguous Cargo fingerprint"))?;
+                    fs::symlink_metadata(fingerprint).and_then(|metadata| {
+                        metadata
+                            .is_dir()
+                            .then_some(())
+                            .ok_or_else(|| invalid("fingerprint must be a real directory"))
+                    })?;
+                    let control = fingerprint.join(format!("lib-{crate_name}.json"));
+                    // A workspace test/binary unit has no library control to decode.
+                    // Unknown immutable units still refuse the entire seed.
+                    if fs::symlink_metadata(&control)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                        && fs::symlink_metadata(fingerprint.join(format!("lib-{crate_name}")))
                             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                            && fs::symlink_metadata(fingerprint.join(format!("lib-{crate_name}")))
-                                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                            && !immutable_sources(
-                                &deps,
-                                stem,
-                                workspace,
-                                source,
-                                immutable,
-                                &mut budget,
-                            )?
-                        {
-                            let identity = non_library_identity(fingerprint, &mut budget)?;
-                            if !identities.insert(identity) {
-                                return Err(invalid("ambiguous Cargo dependency identity"));
-                            }
-                            continue;
-                        }
-                        let dependencies = fingerprint_dependencies(&control, &mut budget)?;
-                        let identity = fingerprint_value(&control, &mut budget)?;
+                        && !immutable_sources(
+                            &deps,
+                            stem,
+                            &canonical_workspace,
+                            &canonical_source,
+                            immutable,
+                            &mut budget,
+                        )?
+                    {
+                        let identity = non_library_identity(fingerprint, &mut budget)?;
                         if !identities.insert(identity) {
                             return Err(invalid("ambiguous Cargo dependency identity"));
                         }
-                        if ["so", "dylib", "dll"]
-                            .iter()
-                            .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
-                        {
-                            continue;
-                        }
-                        if !immutable_sources(
-                            &deps,
-                            stem,
-                            workspace,
-                            source,
-                            immutable,
-                            &mut budget,
-                        )? {
-                            continue;
-                        }
-                        let mut unit = vec![path.clone()];
-                        for extension in ["rlib", "rmeta"] {
-                            let library = deps.join(format!("lib{stem}.{extension}"));
-                            match regular_metadata(&library, "library must be a regular file") {
-                                Ok(_) => unit.push(library),
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        if unit.len() == 1 {
-                            continue;
-                        }
-                        budget.read_directory(fingerprint).and_then(|controls| {
-                            for control_entry in controls {
-                                let file = control_entry.path();
-                                let name = file
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .ok_or_else(|| invalid("non-Unicode control name"))?;
-                                if ![
-                                    format!("lib-{crate_name}"),
-                                    format!("lib-{crate_name}.json"),
-                                    format!("dep-lib-{crate_name}"),
-                                    format!("output-lib-{crate_name}"),
-                                    "invoked.timestamp".to_owned(),
-                                ]
-                                .contains(&name.to_owned())
-                                {
-                                    return Err(invalid("unsupported library control file"));
-                                }
-                                budget.read_control(&file)?;
-                                unit.push(file);
-                            }
-                            units.insert(identity, (dependencies, unit));
-                            Ok(())
-                        })?;
+                        continue;
                     }
-                    Ok(())
-                })
-            },
-        )?;
+                    let dependencies = fingerprint_dependencies(&control, &mut budget)?;
+                    let identity = fingerprint_value(&control, &mut budget)?;
+                    if !identities.insert(identity) {
+                        return Err(invalid("ambiguous Cargo dependency identity"));
+                    }
+                    if ["so", "dylib", "dll"]
+                        .iter()
+                        .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
+                    {
+                        continue;
+                    }
+                    if !immutable_sources(
+                        &deps,
+                        stem,
+                        &canonical_workspace,
+                        &canonical_source,
+                        immutable,
+                        &mut budget,
+                    )? {
+                        continue;
+                    }
+                    let mut unit = vec![path.clone()];
+                    for extension in ["rlib", "rmeta"] {
+                        let library = deps.join(format!("lib{stem}.{extension}"));
+                        match regular_metadata(&library, "library must be a regular file") {
+                            Ok(_) => unit.push(library),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if unit.len() == 1 {
+                        continue;
+                    }
+                    budget.read_directory(fingerprint).and_then(|controls| {
+                        for control_entry in controls {
+                            let file = control_entry.path();
+                            let name = file
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or_else(|| invalid("non-Unicode control name"))?;
+                            if ![
+                                format!("lib-{crate_name}"),
+                                format!("lib-{crate_name}.json"),
+                                format!("dep-lib-{crate_name}"),
+                                format!("output-lib-{crate_name}"),
+                                "invoked.timestamp".to_owned(),
+                            ]
+                            .contains(&name.to_owned())
+                            {
+                                return Err(invalid("unsupported library control file"));
+                            }
+                            budget.read_control(&file)?;
+                            unit.push(file);
+                        }
+                        units.insert(identity, (dependencies, unit));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        })?;
     }
     loop {
         let excluded = units
@@ -287,6 +302,8 @@ fn profile_fingerprints(
     profile: &Path,
     deps: &Path,
     fingerprints: &Path,
+    source: &Path,
+    canonical_source: &Path,
     budget: &mut TargetBudget<'_>,
 ) -> io::Result<Option<BTreeMap<String, Option<PathBuf>>>> {
     paired_containers(deps, fingerprints).and_then(|present| {
@@ -295,12 +312,12 @@ fn profile_fingerprints(
         }
         [profile, deps, fingerprints]
             .into_iter()
-            .try_for_each(canonical_directory)
+            .try_for_each(|directory| canonical_directory(directory, source, canonical_source))
             .and_then(|()| unit_fingerprints(fingerprints, budget).map(Some))
     })
 }
 
-/// Checks real-directory kind before resolving its exact canonical location.
+/// Checks real-directory kind before resolving its exact donor-relative location.
 #[expect(
     clippy::single_call_fn,
     reason = "profile admission owns canonical container checks"
@@ -309,13 +326,18 @@ fn profile_fingerprints(
     clippy::return_and_then,
     reason = "filesystem errors are delegated without separate race-dependent branches"
 )]
-fn canonical_directory(directory: &Path) -> io::Result<()> {
+fn canonical_directory(directory: &Path, source: &Path, canonical_source: &Path) -> io::Result<()> {
     fs::symlink_metadata(directory)
         .and_then(|metadata| {
             if !metadata.is_dir() {
                 return Ok(false);
             }
-            fs::canonicalize(directory).map(|canonical| canonical == directory)
+            fs::canonicalize(directory).and_then(|canonical| {
+                directory
+                    .strip_prefix(source)
+                    .map_err(io::Error::other)
+                    .map(|relative| canonical == canonical_source.join(relative))
+            })
         })
         .and_then(|admitted| {
             admitted
@@ -568,10 +590,14 @@ fn immutable_sources(
     let path = parent.join(format!("{stem}.d"));
     let document = String::from_utf8(budget.read_control(&path)?)
         .map_err(|_source| invalid("non-Unicode Cargo depinfo"))?;
+    let canonical_parent = fs::canonicalize(parent)?;
     let producers = [
         path,
         parent.join(format!("lib{stem}.rlib")),
         parent.join(format!("lib{stem}.rmeta")),
+        canonical_parent.join(format!("{stem}.d")),
+        canonical_parent.join(format!("lib{stem}.rlib")),
+        canonical_parent.join(format!("lib{stem}.rmeta")),
     ];
     let mut saw_source = false;
     for line in document.split('\n').filter(|line| !line.is_empty()) {
@@ -889,6 +915,18 @@ mod tests {
             pub independent: tempfile::TempDir,
         }
 
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) struct AliasFixture {
+            pub _alias: PathBuf,
+            pub _origin: tempfile::TempDir,
+            pub _root: PathBuf,
+            pub _temporary: tempfile::TempDir,
+            pub _workers: PathBuf,
+            pub allowed: Vec<PathBuf>,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub workspace: PathBuf,
+        }
         fn seed_admission_input_frames(
             fixture: &AdmissionFixture,
             donor: &Path,
@@ -1168,69 +1206,6 @@ mod tests {
         }
 
         #[cfg(unix)]
-        pub(in crate::dependency_seed) fn seed_aliased_source_root_fixture(
-            hash: u64,
-        ) -> SeedRefusalFixture {
-            let mut admission = admission_fixture(hash);
-            let workspace = admission.owned.path().to_path_buf();
-            let deps = admission.donor.join("debug/deps");
-            let fingerprints = admission.donor.join("debug/.fingerprint");
-            let stem = format!("dependency-{hash:016x}");
-            let library = deps.join(format!("lib{stem}.rlib"));
-            admission.donor = admission.donor.join("../donor");
-            let donor = admission.owned.path().join("donor");
-            let frames = seed_input_frames(
-                vec![
-                    admission.depinfo.clone(),
-                    library,
-                    admission.control.clone().join("lib-dependency.json"),
-                    admission.control.clone().join("lib-dependency"),
-                    admission.source.path().join("lib.rs"),
-                ],
-                vec![
-                    (
-                        admission.owned.path().to_path_buf(),
-                        BTreeSet::from([OsString::from("donor")]),
-                    ),
-                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
-                    (
-                        donor.join("debug"),
-                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
-                    ),
-                    (
-                        deps,
-                        BTreeSet::from([
-                            OsString::from(format!("{stem}.d")),
-                            OsString::from(format!("lib{stem}.rlib")),
-                        ]),
-                    ),
-                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
-                    (
-                        admission.control.clone(),
-                        BTreeSet::from([
-                            OsString::from("lib-dependency"),
-                            OsString::from("lib-dependency.json"),
-                        ]),
-                    ),
-                    (
-                        admission.source.path().to_path_buf(),
-                        BTreeSet::from([OsString::from("lib.rs")]),
-                    ),
-                ],
-                vec![],
-            );
-            seed_refusal_fixture(
-                admission,
-                workspace,
-                &Error::new(
-                    ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
-                ),
-                frames,
-            )
-        }
-
-        #[cfg(unix)]
         pub(in crate::dependency_seed) fn seed_file_source_root_fixture(
             hash: u64,
         ) -> SeedRefusalFixture {
@@ -1289,7 +1264,7 @@ mod tests {
                 workspace,
                 &Error::new(
                     ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
+                    "copying requires real roots with supported path syntax",
                 ),
                 frames,
             )
@@ -1353,7 +1328,7 @@ mod tests {
                 workspace,
                 &Error::new(
                     ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
+                    "copying requires real roots with supported path syntax",
                 ),
                 frames,
             )
@@ -1424,7 +1399,7 @@ mod tests {
                 workspace,
                 &Error::new(
                     ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
+                    "copying requires real roots with supported path syntax",
                 ),
                 frames,
             )
@@ -1495,7 +1470,7 @@ mod tests {
                 workspace,
                 &Error::new(
                     ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
+                    "copying requires real roots with supported path syntax",
                 ),
                 frames,
             )
@@ -1566,7 +1541,7 @@ mod tests {
                 workspace,
                 &Error::new(
                     ErrorKind::InvalidData,
-                    "leaf copying requires canonical real roots",
+                    "copying requires real roots with supported path syntax",
                 ),
                 frames,
             )
@@ -4098,59 +4073,6 @@ mod tests {
         #[test]
         fn refuses_destination_without_name_without_input_changes() {
             let fixture = seed_destination_without_name_fixture(HASH);
-
-            let result = seed(
-                &fixture.admission.donor,
-                &fixture.admission.worker,
-                &fixture.workspace,
-                &[fixture.admission.source.path().to_path_buf()],
-            );
-
-            let error = result.expect_err("specific public seed refusal");
-            assert_eq!(error.kind(), fixture.expected_kind);
-            assert_eq!(error.to_string(), fixture.expected_error);
-            for frame in &fixture.frames.directories {
-                let path = &frame.0;
-                let names = &frame.1;
-                assert!(
-                    fs::symlink_metadata(path)
-                        .expect("retained directory kind")
-                        .is_dir()
-                );
-                let actual_names = fs::read_dir(path)
-                    .expect("retained directory")
-                    .map(|entry| entry.expect("entry").file_name())
-                    .collect::<BTreeSet<_>>();
-                assert_eq!(&actual_names, names);
-            }
-            for frame in &fixture.frames.files {
-                let path = &frame.0;
-                let bytes = &frame.1;
-                assert!(
-                    fs::symlink_metadata(path)
-                        .expect("retained file kind")
-                        .is_file()
-                );
-                let actual_bytes = fs::read(path).expect("retained file bytes");
-                assert_eq!(&actual_bytes, bytes);
-            }
-            for frame in &fixture.frames.links {
-                let path = &frame.0;
-                let target = &frame.1;
-                assert!(
-                    fs::symlink_metadata(path)
-                        .expect("retained link kind")
-                        .is_symlink()
-                );
-                let actual_target = fs::read_link(path).expect("retained link target");
-                assert_eq!(&actual_target, target);
-            }
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn refuses_aliased_source_root_without_input_changes() {
-            let fixture = seed_aliased_source_root_fixture(HASH);
 
             let result = seed(
                 &fixture.admission.donor,
@@ -10873,6 +10795,260 @@ mod tests {
                 b"dependency"
             );
         }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn admits_logical_ancestor_alias_fixture() -> AliasFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let alias = root.join("alias");
+            symlink(&root, &alias).expect("ancestor alias");
+            let donor = alias.join("donor");
+            let workspace = alias.join("workspace");
+            let workers = alias.join("workers");
+            fs::create_dir_all(&workspace).expect("workspace");
+            fs::create_dir_all(&workers).expect("private workers");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            {}
+            let destination = { workers.join("target") };
+            let allowed = { vec![origin.path().to_path_buf()] };
+
+            AliasFixture {
+                _temporary: temporary,
+                _root: root,
+                _alias: alias,
+                donor,
+                workspace,
+                _workers: workers,
+                _origin: origin,
+                destination,
+                allowed,
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn refuses_canonical_donor_overlap_fixture() -> AliasFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let alias = root.join("alias");
+            symlink(&root, &alias).expect("ancestor alias");
+            let donor = alias.join("donor");
+            let workspace = alias.join("workspace");
+            let workers = alias.join("workers");
+            fs::create_dir_all(&workspace).expect("workspace");
+            fs::create_dir_all(&workers).expect("private workers");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            {}
+            let destination = { donor.join("child") };
+            let allowed = { vec![origin.path().to_path_buf()] };
+
+            AliasFixture {
+                _temporary: temporary,
+                _root: root,
+                _alias: alias,
+                donor,
+                workspace,
+                _workers: workers,
+                _origin: origin,
+                destination,
+                allowed,
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn refuses_allowlisted_workspace_source_fixture()
+        -> AliasFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let alias = root.join("alias");
+            symlink(&root, &alias).expect("ancestor alias");
+            let donor = alias.join("donor");
+            let workspace = alias.join("workspace");
+            let workers = alias.join("workers");
+            fs::create_dir_all(&workspace).expect("workspace");
+            fs::create_dir_all(&workers).expect("private workers");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            {}
+            let destination = { workers.join("target") };
+            let allowed = {
+                let mutable = fs::canonicalize(&workspace)
+                    .expect("canonical workspace")
+                    .join("lib.rs");
+                fs::write(&mutable, b"pub fn value() -> u8 { 9 }").expect("mutable source");
+                let depinfo = donor.join("debug/deps/origin-cccccccccccccccc.d");
+                let document = fs::read_to_string(&depinfo).expect("depinfo");
+                fs::write(
+                    &depinfo,
+                    document.replace(
+                        &origin.path().join("lib.rs").display().to_string(),
+                        &mutable.display().to_string(),
+                    ),
+                )
+                .expect("mutable source depinfo");
+                vec![fs::canonicalize(&workspace).expect("mutable source root")]
+            };
+
+            AliasFixture {
+                _temporary: temporary,
+                _root: root,
+                _alias: alias,
+                donor,
+                workspace,
+                _workers: workers,
+                _origin: origin,
+                destination,
+                allowed,
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn admits_canonical_producer_spelling_fixture()
+        -> AliasFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let alias = root.join("alias");
+            symlink(&root, &alias).expect("ancestor alias");
+            let donor = alias.join("donor");
+            let workspace = alias.join("workspace");
+            let workers = alias.join("workers");
+            fs::create_dir_all(&workspace).expect("workspace");
+            fs::create_dir_all(&workers).expect("private workers");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+
+            let depinfo = donor.join("debug/deps/origin-cccccccccccccccc.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.display().to_string(),
+                    &fs::canonicalize(&donor)
+                        .expect("canonical donor")
+                        .display()
+                        .to_string(),
+                ),
+            )
+            .expect("canonical producers");
+            let destination = { workers.join("target") };
+            let allowed = { vec![origin.path().to_path_buf()] };
+
+            AliasFixture {
+                _temporary: temporary,
+                _root: root,
+                _alias: alias,
+                donor,
+                workspace,
+                _workers: workers,
+                _origin: origin,
+                destination,
+                allowed,
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn admits_logical_ancestor_alias() {
+            let fixture = admits_logical_ancestor_alias_fixture();
+            let donor = fixture.donor.clone();
+            let workspace = fixture.workspace.clone();
+            let destination = fixture.destination.clone();
+            let allowed = fixture.allowed;
+
+            let result = seed(&donor, &destination, &workspace, &allowed);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect("safe alias roots");
+            assert_eq!(
+                fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::read(destination.join(library)).expect("private library"),
+                b"dependency"
+            );
+            fs::write(destination.join(library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_canonical_donor_overlap() {
+            let fixture = refuses_canonical_donor_overlap_fixture();
+            let donor = fixture.donor.clone();
+            let workspace = fixture.workspace.clone();
+            let destination = fixture.destination.clone();
+            let allowed = fixture.allowed;
+
+            let result = seed(&donor, &destination, &workspace, &allowed);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_allowlisted_workspace_source() {
+            let fixture = refuses_allowlisted_workspace_source_fixture();
+            let donor = fixture.donor.clone();
+            let workspace = fixture.workspace.clone();
+            let destination = fixture.destination.clone();
+            let allowed = fixture.allowed;
+
+            let result = seed(&donor, &destination, &workspace, &allowed);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect_err("foreign input is refused");
+            assert_eq!(
+                fs::symlink_metadata(destination)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn admits_canonical_producer_spelling() {
+            let fixture = admits_canonical_producer_spelling_fixture();
+            let donor = fixture.donor.clone();
+            let workspace = fixture.workspace.clone();
+            let destination = fixture.destination.clone();
+            let allowed = fixture.allowed;
+
+            let result = seed(&donor, &destination, &workspace, &allowed);
+            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+            result.expect("safe alias roots");
+            assert_eq!(
+                fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::read(destination.join(library)).expect("private library"),
+                b"dependency"
+            );
+            fs::write(destination.join(library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -10951,42 +11127,6 @@ mod proptests {
             #[test]
             fn refuses_destination_without_name_for_each_unit_hash(hash in any::<u64>()) {
                 let fixture = seed_destination_without_name_fixture(hash);
-
-                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
-
-                let error = result.expect_err("specific public seed refusal");
-                prop_assert_eq!(error.kind(), fixture.expected_kind);
-                prop_assert_eq!(error.to_string(), fixture.expected_error);
-                for frame in &fixture.frames.directories {
-                    let path = &frame.0;
-                    let names = &frame.1;
-                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
-                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
-                    prop_assert_eq!(&actual_names, names);
-                }
-                for frame in &fixture.frames.files {
-                    let path = &frame.0;
-                    let bytes = &frame.1;
-                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
-                    let actual_bytes = fs::read(path).expect("retained file bytes");
-                    prop_assert_eq!(&actual_bytes, bytes);
-                }
-                for frame in &fixture.frames.links {
-                    let path = &frame.0;
-                    let target = &frame.1;
-                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
-                    let actual_target = fs::read_link(path).expect("retained link target");
-                    prop_assert_eq!(&actual_target, target);
-                }
-            }
-        }
-
-        #[cfg(unix)]
-        proptest! {
-            #![proptest_config(Config::with_cases(16))]
-            #[test]
-            fn refuses_aliased_source_root_for_each_unit_hash(hash in any::<u64>()) {
-                let fixture = seed_aliased_source_root_fixture(hash);
 
                 let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
 
@@ -14008,5 +14148,107 @@ mod proptests {
 
          }
         }
+
+        #[cfg(unix)]
+        proptest! {
+                 #[test]
+                 fn admits_logical_ancestor_alias_for_each_generated_input(_case in CASE_0..CASE_1) {
+                let fixture = admits_logical_ancestor_alias_fixture();
+                let donor = fixture.donor.clone();
+                let workspace = fixture.workspace.clone();
+                let destination = fixture.destination.clone();
+                let allowed = fixture.allowed;
+
+                let result = seed(&donor, &destination, &workspace, &allowed);
+                            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                                result.expect("safe alias roots");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                assert_eq!(
+                                    fs::read(destination.join(library)).expect("private library"),
+                                    b"dependency"
+                                );
+                                fs::write(destination.join(library), b"private").expect("private write");
+                            assert_eq!(
+                                fs::read(donor.join(library)).expect("unchanged donor"),
+                                b"dependency"
+                            );
+
+                 }
+                }
+
+        #[cfg(unix)]
+        proptest! {
+         #[test]
+         fn refuses_canonical_donor_overlap_for_each_generated_input(_case in CASE_1..CASE_2) {
+        let fixture = refuses_canonical_donor_overlap_fixture();
+        let donor = fixture.donor.clone();
+        let workspace = fixture.workspace.clone();
+        let destination = fixture.destination.clone();
+        let allowed = fixture.allowed;
+
+        let result = seed(&donor, &destination, &workspace, &allowed);
+                    let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(donor.join(library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+         #[test]
+         fn refuses_allowlisted_workspace_source_for_each_generated_input(_case in CASE_2..CASE_3) {
+        let fixture = refuses_allowlisted_workspace_source_fixture();
+        let donor = fixture.donor.clone();
+        let workspace = fixture.workspace.clone();
+        let destination = fixture.destination.clone();
+        let allowed = fixture.allowed;
+
+        let result = seed(&donor, &destination, &workspace, &allowed);
+                    let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                        result.expect_err("foreign input is refused");
+                        assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                    assert_eq!(
+                        fs::read(donor.join(library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+                 #[test]
+                 fn admits_canonical_producer_spelling_for_each_generated_input(_case in CASE_3..CASE_4) {
+                let fixture = admits_canonical_producer_spelling_fixture();
+                let donor = fixture.donor.clone();
+                let workspace = fixture.workspace.clone();
+                let destination = fixture.destination.clone();
+                let allowed = fixture.allowed;
+
+                let result = seed(&donor, &destination, &workspace, &allowed);
+                            let library = "debug/deps/liborigin-cccccccccccccccc.rlib";
+
+                                result.expect("safe alias roots");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                assert_eq!(
+                                    fs::read(destination.join(library)).expect("private library"),
+                                    b"dependency"
+                                );
+                                fs::write(destination.join(library), b"private").expect("private write");
+                            assert_eq!(
+                                fs::read(donor.join(library)).expect("unchanged donor"),
+                                b"dependency"
+                            );
+
+                 }
+                }
     }
 }
