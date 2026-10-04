@@ -771,14 +771,12 @@ fn immutable_sources(
     let path = parent.join(format!("{stem}.d"));
     let document = String::from_utf8(budget.read_control(&path)?)
         .map_err(|_source| invalid("non-Unicode Cargo depinfo"))?;
-    let canonical_parent = fs::canonicalize(parent)?;
+    // Cargo retains the original producer directory after a private copy.
+    // The exact unit/hash spelling still binds the rule to this admitted unit.
     let producers = [
-        path,
-        parent.join(format!("lib{stem}.rlib")),
-        parent.join(format!("lib{stem}.rmeta")),
-        canonical_parent.join(format!("{stem}.d")),
-        canonical_parent.join(format!("lib{stem}.rlib")),
-        canonical_parent.join(format!("lib{stem}.rmeta")),
+        format!("{stem}.d"),
+        format!("lib{stem}.rlib"),
+        format!("lib{stem}.rmeta"),
     ];
     let mut saw_source = false;
     let seed_paths = [
@@ -825,9 +823,17 @@ fn immutable_sources(
             }
             continue;
         }
-        if !producers
-            .iter()
-            .any(|producer| producer == Path::new(target))
+        let producer = Path::new(target);
+        if !producer.is_absolute()
+            || producer
+                .parent()
+                .and_then(Path::file_name)
+                .is_none_or(|name| name != "deps" && name != "out")
+            || !producers.iter().any(|name| {
+                producer
+                    .file_name()
+                    .is_some_and(|actual| actual == name.as_str())
+            })
         {
             return Err(invalid("unsupported leaf producer"));
         }
@@ -1156,6 +1162,14 @@ mod tests {
             pub donor: PathBuf,
             pub immutable: Vec<PathBuf>,
             pub root: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct RelocatedFixture {
+            pub _owned: tempfile::TempDir,
+            pub first: PathBuf,
+            pub root: PathBuf,
+            pub second: PathBuf,
+            pub source: tempfile::TempDir,
         }
         fn seed_admission_input_frames(
             fixture: &AdmissionFixture,
@@ -13175,6 +13189,126 @@ mod tests {
                 b"dependency"
             );
         }
+
+        pub(in crate::dependency_seed) fn relocated_fixture(bytes: &[u8]) -> RelocatedFixture {
+            let owned = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(owned.path()).expect("canonical root");
+            let donor = root.join("donor");
+            let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            fs::write(
+                donor.join("debug/deps/libdependency-000000000000abcd.rlib"),
+                bytes,
+            )
+            .expect("payload");
+            let first = root.join("first");
+            let paths = [
+                "debug/deps/dependency-000000000000abcd.d",
+                "debug/deps/libdependency-000000000000abcd.rlib",
+                "debug/.fingerprint/dependency-000000000000abcd/lib-dependency",
+                "debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json",
+            ];
+            for relative in paths {
+                let destination = first.join(relative);
+                fs::create_dir_all(destination.parent().expect("parent")).expect("directories");
+                fs::copy(donor.join(relative), destination)
+                    .expect("independent first-copy arrangement");
+            }
+            fs::write(
+                first.join("CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .expect("standard tag");
+            fs::remove_dir_all(donor).expect("original producer reaped");
+            let second = root.join("second");
+            RelocatedFixture {
+                _owned: owned,
+                root,
+                first,
+                second,
+                source,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn foreign_producer_fixture(
+            bytes: &[u8],
+        ) -> RelocatedFixture {
+            let fixture = relocated_fixture(bytes);
+            let depinfo = fixture
+                .first
+                .join("debug/deps/dependency-000000000000abcd.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                depinfo,
+                document.replace(
+                    "libdependency-000000000000abcd.rlib",
+                    "libforeign-000000000000abcd.rlib",
+                ),
+            )
+            .expect("foreign producer");
+            fixture
+        }
+
+        #[test]
+        fn copies_relocated_library() {
+            let bytes: &[u8] = b"original";
+            let fixture = relocated_fixture(bytes);
+            let immutable = [fixture.source.path().to_path_buf()];
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+
+            let result = seed(&fixture.first, &fixture.second, &fixture.root, &immutable);
+
+            result.expect("relocated copy");
+            assert_eq!(
+                fs::read(fixture.second.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::read(fixture.second.join(artifact)).expect("second payload"),
+                bytes
+            );
+            fs::write(fixture.second.join(artifact), b"private write").expect("private write");
+            assert_eq!(
+                fs::read(fixture.first.join(artifact)).expect("first unchanged"),
+                bytes
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.root.join("donor"))
+                    .expect_err("original reaped")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[test]
+        fn refuses_foreign_relocated_producer() {
+            let bytes: &[u8] = b"original";
+            let fixture = foreign_producer_fixture(bytes);
+            let immutable = [fixture.source.path().to_path_buf()];
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+
+            let result = seed(&fixture.first, &fixture.second, &fixture.root, &immutable);
+
+            assert_eq!(
+                result.expect_err("foreign producer").to_string(),
+                "unsupported leaf producer"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.second)
+                    .expect_err("second absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(fixture.first.join(artifact)).expect("first unchanged"),
+                bytes
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.root.join("donor"))
+                    .expect_err("original reaped")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -16761,6 +16895,42 @@ mod proptests {
                         b"dependency"
                     );
 
+         }
+        }
+
+        proptest! {
+                 #![proptest_config(Config::with_cases(4))]
+                 #[test]
+                 fn copies_relocated_library_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+                let fixture = relocated_fixture(&bytes);
+                let immutable = [fixture.source.path().to_path_buf()];
+                let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+
+                let result = seed(&fixture.first, &fixture.second, &fixture.root, &immutable);
+
+                result.expect("relocated copy");
+        assert_eq!(fs::read(fixture.second.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                assert_eq!(fs::read(fixture.second.join(artifact)).expect("second payload"), bytes);
+                fs::write(fixture.second.join(artifact), b"private write").expect("private write");
+                assert_eq!(fs::read(fixture.first.join(artifact)).expect("first unchanged"), bytes);
+                assert_eq!(fs::symlink_metadata(fixture.root.join("donor")).expect_err("original reaped").kind(), ErrorKind::NotFound);
+                 }
+                }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(4))]
+         #[test]
+         fn refuses_foreign_relocated_producer_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = foreign_producer_fixture(&bytes);
+        let immutable = [fixture.source.path().to_path_buf()];
+        let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+
+        let result = seed(&fixture.first, &fixture.second, &fixture.root, &immutable);
+
+        assert_eq!(result.expect_err("foreign producer").to_string(), "unsupported leaf producer");
+        assert_eq!(fs::symlink_metadata(&fixture.second).expect_err("second absent").kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read(fixture.first.join(artifact)).expect("first unchanged"), bytes);
+        assert_eq!(fs::symlink_metadata(fixture.root.join("donor")).expect_err("original reaped").kind(), ErrorKind::NotFound);
          }
         }
     }
