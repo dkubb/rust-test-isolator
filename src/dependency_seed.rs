@@ -713,6 +713,11 @@ mod tests {
             pub root: PathBuf,
         }
 
+        pub(in crate::dependency_seed) struct UnknownFixture {
+            pub fixture: AdmissionFixture,
+            pub independent: tempfile::TempDir,
+        }
+
         fn seed_admission_input_frames(
             fixture: &AdmissionFixture,
             donor: &Path,
@@ -8009,6 +8014,88 @@ mod tests {
                 bytes
             );
         }
+
+        pub(in crate::dependency_seed) fn unknown_non_library_fixture(
+            bytes: &[u8],
+        ) -> UnknownFixture {
+            let fixture = admission_fixture(0xabcd);
+            fs::write(
+                fixture
+                    .donor
+                    .join("debug/deps/libdependency-000000000000abcd.rlib"),
+                bytes,
+            )
+            .expect("payload");
+            let independent = fixture_unit(
+                &fixture.donor,
+                "independent",
+                "000000000000abcf",
+                &[],
+                false,
+            );
+            // Keep the second immutable source alive together with the primary donor owner.
+            let control = fixture.control.clone();
+            fs::rename(
+                control.join("lib-dependency"),
+                control.join("test-lib-dependency"),
+            )
+            .expect("test identity");
+            fs::rename(
+                control.join("lib-dependency.json"),
+                control.join("test-lib-dependency.json"),
+            )
+            .expect("test control");
+            UnknownFixture {
+                fixture,
+                independent,
+            }
+        }
+
+        #[test]
+        fn refuses_unknown_immutable_non_library() {
+            let bytes: &[u8] = b"original";
+            let fixture = unknown_non_library_fixture(bytes);
+            let allowed = [
+                fixture.fixture.source.path().to_path_buf(),
+                fixture.independent.path().to_path_buf(),
+            ];
+
+            let result = seed(
+                &fixture.fixture.donor,
+                &fixture.fixture.worker,
+                fixture.fixture.owned.path(),
+                &allowed,
+            );
+
+            let error = result.expect_err("missing immutable library control is refused");
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert_eq!(
+                fs::symlink_metadata(&fixture.fixture.worker)
+                    .expect_err("worker absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .fixture
+                        .donor
+                        .join("debug/deps/libindependent-000000000000abcf.rlib")
+                )
+                .expect("independent donor"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .fixture
+                        .donor
+                        .join("debug/deps/libdependency-000000000000abcd.rlib")
+                )
+                .expect("primary donor"),
+                bytes
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -10337,6 +10424,23 @@ mod proptests {
                         fs::read(donor.join(artifact)).expect("unchanged donor"),
                         bytes
                     );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_unknown_immutable_non_library_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = unknown_non_library_fixture(&bytes);
+        let allowed = [fixture.fixture.source.path().to_path_buf(),fixture.independent.path().to_path_buf()];
+
+        let result = seed(&fixture.fixture.donor, &fixture.fixture.worker, fixture.fixture.owned.path(), &allowed);
+
+        let error = result.expect_err("missing immutable library control is refused");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(fs::symlink_metadata(&fixture.fixture.worker).expect_err("worker absent").kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read(fixture.fixture.donor.join("debug/deps/libindependent-000000000000abcf.rlib")).expect("independent donor"), b"dependency");
+        assert_eq!(fs::read(fixture.fixture.donor.join("debug/deps/libdependency-000000000000abcd.rlib")).expect("primary donor"), bytes);
 
          }
         }
