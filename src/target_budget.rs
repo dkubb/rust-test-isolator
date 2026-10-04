@@ -19,8 +19,8 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
-/// Per-file ceiling shared by bounded reading and byte admission.
-const CONTROL_READ_LIMIT: u64 = 8 * 1024 * 1024;
+/// One literal reader/writer control ceiling in KiB.
+const CONTROL_LIMIT_KIB: u16 = 8 * 1024;
 
 /// Finite filesystem and control work for one dependency target or cache snapshot.
 #[derive(Debug)]
@@ -39,13 +39,6 @@ pub(crate) struct TargetBudget<'root> {
 
 impl<'root> TargetBudget<'root> {
     /// Uses finite cache-only ceilings; exceeding them preserves a cold build.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::single_call_fn,
-            reason = "seed is the first production constructor consumer before cache admission"
-        )
-    )]
     #[inline]
     #[must_use]
     pub(crate) const fn new(root: &'root Path, payload_limit: u64) -> Self {
@@ -139,30 +132,55 @@ impl<'root> TargetBudget<'root> {
 
 /// Bounds controls and refuses links before decoding Cargo bytes.
 #[expect(
-    clippy::single_call_fn,
-    reason = "aggregate admission owns the private file reader"
+    clippy::arithmetic_side_effects,
+    reason = "the u16 KiB ceiling plus one sentinel byte fits u64"
 )]
 #[expect(
     clippy::return_and_then,
     reason = "open and bounded-read errors retain their original cause through composition"
 )]
-fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_control_file(path: &Path) -> io::Result<Vec<u8>> {
+    let limit = u64::from(CONTROL_LIMIT_KIB) * 1024;
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid("control must be a regular file"));
     }
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(CONTROL_READ_LIMIT + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .and_then(|_length| bounded_control_bytes(bytes))
 }
 
-/// Keeps opaque control bytes within the reader's admission limit.
+/// Encodes one cache control without allocating beyond the reader's ceiling.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "Write can only consume its fixed slice, so remaining never exceeds the initial limit"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "cache publication is the sole production control writer"
+    )
+)]
+pub(crate) fn write_control(value: &(impl serde::Serialize + ?Sized)) -> io::Result<Vec<u8>> {
+    let limit = usize::from(CONTROL_LIMIT_KIB) * 1024;
+    let mut bytes = vec![0; limit];
+    let length = {
+        let mut remaining = bytes.as_mut_slice();
+        serde_json::to_writer(&mut remaining, value).map_err(io::Error::from)?;
+        limit - remaining.len()
+    };
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+/// Admits only the file reader's bounded byte buffer.
 #[expect(
     clippy::single_call_fn,
     reason = "the file reader owns control byte admission"
 )]
 fn bounded_control_bytes(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-    if u64::try_from(bytes.len()).is_ok_and(|length| length <= CONTROL_READ_LIMIT) {
+    if bytes.len() <= usize::from(CONTROL_LIMIT_KIB) * 1024 {
         Ok(bytes)
     } else {
         Err(invalid("control exceeds read bound"))
@@ -182,6 +200,130 @@ fn invalid(message: &str) -> io::Error {
 )]
 mod tests {
 
+    mod read_control_file {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_directory_control() {
+            let root = tempfile::tempdir().expect("fixture");
+            let path = root.path().join("control");
+            fs::create_dir_all(&path).expect("directory control");
+            let target = path.join("retained");
+            fs::write(&target, b"retained").expect("retained control");
+            let result = super::super::read_control_file(&path);
+            let error = result.expect_err("regular file required");
+            assert_eq!(error.kind(), super::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::read(target).expect("retained target"), b"retained");
+            assert!(
+                fs::symlink_metadata(path)
+                    .expect("retained control kind")
+                    .is_dir()
+            );
+        }
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_symlink_control() {
+            let root = tempfile::tempdir().expect("fixture");
+            let path = root.path().join("control");
+            let target = root.path().join("retained");
+            fs::write(&target, b"retained").expect("target");
+            symlink(&target, &path).expect("control alias");
+            let result = super::super::read_control_file(&path);
+            let error = result.expect_err("regular file required");
+            assert_eq!(error.kind(), super::io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::read(target).expect("retained target"), b"retained");
+            assert!(
+                fs::symlink_metadata(path)
+                    .expect("retained control kind")
+                    .is_symlink()
+            );
+        }
+        #[test]
+        fn reads_opaque_bytes_without_decoding() {
+            let root = tempfile::tempdir().expect("fixture");
+            let path = root.path().join("control");
+            fs::write(&path, [0, 255]).expect("control");
+            assert_eq!(
+                super::super::read_control_file(&path).expect("bounded bytes"),
+                [0, 255]
+            );
+        }
+
+        #[test]
+        fn admits_the_exact_read_ceiling() {
+            let (_owned, path) = super::reader_fixture(8 * 1024 * 1024);
+
+            let result = super::super::read_control_file(&path);
+
+            assert_eq!(result.expect("bound"), vec![0; 8 * 1024 * 1024]);
+        }
+
+        #[test]
+        fn refuses_the_byte_after_the_read_ceiling() {
+            let (_owned, path) = super::reader_fixture(8 * 1024 * 1024 + 1);
+
+            let result = super::super::read_control_file(&path);
+
+            assert_eq!(
+                result.expect_err("next byte").kind(),
+                super::io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                fs::metadata(path).expect("retained input").len(),
+                8 * 1024 * 1024 + 1
+            );
+        }
+    }
+    mod write_control {
+        use super::super::write_control;
+        use std::{io, path::PathBuf};
+
+        #[test]
+        fn preserves_exact_encoding_at_the_output_boundary() {
+            let files = vec![(PathBuf::from("escape\"name"), u64::MAX)];
+            let expected = serde_json::to_vec(&files).expect("fixture JSON");
+            let actual = write_control(&files).expect("bounded encoded control");
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn preserves_an_empty_json_string() {
+            let actual = write_control("").expect("empty encoded control");
+            assert_eq!(actual, b"\"\"");
+        }
+
+        #[test]
+        fn preserves_an_exactly_bounded_json_string() {
+            let value = "a".repeat(8 * 1024 * 1024 - 2);
+            let expected = serde_json::to_vec(&value).expect("fixture JSON");
+            let actual = write_control(&value).expect("exact output ceiling");
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), 8 * 1024 * 1024);
+        }
+
+        #[test]
+        fn refuses_a_json_string_one_byte_beyond_the_ceiling() {
+            let value = "a".repeat(8 * 1024 * 1024 - 1);
+            let result = write_control(&value);
+            assert_eq!(
+                result.expect_err("output overflow").kind(),
+                io::ErrorKind::WriteZero
+            );
+        }
+
+        #[test]
+        fn retains_a_serializer_refusal() {
+            let result = write_control(&super::RefusedControl("refused control fixture"));
+            let error = result.expect_err("serializer refusal");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "refused control fixture");
+        }
+    }
     mod target_budget {
         mod new {
             use std::path::Path;
@@ -725,8 +867,13 @@ mod tests {
             }
         }
     }
+
+    use serde::{Serialize, Serializer, ser::Error as SerializeError};
     use std::fs;
+    use std::io;
     use std::path::PathBuf;
+
+    pub(in crate::target_budget) struct RefusedControl<'reason>(pub &'reason str);
     pub(in crate::target_budget) struct BudgetFixture {
         pub length: u64,
         pub owned: tempfile::TempDir,
@@ -735,6 +882,24 @@ mod tests {
         pub root: PathBuf,
     }
 
+    impl Serialize for RefusedControl<'_> {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            Err(SerializeError::custom(self.0))
+        }
+    }
+
+    pub(in crate::target_budget) fn reader_fixture(length: u64) -> (tempfile::TempDir, PathBuf) {
+        let owned = tempfile::tempdir().expect("reader fixture");
+        let path = owned.path().join("control");
+        fs::File::create(&path)
+            .expect("regular file")
+            .set_len(length)
+            .expect("sparse input");
+        (owned, path)
+    }
     pub(in crate::target_budget) fn budget_fixture(bytes: &[u8]) -> BudgetFixture {
         let owned = tempfile::tempdir().expect("budget fixture");
         let root = owned.path().join("target");
@@ -784,6 +949,122 @@ mod tests {
     reason = "generated direct filesystem contracts fail loudly on fixture errors"
 )]
 mod proptests {
+    mod read_control_file {
+        use proptest::prelude::*;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        use std::{fs, io::ErrorKind};
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn refuses_each_directory_control(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let root = tempfile::tempdir().expect("fixture");
+            let path = root.path().join("control");
+            fs::create_dir_all(&path).expect("directory control");
+            let target = path.join("retained");
+            fs::write(&target, &bytes).expect("retained control");
+            let result = super::super::read_control_file(&path);
+            let error = result.expect_err("regular file required");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::read(target).expect("retained target"), bytes);
+            assert!(fs::symlink_metadata(path).expect("retained control kind").is_dir());
+            }
+        }
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test]
+            fn refuses_each_symlink_control(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let root = tempfile::tempdir().expect("fixture");
+            let path = root.path().join("control");
+            let target = root.path().join("retained");
+            fs::write(&target, &bytes).expect("target");
+            symlink(&target, &path).expect("control alias");
+            let result = super::super::read_control_file(&path);
+            let error = result.expect_err("regular file required");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::read(target).expect("retained target"), bytes);
+            assert!(fs::symlink_metadata(path).expect("retained control kind").is_symlink());
+            }
+        }
+        proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test] fn preserves_each_opaque_control(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+                let root = tempfile::tempdir().expect("fixture");
+                let path = root.path().join("control");
+                fs::write(&path, &bytes).expect("control");
+                prop_assert_eq!(super::super::read_control_file(&path).expect("bounded bytes"), bytes);
+            }
+        }
+
+        proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+            #[test] fn reads_every_exactly_bounded_control(byte in any::<u8>()) {
+                let (_owned, path) = super::super::tests::reader_fixture(8 * 1024 * 1024);
+                let expected = vec![byte; 8 * 1024 * 1024];
+                fs::write(&path, &expected).expect("bounded control");
+
+                let result = super::super::read_control_file(&path);
+
+                prop_assert_eq!(result.expect("exact read ceiling"), expected);
+            }
+
+            #[test] fn refuses_each_control_one_byte_over_the_ceiling(byte in any::<u8>()) {
+                let (_owned, path) = super::super::tests::reader_fixture(8 * 1024 * 1024 + 1);
+                let expected = vec![byte; 8 * 1024 * 1024 + 1];
+                fs::write(&path, &expected).expect("oversized control");
+
+                let result = super::super::read_control_file(&path);
+
+                prop_assert_eq!(result.expect_err("read ceiling exceeded").kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(fs::read(path).expect("retained control"), expected);
+            }
+        }
+    }
+    mod write_control {
+        use super::super::write_control;
+        use proptest::prelude::*;
+        use std::{io, path::PathBuf};
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_path_and_length_at_the_encoded_boundary(name in "[a-z]{0,40}", length in any::<u64>()) {
+                let files = vec![(PathBuf::from(name), length)];
+                let expected = serde_json::to_vec(&files).expect("fixture JSON");
+                let actual = write_control(&files).expect("bounded encoded control");
+                prop_assert_eq!(actual, expected);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2))]
+            #[test]
+            fn preserves_each_exactly_bounded_json_string(byte in b'a'..=b'z') {
+                let value = char::from(byte).to_string().repeat(8 * 1024 * 1024 - 2);
+                let expected = serde_json::to_vec(&value).expect("fixture JSON");
+                let actual = write_control(&value).expect("exact output ceiling");
+                prop_assert_eq!(actual.len(), 8 * 1024 * 1024);
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn refuses_each_json_string_one_byte_beyond_the_ceiling(byte in b'a'..=b'z') {
+                let value = char::from(byte).to_string().repeat(8 * 1024 * 1024 - 1);
+                let result = write_control(&value);
+                prop_assert_eq!(result.expect_err("output overflow").kind(), io::ErrorKind::WriteZero);
+            }
+
+            #[test]
+            fn retains_each_serializer_refusal(reason in "[a-z]{1,40}") {
+                let result = write_control(&super::super::tests::RefusedControl(&reason));
+                let error = result.expect_err("serializer refusal");
+                prop_assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                prop_assert_eq!(error.to_string(), reason);
+            }
+        }
+    }
     mod target_budget {
         mod new {
             use proptest::prelude::*;

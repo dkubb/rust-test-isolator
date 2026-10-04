@@ -55,6 +55,7 @@ use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
 use crate::adapters::nextest::{self, Context};
+use crate::build_cache;
 use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration, metadata};
 use crate::cli::{Mode, Workflow};
 use crate::contracts::inventory::{self, TestInventory};
@@ -111,6 +112,7 @@ use core::fmt::{self, Write as _};
 use core::iter::once;
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::env::temp_dir;
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -1965,6 +1967,8 @@ impl<'invocation> RunControl<'invocation> {
 /// The pinned tools and effective Cargo axes shared by one run.
 #[derive(Debug, Clone, Copy)]
 struct CargoExecutionContext<'invocation> {
+    /// One admitted persistent inventory seed; absent when cache admission refuses.
+    seed: Option<&'invocation build_cache::Seed>,
     /// Exact tool identities admitted by preflight.
     versions: &'invocation ToolVersions,
     /// The effective Cargo axes every child reproduces.
@@ -1996,6 +2000,7 @@ impl<'invocation> CargoExecutionContext<'invocation> {
         configuration: &'invocation BuildConfiguration,
     ) -> Self {
         Self {
+            seed: None,
             versions,
             configuration,
             immutable_roots: &[],
@@ -2026,7 +2031,13 @@ pub fn run_cancellable(
     directory: &Path,
     cancellation: &Cancellation,
 ) -> Result<Report, Error> {
-    run_with_cancellation(ProcessExecutor, request, directory, cancellation)
+    run_with_cancellation(
+        ProcessExecutor,
+        request,
+        directory,
+        cancellation,
+        &temp_dir(),
+    )
 }
 
 /// Builds the one taskless terminal refusal for a current-directory lookup
@@ -2051,7 +2062,14 @@ fn run_with<E>(executor: E, request: &Request, directory: &Path) -> Result<Repor
 where
     E: Executor + Sync,
 {
-    run_with_cancellation(executor, request, directory, &Cancellation::new())
+    let parent = TempDir::new().map_err(owned_root_error)?;
+    run_with_cancellation(
+        executor,
+        request,
+        directory,
+        &Cancellation::new(),
+        parent.path(),
+    )
 }
 
 /// Runs one injected invocation under caller-owned cancellation authority.
@@ -2060,6 +2078,7 @@ fn run_with_cancellation<E>(
     request: &Request,
     directory: &Path,
     cancellation: &Cancellation,
+    cache_parent: &Path,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2070,6 +2089,7 @@ where
         directory,
         cancellation,
         Box::new(TempDir::close),
+        cache_parent,
     )
 }
 
@@ -2080,6 +2100,7 @@ fn run_with_cleanup<E>(
     directory: &Path,
     cancellation: &Cancellation,
     cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
+    cache_parent: &Path,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2093,6 +2114,7 @@ where
         cancellation,
         cleanup_fn,
         root,
+        cache_parent,
     )
 }
 
@@ -2109,6 +2131,7 @@ fn run_with_cleanup_and_root<E>(
     cancellation: &Cancellation,
     cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
     owned_root_result: Result<OwnedRoot, Error>,
+    cache_parent: &Path,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -2324,6 +2347,20 @@ where
                 snapshot,
             )| {
                 let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                let seed = build_cache::private_root(cache_parent)
+                    .and_then(|cache_root| {
+                        build_cache::Seed::try_new(
+                            &cache_root,
+                            &workspace_path,
+                            &PathBuf::from(owned_root.to_string()).join("Cargo.lock"),
+                            snapshot.build_configuration(),
+                            &versions,
+                            snapshot.cargo_execution_inputs(),
+                            &cargo_inputs.immutable_roots,
+                        )
+                    })
+                    .ok();
+
                 git_stage(
                     PlanlessGitStage::Discovery,
                     &git,
@@ -2340,6 +2377,7 @@ where
                 .and_then(|(discovery, run_selection)| {
                     let configuration = snapshot.build_configuration().clone();
                     let cargo = CargoExecutionContext {
+                        seed: seed.as_ref(),
                         versions: &versions,
                         configuration: &configuration,
                         immutable_roots: &cargo_inputs.immutable_roots,
@@ -4639,6 +4677,7 @@ fn mutation_attempt_for_run(
         cargo.versions,
         cargo.configuration,
         cancellation,
+        cargo.seed,
         captured
             .discovery()
             .targets()
@@ -4793,6 +4832,7 @@ where
                 cargo.versions,
                 cargo.configuration,
                 control.cancellation,
+                cargo.seed,
                 preflight_targets
                     .iter()
                     .map(|target| &target.key().target.package)
@@ -4915,7 +4955,11 @@ where
 
     let mutation_result = mutation_attempt_for_run(
         captured,
-        cargo,
+        CargoExecutionContext {
+            // Coverage already populated the private inventory target.
+            seed: None,
+            ..cargo
+        },
         workspace,
         owned,
         snapshot,
@@ -4996,6 +5040,7 @@ where
         cargo.versions,
         cargo.configuration,
         cancellation,
+        cargo.seed,
         preflight_targets
             .iter()
             .map(|target| &target.key().target.package)
@@ -5355,6 +5400,10 @@ impl CompletedInventory {
 }
 
 /// Acquires inventory without discarding a completed probe on later refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache compatibility and package scope are separate captured inputs"
+)]
 fn inventory_for_run(
     executor: &dyn Executor,
     directory: &Path,
@@ -5362,6 +5411,7 @@ fn inventory_for_run(
     versions: &ToolVersions,
     configuration: &BuildConfiguration,
     cancellation: &Cancellation,
+    seed: Option<&build_cache::Seed>,
     packages: BTreeSet<&PackageName>,
 ) -> Result<CompletedInventory, RunFailure> {
     let pinned = versions
@@ -5371,57 +5421,64 @@ fn inventory_for_run(
         })
         .map_err(before_report_probe)?;
     let request = inventory_request(directory, owned, configuration, packages);
-    let execution = execute_cancellable(executor, &request, cancellation)
-        .map_err(|source| Error::Tooling {
-            detail: source.to_string(),
-        })
-        .map_err(before_report_probe)?;
-    let result = match execution {
-        ChildExecution::Completed(result) => result,
-        ChildExecution::Cancelled(cancelled) => {
-            return Err(before_report_probe(Error::PrePlanCancelled {
-                failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
-            }));
-        }
-    };
-    let parsed = match result.completion {
-        Completion::Succeeded => {
-            let stdout = result.observation.stdout();
-            if stdout.is_truncated() {
-                Err(Error::Tooling {
-                    detail: format!(
-                        "{} stdout exceeded its capture bound of {} bytes: produced {} bytes",
-                        request.rendered(),
-                        request.stdout_capture.limit(),
-                        stdout.total_bytes()
-                    ),
-                })
-            } else {
-                inventory::parse(stdout.retained(), pinned)
-                    .map_err(|source| Error::Inventory { source })
+    build_cache::reuse_dependencies(seed, &owned.join("inventory"), cancellation, |prepared| {
+        let execution = prepared
+            .map_err(Box::<dyn error::Error>::from)
+            .and_then(|()| {
+                execute_cancellable(executor, &request, cancellation)
+                    .map_err(Box::<dyn error::Error>::from)
+            })
+            .map_err(|source| Error::Tooling {
+                detail: source.to_string(),
+            })
+            .map_err(before_report_probe)?;
+        let result = match execution {
+            ChildExecution::Completed(result) => result,
+            ChildExecution::Cancelled(cancelled) => {
+                return Err(before_report_probe(Error::PrePlanCancelled {
+                    failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+                }));
             }
+        };
+        let parsed = match result.completion {
+            Completion::Succeeded => {
+                let stdout = result.observation.stdout();
+                if stdout.is_truncated() {
+                    Err(Error::Tooling {
+                        detail: format!(
+                            "{} stdout exceeded its capture bound of {} bytes: produced {} bytes",
+                            request.rendered(),
+                            request.stdout_capture.limit(),
+                            stdout.total_bytes()
+                        ),
+                    })
+                } else {
+                    inventory::parse(stdout.retained(), pinned)
+                        .map_err(|source| Error::Inventory { source })
+                }
+            }
+            Completion::Failed { exit } => Err(Error::Tooling {
+                detail: format!(
+                    "{} exited with {exit}: {}",
+                    request.rendered(),
+                    result.observation.stderr().retained()
+                ),
+            }),
+        };
+        match parsed {
+            Ok(inventory) => Ok(CompletedInventory {
+                inventory,
+                request,
+                child: result,
+            }),
+            Err(primary) => Err(before_report_observed_child(
+                PlanlessChildStage::Probe,
+                primary,
+                request,
+                result,
+            )),
         }
-        Completion::Failed { exit } => Err(Error::Tooling {
-            detail: format!(
-                "{} exited with {exit}: {}",
-                request.rendered(),
-                result.observation.stderr().retained()
-            ),
-        }),
-    };
-    match parsed {
-        Ok(inventory) => Ok(CompletedInventory {
-            inventory,
-            request,
-            child: result,
-        }),
-        Err(primary) => Err(before_report_observed_child(
-            PlanlessChildStage::Probe,
-            primary,
-            request,
-            result,
-        )),
-    }
+    })
 }
 
 /// Resolves the one Cargo workspace every later phase must use.
@@ -6682,7 +6739,6 @@ fn completed_children_refusal(primary: Error, children: CompletedChildren) -> Er
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
-
     pub(in crate::pipeline) mod nextest_runner {
         pub(in crate::pipeline) mod task_runner {
             pub(in crate::pipeline) mod run {
@@ -15136,6 +15192,9 @@ fn main() {
                 Err(Error::OwnedRoot {
                     detail: "permission denied".to_owned(),
                 }),
+                tempfile::TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("root creation refusal must report before cleanup");
             let current = current_directory_failure(&request, io::ErrorKind::NotFound);
@@ -15518,6 +15577,7 @@ fn main() {
                 &versions,
                 &super::super::fixture_build_configuration(),
                 &Cancellation::new(),
+                None,
                 BTreeSet::new(),
             )
             .expect_err("a source-proven inventory refusal must retain its child");
@@ -15570,6 +15630,7 @@ fn main() {
                 &inventory_versions(),
                 &super::super::fixture_build_configuration(),
                 &Cancellation::new(),
+                None,
                 BTreeSet::new(),
             )
             .expect("the empty inventory must retain its completed child");
@@ -15653,6 +15714,7 @@ fn main() {
                 &common_versions(),
                 &configuration,
                 &open,
+                None,
                 BTreeSet::new(),
             )
             .expect_err("a missing nextest pin must refuse");
@@ -15667,6 +15729,7 @@ fn main() {
                 &inventory_versions(),
                 &configuration,
                 &interrupted,
+                None,
                 BTreeSet::new(),
             )
             .expect_err("a pre-start interruption must refuse");
@@ -15684,6 +15747,7 @@ fn main() {
                 &inventory_versions(),
                 &configuration,
                 &open,
+                None,
                 BTreeSet::new(),
             )
             .expect_err("truncated inventory must refuse");
@@ -15705,6 +15769,7 @@ fn main() {
                 &inventory_versions(),
                 &configuration,
                 &open,
+                None,
                 BTreeSet::new(),
             )
             .expect_err("a failed inventory child must refuse");
@@ -17501,6 +17566,9 @@ fn main() {
                 repo.path(),
                 &cancellation,
                 Box::new(retain_owned_root),
+                TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("the cleanup refusal must fail the invocation");
             let root = outcome_root_evidence(&repo);
@@ -17661,6 +17729,9 @@ fn main() {
                 &coverage_request(),
                 repo.path(),
                 &cancellation,
+                TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("pre-plan interruption must return terminal evidence");
 
@@ -18325,6 +18396,9 @@ fn main() {
                 repo.path(),
                 &cancellation,
                 Box::new(retain_owned_root),
+                TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("retained cleanup must fail the combined workflow");
             let report = error
@@ -18384,6 +18458,9 @@ fn main() {
                 cleanup_repo.path(),
                 &Cancellation::new(),
                 Box::new(retain_owned_root),
+                TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("retained cleanup must fail the generated combined run");
             let cleanup_report = cleanup_error
@@ -18825,6 +18902,9 @@ fn main() {
                 Err(Error::OwnedRoot {
                     detail: "permission denied".to_owned(),
                 }),
+                TempDir::new()
+                    .expect("the isolated test cache parent must build")
+                    .path(),
             )
             .expect_err("a root refusal must report before cleanup");
 
@@ -22176,7 +22256,7 @@ mod proptests {
                     Err(Error::OwnedRoot {
                         detail: detail.clone(),
                     }),
-                );
+                 tempfile::TempDir::new().expect("the isolated test cache parent must build").path());
                 let error = result.err();
 
                 prop_assert_eq!(

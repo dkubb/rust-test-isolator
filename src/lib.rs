@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod build_cache;
 mod dependency_seed;
 mod target_budget;
 
