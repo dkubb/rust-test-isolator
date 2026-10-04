@@ -222,6 +222,17 @@ pub(crate) fn seed(
                     b"Signature: 8a477f597d28d172789f06886806bc55\n",
                 )
             })
+            .and_then(|()| {
+                let nested = staging.path().join("llvm-cov-target");
+                if nested.is_dir() {
+                    fs::write(
+                        nested.join("CACHEDIR.TAG"),
+                        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+                    )
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|()| fs::rename(staging.path(), destination))
     })
 }
@@ -479,58 +490,47 @@ fn canonical_roots<'destination>(
     Ok((parent, canonical_source, canonical_workspace))
 }
 
-/// Discovers only the dependency profile layouts supported by this prefix.
-#[expect(
-    clippy::single_call_fn,
-    reason = "seed owns dependency profile discovery"
-)]
+/// Finds real dependency profiles while pruning generated and unrelated units.
 #[expect(
     clippy::return_and_then,
     reason = "filesystem errors are delegated without separate race-dependent branches"
 )]
 fn dependency_profiles(
-    source: &Path,
+    root: &Path,
     profiles: &mut Vec<PathBuf>,
     budget: &mut TargetBudget<'_>,
 ) -> io::Result<()> {
-    let mut discovered = BTreeSet::from([source.join("debug")]);
-    budget.read_directory(source).and_then(|entries| {
-        for entry in entries {
-            let path = entry.path();
-            if matches!(
-                entry.file_name().to_str(),
-                Some("build" | "incremental" | "tmp" | "examples" | "nextest" | "mutants.out")
-            ) {
-                continue;
-            }
-            entry.file_type().and_then(|kind| {
-                if kind.is_dir() {
-                    paired_containers(&path.join("deps"), &path.join(".fingerprint")).map(
-                        |present| {
-                            if present {
-                                discovered.insert(path.clone());
-                            }
-                        },
-                    )
-                } else {
-                    Ok(())
-                }
-            })?;
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.contains('-')
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                })
-            {
-                discovered.insert(path.join("debug"));
-            }
+    paired_containers(&root.join("deps"), &root.join(".fingerprint")).and_then(|present| {
+        if present {
+            profiles.push(root.to_path_buf());
+            return Ok(());
         }
-        profiles.extend(discovered);
-        Ok(())
+        budget.read_directory(root).and_then(|entries| {
+            entries.into_iter().try_for_each(|entry| {
+                if matches!(
+                    entry.file_name().to_str(),
+                    Some(
+                        "deps"
+                            | ".fingerprint"
+                            | "build"
+                            | "incremental"
+                            | "tmp"
+                            | "examples"
+                            | "nextest"
+                            | "mutants.out"
+                    )
+                ) {
+                    return Ok(());
+                }
+                entry.file_type().and_then(|kind| {
+                    if kind.is_dir() {
+                        dependency_profiles(&entry.path(), profiles, budget)
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        })
     })
 }
 
@@ -1051,10 +1051,6 @@ mod tests {
             frames
         }
 
-        #[expect(
-            clippy::single_call_fn,
-            reason = "the leaf fixture owns this Arrange data"
-        )]
         fn seed_donor_input_frames(donor: &Path, immutable: &Path) -> SeedInputFrames {
             seed_input_frames(
                 vec![immutable.join("lib.rs")],
@@ -2360,14 +2356,28 @@ mod tests {
             let stem = format!("dependency-{hash:016x}");
             let library = deps.join(format!("lib{stem}.rlib"));
             let second = admission.donor.join("other-target/debug");
-            fs::create_dir_all(second.join("deps")).expect("second deps");
-            fs::create_dir_all(second.join(".fingerprint")).expect("second fingerprint container");
+            let second_deps = second.join("deps");
+            let second_control = second.join(".fingerprint").join(&stem);
+            fs::create_dir_all(&second_deps).expect("second deps");
+            fs::create_dir_all(&second_control).expect("second fingerprint container");
             fs::write(
-                second.join("deps").join(format!("other-{hash:016x}.d")),
-                b"unused after duplicate hash refusal",
+                second_deps.join(format!("{stem}.d")),
+                fixture_depinfo(
+                    &second_deps.join(&stem).display().to_string(),
+                    &[admission.source.path().join("lib.rs").display().to_string()],
+                ),
             )
-            .expect("duplicate hash");
+            .expect("second depinfo");
+            fs::copy(&library, second_deps.join(format!("lib{stem}.rlib")))
+                .expect("second library");
+            for name in ["lib-dependency.json", "lib-dependency"] {
+                fs::copy(admission.control.join(name), second_control.join(name))
+                    .expect("second fingerprint");
+            }
             let donor = admission.owned.path().join("donor");
+            let profile_names = BTreeSet::from(["deps", ".fingerprint"].map(OsString::from));
+            let control_names =
+                BTreeSet::from(["lib-dependency", "lib-dependency.json"].map(OsString::from));
             let frames = seed_input_frames(
                 vec![
                     admission.depinfo.clone(),
@@ -2375,7 +2385,10 @@ mod tests {
                     admission.control.clone().join("lib-dependency.json"),
                     admission.control.clone().join("lib-dependency"),
                     admission.source.path().join("lib.rs"),
-                    second.join("deps").join(format!("other-{hash:016x}.d")),
+                    second_deps.join(format!("{stem}.d")),
+                    second_deps.join(format!("lib{stem}.rlib")),
+                    second_control.join("lib-dependency.json"),
+                    second_control.join("lib-dependency"),
                 ],
                 vec![
                     (
@@ -2386,10 +2399,7 @@ mod tests {
                         donor.clone(),
                         BTreeSet::from([OsString::from("debug"), OsString::from("other-target")]),
                     ),
-                    (
-                        donor.join("debug"),
-                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
-                    ),
+                    (donor.join("debug"), profile_names.clone()),
                     (
                         deps,
                         BTreeSet::from([
@@ -2397,14 +2407,11 @@ mod tests {
                             OsString::from(format!("lib{stem}.rlib")),
                         ]),
                     ),
-                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
                     (
-                        admission.control.clone(),
-                        BTreeSet::from([
-                            OsString::from("lib-dependency"),
-                            OsString::from("lib-dependency.json"),
-                        ]),
+                        fingerprints,
+                        BTreeSet::from([OsString::from(stem.as_str())]),
                     ),
+                    (admission.control.clone(), control_names.clone()),
                     (
                         admission.source.path().to_path_buf(),
                         BTreeSet::from([OsString::from("lib.rs")]),
@@ -2413,15 +2420,19 @@ mod tests {
                         donor.join("other-target"),
                         BTreeSet::from([OsString::from("debug")]),
                     ),
+                    (second.clone(), profile_names),
                     (
-                        second.clone(),
-                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                        second_deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
                     ),
                     (
-                        second.join("deps"),
-                        BTreeSet::from([OsString::from(format!("other-{hash:016x}.d"))]),
+                        second.join(".fingerprint"),
+                        BTreeSet::from([OsString::from(stem)]),
                     ),
-                    (second.join(".fingerprint"), BTreeSet::new()),
+                    (second_control, control_names),
                 ],
                 vec![],
             );
@@ -4341,6 +4352,222 @@ mod tests {
                 assert_eq!(
                     &fs::read(path).expect("retained file bytes"),
                     expected_bytes
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_dependency_container_symlink_loop() {
+            let fixture = admission_fixture(HASH);
+            let deps = fixture.donor.join("debug/deps");
+            fs::remove_dir_all(&deps).expect("replace dependency container");
+            symlink("deps", &deps).expect("self-referential dependency container");
+            let expected = fs::metadata(&deps).expect_err("dependency traversal loop");
+            let control = fixture.control.join("lib-dependency.json");
+            let retained = fs::read(&control).expect("donor control");
+
+            let mut frames = seed_donor_input_frames(&fixture.donor, fixture.source.path());
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+            let stem = format!("dependency-{HASH:016x}");
+            let controls = seed_input_frames(
+                vec![
+                    fixture.control.join("lib-dependency"),
+                    fixture.control.join("lib-dependency.json"),
+                ],
+                vec![
+                    (
+                        fixture.donor.join("debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem)]),
+                    ),
+                    (
+                        fixture.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                ],
+                vec![],
+            );
+            frames.files.extend(controls.files);
+            frames.directories.extend(controls.directories);
+            frames.links.push((deps.clone(), PathBuf::from("deps")));
+            frames.directories.push((
+                fixture.donor.join("debug"),
+                BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+            ));
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("dependency container lookup failure");
+
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.raw_os_error(), expected.raw_os_error());
+            assert_eq!(fs::read(control).expect("unchanged control"), retained);
+            assert_eq!(
+                fs::read_link(deps).expect("unchanged link"),
+                Path::new("deps")
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+            for frame in &frames.links {
+                let path = &frame.0;
+                let expected_target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                assert_eq!(
+                    &fs::read_link(path).expect("retained link target"),
+                    expected_target
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_fingerprint_container_symlink_loop() {
+            let fixture = admission_fixture(HASH);
+            let fingerprints = fixture.donor.join("debug/.fingerprint");
+            fs::remove_dir_all(&fingerprints).expect("replace fingerprint container");
+            symlink(".fingerprint", &fingerprints).expect("self-referential fingerprint container");
+            let expected = fs::metadata(&fingerprints).expect_err("fingerprint traversal loop");
+            let retained = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_donor_input_frames(&fixture.donor, fixture.source.path());
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+            let stem = format!("dependency-{HASH:016x}");
+            let payloads = seed_input_frames(
+                vec![
+                    fixture.depinfo.clone(),
+                    fixture.donor.join(format!("debug/deps/lib{stem}.rlib")),
+                ],
+                vec![(
+                    fixture.donor.join("debug/deps"),
+                    BTreeSet::from([
+                        OsString::from(format!("{stem}.d")),
+                        OsString::from(format!("lib{stem}.rlib")),
+                    ]),
+                )],
+                vec![],
+            );
+            frames.files.extend(payloads.files);
+            frames.directories.extend(payloads.directories);
+            frames
+                .links
+                .push((fingerprints.clone(), PathBuf::from(".fingerprint")));
+            frames.directories.push((
+                fixture.donor.join("debug"),
+                BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+            ));
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("fingerprint container lookup failure");
+
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.raw_os_error(), expected.raw_os_error());
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                retained
+            );
+            assert_eq!(
+                fs::read_link(fingerprints).expect("unchanged link"),
+                Path::new(".fingerprint")
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+            for frame in &frames.links {
+                let path = &frame.0;
+                let expected_target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                assert_eq!(
+                    &fs::read_link(path).expect("retained link target"),
+                    expected_target
                 );
             }
         }
@@ -11756,6 +11983,180 @@ mod tests {
                 b"dependency"
             );
         }
+
+        pub(in crate::dependency_seed) fn copies_llvm_cov_nested_profile_fixture() -> LayoutFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let profile = donor.join("llvm-cov-target/debug");
+            fs::create_dir_all(profile.parent().expect("profile parent")).expect("parents");
+            fs::rename(donor.join("debug"), &profile).expect("profile layout");
+            let depinfo = profile.join("deps/origin-cccccccccccccccc.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug").display().to_string(),
+                    &profile.display().to_string(),
+                ),
+            )
+            .expect("native layout producers");
+            let generated_root = donor.join("generated");
+            let generated =
+                fixture_unit(&generated_root, "generated", "dddddddddddddddd", &[], false);
+            let generated_profile = donor.join("build");
+            fs::rename(generated_root.join("debug"), &generated_profile)
+                .expect("direct generated profile");
+            let generated_depinfo = generated_profile.join("deps/generated-dddddddddddddddd.d");
+            let generated_document =
+                fs::read_to_string(&generated_depinfo).expect("generated depinfo");
+            fs::write(
+                &generated_depinfo,
+                generated_document.replace(
+                    &generated_root.join("debug").display().to_string(),
+                    &generated_profile.display().to_string(),
+                ),
+            )
+            .expect("generated producer paths");
+            LayoutFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                _profile: profile,
+                generated,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn copies_recursive_nested_profile_fixture() -> LayoutFixture
+        {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let profile = donor.join("nested/target/debug");
+            fs::create_dir_all(profile.parent().expect("profile parent")).expect("parents");
+            fs::rename(donor.join("debug"), &profile).expect("profile layout");
+            let depinfo = profile.join("deps/origin-cccccccccccccccc.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug").display().to_string(),
+                    &profile.display().to_string(),
+                ),
+            )
+            .expect("native layout producers");
+            let generated_root = donor.join("generated");
+            let generated =
+                fixture_unit(&generated_root, "generated", "dddddddddddddddd", &[], false);
+            let generated_profile = donor.join("build");
+            fs::rename(generated_root.join("debug"), &generated_profile)
+                .expect("direct generated profile");
+            let generated_depinfo = generated_profile.join("deps/generated-dddddddddddddddd.d");
+            let generated_document =
+                fs::read_to_string(&generated_depinfo).expect("generated depinfo");
+            fs::write(
+                &generated_depinfo,
+                generated_document.replace(
+                    &generated_root.join("debug").display().to_string(),
+                    &generated_profile.display().to_string(),
+                ),
+            )
+            .expect("generated producer paths");
+            LayoutFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                _profile: profile,
+                generated,
+            }
+        }
+
+        #[test]
+        fn copies_llvm_cov_nested_profile() {
+            let fixture = copies_llvm_cov_nested_profile_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let generated = &fixture.generated;
+
+            seed(
+                &donor,
+                &destination,
+                &root,
+                &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+            )
+            .expect("nested profile");
+            let library =
+                PathBuf::from("llvm-cov-target/debug").join("deps/liborigin-cccccccccccccccc.rlib");
+            assert_eq!(
+                fs::read(destination.join(&library)).expect("retained library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(destination.join("build"))
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            assert_eq!(
+                fs::read(destination.join("llvm-cov-target/CACHEDIR.TAG"))
+                    .expect("nested Cargo tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+
+            fs::write(destination.join(&library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(&library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn copies_recursive_nested_profile() {
+            let fixture = copies_recursive_nested_profile_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let generated = &fixture.generated;
+
+            seed(
+                &donor,
+                &destination,
+                &root,
+                &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+            )
+            .expect("nested profile");
+            let library =
+                PathBuf::from("nested/target/debug").join("deps/liborigin-cccccccccccccccc.rlib");
+            assert_eq!(
+                fs::read(destination.join(&library)).expect("retained library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(destination.join("build"))
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            fs::write(destination.join(&library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(&library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -15115,6 +15516,78 @@ mod proptests {
                     )
                     .expect("nested profile");
                     let library = PathBuf::from("custom-profile").join("deps/liborigin-cccccccccccccccc.rlib");
+                    assert_eq!(
+                        fs::read(destination.join(&library)).expect("retained library"),
+                        b"dependency"
+                    );
+                    assert_eq!(fs::symlink_metadata(destination.join("build")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+
+                    fs::write(destination.join(&library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(&library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn copies_llvm_cov_nested_profile_for_each_layout(_layout in prop::sample::select(vec!["llvm-cov-target/debug"])) {
+        let fixture = copies_llvm_cov_nested_profile_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let generated = &fixture.generated;
+
+        seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+                    )
+                    .expect("nested profile");
+                    let library = PathBuf::from("llvm-cov-target/debug").join("deps/liborigin-cccccccccccccccc.rlib");
+                    assert_eq!(
+                        fs::read(destination.join(&library)).expect("retained library"),
+                        b"dependency"
+                    );
+                    assert_eq!(fs::symlink_metadata(destination.join("build")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+
+                        assert_eq!(
+                            fs::read(destination.join("llvm-cov-target/CACHEDIR.TAG"))
+                                .expect("nested Cargo tag"),
+                            b"Signature: 8a477f597d28d172789f06886806bc55\n"
+                        );
+
+                    fs::write(destination.join(&library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(&library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn copies_recursive_nested_profile_for_each_layout(_layout in prop::sample::select(vec!["nested/target/debug"])) {
+        let fixture = copies_recursive_nested_profile_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let generated = &fixture.generated;
+
+        seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+                    )
+                    .expect("nested profile");
+                    let library = PathBuf::from("nested/target/debug").join("deps/liborigin-cccccccccccccccc.rlib");
                     assert_eq!(
                         fs::read(destination.join(&library)).expect("retained library"),
                         b"dependency"
