@@ -28,7 +28,7 @@ use std::path::{Component, Path};
 use tempfile::tempdir_in;
 
 /// Estimated retained-byte ceiling; excess work falls back to a cold build.
-const MAX_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RETAINED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Estimated directory ceiling, including incomplete and older snapshots.
 const MAX_SNAPSHOTS: u64 = 8;
 
@@ -2711,106 +2711,13 @@ mod tests {
         #[cfg(unix)]
         mod publish {
             use super::super::{
-                PERSISTENT_ARTIFACT, locked_fixture, persistent_fixture, prior_snapshots,
-                snapshot_fixture,
+                PERSISTENT_ARTIFACT, candidate_retention, locked_fixture, persistent_fixture,
+                prior_snapshots, snapshot_fixture,
             };
             use std::ffi::OsString;
             use std::os::unix::fs::MetadataExt as _;
             use std::path::PathBuf;
             use std::{fs, io};
-
-            #[test]
-            fn publishes_exactly_eight_mib_of_files_and_manifest() {
-                let (fixture, payload) = super::super::aggregate_publication_fixture(0, b'a');
-                let result = fixture.seed.publish(&fixture.donor);
-                result.expect("exact aggregate ceiling");
-
-                let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
-                let paths = [
-                    "debug/.fingerprint/dependency-000000000000abcd/lib-dependency",
-                    "debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json",
-                    "debug/deps/dependency-000000000000abcd.d",
-                    artifact,
-                    "CACHEDIR.TAG",
-                    "rti-seed-manifest.json",
-                ];
-                let aggregate = paths
-                    .into_iter()
-                    .try_fold(0, |total: u64, path| {
-                        total.checked_add(
-                            fs::metadata(fixture.seed.snapshot.join(path))
-                                .expect("published regular file")
-                                .len(),
-                        )
-                    })
-                    .expect("bounded aggregate");
-                assert_eq!(aggregate, 8 * 1024 * 1024);
-                assert_eq!(
-                    fs::metadata(fixture.seed.snapshot.join(artifact))
-                        .expect("published payload")
-                        .len(),
-                    payload
-                );
-                assert_eq!(
-                    fs::metadata(&fixture.artifact)
-                        .expect("donor unchanged")
-                        .len(),
-                    payload
-                );
-            }
-
-            #[test]
-            fn refuses_one_byte_beyond_eight_mib_after_writing_the_manifest() {
-                let (fixture, payload) = super::super::aggregate_publication_fixture(1, b'b');
-                let result = fixture.seed.publish(&fixture.donor);
-                assert_eq!(
-                    result.expect_err("staging aggregate ceiling").to_string(),
-                    "dependency traversal payload bytes exhausted"
-                );
-                assert!(!fixture.seed.snapshot.exists());
-                assert_eq!(
-                    fs::metadata(&fixture.artifact)
-                        .expect("donor retained")
-                        .len(),
-                    payload
-                );
-            }
-
-            #[test]
-            fn refuses_a_full_payload_ceiling_that_leaves_no_room_for_controls() {
-                let fixture = super::super::publication_fixture(8 * 1024 * 1024);
-                let result = fixture.seed.publish(&fixture.donor);
-                assert_eq!(
-                    result
-                        .expect_err("payload plus controls exceed retention")
-                        .to_string(),
-                    "dependency traversal payload bytes exhausted"
-                );
-                assert!(!fixture.seed.snapshot.exists());
-                assert_eq!(
-                    fs::metadata(&fixture.artifact)
-                        .expect("donor retained")
-                        .len(),
-                    8 * 1024 * 1024
-                );
-            }
-
-            #[test]
-            fn refuses_a_payload_one_byte_beyond_the_first_retention_ceiling() {
-                let fixture = super::super::publication_fixture(8 * 1024 * 1024 + 1);
-                let result = fixture.seed.publish(&fixture.donor);
-                assert_eq!(
-                    result.expect_err("payload beyond retention").to_string(),
-                    "dependency traversal payload bytes exhausted"
-                );
-                assert!(!fixture.seed.snapshot.exists());
-                assert_eq!(
-                    fs::metadata(&fixture.artifact)
-                        .expect("donor retained")
-                        .len(),
-                    8 * 1024 * 1024 + 1
-                );
-            }
 
             #[test]
             #[expect(
@@ -3849,6 +3756,712 @@ mod tests {
                     b"".as_slice()
                 );
             }
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one cache Act retains complete inline no-follow filesystem frame observations"
+            )]
+            fn retains_multiple_snapshots_and_larger_payloads_with_finite_limits() {
+                let bytes = b"dependency".as_slice();
+                let fixture = persistent_fixture(bytes);
+                let size = 16 * 1024 * 1024;
+                let prior = prior_snapshots(&fixture, 1, size);
+
+                let prior_identity = prior
+                    .iter()
+                    .map(|path| {
+                        let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                        let mut sentinel = [0; 1];
+                        io::Read::read_exact(
+                            &mut fs::File::open(path).expect("prior open"),
+                            &mut sentinel,
+                        )
+                        .expect("prior sentinel");
+                        (
+                            path.clone(),
+                            [
+                                i128::from(metadata.dev()),
+                                i128::from(metadata.ino()),
+                                i128::from(metadata.mode()),
+                                i128::from(metadata.len()),
+                                i128::from(metadata.mtime()),
+                                i128::from(metadata.mtime_nsec()),
+                            ],
+                            sentinel,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                result.expect("supported retention");
+                assert_eq!(
+                    fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT))
+                        .expect("published dependency"),
+                    bytes
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| fs::metadata(path).expect("prior retained").len())
+                        .collect::<Vec<_>>(),
+                    vec![size; prior.len()]
+                );
+                assert_eq!(
+                    fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"),
+                    bytes
+                );
+                assert_eq!(
+                    fixture
+                        .input_files
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            let metadata =
+                                fs::symlink_metadata(path).expect("retained input metadata");
+                            (
+                                path.clone(),
+                                fs::read(path).expect("retained input bytes"),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_files
+                );
+                assert_eq!(
+                    fixture
+                        .input_directories
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            assert_eq!(
+                                fs::symlink_metadata(path)
+                                    .expect("retained directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("retained directory entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("retained entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("retained entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (path.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_directories
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect("real snapshot")
+                        .mode()
+                        & 0o170_000,
+                    0o040_000
+                );
+                assert_eq!(
+                    fixture
+                        .artifact_files
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("regular snapshot artifact")
+                                    .mode()
+                                    & 0o170_000,
+                                0o100_000
+                            );
+                            (
+                                relative.clone(),
+                                fs::read(path).expect("snapshot artifact bytes"),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.artifact_files
+                );
+                let mut manifest_rows: Vec<(PathBuf, u64)> = serde_json::from_slice(
+                    &fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json"))
+                        .expect("manifest bytes"),
+                )
+                .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(
+                    fixture
+                        .snapshot_directories
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("real snapshot directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("snapshot entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("snapshot entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("snapshot entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (relative.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.snapshot_directories
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| {
+                            let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                            let mut sentinel = [0; 1];
+                            io::Read::read_exact(
+                                &mut fs::File::open(path).expect("prior open"),
+                                &mut sentinel,
+                            )
+                            .expect("prior sentinel");
+                            (
+                                path.clone(),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                                sentinel,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    prior_identity
+                );
+                let mut cache_entries = fs::read_dir(&fixture.cache)
+                    .expect("cache entries")
+                    .map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("cache entry");
+                        (
+                            entry.file_name(),
+                            fs::symlink_metadata(entry.path())
+                                .expect("cache entry kind")
+                                .mode()
+                                & 0o170_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![
+                    (
+                        fixture
+                            .seed
+                            .snapshot
+                            .file_name()
+                            .expect("snapshot name")
+                            .to_os_string(),
+                        0o040_000,
+                    ),
+                    (OsString::from("publication.lock"), 0o100_000),
+                ]
+                .into_iter()
+                .chain(prior.iter().map(|path| {
+                    (
+                        path.parent()
+                            .expect("prior parent")
+                            .file_name()
+                            .expect("prior name")
+                            .to_os_string(),
+                        0o040_000,
+                    )
+                }))
+                .collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(
+                    fs::read(fixture.cache.join("publication.lock"))
+                        .expect("publication lock bytes"),
+                    b"".as_slice()
+                );
+            }
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one cache Act retains complete inline no-follow filesystem frame observations"
+            )]
+            fn admits_exactly_two_gibibytes_of_prior_and_staged_artifacts() {
+                let bytes = b"dependency".as_slice();
+                let fixture = persistent_fixture(bytes);
+                let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit
+                    .checked_sub(candidate_retention(&fixture))
+                    .expect("small candidate");
+                let prior = prior_snapshots(&fixture, 1, size);
+                assert_eq!(
+                    size.checked_add(candidate_retention(&fixture))
+                        .expect("finite retention"),
+                    2 * 1024 * 1024 * 1024
+                );
+
+                let prior_identity = prior
+                    .iter()
+                    .map(|path| {
+                        let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                        let mut sentinel = [0; 1];
+                        io::Read::read_exact(
+                            &mut fs::File::open(path).expect("prior open"),
+                            &mut sentinel,
+                        )
+                        .expect("prior sentinel");
+                        (
+                            path.clone(),
+                            [
+                                i128::from(metadata.dev()),
+                                i128::from(metadata.ino()),
+                                i128::from(metadata.mode()),
+                                i128::from(metadata.len()),
+                                i128::from(metadata.mtime()),
+                                i128::from(metadata.mtime_nsec()),
+                            ],
+                            sentinel,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                result.expect("supported retention");
+                assert_eq!(
+                    fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT))
+                        .expect("published dependency"),
+                    bytes
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| fs::metadata(path).expect("prior retained").len())
+                        .collect::<Vec<_>>(),
+                    vec![size; prior.len()]
+                );
+                assert_eq!(
+                    fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"),
+                    bytes
+                );
+                assert_eq!(
+                    fixture
+                        .input_files
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            let metadata =
+                                fs::symlink_metadata(path).expect("retained input metadata");
+                            (
+                                path.clone(),
+                                fs::read(path).expect("retained input bytes"),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_files
+                );
+                assert_eq!(
+                    fixture
+                        .input_directories
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            assert_eq!(
+                                fs::symlink_metadata(path)
+                                    .expect("retained directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("retained directory entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("retained entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("retained entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (path.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_directories
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect("real snapshot")
+                        .mode()
+                        & 0o170_000,
+                    0o040_000
+                );
+                assert_eq!(
+                    fixture
+                        .artifact_files
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("regular snapshot artifact")
+                                    .mode()
+                                    & 0o170_000,
+                                0o100_000
+                            );
+                            (
+                                relative.clone(),
+                                fs::read(path).expect("snapshot artifact bytes"),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.artifact_files
+                );
+                let mut manifest_rows: Vec<(PathBuf, u64)> = serde_json::from_slice(
+                    &fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json"))
+                        .expect("manifest bytes"),
+                )
+                .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(
+                    fixture
+                        .snapshot_directories
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("real snapshot directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("snapshot entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("snapshot entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("snapshot entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (relative.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.snapshot_directories
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| {
+                            let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                            let mut sentinel = [0; 1];
+                            io::Read::read_exact(
+                                &mut fs::File::open(path).expect("prior open"),
+                                &mut sentinel,
+                            )
+                            .expect("prior sentinel");
+                            (
+                                path.clone(),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                                sentinel,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    prior_identity
+                );
+                let mut cache_entries = fs::read_dir(&fixture.cache)
+                    .expect("cache entries")
+                    .map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("cache entry");
+                        (
+                            entry.file_name(),
+                            fs::symlink_metadata(entry.path())
+                                .expect("cache entry kind")
+                                .mode()
+                                & 0o170_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![
+                    (
+                        fixture
+                            .seed
+                            .snapshot
+                            .file_name()
+                            .expect("snapshot name")
+                            .to_os_string(),
+                        0o040_000,
+                    ),
+                    (OsString::from("publication.lock"), 0o100_000),
+                ]
+                .into_iter()
+                .chain(prior.iter().map(|path| {
+                    (
+                        path.parent()
+                            .expect("prior parent")
+                            .file_name()
+                            .expect("prior name")
+                            .to_os_string(),
+                        0o040_000,
+                    )
+                }))
+                .collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(
+                    fs::read(fixture.cache.join("publication.lock"))
+                        .expect("publication lock bytes"),
+                    b"".as_slice()
+                );
+            }
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one cache Act retains complete inline no-follow filesystem frame observations"
+            )]
+            fn refuses_the_byte_after_two_gibibytes_without_removing_retained_artifacts() {
+                let bytes = b"dependency".as_slice();
+                let fixture = persistent_fixture(bytes);
+                let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit
+                    .checked_sub(candidate_retention(&fixture))
+                    .expect("small candidate")
+                    .checked_add(1)
+                    .expect("next byte");
+                let prior = prior_snapshots(&fixture, 1, size);
+
+                let prior_identity = prior
+                    .iter()
+                    .map(|path| {
+                        let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                        let mut sentinel = [0; 1];
+                        io::Read::read_exact(
+                            &mut fs::File::open(path).expect("prior open"),
+                            &mut sentinel,
+                        )
+                        .expect("prior sentinel");
+                        (
+                            path.clone(),
+                            [
+                                i128::from(metadata.dev()),
+                                i128::from(metadata.ino()),
+                                i128::from(metadata.mode()),
+                                i128::from(metadata.len()),
+                                i128::from(metadata.mtime()),
+                                i128::from(metadata.mtime_nsec()),
+                            ],
+                            sentinel,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                assert_eq!(
+                    result.expect_err("bounded retention").to_string(),
+                    "dependency traversal payload bytes exhausted"
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect_err("snapshot absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| fs::metadata(path).expect("prior retained").len())
+                        .collect::<Vec<_>>(),
+                    vec![size; prior.len()]
+                );
+                assert_eq!(
+                    fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"),
+                    bytes
+                );
+                assert_eq!(
+                    fixture
+                        .input_files
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            let metadata =
+                                fs::symlink_metadata(path).expect("retained input metadata");
+                            (
+                                path.clone(),
+                                fs::read(path).expect("retained input bytes"),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_files
+                );
+                assert_eq!(
+                    fixture
+                        .input_directories
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            assert_eq!(
+                                fs::symlink_metadata(path)
+                                    .expect("retained directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("retained directory entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("retained entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("retained entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (path.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_directories
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect_err("snapshot absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| {
+                            let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                            let mut sentinel = [0; 1];
+                            io::Read::read_exact(
+                                &mut fs::File::open(path).expect("prior open"),
+                                &mut sentinel,
+                            )
+                            .expect("prior sentinel");
+                            (
+                                path.clone(),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                                sentinel,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    prior_identity
+                );
+                let mut cache_entries = fs::read_dir(&fixture.cache)
+                    .expect("cache entries")
+                    .map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("cache entry");
+                        (
+                            entry.file_name(),
+                            fs::symlink_metadata(entry.path())
+                                .expect("cache entry kind")
+                                .mode()
+                                & 0o170_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries =
+                    vec![(OsString::from("publication.lock"), 0o100_000)]
+                        .into_iter()
+                        .chain(prior.iter().map(|path| {
+                            (
+                                path.parent()
+                                    .expect("prior parent")
+                                    .file_name()
+                                    .expect("prior name")
+                                    .to_os_string(),
+                                0o040_000,
+                            )
+                        }))
+                        .collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(
+                    fs::read(fixture.cache.join("publication.lock"))
+                        .expect("publication lock bytes"),
+                    b"".as_slice()
+                );
+            }
         }
         #[cfg(unix)]
         mod restore {
@@ -4640,8 +5253,8 @@ mod tests {
         #[cfg(unix)]
         mod prepare {
             use super::super::{
-                PERSISTENT_ARTIFACT, foreign_fixture, manifest_fixture, persistent_fixture,
-                prior_snapshots, reaped_fixture, snapshot_fixture,
+                PERSISTENT_ARTIFACT, candidate_retention, foreign_fixture, manifest_fixture,
+                persistent_fixture, prior_snapshots, reaped_fixture, snapshot_fixture,
             };
             use std::ffi::OsString;
             use std::os::unix::fs::MetadataExt as _;
@@ -5655,6 +6268,205 @@ mod tests {
                     b"".as_slice()
                 );
             }
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one cache Act retains complete inline no-follow filesystem frame observations"
+            )]
+            fn keeps_cold_preparation_available_beyond_the_publication_byte_ceiling() {
+                let bytes = b"dependency".as_slice();
+                let fixture = persistent_fixture(bytes);
+                let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit
+                    .checked_sub(candidate_retention(&fixture))
+                    .expect("small candidate")
+                    .checked_add(1)
+                    .expect("next byte");
+                let prior = prior_snapshots(&fixture, 1, size);
+
+                let prior_identity = prior
+                    .iter()
+                    .map(|path| {
+                        let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                        let mut sentinel = [0; 1];
+                        io::Read::read_exact(
+                            &mut fs::File::open(path).expect("prior open"),
+                            &mut sentinel,
+                        )
+                        .expect("prior sentinel");
+                        (
+                            path.clone(),
+                            [
+                                i128::from(metadata.dev()),
+                                i128::from(metadata.ino()),
+                                i128::from(metadata.mode()),
+                                i128::from(metadata.len()),
+                                i128::from(metadata.mtime()),
+                                i128::from(metadata.mtime_nsec()),
+                            ],
+                            sentinel,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+
+                let result = fixture.seed.prepare(&fixture.worker);
+
+                result.expect("cold preparation remains available");
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.worker)
+                        .expect_err("worker absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect_err("snapshot absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| fs::metadata(path).expect("prior retained").len())
+                        .collect::<Vec<_>>(),
+                    vec![size; prior.len()]
+                );
+                assert_eq!(
+                    fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"),
+                    bytes
+                );
+                assert_eq!(
+                    fixture
+                        .input_files
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            let metadata =
+                                fs::symlink_metadata(path).expect("retained input metadata");
+                            (
+                                path.clone(),
+                                fs::read(path).expect("retained input bytes"),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_files
+                );
+                assert_eq!(
+                    fixture
+                        .input_directories
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            assert_eq!(
+                                fs::symlink_metadata(path)
+                                    .expect("retained directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("retained directory entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("retained entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("retained entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (path.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_directories
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect_err("snapshot absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    prior
+                        .iter()
+                        .map(|path| {
+                            let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                            let mut sentinel = [0; 1];
+                            io::Read::read_exact(
+                                &mut fs::File::open(path).expect("prior open"),
+                                &mut sentinel,
+                            )
+                            .expect("prior sentinel");
+                            (
+                                path.clone(),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                                sentinel,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    prior_identity
+                );
+                let mut cache_entries = fs::read_dir(&fixture.cache)
+                    .expect("cache entries")
+                    .map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("cache entry");
+                        (
+                            entry.file_name(),
+                            fs::symlink_metadata(entry.path())
+                                .expect("cache entry kind")
+                                .mode()
+                                & 0o170_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries =
+                    vec![(OsString::from("publication.lock"), 0o100_000)]
+                        .into_iter()
+                        .chain(prior.iter().map(|path| {
+                            (
+                                path.parent()
+                                    .expect("prior parent")
+                                    .file_name()
+                                    .expect("prior name")
+                                    .to_os_string(),
+                                0o040_000,
+                            )
+                        }))
+                        .collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.worker)
+                        .expect_err("worker absent")
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    fs::read(fixture.cache.join("publication.lock"))
+                        .expect("publication lock bytes"),
+                    b"".as_slice()
+                );
+            }
         }
     }
     #[cfg(unix)]
@@ -5796,20 +6608,10 @@ mod tests {
         TargetTriple, ToolProbe, fixture_cargo_execution_inputs,
     };
 
-    use std::env::temp_dir;
     #[cfg(unix)]
     use std::ffi::OsString;
     #[cfg(unix)]
     pub(super) const PERSISTENT_ARTIFACT: &str = "debug/deps/libdependency-000000000000abcd.rlib";
-
-    #[cfg(unix)]
-    pub(super) struct PublicationFixture {
-        pub _owned: tempfile::TempDir,
-        pub _source: tempfile::TempDir,
-        pub artifact: PathBuf,
-        pub donor: PathBuf,
-        pub seed: Seed,
-    }
 
     #[cfg(unix)]
     /// Sorted frame rows compare unordered inventories and manifest multisets;
@@ -5852,88 +6654,6 @@ mod tests {
         pub source: tempfile::TempDir,
         pub tools: ToolVersions,
         pub workspace: PathBuf,
-    }
-
-    #[cfg(unix)]
-    pub(super) fn publication_fixture(size: u64) -> PublicationFixture {
-        let parent = fs::canonicalize(temp_dir()).expect("canonical fixture parent");
-        let owned = tempfile::tempdir_in(parent).expect("owned publication fixture");
-        let donor = owned.path().join("donor");
-        let source = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
-        let artifact = donor.join("debug/deps/libdependency-000000000000abcd.rlib");
-        fs::File::options()
-            .write(true)
-            .open(&artifact)
-            .expect("payload")
-            .set_len(size)
-            .expect("sparse payload");
-        let root = private_root(owned.path()).expect("private cache root");
-        let seed = Seed {
-            immutable_roots: vec![source.path().to_path_buf()],
-            snapshot: root.join("publication-witness"),
-            root,
-            workspace: owned.path().to_path_buf(),
-        };
-        PublicationFixture {
-            _owned: owned,
-            _source: source,
-            artifact,
-            donor,
-            seed,
-        }
-    }
-
-    #[cfg(unix)]
-    pub(super) fn aggregate_publication_fixture(extra: u64, byte: u8) -> (PublicationFixture, u64) {
-        const CEILING: u64 = 8 * 1024 * 1024;
-        let fixture = publication_fixture(10);
-        let artifact = PathBuf::from("debug/deps/libdependency-000000000000abcd.rlib");
-        // This independent fixture lists its four controls/payloads and the standard target tag.
-        let mut rows = [
-            "debug/.fingerprint/dependency-000000000000abcd/lib-dependency",
-            "debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json",
-            "debug/deps/dependency-000000000000abcd.d",
-        ]
-        .into_iter()
-        .map(|relative| {
-            let path = PathBuf::from(relative);
-            let length = fs::metadata(fixture.donor.join(&path))
-                .expect("fixture control")
-                .len();
-            (path, length)
-        })
-        .collect::<Vec<_>>();
-        rows.push((
-            PathBuf::from("CACHEDIR.TAG"),
-            u64::try_from(b"Signature: 8a477f597d28d172789f06886806bc55\n".len())
-                .expect("tag length"),
-        ));
-        let fixed = rows
-            .iter()
-            .try_fold(0, |total: u64, &(_, length)| total.checked_add(length))
-            .expect("small fixed controls");
-        // Both the placeholder and the final fixture payload have seven decimal digits.
-        // JSON length therefore stays constant while the payload is calibrated.
-        rows.push((artifact, CEILING));
-        let manifest_length =
-            u64::try_from(serde_json::to_vec(&rows).expect("fixture manifest").len())
-                .expect("manifest length");
-        let payload = CEILING
-            .checked_sub(fixed)
-            .and_then(|remaining| remaining.checked_sub(manifest_length))
-            .expect("payload fits with controls");
-        assert_eq!(payload.to_string().len(), CEILING.to_string().len());
-        let length = payload
-            .checked_add(extra)
-            .expect("one-byte fixture extension");
-        fs::write(&fixture.artifact, [byte]).expect("fixture payload prefix");
-        fs::File::options()
-            .write(true)
-            .open(&fixture.artifact)
-            .expect("payload")
-            .set_len(length)
-            .expect("sparse payload");
-        (fixture, length)
     }
 
     pub(super) fn compatibility_fixture() -> CompatibilityFixture {
@@ -6117,6 +6837,38 @@ mod tests {
             profile: Profile::Test,
             features: FeatureSelection::Default,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn candidate_retention(fixture: &PersistentFixture) -> u64 {
+        const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+        let mut files = [
+            "debug/.fingerprint/dependency-000000000000abcd/lib-dependency",
+            "debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json",
+            "debug/deps/dependency-000000000000abcd.d",
+            PERSISTENT_ARTIFACT,
+        ]
+        .into_iter()
+        .map(|path| {
+            (
+                PathBuf::from(path),
+                fs::metadata(fixture.donor.join(path))
+                    .expect("fixture artifact metadata")
+                    .len(),
+            )
+        })
+        .collect::<Vec<_>>();
+        files.push((
+            PathBuf::from("CACHEDIR.TAG"),
+            u64::try_from(TAG.len()).expect("tag bytes"),
+        ));
+        files.sort_unstable();
+        let control = u64::try_from(serde_json::to_vec(&files).expect("fixture manifest").len())
+            .expect("manifest bytes");
+        files
+            .iter()
+            .try_fold(control, |total, &(_, length)| total.checked_add(length))
+            .expect("small candidate")
     }
 
     #[cfg(unix)]
@@ -7468,83 +8220,14 @@ mod proptests {
         #[cfg(unix)]
         mod publish {
             use super::super::super::tests::{
-                PERSISTENT_ARTIFACT, locked_fixture, persistent_fixture, prior_snapshots,
-                snapshot_fixture,
+                PERSISTENT_ARTIFACT, candidate_retention, locked_fixture, persistent_fixture,
+                prior_snapshots, snapshot_fixture,
             };
             use proptest::prelude::*;
             use std::ffi::OsString;
             use std::os::unix::fs::MetadataExt as _;
             use std::path::PathBuf;
             use std::{fs, io};
-
-            const FIRST_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
-            const FIRST_RETAINED_BYTES_PLUS_ONE: u64 = FIRST_RETAINED_BYTES + 1;
-
-            proptest::proptest! {
-                    #![proptest_config(ProptestConfig::with_cases(2))]
-                    #[test]
-                    fn publishes_each_exact_eight_mib_aggregate(byte in any::<u8>()) {
-                        let (fixture, payload) = super::super::super::tests::aggregate_publication_fixture(0, byte);
-                        let result = fixture.seed.publish(&fixture.donor);
-                        result.expect("exact aggregate ceiling");
-
-            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
-            let paths = [
-                "debug/.fingerprint/dependency-000000000000abcd/lib-dependency",
-                "debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json",
-                "debug/deps/dependency-000000000000abcd.d",
-                artifact,
-                "CACHEDIR.TAG",
-                "rti-seed-manifest.json",
-            ];
-            let aggregate = paths
-                .into_iter()
-                .try_fold(0, |total: u64, path| {
-                    total.checked_add(
-                        fs::metadata(fixture.seed.snapshot.join(path))
-                            .expect("published regular file")
-                            .len(),
-                    )
-                })
-                .expect("bounded aggregate");
-            assert_eq!(aggregate, 8 * 1024 * 1024);
-            assert_eq!(
-                fs::metadata(fixture.seed.snapshot.join(artifact))
-                    .expect("published payload")
-                    .len(),
-                payload
-            );
-            assert_eq!(
-                fs::metadata(&fixture.artifact)
-                    .expect("donor unchanged")
-                    .len(),
-                payload
-            );
-
-                        assert_eq!(fs::read(fixture.seed.snapshot.join("debug/deps/libdependency-000000000000abcd.rlib")).expect("published bytes").first(), Some(&byte));
-                    }
-                    #[test]
-                    fn refuses_each_one_byte_aggregate_overflow(byte in any::<u8>()) {
-                        let (fixture, payload) = super::super::super::tests::aggregate_publication_fixture(1, byte);
-                        let result = fixture.seed.publish(&fixture.donor);
-                        assert_eq!(result.expect_err("staging aggregate ceiling").to_string(), "dependency traversal payload bytes exhausted");
-                        assert!(!fixture.seed.snapshot.exists());
-                        assert_eq!(fs::metadata(&fixture.artifact).expect("donor unchanged").len(), payload);
-                        assert_eq!(fs::read(&fixture.artifact).expect("donor bytes").first(), Some(&byte));
-                    }
-                }
-
-            proptest::proptest! {
-                #![proptest_config(ProptestConfig::with_cases(2))]
-                #[test]
-                fn refuses_each_payload_that_cannot_fit_with_its_controls(size in FIRST_RETAINED_BYTES..=FIRST_RETAINED_BYTES_PLUS_ONE) {
-                    let fixture = super::super::super::tests::publication_fixture(size);
-                    let result = fixture.seed.publish(&fixture.donor);
-                    assert_eq!(result.expect_err("payload retention ceiling").to_string(), "dependency traversal payload bytes exhausted");
-                    assert!(!fixture.seed.snapshot.exists());
-                    assert_eq!(fs::metadata(&fixture.artifact).expect("donor retained").len(), size);
-                }
-            }
 
             proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
                 #[test]
@@ -7929,6 +8612,257 @@ mod proptests {
                     b"".as_slice());
             }
             }
+
+            proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn retains_multiple_snapshots_and_larger_payloads_with_finite_limits(payload in prop::collection::vec(any::<u8>(), 0..80)) {
+                    let bytes = payload.as_slice();
+                    let fixture = persistent_fixture(bytes);
+                    let size = 16 * 1024 * 1024;
+                    let prior = prior_snapshots(&fixture, 1, size);
+
+                    let prior_identity = prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                    result.expect("supported retention");
+                    assert_eq!(fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT)).expect("published dependency"), bytes);
+                    assert_eq!(prior.iter().map(|path| fs::metadata(path).expect("prior retained").len()).collect::<Vec<_>>(), vec![size; prior.len()]);
+                    assert_eq!(fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"), bytes);
+                assert_eq!(fixture.input_files.iter().map(|input| {
+                    let path = &input.0;
+                    let metadata = fs::symlink_metadata(path).expect("retained input metadata");
+                    (path.clone(), fs::read(path).expect("retained input bytes"), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ])
+                }).collect::<Vec<_>>(), fixture.input_files);
+                assert_eq!(fixture.input_directories.iter().map(|input| {
+                    let path = &input.0;
+                    assert_eq!(fs::symlink_metadata(path).expect("retained directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("retained directory entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("retained entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("retained entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (path.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.input_directories);
+                assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect("real snapshot").mode() & 0o170_000, 0o040_000);
+                assert_eq!(fixture.artifact_files.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("regular snapshot artifact").mode() & 0o170_000, 0o100_000);
+                    (relative.clone(), fs::read(path).expect("snapshot artifact bytes"))
+                }).collect::<Vec<_>>(), fixture.artifact_files);
+                let mut manifest_rows: Vec<(PathBuf, u64)> =
+                    serde_json::from_slice(&fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json")).expect("manifest bytes"))
+                        .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(fixture.snapshot_directories.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("real snapshot directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("snapshot entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("snapshot entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("snapshot entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (relative.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.snapshot_directories);
+                assert_eq!( prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>(), prior_identity);
+                let mut cache_entries = fs::read_dir(&fixture.cache).expect("cache entries").map(|dir_entry_result| {
+                    let entry = dir_entry_result.expect("cache entry");
+                    (entry.file_name(), fs::symlink_metadata(entry.path()).expect("cache entry kind").mode() & 0o170_000)
+                }).collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![(fixture.seed.snapshot.file_name().expect("snapshot name").to_os_string(), 0o040_000), (OsString::from("publication.lock"), 0o100_000)] .into_iter().chain(prior.iter().map(|path| (path.parent().expect("prior parent").file_name().expect("prior name").to_os_string(), 0o040_000))).collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(fs::read(fixture.cache.join("publication.lock")).expect("publication lock bytes"),
+                    b"".as_slice());
+            }
+            }
+
+            proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn admits_exactly_two_gibibytes_of_prior_and_staged_artifacts(payload in prop::collection::vec(any::<u8>(), 0..80)) {
+                    let bytes = payload.as_slice();
+                    let fixture = persistent_fixture(bytes);
+                    let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit.checked_sub(candidate_retention(&fixture)).expect("small candidate");
+                    let prior = prior_snapshots(&fixture, 1, size);
+                    assert_eq!(size.checked_add(candidate_retention(&fixture)).expect("finite retention"), 2 * 1024 * 1024 * 1024);
+
+                    let prior_identity = prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                    result.expect("supported retention");
+                    assert_eq!(fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT)).expect("published dependency"), bytes);
+                    assert_eq!(prior.iter().map(|path| fs::metadata(path).expect("prior retained").len()).collect::<Vec<_>>(), vec![size; prior.len()]);
+                    assert_eq!(fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"), bytes);
+                assert_eq!(fixture.input_files.iter().map(|input| {
+                    let path = &input.0;
+                    let metadata = fs::symlink_metadata(path).expect("retained input metadata");
+                    (path.clone(), fs::read(path).expect("retained input bytes"), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ])
+                }).collect::<Vec<_>>(), fixture.input_files);
+                assert_eq!(fixture.input_directories.iter().map(|input| {
+                    let path = &input.0;
+                    assert_eq!(fs::symlink_metadata(path).expect("retained directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("retained directory entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("retained entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("retained entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (path.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.input_directories);
+                assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect("real snapshot").mode() & 0o170_000, 0o040_000);
+                assert_eq!(fixture.artifact_files.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("regular snapshot artifact").mode() & 0o170_000, 0o100_000);
+                    (relative.clone(), fs::read(path).expect("snapshot artifact bytes"))
+                }).collect::<Vec<_>>(), fixture.artifact_files);
+                let mut manifest_rows: Vec<(PathBuf, u64)> =
+                    serde_json::from_slice(&fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json")).expect("manifest bytes"))
+                        .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(fixture.snapshot_directories.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("real snapshot directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("snapshot entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("snapshot entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("snapshot entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (relative.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.snapshot_directories);
+                assert_eq!( prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>(), prior_identity);
+                let mut cache_entries = fs::read_dir(&fixture.cache).expect("cache entries").map(|dir_entry_result| {
+                    let entry = dir_entry_result.expect("cache entry");
+                    (entry.file_name(), fs::symlink_metadata(entry.path()).expect("cache entry kind").mode() & 0o170_000)
+                }).collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![(fixture.seed.snapshot.file_name().expect("snapshot name").to_os_string(), 0o040_000), (OsString::from("publication.lock"), 0o100_000)] .into_iter().chain(prior.iter().map(|path| (path.parent().expect("prior parent").file_name().expect("prior name").to_os_string(), 0o040_000))).collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(fs::read(fixture.cache.join("publication.lock")).expect("publication lock bytes"),
+                    b"".as_slice());
+            }
+            }
+
+            proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn refuses_the_byte_after_two_gibibytes_without_removing_retained_artifacts(payload in prop::collection::vec(any::<u8>(), 0..80)) {
+                    let bytes = payload.as_slice();
+                    let fixture = persistent_fixture(bytes);
+                    let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit.checked_sub(candidate_retention(&fixture)).expect("small candidate").checked_add(1).expect("next byte");
+                    let prior = prior_snapshots(&fixture, 1, size);
+
+                    let prior_identity = prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>();
+
+                let result = fixture.seed.publish(&fixture.donor);
+
+                    assert_eq!(result.expect_err("bounded retention").to_string(), "dependency traversal payload bytes exhausted");
+                    assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect_err("snapshot absent").kind(), io::ErrorKind::NotFound);
+                    assert_eq!(prior.iter().map(|path| fs::metadata(path).expect("prior retained").len()).collect::<Vec<_>>(), vec![size; prior.len()]);
+                    assert_eq!(fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"), bytes);
+                assert_eq!(fixture.input_files.iter().map(|input| {
+                    let path = &input.0;
+                    let metadata = fs::symlink_metadata(path).expect("retained input metadata");
+                    (path.clone(), fs::read(path).expect("retained input bytes"), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ])
+                }).collect::<Vec<_>>(), fixture.input_files);
+                assert_eq!(fixture.input_directories.iter().map(|input| {
+                    let path = &input.0;
+                    assert_eq!(fs::symlink_metadata(path).expect("retained directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("retained directory entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("retained entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("retained entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (path.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.input_directories);
+                assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect_err("snapshot absent").kind(), io::ErrorKind::NotFound);
+                assert_eq!( prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>(), prior_identity);
+                let mut cache_entries = fs::read_dir(&fixture.cache).expect("cache entries").map(|dir_entry_result| {
+                    let entry = dir_entry_result.expect("cache entry");
+                    (entry.file_name(), fs::symlink_metadata(entry.path()).expect("cache entry kind").mode() & 0o170_000)
+                }).collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![(OsString::from("publication.lock"), 0o100_000)] .into_iter().chain(prior.iter().map(|path| (path.parent().expect("prior parent").file_name().expect("prior name").to_os_string(), 0o040_000))).collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(fs::read(fixture.cache.join("publication.lock")).expect("publication lock bytes"),
+                    b"".as_slice());
+            }
+            }
         }
         #[cfg(unix)]
         mod restore {
@@ -8143,8 +9077,8 @@ mod proptests {
         #[cfg(unix)]
         mod prepare {
             use super::super::super::tests::{
-                PERSISTENT_ARTIFACT, foreign_fixture, persistent_fixture, prior_snapshots,
-                reaped_fixture, snapshot_fixture,
+                PERSISTENT_ARTIFACT, candidate_retention, foreign_fixture, persistent_fixture,
+                prior_snapshots, reaped_fixture, snapshot_fixture,
             };
             use proptest::prelude::*;
             use std::ffi::OsString;
@@ -8450,6 +9384,77 @@ mod proptests {
                     let fixture = persistent_fixture(bytes);
                     let size = 1;
                     let prior = prior_snapshots(&fixture, 8, size);
+
+                    let prior_identity = prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>();
+
+                let result = fixture.seed.prepare(&fixture.worker);
+
+                    result.expect("cold preparation remains available");
+                    assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("worker absent").kind(), io::ErrorKind::NotFound);
+                    assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect_err("snapshot absent").kind(), io::ErrorKind::NotFound);
+                    assert_eq!(prior.iter().map(|path| fs::metadata(path).expect("prior retained").len()).collect::<Vec<_>>(), vec![size; prior.len()]);
+                    assert_eq!(fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"), bytes);
+                assert_eq!(fixture.input_files.iter().map(|input| {
+                    let path = &input.0;
+                    let metadata = fs::symlink_metadata(path).expect("retained input metadata");
+                    (path.clone(), fs::read(path).expect("retained input bytes"), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ])
+                }).collect::<Vec<_>>(), fixture.input_files);
+                assert_eq!(fixture.input_directories.iter().map(|input| {
+                    let path = &input.0;
+                    assert_eq!(fs::symlink_metadata(path).expect("retained directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("retained directory entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("retained entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("retained entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (path.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.input_directories);
+                assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect_err("snapshot absent").kind(), io::ErrorKind::NotFound);
+                assert_eq!( prior.iter().map(|path| {
+                    let metadata = fs::symlink_metadata(path).expect("prior metadata");
+                    let mut sentinel = [0; 1];
+                    io::Read::read_exact(&mut fs::File::open(path).expect("prior open"), &mut sentinel).expect("prior sentinel");
+                    (path.clone(), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ], sentinel)
+                }).collect::<Vec<_>>(), prior_identity);
+                let mut cache_entries = fs::read_dir(&fixture.cache).expect("cache entries").map(|dir_entry_result| {
+                    let entry = dir_entry_result.expect("cache entry");
+                    (entry.file_name(), fs::symlink_metadata(entry.path()).expect("cache entry kind").mode() & 0o170_000)
+                }).collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![(OsString::from("publication.lock"), 0o100_000)] .into_iter().chain(prior.iter().map(|path| (path.parent().expect("prior parent").file_name().expect("prior name").to_os_string(), 0o040_000))).collect::<Vec<_>>();
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("worker absent").kind(), io::ErrorKind::NotFound);
+                assert_eq!(fs::read(fixture.cache.join("publication.lock")).expect("publication lock bytes"),
+                    b"".as_slice());
+            }
+            }
+
+            proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn keeps_cold_preparation_available_beyond_the_publication_byte_ceiling(payload in prop::collection::vec(any::<u8>(), 0..80)) {
+                    let bytes = payload.as_slice();
+                    let fixture = persistent_fixture(bytes);
+                    let limit: u64 = 2 * 1024 * 1024 * 1024;
+                let size = limit.checked_sub(candidate_retention(&fixture)).expect("small candidate").checked_add(1).expect("next byte");
+                    let prior = prior_snapshots(&fixture, 1, size);
 
                     let prior_identity = prior.iter().map(|path| {
                     let metadata = fs::symlink_metadata(path).expect("prior metadata");
