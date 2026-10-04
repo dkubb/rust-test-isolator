@@ -165,14 +165,14 @@ impl Seed {
             })
     }
 
-    /// Stages one fresh snapshot while the caller holds the exclusive lock.
+    /// Stages and replaces one snapshot while the caller holds the exclusive lock.
     #[expect(
         clippy::return_and_then,
         reason = "staged filesystem operations delegate errors without race-dependent branches"
     )]
     fn publish_locked(&self, target: &Path) -> io::Result<()> {
         target.try_exists().and_then(|present| {
-            if !present || self.snapshot.try_exists()? {
+            if !present || validate_manifest(&self.snapshot).is_ok() {
                 return Ok(());
             }
             tempdir_in(&self.root).and_then(|staging| {
@@ -193,7 +193,15 @@ impl Seed {
                         })
                     })
                     .and_then(|()| publication_budget(&self.root, staging.path(), &self.snapshot))
-                    .and_then(|()| fs::rename(&candidate, &self.snapshot))
+                    .and_then(|()| self.snapshot.try_exists())
+                    .and_then(|replacing| {
+                        let displaced = if replacing {
+                            fs::rename(&self.snapshot, staging.path().join("invalid-snapshot"))
+                        } else {
+                            Ok(())
+                        };
+                        displaced.and_then(|()| fs::rename(&candidate, &self.snapshot))
+                    })
             })
         })
     }
@@ -355,10 +363,6 @@ fn manifest_directory(
 }
 
 /// A partially reaped or corrupted snapshot is a cold cache miss.
-#[expect(
-    clippy::single_call_fn,
-    reason = "restore validates completed snapshots"
-)]
 fn validate_manifest(root: &Path) -> io::Result<()> {
     let bytes = target_budget::read_control_file(&root.join("rti-seed-manifest.json"))?;
     let files: Vec<(PathBuf, u64)> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
@@ -2711,13 +2715,139 @@ mod tests {
         #[cfg(unix)]
         mod publish {
             use super::super::{
-                PERSISTENT_ARTIFACT, candidate_retention, locked_fixture, persistent_fixture,
-                prior_snapshots, snapshot_fixture,
+                PERSISTENT_ARTIFACT, candidate_retention, locked_fixture, manifest_fixture,
+                persistent_fixture, prior_snapshots, reaped_fixture, snapshot_fixture,
             };
             use std::ffi::OsString;
-            use std::os::unix::fs::MetadataExt as _;
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
+            use std::os::unix::net::UnixListener;
             use std::path::PathBuf;
             use std::{fs, io};
+
+            #[test]
+            fn refuses_a_retained_snapshot_link_without_removing_evidence() {
+                let control = b"[]";
+                let (owned, seed) = manifest_fixture(control);
+                let retained = seed.root.join("retained");
+                fs::create_dir_all(&retained).expect("retained snapshot");
+                let outside = owned.path().join("outside");
+                fs::write(&outside, b"retained bytes").expect("outer artifact");
+                let link = retained.join("artifact");
+                symlink(&outside, &link).expect("retained alias");
+                let target = seed.workspace.join("target");
+                fs::create_dir_all(&target).expect("pristine target");
+
+                let result = seed.publish(&target);
+
+                let refusal = result.expect_err("links cannot be retained");
+                assert_eq!(refusal.kind(), io::ErrorKind::Other);
+                assert_eq!(
+                    refusal.to_string(),
+                    "seed manifest cannot admit links or special files"
+                );
+                assert_eq!(
+                    fs::read_link(&link).expect("retained alias target"),
+                    outside
+                );
+                assert!(
+                    fs::symlink_metadata(link)
+                        .expect("retained alias kind")
+                        .file_type()
+                        .is_symlink()
+                );
+                assert_eq!(
+                    fs::read(outside).expect("outer artifact retained"),
+                    b"retained bytes"
+                );
+                assert_eq!(
+                    fs::read(seed.snapshot.join("rti-seed-manifest.json"))
+                        .expect("retained control"),
+                    control
+                );
+                assert_eq!(
+                    fs::read(seed.snapshot.join("artifact")).expect("retained artifact"),
+                    b"payload"
+                );
+                assert_eq!(fs::read_dir(target).expect("empty target").count(), 0);
+                assert_eq!(
+                    fs::read_dir(retained)
+                        .expect("retained snapshot entries")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    fs::read(seed.root.join("publication.lock")).expect("publication lock"),
+                    b""
+                );
+                assert_eq!(
+                    fs::read_dir(&seed.root)
+                        .expect("cache with no staging residue")
+                        .count(),
+                    3
+                );
+                assert!(owned.path().is_dir());
+            }
+
+            #[test]
+            fn refuses_a_retained_snapshot_socket_without_removing_evidence() {
+                let control = b"[]";
+                let (owned, seed) = manifest_fixture(control);
+                let retained = seed.root.join("retained");
+                fs::create_dir_all(&retained).expect("retained snapshot");
+                let socket = retained.join("socket");
+                let listener = UnixListener::bind(&socket).expect("retained socket");
+                let inode = fs::symlink_metadata(&socket)
+                    .expect("socket metadata")
+                    .ino();
+                let target = seed.workspace.join("target");
+                fs::create_dir_all(&target).expect("pristine target");
+
+                let result = seed.publish(&target);
+
+                let refusal = result.expect_err("special files cannot be retained");
+                assert_eq!(refusal.kind(), io::ErrorKind::Other);
+                assert_eq!(
+                    refusal.to_string(),
+                    "seed manifest cannot admit links or special files"
+                );
+                let metadata = fs::symlink_metadata(&socket).expect("retained socket metadata");
+                assert!(metadata.file_type().is_socket());
+                assert_eq!(metadata.ino(), inode);
+                assert_eq!(
+                    listener
+                        .local_addr()
+                        .expect("retained socket address")
+                        .as_pathname(),
+                    Some(socket.as_path())
+                );
+                assert_eq!(
+                    fs::read(seed.snapshot.join("rti-seed-manifest.json"))
+                        .expect("retained control"),
+                    control
+                );
+                assert_eq!(
+                    fs::read(seed.snapshot.join("artifact")).expect("retained artifact"),
+                    b"payload"
+                );
+                assert_eq!(fs::read_dir(target).expect("empty target").count(), 0);
+                assert_eq!(
+                    fs::read_dir(retained)
+                        .expect("retained snapshot entries")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    fs::read(seed.root.join("publication.lock")).expect("publication lock"),
+                    b""
+                );
+                assert_eq!(
+                    fs::read_dir(&seed.root)
+                        .expect("cache with no staging residue")
+                        .count(),
+                    3
+                );
+                assert!(owned.path().is_dir());
+            }
 
             #[test]
             #[expect(
@@ -4010,7 +4140,200 @@ mod tests {
                     b"".as_slice()
                 );
             }
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one cache Act retains complete inline no-follow filesystem frame observations"
+            )]
+            fn repairs_a_reaped_snapshot_from_the_pristine_donor() {
+                let bytes = b"payload".as_slice();
+                let fixture = reaped_fixture(bytes);
+                let source = fixture.source.path().join("lib.rs");
+                let owned = fixture.owned.path().to_path_buf();
 
+                let result = fixture.seed.publish(&fixture.donor);
+
+                result.expect("replacement publication");
+                assert_eq!(
+                    fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT))
+                        .expect("repaired payload"),
+                    bytes
+                );
+                assert!(
+                    fixture
+                        .seed
+                        .snapshot
+                        .join("rti-seed-manifest.json")
+                        .is_file()
+                );
+                assert_eq!(
+                    fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"),
+                    bytes
+                );
+                assert_eq!(
+                    fs::read(source).expect("immutable source retained"),
+                    b"pub fn value() -> u8 { 7 }"
+                );
+                assert!(owned.is_dir());
+                assert_eq!(
+                    fixture
+                        .input_files
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            let metadata =
+                                fs::symlink_metadata(path).expect("retained input metadata");
+                            (
+                                path.clone(),
+                                fs::read(path).expect("retained input bytes"),
+                                [
+                                    i128::from(metadata.dev()),
+                                    i128::from(metadata.ino()),
+                                    i128::from(metadata.mode()),
+                                    i128::from(metadata.len()),
+                                    i128::from(metadata.mtime()),
+                                    i128::from(metadata.mtime_nsec()),
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_files
+                );
+                assert_eq!(
+                    fixture
+                        .input_directories
+                        .iter()
+                        .map(|input| {
+                            let path = &input.0;
+                            assert_eq!(
+                                fs::symlink_metadata(path)
+                                    .expect("retained directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("retained directory entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("retained entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("retained entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (path.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.input_directories
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&fixture.seed.snapshot)
+                        .expect("real snapshot")
+                        .mode()
+                        & 0o170_000,
+                    0o040_000
+                );
+                assert_eq!(
+                    fixture
+                        .artifact_files
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("regular snapshot artifact")
+                                    .mode()
+                                    & 0o170_000,
+                                0o100_000
+                            );
+                            (
+                                relative.clone(),
+                                fs::read(path).expect("snapshot artifact bytes"),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.artifact_files
+                );
+                let mut manifest_rows: Vec<(PathBuf, u64)> = serde_json::from_slice(
+                    &fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json"))
+                        .expect("manifest bytes"),
+                )
+                .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(
+                    fixture
+                        .snapshot_directories
+                        .iter()
+                        .map(|artifact| {
+                            let relative = &artifact.0;
+                            let path = fixture.seed.snapshot.join(relative);
+                            assert_eq!(
+                                fs::symlink_metadata(&path)
+                                    .expect("real snapshot directory")
+                                    .mode()
+                                    & 0o170_000,
+                                0o040_000
+                            );
+                            let mut entries = fs::read_dir(path)
+                                .expect("snapshot entries")
+                                .map(|dir_entry_result| {
+                                    let entry = dir_entry_result.expect("snapshot entry");
+                                    (
+                                        entry.file_name(),
+                                        fs::symlink_metadata(entry.path())
+                                            .expect("snapshot entry kind")
+                                            .mode()
+                                            & 0o170_000,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            entries.sort_unstable();
+                            (relative.clone(), entries)
+                        })
+                        .collect::<Vec<_>>(),
+                    fixture.snapshot_directories
+                );
+                let mut cache_entries = fs::read_dir(&fixture.cache)
+                    .expect("cache entries")
+                    .map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("cache entry");
+                        (
+                            entry.file_name(),
+                            fs::symlink_metadata(entry.path())
+                                .expect("cache entry kind")
+                                .mode()
+                                & 0o170_000,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![
+                    (
+                        fixture
+                            .seed
+                            .snapshot
+                            .file_name()
+                            .expect("snapshot name")
+                            .to_os_string(),
+                        0o040_000,
+                    ),
+                    (OsString::from("publication.lock"), 0o100_000),
+                ];
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(
+                    fs::read(fixture.cache.join("publication.lock"))
+                        .expect("publication lock bytes"),
+                    b"".as_slice()
+                );
+            }
             #[test]
             #[expect(
                 clippy::too_many_lines,
@@ -8221,7 +8544,7 @@ mod proptests {
         mod publish {
             use super::super::super::tests::{
                 PERSISTENT_ARTIFACT, candidate_retention, locked_fixture, persistent_fixture,
-                prior_snapshots, snapshot_fixture,
+                prior_snapshots, reaped_fixture, snapshot_fixture,
             };
             use proptest::prelude::*;
             use std::ffi::OsString;
@@ -8300,7 +8623,77 @@ mod proptests {
                     b"".as_slice());
             }
             }
+            proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
+                #[test]
+                fn repairs_a_reaped_snapshot_from_the_pristine_donor(payload in prop::collection::vec(any::<u8>(), 0..80)) {
+                    let bytes = payload.as_slice();
+                    let fixture = reaped_fixture(bytes);
+                    let source = fixture.source.path().join("lib.rs");
+                    let owned = fixture.owned.path().to_path_buf();
 
+
+                    let result = fixture.seed.publish(&fixture.donor);
+
+                    result.expect("replacement publication");
+                    assert_eq!(fs::read(fixture.seed.snapshot.join(PERSISTENT_ARTIFACT)).expect("repaired payload"), bytes);
+                    assert!(fixture.seed.snapshot.join("rti-seed-manifest.json").is_file());
+                    assert_eq!(fs::read(fixture.donor.join(PERSISTENT_ARTIFACT)).expect("donor unchanged"), bytes);
+                    assert_eq!(fs::read(source).expect("immutable source retained"), b"pub fn value() -> u8 { 7 }");
+                    assert!(owned.is_dir());
+                assert_eq!(fixture.input_files.iter().map(|input| {
+                    let path = &input.0;
+                    let metadata = fs::symlink_metadata(path).expect("retained input metadata");
+                    (path.clone(), fs::read(path).expect("retained input bytes"), [
+                        i128::from(metadata.dev()), i128::from(metadata.ino()),
+                        i128::from(metadata.mode()), i128::from(metadata.len()),
+                        i128::from(metadata.mtime()), i128::from(metadata.mtime_nsec()),
+                    ])
+                }).collect::<Vec<_>>(), fixture.input_files);
+                assert_eq!(fixture.input_directories.iter().map(|input| {
+                    let path = &input.0;
+                    assert_eq!(fs::symlink_metadata(path).expect("retained directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("retained directory entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("retained entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("retained entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (path.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.input_directories);
+                assert_eq!(fs::symlink_metadata(&fixture.seed.snapshot).expect("real snapshot").mode() & 0o170_000, 0o040_000);
+                assert_eq!(fixture.artifact_files.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("regular snapshot artifact").mode() & 0o170_000, 0o100_000);
+                    (relative.clone(), fs::read(path).expect("snapshot artifact bytes"))
+                }).collect::<Vec<_>>(), fixture.artifact_files);
+                let mut manifest_rows: Vec<(PathBuf, u64)> =
+                    serde_json::from_slice(&fs::read(fixture.seed.snapshot.join("rti-seed-manifest.json")).expect("manifest bytes"))
+                        .expect("manifest rows");
+                manifest_rows.sort_unstable();
+                assert_eq!(manifest_rows, fixture.snapshot_rows);
+                assert_eq!(fixture.snapshot_directories.iter().map(|artifact| {
+                    let relative = &artifact.0;
+                    let path = fixture.seed.snapshot.join(relative);
+                    assert_eq!(fs::symlink_metadata(&path).expect("real snapshot directory").mode() & 0o170_000, 0o040_000);
+                    let mut entries = fs::read_dir(path).expect("snapshot entries").map(|dir_entry_result| {
+                        let entry = dir_entry_result.expect("snapshot entry");
+                        (entry.file_name(), fs::symlink_metadata(entry.path()).expect("snapshot entry kind").mode() & 0o170_000)
+                    }).collect::<Vec<_>>();
+                    entries.sort_unstable();
+                    (relative.clone(), entries)
+                }).collect::<Vec<_>>(), fixture.snapshot_directories);
+                let mut cache_entries = fs::read_dir(&fixture.cache).expect("cache entries").map(|dir_entry_result| {
+                    let entry = dir_entry_result.expect("cache entry");
+                    (entry.file_name(), fs::symlink_metadata(entry.path()).expect("cache entry kind").mode() & 0o170_000)
+                }).collect::<Vec<_>>();
+                cache_entries.sort_unstable();
+                let mut expected_cache_entries = vec![(fixture.seed.snapshot.file_name().expect("snapshot name").to_os_string(), 0o040_000), (OsString::from("publication.lock"), 0o100_000)];
+                expected_cache_entries.sort_unstable();
+                assert_eq!(cache_entries, expected_cache_entries);
+                assert_eq!(fs::read(fixture.cache.join("publication.lock")).expect("publication lock bytes"),
+                    b"".as_slice());
+            }
+            }
             proptest! { #![proptest_config(ProptestConfig::with_cases(4))]
                 #[test]
                 fn preserves_a_complete_snapshot_when_the_worker_was_modified(payload in prop::collection::vec(any::<u8>(), 0..80)) {
