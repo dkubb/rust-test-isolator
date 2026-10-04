@@ -85,25 +85,8 @@ pub(crate) fn seed(
         Err(error) => return Err(error),
     }
     let mut budget = TargetBudget::new(source, 2 * 1024 * 1024 * 1024);
-    let profiles = budget.read_directory(source).map(|entries| {
-        let mut profiles = vec![source.join("debug")];
-        for entry in entries {
-            let candidate = entry.path();
-            if candidate
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.contains('-')
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                })
-            {
-                profiles.push(candidate.join("debug"));
-            }
-        }
-        profiles
-    })?;
+    let mut profiles = Vec::new();
+    dependency_profiles(source, &mut profiles, &mut budget)?;
     let mut payloads = Vec::new();
     let mut hashes = BTreeSet::new();
     for profile in profiles {
@@ -371,6 +354,36 @@ fn preserve_file_times(file: &File, metadata: &Metadata) -> io::Result<()> {
             })
         })
         .and_then(|times| file.set_times(times))
+}
+
+/// Discovers legacy debug profiles at the target root and beneath target triples.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed owns dependency profile discovery"
+)]
+fn dependency_profiles(
+    source: &Path,
+    profiles: &mut Vec<PathBuf>,
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<()> {
+    profiles.push(source.join("debug"));
+    budget.read_directory(source).map(|entries| {
+        for entry in entries {
+            let candidate = entry.path();
+            if candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.contains('-')
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+            {
+                profiles.push(candidate.join("debug"));
+            }
+        }
+    })
 }
 
 /// Indexes each bounded legacy fingerprint entry once, retaining ambiguity.
