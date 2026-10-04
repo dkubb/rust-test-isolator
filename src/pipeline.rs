@@ -4293,8 +4293,13 @@ where
         }
     };
     let after_tree = execution.after_tree();
-    let dependencies =
-        execution.prepare_dependencies(&executor, cargo.immutable_roots, cancellation);
+    let dependencies = execution.prepare_dependencies(
+        &executor,
+        cargo.seed,
+        cargo.versions,
+        cargo.immutable_roots,
+        cancellation,
+    );
     let runner = CoverageRunner::new(execution, executor, dependencies);
     let outcomes = runner.run_all_with_cancellation(cancellation);
     finish_coverage_attempt(after_tree, tasks, outcomes, runner.reports())

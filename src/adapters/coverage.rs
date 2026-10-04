@@ -43,6 +43,7 @@
 )]
 
 use crate::adapters::nextest;
+use crate::build_cache::{Seed, reuse_dependencies};
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::dependency_seed::Artifacts;
@@ -50,7 +51,9 @@ use crate::failure::FailureClass;
 use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
 use crate::model::function::PackageName;
-use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
+use crate::model::repository::{
+    AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath, ToolVersions,
+};
 use crate::model::task::{
     Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
     TerminalState, Withheld,
@@ -618,11 +621,13 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
 }
 
 impl CoverageExecution {
-    /// Builds instrumented dependencies once for this sealed execution.
+    /// Builds and reuses completed instrumented dependencies for this sealed execution.
     /// Failures leave the ordinary cold worker path authoritative.
     pub(crate) fn prepare_dependencies<E>(
         &self,
         executor: &E,
+        seed: Option<&Seed>,
+        tools: &ToolVersions,
         immutable_roots: &[PathBuf],
         cancellation: &Cancellation,
     ) -> Option<Artifacts>
@@ -633,63 +638,73 @@ impl CoverageExecution {
         if cancellation.requested() {
             return None;
         }
+        let instrumented_seed = seed.map(|cached| cached.for_coverage(tools, BRANCH_TOOLCHAIN));
         let planned = self.plan.plan().tasks();
         let target = context.lockfile.with_file_name("coverage-build-seed");
-        if fs::symlink_metadata(&target).is_ok() {
+        if instrumented_seed.is_none() && fs::symlink_metadata(&target).is_ok() {
             return None;
         }
-        let mut arguments = vec![
-            "llvm-cov".to_owned(),
-            "nextest".to_owned(),
-            "--locked".to_owned(),
-            "--no-report".to_owned(),
-            "--no-cfg-coverage".to_owned(),
-            "--no-cfg-coverage-nightly".to_owned(),
-            "--branch".to_owned(),
-            "--target".to_owned(),
-            context.configuration.target.text().to_owned(),
-            "--cargo-profile".to_owned(),
-            context.configuration.profile.name().to_owned(),
-            "--config-file".to_owned(),
-            context
-                .nextest_configuration()
-                .to_string_lossy()
-                .into_owned(),
-            IGNORE_DEFAULT_FILTER.to_owned(),
-            "--no-tests".to_owned(),
-            "pass".to_owned(),
-            "-E".to_owned(),
-            "none()".to_owned(),
-        ];
-        let packages = planned
-            .iter()
-            .map(|task| &task.target().key().target.package)
-            .collect::<BTreeSet<_>>();
-        for package in packages {
-            arguments.extend(["--package".to_owned(), package.to_string()]);
-        }
-        let mut environment = cargo_environment(&target, &context.lockfile);
-        environment.push((TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()));
-        let request = ChildRequest {
-            program: PROGRAM.to_owned(),
-            arguments,
-            directory: context.workspace.clone(),
-            environment,
-            stdout_capture: StdoutCapture::Diagnostic,
-        };
-        let ChildExecution::Completed(child) =
-            execute_cancellable(executor, &request, cancellation).ok()?
-        else {
-            return None;
-        };
-        if !matches!(child.completion, Completion::Succeeded) || cancellation.requested() {
-            return None;
-        }
-        Some(Artifacts::new(
-            target,
-            context.workspace.clone(),
-            immutable_roots.to_vec(),
-        ))
+        reuse_dependencies(
+            instrumented_seed.as_ref(),
+            &target,
+            cancellation,
+            |prepared| {
+                prepared.map_err(|_error| ())?;
+                let mut arguments = vec![
+                    "llvm-cov".to_owned(),
+                    "nextest".to_owned(),
+                    "--locked".to_owned(),
+                    "--no-report".to_owned(),
+                    "--no-cfg-coverage".to_owned(),
+                    "--no-cfg-coverage-nightly".to_owned(),
+                    "--branch".to_owned(),
+                    "--target".to_owned(),
+                    context.configuration.target.text().to_owned(),
+                    "--cargo-profile".to_owned(),
+                    context.configuration.profile.name().to_owned(),
+                    "--config-file".to_owned(),
+                    context
+                        .nextest_configuration()
+                        .to_string_lossy()
+                        .into_owned(),
+                    IGNORE_DEFAULT_FILTER.to_owned(),
+                    "--no-tests".to_owned(),
+                    "pass".to_owned(),
+                    "-E".to_owned(),
+                    "none()".to_owned(),
+                ];
+                let packages = planned
+                    .iter()
+                    .map(|task| &task.target().key().target.package)
+                    .collect::<BTreeSet<_>>();
+                for package in packages {
+                    arguments.extend(["--package".to_owned(), package.to_string()]);
+                }
+                let mut environment = cargo_environment(&target, &context.lockfile);
+                environment.push((TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()));
+                let request = ChildRequest {
+                    program: PROGRAM.to_owned(),
+                    arguments,
+                    directory: context.workspace.clone(),
+                    environment,
+                    stdout_capture: StdoutCapture::Diagnostic,
+                };
+                let ChildExecution::Completed(child) =
+                    execute_cancellable(executor, &request, cancellation).map_err(|_error| ())?
+                else {
+                    return Err(());
+                };
+                if !matches!(child.completion, Completion::Succeeded) || cancellation.requested() {
+                    return Err(());
+                }
+                Ok(Artifacts::new(
+                    target.clone(),
+                    context.workspace.clone(),
+                    immutable_roots.to_vec(),
+                ))
+            },
+        )
+        .ok()
     }
 
     /// Derives every task input from one exact captured after tree.
@@ -3722,6 +3737,7 @@ mod tests {
             use super::super::super::{Context, CoverageExecution};
             use super::super::{absolute, configuration};
             use crate::adapters::coverage::BRANCH_TOOLCHAIN;
+            use crate::build_cache::{Seed, private_root};
             use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
             use crate::contracts::map::map_all;
             use crate::coverage::TargetSpan;
@@ -3731,7 +3747,9 @@ mod tests {
                 ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind,
                 TargetName, Visibility,
             };
-            use crate::model::repository::{AbsolutePath, BuildConfiguration, ToolVersions};
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, ToolVersions, fixture_cargo_execution_inputs,
+            };
             use crate::model::repository::{
                 ObjectId, RepositoryPath, ToolName, ToolProbe, Version,
             };
@@ -3839,6 +3857,8 @@ mod tests {
                 pub donor: PathBuf,
                 pub immutable: TempDir,
                 pub immutable_roots: Vec<PathBuf>,
+                pub cache_root: PathBuf,
+                pub cache: Seed,
                 pub _configuration: BuildConfiguration,
                 pub tools: ToolVersions,
                 pub execution: CoverageExecution,
@@ -3846,6 +3866,9 @@ mod tests {
                 pub cancellation: Cancellation,
                 pub frame: DependencyFrame,
                 pub owned_frame: (PathBuf, bool, BTreeSet<OsString>),
+                pub publication: DependencyFrame,
+                pub manifest_rows: Vec<(PathBuf, u64)>,
+                pub manifest_size: u64,
                 pub expected_request: ChildRequest,
             }
 
@@ -3971,7 +3994,18 @@ mod tests {
                 let workspace_directory = tempfile::tempdir().expect("workspace");
                 let workspace = absolute(workspace_directory.path());
                 let owned_directory = tempfile::tempdir_in(temporary.path()).expect("owned");
+                let cache_root = private_root(owned_directory.path()).expect("cache");
                 let immutable_roots = vec![immutable.path().to_path_buf()];
+                let cache = Seed::try_new(
+                    &cache_root,
+                    &PathBuf::from(workspace.to_string()),
+                    &lockfile,
+                    &configuration,
+                    &tools,
+                    fixture_cargo_execution_inputs(),
+                    &immutable_roots,
+                )
+                .expect("seed");
                 let owned = absolute(owned_directory.path());
                 let owned_lockfile = owned_directory.path().join("Cargo.lock");
                 fs::write(&owned_lockfile, b"locked resolution").expect("owned lock");
@@ -3983,6 +4017,8 @@ mod tests {
                 frame
                     .files
                     .push((owned_lockfile, true, b"locked resolution".to_vec()));
+                let publication = publication_frame(&donor);
+                let (manifest_rows, manifest_size) = publication_manifest(&publication);
                 let expected_request = preparation_request(
                     &configuration,
                     owned_directory.path(),
@@ -3992,7 +4028,13 @@ mod tests {
                 let owned_frame = (
                     owned_directory.path().to_path_buf(),
                     true,
-                    BTreeSet::from([OsString::from("Cargo.lock")]),
+                    BTreeSet::from([
+                        cache_root
+                            .file_name()
+                            .expect("cache basename")
+                            .to_os_string(),
+                        OsString::from("Cargo.lock"),
+                    ]),
                 );
                 let execution = preparation_execution(&tools, &workspace, &owned, &configuration);
                 let mut fixture = PreparationFixture {
@@ -4003,6 +4045,8 @@ mod tests {
                     donor,
                     immutable,
                     immutable_roots,
+                    cache_root,
+                    cache,
                     _configuration: configuration,
                     tools,
                     execution,
@@ -4010,6 +4054,9 @@ mod tests {
                     cancellation: Cancellation::new(),
                     frame,
                     owned_frame,
+                    publication,
+                    manifest_rows,
+                    manifest_size,
                     expected_request,
                 };
                 leaf(&mut fixture, &workspace)
@@ -4140,6 +4187,56 @@ mod tests {
                 frame
             }
 
+            #[cfg(unix)]
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn publication_frame(donor: &Path) -> DependencyFrame {
+                let mut frame = dependency_entries(donor, Path::new(""));
+                frame.files.push((
+                    PathBuf::from("CACHEDIR.TAG"),
+                    true,
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+                ));
+                let (_, _, names) = frame
+                    .directories
+                    .first_mut()
+                    .expect("arranged snapshot root");
+                names.extend([
+                    OsString::from("CACHEDIR.TAG"),
+                    OsString::from("rti-seed-manifest.json"),
+                ]);
+                frame
+            }
+
+            /// Manifest rows have unspecified order; sorted vectors retain duplicate multiplicity.
+            #[cfg(unix)]
+            #[expect(
+                clippy::single_call_fn,
+                reason = "one Arrange fixture owns this data construction"
+            )]
+            fn publication_manifest(frame: &DependencyFrame) -> (Vec<(PathBuf, u64)>, u64) {
+                let mut rows = frame
+                    .files
+                    .iter()
+                    .map(|(relative, _, bytes)| {
+                        (
+                            relative.clone(),
+                            u64::try_from(bytes.len()).expect("payload length"),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_unstable();
+                let size = u64::try_from(
+                    serde_json::to_vec(&rows)
+                        .expect("independent manifest bytes")
+                        .len(),
+                )
+                .expect("manifest length");
+                (rows, size)
+            }
+
             /// The same two selected contract classes in the witness package.
             #[expect(
                 clippy::single_call_fn,
@@ -4229,13 +4326,198 @@ mod tests {
         #[cfg(unix)]
         mod prepare_dependencies {
             use super::preparation_fixture::{Case, with_preparation_fixture};
+            use crate::adapters::coverage::BRANCH_TOOLCHAIN;
             use std::collections::BTreeSet;
             use std::ffi::OsString;
-            use std::fs;
+            use std::fs::{self, DirEntry};
             use std::io::ErrorKind;
+            use std::path::PathBuf;
             #[cfg(unix)]
             #[test]
             fn prepares_completed_cold_instrumented_dependencies() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture.arrange_private_dependency_frame();
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_some());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    let entries = fs::read_dir(&fixture.cache_root)
+                        .expect("cache root")
+                        .map(|entry| entry.expect("cache entry"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(entries.len(), 2);
+                    let snapshots = entries
+                        .iter()
+                        .filter(|entry| entry.file_type().expect("kind").is_dir())
+                        .map(DirEntry::path)
+                        .collect::<Vec<_>>();
+                    assert_eq!(snapshots.len(), 1);
+                    let published = snapshots.first().expect("one published snapshot");
+                    for (relative, expected_file, expected_bytes) in &fixture.publication.files {
+                        let path = published.join(relative);
+                        assert_eq!(
+                            fs::symlink_metadata(&path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("published bytes"), expected_bytes);
+                    }
+                    for (relative, expected_directory, expected_names) in
+                        &fixture.publication.directories
+                    {
+                        let path = published.join(relative);
+                        assert_eq!(
+                            fs::symlink_metadata(&path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("published entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                    let manifest_path = published.join("rti-seed-manifest.json");
+                    let metadata = fs::symlink_metadata(&manifest_path).expect("manifest kind");
+                    assert!(metadata.is_file());
+                    assert_eq!(metadata.len(), fixture.manifest_size);
+                    let mut manifest: Vec<(PathBuf, u64)> =
+                        serde_json::from_slice(&fs::read(manifest_path).expect("manifest bytes"))
+                            .expect("manifest rows");
+                    manifest.sort_unstable();
+                    assert_eq!(&manifest, &fixture.manifest_rows);
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn restores_completed_warm_instrumented_dependencies() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fixture
+                        .cache
+                        .for_coverage(&fixture.tools, BRANCH_TOOLCHAIN)
+                        .publish(&fixture.donor)
+                        .expect("warm instrumented baseline");
+                    fixture.arrange_private_dependency_frame();
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = vec![(fixture.expected_request.clone(), true)];
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_some());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    let entries = fs::read_dir(&fixture.cache_root)
+                        .expect("cache root")
+                        .map(|entry| entry.expect("cache entry"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(entries.len(), 2);
+                    let snapshots = entries
+                        .iter()
+                        .filter(|entry| entry.file_type().expect("kind").is_dir())
+                        .map(DirEntry::path)
+                        .collect::<Vec<_>>();
+                    assert_eq!(snapshots.len(), 1);
+                    let published = snapshots.first().expect("one published snapshot");
+                    for (relative, expected_file, expected_bytes) in &fixture.publication.files {
+                        let path = published.join(relative);
+                        assert_eq!(
+                            fs::symlink_metadata(&path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("published bytes"), expected_bytes);
+                    }
+                    for (relative, expected_directory, expected_names) in
+                        &fixture.publication.directories
+                    {
+                        let path = published.join(relative);
+                        assert_eq!(
+                            fs::symlink_metadata(&path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("published entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                    let manifest_path = published.join("rti-seed-manifest.json");
+                    let metadata = fs::symlink_metadata(&manifest_path).expect("manifest kind");
+                    assert!(metadata.is_file());
+                    assert_eq!(metadata.len(), fixture.manifest_size);
+                    let mut manifest: Vec<(PathBuf, u64)> =
+                        serde_json::from_slice(&fs::read(manifest_path).expect("manifest bytes"))
+                            .expect("manifest rows");
+                    manifest.sort_unstable();
+                    assert_eq!(&manifest, &fixture.manifest_rows);
+                    for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            *expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn prepares_private_instrumented_dependencies_without_persistence() {
                 with_preparation_fixture(|fixture, workspace| {
                     fixture.arrange_private_dependency_frame();
                     fixture.frame.directories.push(fixture.owned_frame.clone());
@@ -4244,6 +4526,8 @@ mod tests {
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        None,
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4251,6 +4535,13 @@ mod tests {
                     assert!(prepared.is_some());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
                     for (path, expected_file, expected_bytes) in &fixture.frame.files {
                         assert_eq!(
                             fs::symlink_metadata(path).expect("kind").is_file(),
@@ -4283,6 +4574,8 @@ mod tests {
 
                     let prepared = empty_execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4290,6 +4583,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
                     assert_eq!(
                         fs::symlink_metadata(&fixture.target)
                             .expect_err("preparation target remains absent")
@@ -4328,6 +4628,8 @@ mod tests {
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4335,6 +4637,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
                     assert_eq!(
                         fs::symlink_metadata(&fixture.target)
                             .expect_err("preparation target remains absent")
@@ -4367,12 +4676,19 @@ mod tests {
             fn withholds_instrumented_publication_after_a_failed_child() {
                 with_preparation_fixture(|fixture, workspace| {
                     fixture.arrange_private_dependency_frame();
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
                     fixture.frame.directories.push(fixture.owned_frame.clone());
                     let compiler = fixture.compiler(Case::DriverFailed, workspace);
                     let expected_requests = vec![(fixture.expected_request.clone(), false)];
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4380,6 +4696,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("publication.lock")])
+                    );
                     for (path, expected_file, expected_bytes) in &fixture.frame.files {
                         assert_eq!(
                             fs::symlink_metadata(path).expect("kind").is_file(),
@@ -4405,12 +4728,19 @@ mod tests {
             #[test]
             fn withholds_instrumented_publication_after_spawn_refusal() {
                 with_preparation_fixture(|fixture, workspace| {
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
                     fixture.frame.directories.push(fixture.owned_frame.clone());
                     let compiler = fixture.compiler(Case::SpawnFailed, workspace);
                     let expected_requests = Vec::new();
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4418,6 +4748,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("publication.lock")])
+                    );
                     assert_eq!(
                         fs::symlink_metadata(&fixture.target)
                             .expect_err("preparation target remains absent")
@@ -4449,12 +4786,19 @@ mod tests {
             #[test]
             fn withholds_instrumented_preparation_when_cancelled_during_admission() {
                 with_preparation_fixture(|fixture, workspace| {
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
                     fixture.frame.directories.push(fixture.owned_frame.clone());
                     let compiler = fixture.compiler(Case::CancelDuring, workspace);
                     let expected_requests = Vec::new();
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4462,6 +4806,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("publication.lock")])
+                    );
                     assert_eq!(
                         fs::symlink_metadata(&fixture.target)
                             .expect_err("preparation target remains absent")
@@ -4494,12 +4845,19 @@ mod tests {
             fn withholds_instrumented_publication_when_cancelled_after_the_child() {
                 with_preparation_fixture(|fixture, workspace| {
                     fixture.arrange_private_dependency_frame();
+                    fixture.frame.files.push((
+                        fixture.cache_root.join("publication.lock"),
+                        true,
+                        Vec::new(),
+                    ));
                     fixture.frame.directories.push(fixture.owned_frame.clone());
                     let compiler = fixture.compiler(Case::CancelAfter, workspace);
                     let expected_requests = vec![(fixture.expected_request.clone(), false)];
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4507,6 +4865,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::from([OsString::from("publication.lock")])
+                    );
                     for (path, expected_file, expected_bytes) in &fixture.frame.files {
                         assert_eq!(
                             fs::symlink_metadata(path).expect("kind").is_file(),
@@ -4547,6 +4912,8 @@ mod tests {
 
                     let prepared = fixture.execution.prepare_dependencies(
                         &compiler,
+                        Some(&fixture.cache),
+                        &fixture.tools,
                         &fixture.immutable_roots,
                         &fixture.cancellation,
                     );
@@ -4554,6 +4921,13 @@ mod tests {
                     assert!(prepared.is_none());
                     assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                     assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
                     for (path, expected_file, expected_bytes) in &fixture.frame.files {
                         assert_eq!(
                             fs::symlink_metadata(path).expect("kind").is_file(),
@@ -4565,6 +4939,68 @@ mod tests {
                         assert_eq!(
                             fs::symlink_metadata(path).expect("kind").is_dir(),
                             *expected_directory
+                        );
+                        let names = fs::read_dir(path)
+                            .expect("directory")
+                            .map(|entry| entry.expect("frame entry").file_name())
+                            .collect::<BTreeSet<_>>();
+                        assert_eq!(&names, expected_names);
+                    }
+                });
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn retains_an_existing_instrumented_target_without_persistence() {
+                with_preparation_fixture(|fixture, workspace| {
+                    fs::create_dir_all(&fixture.target).expect("preexisting target");
+                    fixture
+                        .frame
+                        .directories
+                        .push((fixture.target.clone(), true, BTreeSet::new()));
+                    fixture
+                        .owned_frame
+                        .2
+                        .insert(OsString::from("coverage-build-seed"));
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                    let compiler = fixture.compiler(Case::Succeeded, workspace);
+                    let expected_requests = Vec::new();
+
+                    let prepared = fixture.execution.prepare_dependencies(
+                        &compiler,
+                        None,
+                        &fixture.tools,
+                        &fixture.immutable_roots,
+                        &fixture.cancellation,
+                    );
+
+                    assert!(prepared.is_none());
+                    assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                    assert!(!fixture.cancellation.requested());
+                    assert_eq!(
+                        fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry").file_name())
+                            .collect::<BTreeSet<_>>(),
+                        BTreeSet::new()
+                    );
+                    for frame in &fixture.frame.files {
+                        let path = &frame.0;
+                        let expected_file = frame.1;
+                        let expected_bytes = &frame.2;
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_file(),
+                            expected_file
+                        );
+                        assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                    }
+                    for frame in &fixture.frame.directories {
+                        let path = &frame.0;
+                        let expected_directory = frame.1;
+                        let expected_names = &frame.2;
+                        assert_eq!(
+                            fs::symlink_metadata(path).expect("kind").is_dir(),
+                            expected_directory
                         );
                         let names = fs::read_dir(path)
                             .expect("directory")
@@ -6064,14 +6500,16 @@ mod proptests {
     pub(super) mod coverage_execution {
         #[cfg(unix)]
         mod prepare_dependencies {
+            use crate::adapters::coverage::BRANCH_TOOLCHAIN;
             use crate::adapters::coverage::tests::coverage_execution::preparation_fixture::{
                 Case, with_preparation_fixture,
             };
             use proptest::prelude::*;
             use std::collections::BTreeSet;
             use std::ffi::OsString;
-            use std::fs;
+            use std::fs::{self, DirEntry};
             use std::io::ErrorKind;
+            use std::path::PathBuf;
             // Each fixed-case independent property leaf retains cap4.
             #[cfg(unix)]
             proptest! {
@@ -6080,12 +6518,19 @@ mod proptests {
                 fn preserves_prepares_completed_cold_instrumented_dependencies(_fixed in Just(())) {
                     with_preparation_fixture(|fixture, workspace| {
                         fixture.arrange_private_dependency_frame();
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
                         fixture.frame.directories.push(fixture.owned_frame.clone());
                         let compiler = fixture.compiler(Case::Succeeded, workspace);
                         let expected_requests = vec![(fixture.expected_request.clone(), false)];
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6093,6 +6538,185 @@ mod proptests {
                         prop_assert!(prepared.is_some());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(!fixture.cancellation.requested());
+                        let entries = fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry"))
+                            .collect::<Vec<_>>();
+                        prop_assert_eq!(entries.len(), 2);
+                        let snapshots = entries
+                            .iter()
+                            .filter(|entry| entry.file_type().expect("kind").is_dir())
+                            .map(DirEntry::path)
+                            .collect::<Vec<_>>();
+                        prop_assert_eq!(snapshots.len(), 1);
+                        let published = snapshots.first().expect("one published snapshot");
+                        for (relative, expected_file, expected_bytes) in &fixture.publication.files {
+                            let path = published.join(relative);
+                            prop_assert_eq!(
+                                fs::symlink_metadata(&path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("published bytes"), expected_bytes);
+                        }
+                        for (relative, expected_directory, expected_names) in &fixture.publication.directories {
+                            let path = published.join(relative);
+                            prop_assert_eq!(
+                                fs::symlink_metadata(&path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("published entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        let manifest_path = published.join("rti-seed-manifest.json");
+                        let metadata = fs::symlink_metadata(&manifest_path).expect("manifest kind");
+                        prop_assert!(metadata.is_file());
+                        prop_assert_eq!(metadata.len(), fixture.manifest_size);
+                        let mut manifest: Vec<(PathBuf, u64)> =
+                            serde_json::from_slice(&fs::read(manifest_path).expect("manifest bytes"))
+                                .expect("manifest rows");
+                        manifest.sort_unstable();
+                        prop_assert_eq!(&manifest, &fixture.manifest_rows);
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_restores_completed_warm_instrumented_dependencies(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture
+                            .cache
+                            .for_coverage(&fixture.tools, BRANCH_TOOLCHAIN)
+                            .publish(&fixture.donor)
+                            .expect("warm instrumented baseline");
+                        fixture.arrange_private_dependency_frame();
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
+                        fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let expected_requests = vec![(fixture.expected_request.clone(), true)];
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_some());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        let entries = fs::read_dir(&fixture.cache_root)
+                            .expect("cache root")
+                            .map(|entry| entry.expect("cache entry"))
+                            .collect::<Vec<_>>();
+                        prop_assert_eq!(entries.len(), 2);
+                        let snapshots = entries
+                            .iter()
+                            .filter(|entry| entry.file_type().expect("kind").is_dir())
+                            .map(DirEntry::path)
+                            .collect::<Vec<_>>();
+                        prop_assert_eq!(snapshots.len(), 1);
+                        let published = snapshots.first().expect("one published snapshot");
+                        for (relative, expected_file, expected_bytes) in &fixture.publication.files {
+                            let path = published.join(relative);
+                            prop_assert_eq!(
+                                fs::symlink_metadata(&path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("published bytes"), expected_bytes);
+                        }
+                        for (relative, expected_directory, expected_names) in &fixture.publication.directories {
+                            let path = published.join(relative);
+                            prop_assert_eq!(
+                                fs::symlink_metadata(&path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("published entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        let manifest_path = published.join("rti-seed-manifest.json");
+                        let metadata = fs::symlink_metadata(&manifest_path).expect("manifest kind");
+                        prop_assert!(metadata.is_file());
+                        prop_assert_eq!(metadata.len(), fixture.manifest_size);
+                        let mut manifest: Vec<(PathBuf, u64)> =
+                            serde_json::from_slice(&fs::read(manifest_path).expect("manifest bytes"))
+                                .expect("manifest rows");
+                        manifest.sort_unstable();
+                        prop_assert_eq!(&manifest, &fixture.manifest_rows);
+                        for (path, expected_file, expected_bytes) in &fixture.frame.files {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_file(),
+                                *expected_file
+                            );
+                            prop_assert_eq!(&fs::read(path).expect("file bytes"), expected_bytes);
+                        }
+                        for (path, expected_directory, expected_names) in &fixture.frame.directories {
+                            prop_assert_eq!(
+                                fs::symlink_metadata(path).expect("kind").is_dir(),
+                                *expected_directory
+                            );
+                            let names = fs::read_dir(path)
+                                .expect("directory")
+                                .map(|entry| entry.expect("frame entry").file_name())
+                                .collect::<BTreeSet<_>>();
+                            prop_assert_eq!(&names, expected_names);
+                        }
+                        Ok(())
+                    })?;
+                }
+                #[test]
+                fn preserves_prepares_private_instrumented_dependencies_without_persistence(_fixed in Just(())) {
+                    with_preparation_fixture(|fixture, workspace| {
+                        fixture.arrange_private_dependency_frame();
+                    fixture.frame.directories.push(fixture.owned_frame.clone());
+                        let compiler = fixture.compiler(Case::Succeeded, workspace);
+                        let expected_requests = vec![(fixture.expected_request.clone(), false)];
+
+                        let prepared = fixture.execution.prepare_dependencies(
+                            &compiler,
+                            None,
+                            &fixture.tools,
+                            &fixture.immutable_roots,
+                            &fixture.cancellation,
+                        );
+
+                        prop_assert!(prepared.is_some());
+                        prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
+                        prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
                         for (path, expected_file, expected_bytes) in &fixture.frame.files {
                             prop_assert_eq!(
                                 fs::symlink_metadata(path).expect("kind").is_file(),
@@ -6124,6 +6748,8 @@ mod proptests {
 
                         let prepared = empty_execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6131,6 +6757,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
                         prop_assert_eq!(
                             fs::symlink_metadata(&fixture.target)
                                 .expect_err("preparation target remains absent")
@@ -6168,6 +6801,8 @@ mod proptests {
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6175,6 +6810,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
                         prop_assert_eq!(
                             fs::symlink_metadata(&fixture.target)
                                 .expect_err("preparation target remains absent")
@@ -6206,12 +6848,19 @@ mod proptests {
                 fn preserves_withholds_instrumented_publication_after_a_failed_child(_fixed in Just(())) {
                     with_preparation_fixture(|fixture, workspace| {
                         fixture.arrange_private_dependency_frame();
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
                         fixture.frame.directories.push(fixture.owned_frame.clone());
                         let compiler = fixture.compiler(Case::DriverFailed, workspace);
                         let expected_requests = vec![(fixture.expected_request.clone(), false)];
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6219,6 +6868,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("publication.lock")])
+                        );
                         for (path, expected_file, expected_bytes) in &fixture.frame.files {
                             prop_assert_eq!(
                                 fs::symlink_metadata(path).expect("kind").is_file(),
@@ -6243,12 +6899,19 @@ mod proptests {
                 #[test]
                 fn preserves_withholds_instrumented_publication_after_spawn_refusal(_fixed in Just(())) {
                     with_preparation_fixture(|fixture, workspace| {
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
                         fixture.frame.directories.push(fixture.owned_frame.clone());
                         let compiler = fixture.compiler(Case::SpawnFailed, workspace);
                         let expected_requests = Vec::new();
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6256,6 +6919,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("publication.lock")])
+                        );
                         prop_assert_eq!(
                             fs::symlink_metadata(&fixture.target)
                                 .expect_err("preparation target remains absent")
@@ -6286,12 +6956,19 @@ mod proptests {
                 #[test]
                 fn preserves_withholds_instrumented_preparation_when_cancelled_during_admission(_fixed in Just(())) {
                     with_preparation_fixture(|fixture, workspace| {
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
                         fixture.frame.directories.push(fixture.owned_frame.clone());
                         let compiler = fixture.compiler(Case::CancelDuring, workspace);
                         let expected_requests = Vec::new();
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6299,6 +6976,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("publication.lock")])
+                        );
                         prop_assert_eq!(
                             fs::symlink_metadata(&fixture.target)
                                 .expect_err("preparation target remains absent")
@@ -6330,12 +7014,19 @@ mod proptests {
                 fn preserves_withholds_instrumented_publication_when_cancelled_after_the_child(_fixed in Just(())) {
                     with_preparation_fixture(|fixture, workspace| {
                         fixture.arrange_private_dependency_frame();
+                        fixture.frame.files.push((
+                            fixture.cache_root.join("publication.lock"),
+                            true,
+                            Vec::new(),
+                        ));
                         fixture.frame.directories.push(fixture.owned_frame.clone());
                         let compiler = fixture.compiler(Case::CancelAfter, workspace);
                         let expected_requests = vec![(fixture.expected_request.clone(), false)];
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6343,6 +7034,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::from([OsString::from("publication.lock")])
+                        );
                         for (path, expected_file, expected_bytes) in &fixture.frame.files {
                             prop_assert_eq!(
                                 fs::symlink_metadata(path).expect("kind").is_file(),
@@ -6382,6 +7080,8 @@ mod proptests {
 
                         let prepared = fixture.execution.prepare_dependencies(
                             &compiler,
+                            Some(&fixture.cache),
+                            &fixture.tools,
                             &fixture.immutable_roots,
                             &fixture.cancellation,
                         );
@@ -6389,6 +7089,13 @@ mod proptests {
                         prop_assert!(prepared.is_none());
                         prop_assert_eq!(&*compiler.requests.borrow(), &expected_requests);
                         prop_assert!(!fixture.cancellation.requested());
+                        prop_assert_eq!(
+                            fs::read_dir(&fixture.cache_root)
+                                .expect("cache root")
+                                .map(|entry| entry.expect("cache entry").file_name())
+                                .collect::<BTreeSet<_>>(),
+                            BTreeSet::new()
+                        );
                         for (path, expected_file, expected_bytes) in &fixture.frame.files {
                             prop_assert_eq!(
                                 fs::symlink_metadata(path).expect("kind").is_file(),

@@ -54,6 +54,38 @@ pub(crate) struct Seed {
     reason = "methods follow admission, restoration, and publication"
 )]
 impl Seed {
+    /// Separates branch instrumentation and its exact drivers from stable builds.
+    pub(crate) fn for_coverage(&self, tools: &ToolVersions, toolchain: &str) -> Self {
+        let mut key = Encoder::new();
+        key.field("rti/branch-dependencies/v1;branch;no-cfg-coverage;no-cfg-coverage-nightly")
+            .field_bytes(self.snapshot.as_os_str().as_encoded_bytes())
+            .field(toolchain);
+        for (tool, version) in tools.pins() {
+            if !matches!(
+                tool,
+                ToolName::CargoBranchCoverage
+                    | ToolName::RustcBranchCoverage
+                    | ToolName::CargoLlvmCov
+            ) {
+                continue;
+            }
+            key.field(tool.name()).field(&version.to_string());
+            if let Some(exact) = tools.exact(tool) {
+                key.field("exact")
+                    .field(exact.reported_name())
+                    .field(exact.build().unwrap_or(""));
+            } else {
+                key.field("declared");
+            }
+        }
+        Self {
+            root: self.root.clone(),
+            snapshot: self.root.join(key.finish().to_string()),
+            workspace: self.workspace.clone(),
+            immutable_roots: self.immutable_roots.clone(),
+        }
+    }
+
     /// Admits a private persistent seed keyed by the effective Cargo inputs.
     #[cfg_attr(
         not(test),
@@ -2420,6 +2452,103 @@ mod tests {
         }
     }
     mod seed {
+
+        mod for_coverage {
+            use super::super::coverage_fixture;
+            use crate::model::repository::ToolName;
+            #[test]
+            fn separates_instrumentation_and_exact_nightly_builds() {
+                let fixture = coverage_fixture("first", None, "nightly-pinned", false);
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn separates_another_toolchain() {
+                let fixture = coverage_fixture("first", None, "other-nightly", false);
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn retains_the_same_instrumentation_key() {
+                let fixture = coverage_fixture("first", None, "nightly-pinned", false);
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn separates_exact_nightly_rustc() {
+                let fixture = coverage_fixture(
+                    "first",
+                    Some(ToolName::RustcBranchCoverage),
+                    "nightly-pinned",
+                    false,
+                );
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn separates_exact_nightly_cargo() {
+                let fixture = coverage_fixture(
+                    "first",
+                    Some(ToolName::CargoBranchCoverage),
+                    "nightly-pinned",
+                    false,
+                );
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn separates_exact_coverage_driver() {
+                let fixture = coverage_fixture(
+                    "first",
+                    Some(ToolName::CargoLlvmCov),
+                    "nightly-pinned",
+                    false,
+                );
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+            #[test]
+            fn separates_declared_driver_authority() {
+                let fixture = coverage_fixture("first", None, "nightly-pinned", true);
+
+                let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                assert_eq!(actual.root, fixture.seed.root);
+                assert_eq!(actual.workspace, fixture.seed.workspace);
+                assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+            }
+        }
 
         mod try_new {
             #[cfg(unix)]
@@ -6947,6 +7076,13 @@ mod tests {
         pub worker_directories: Vec<(PathBuf, Vec<(OsString, u32)>)>,
     }
 
+    pub(super) struct CoverageFixture {
+        pub expected_snapshot: PathBuf,
+        pub seed: Seed,
+        pub toolchain: &'static str,
+        pub tools: ToolVersions,
+    }
+
     pub(super) struct CompatibilityFixture {
         pub build: BuildConfiguration,
         pub expected_snapshot: PathBuf,
@@ -7059,6 +7195,91 @@ mod tests {
         let fixture = compatibility_fixture();
         fs::write(&fixture.lock, b"resolution two").expect("changed lock");
         fixture
+    }
+
+    /// Arranges exact driver reports and the frozen coverage-key field protocol.
+    pub(super) fn coverage_fixture(
+        build: &str,
+        changed: Option<ToolName>,
+        toolchain: &'static str,
+        declared: bool,
+    ) -> CoverageFixture {
+        use crate::model::repository::{ToolProbe, Version};
+        let root = PathBuf::from("/owned/coverage-cache");
+        let seed = Seed {
+            immutable_roots: vec![PathBuf::from("/owned/registry")],
+            root: root.clone(),
+            snapshot: root.join("stable-input-key"),
+            workspace: PathBuf::from("/owned/workspace"),
+        };
+        let mut expected = Encoder::new();
+        expected
+            .field("rti/branch-dependencies/v1;branch;no-cfg-coverage;no-cfg-coverage-nightly")
+            .field("/owned/coverage-cache/stable-input-key")
+            .field(toolchain);
+        let tools = if declared {
+            expected
+                .field("rustc-branch-coverage")
+                .field("1.100.0-nightly")
+                .field("declared");
+            ToolVersions::new(vec![
+                (
+                    ToolName::Rustc,
+                    Version::parse("1.98.1").expect("stable version"),
+                ),
+                (
+                    ToolName::RustcBranchCoverage,
+                    Version::parse("1.100.0-nightly").expect("nightly version"),
+                ),
+            ])
+            .expect("declared tools")
+        } else {
+            let mut probes =
+                vec![ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (stable)").expect("stable")];
+            for (tool, logical, reported, version) in [
+                (
+                    ToolName::CargoBranchCoverage,
+                    "cargo-branch-coverage",
+                    "cargo",
+                    "1.100.0-nightly",
+                ),
+                (
+                    ToolName::RustcBranchCoverage,
+                    "rustc-branch-coverage",
+                    "rustc",
+                    "1.100.0-nightly",
+                ),
+                (
+                    ToolName::CargoLlvmCov,
+                    "cargo-llvm-cov",
+                    "cargo-llvm-cov",
+                    "0.8.0",
+                ),
+            ] {
+                let exact_build = if changed == Some(tool) {
+                    format!("({build}changed)")
+                } else {
+                    format!("({build})")
+                };
+                probes.push(
+                    ToolProbe::parse(tool, &format!("{reported} {version} {exact_build}"))
+                        .expect("exact driver"),
+                );
+                expected
+                    .field(logical)
+                    .field(version)
+                    .field("exact")
+                    .field(reported)
+                    .field(&exact_build);
+            }
+            ToolVersions::from_probes(probes).expect("exact tools")
+        };
+        CoverageFixture {
+            expected_snapshot: root.join(expected.finish().to_string()),
+            seed,
+            toolchain,
+            tools,
+        }
     }
 
     /// The rejected v7 key is a frozen compatibility protocol, not the current encoder.
@@ -8457,6 +8678,91 @@ mod proptests {
                         }
     }
     mod seed {
+
+        mod for_coverage {
+            use super::super::super::tests::coverage_fixture;
+            use crate::model::repository::ToolName;
+            use proptest::prelude::*;
+            proptest! {
+                #[test]
+                fn separates_every_exact_nightly_build(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, None, "nightly-pinned", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn separates_each_other_toolchain(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, None, "other-nightly", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn retains_each_same_instrumentation_key(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, None, "nightly-pinned", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn separates_each_exact_nightly_rustc(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, Some(ToolName::RustcBranchCoverage), "nightly-pinned", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn separates_each_exact_nightly_cargo(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, Some(ToolName::CargoBranchCoverage), "nightly-pinned", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn separates_each_exact_coverage_driver(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, Some(ToolName::CargoLlvmCov), "nightly-pinned", false);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+                #[test]
+                fn separates_each_declared_driver_authority(build in "[a-z]{1,16}") {
+                    let fixture = coverage_fixture(&build, None, "nightly-pinned", true);
+
+                    let actual = fixture.seed.for_coverage(&fixture.tools, fixture.toolchain);
+
+                    assert_eq!(actual.snapshot, fixture.expected_snapshot);
+                    assert_eq!(actual.root, fixture.seed.root);
+                    assert_eq!(actual.workspace, fixture.seed.workspace);
+                    assert_eq!(actual.immutable_roots, fixture.seed.immutable_roots);
+                }
+            }
+        }
 
         mod try_new {
             use super::super::super::Seed;
