@@ -421,6 +421,13 @@ and supplies no coverage evidence; the worker still runs its selected contracts
 and produces a fresh report. An unavailable or refused donor leaves the normal
 cold build authoritative.
 
+Coverage can also restore and publish persistent instrumented dependency
+snapshots. Their compatibility key separates branch instrumentation from default
+builds and includes the pinned coverage toolchain and exact Cargo, rustc, and
+cargo-llvm-cov identities. Without a persistent seed, coverage still prepares its
+invocation-local donor. Test results, coverage reports, and mutation outcomes are
+never cached. Application code is rebuilt and cold fallback remains available.
+
 ## Artifacts, Cleanup, and Trust
 
 Each invocation owns one unique mode-0700 temporary root outside the repository;
