@@ -47,52 +47,8 @@ pub(crate) fn seed(
     workspace: &Path,
     immutable: &[PathBuf],
 ) -> io::Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| invalid("destination has no parent"))?;
-    let destination_name = destination
-        .file_name()
-        .ok_or_else(|| invalid("destination has no name"))?;
-    let canonical_source = fs::canonicalize(source)?;
-    let canonical_workspace = fs::canonicalize(workspace)?;
-    let canonical_parent = fs::canonicalize(parent)?;
-    [
-        source,
-        workspace,
-        parent,
-        &canonical_source,
-        &canonical_workspace,
-        &canonical_parent,
-    ]
-    .into_iter()
-    .try_for_each(|root| {
-        fs::symlink_metadata(root).and_then(|metadata| {
-            if !metadata.is_dir()
-                || root
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .iter()
-                    .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b':' | b'\\'))
-            {
-                Err(invalid(
-                    "copying requires real roots with supported path syntax",
-                ))
-            } else {
-                Ok(())
-            }
-        })
-    })?;
-    let resolved_destination = canonical_parent.join(destination_name);
-    if canonical_source.starts_with(&resolved_destination)
-        || resolved_destination.starts_with(&canonical_source)
-    {
-        return Err(invalid("dependency seed roots must be disjoint"));
-    }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => return Err(invalid("dependency destination already exists")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
+    let (parent, canonical_source, canonical_workspace) =
+        canonical_roots(source, destination, workspace)?;
     let mut budget = TargetBudget::new(source, 2 * 1024 * 1024 * 1024);
     let mut profiles = Vec::new();
     dependency_profiles(source, &mut profiles, &mut budget)?;
@@ -459,6 +415,72 @@ fn preserve_file_times(file: &File, metadata: &Metadata) -> io::Result<()> {
             })
         })
         .and_then(|times| file.set_times(times))
+}
+
+/// Admits real, disjoint roots and a fresh destination before any artifact traversal.
+#[cfg_attr(
+    test,
+    expect(
+        clippy::single_call_fn,
+        reason = "one complete root admission precedes artifact traversal"
+    )
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn canonical_roots<'destination>(
+    source: &Path,
+    destination: &'destination Path,
+    workspace: &Path,
+) -> io::Result<(&'destination Path, PathBuf, PathBuf)> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| invalid("destination has no parent"))?;
+    let destination_name = destination
+        .file_name()
+        .ok_or_else(|| invalid("destination has no name"))?;
+    let canonical_source = fs::canonicalize(source)?;
+    let canonical_workspace = fs::canonicalize(workspace)?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    [
+        source,
+        workspace,
+        parent,
+        &canonical_source,
+        &canonical_workspace,
+        &canonical_parent,
+    ]
+    .into_iter()
+    .try_for_each(|root| {
+        fs::symlink_metadata(root).and_then(|metadata| {
+            if !metadata.is_dir()
+                || root
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b':' | b'\\'))
+            {
+                Err(invalid(
+                    "copying requires real roots with supported path syntax",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    })?;
+    let resolved_destination = canonical_parent.join(destination_name);
+    if canonical_source.starts_with(&resolved_destination)
+        || resolved_destination.starts_with(&canonical_source)
+    {
+        return Err(invalid("dependency seed roots must be disjoint"));
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err(invalid("dependency destination already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    Ok((parent, canonical_source, canonical_workspace))
 }
 
 /// Discovers legacy debug profiles at the target root and beneath target triples.
