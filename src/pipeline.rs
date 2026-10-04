@@ -61,6 +61,7 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{
     self, ContractMap, map_all, preflight as contract_namespace_preflight,
 };
+use crate::dependency_seed;
 use crate::discover::current::{self, intersect_changed, select_current};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 #[cfg(test)]
@@ -1968,6 +1969,8 @@ struct CargoExecutionContext<'invocation> {
     versions: &'invocation ToolVersions,
     /// The effective Cargo axes every child reproduces.
     configuration: &'invocation BuildConfiguration,
+    /// Canonical immutable source roots from the same Cargo-home capture.
+    immutable_roots: &'invocation [PathBuf],
 }
 
 /// The exact ignored, external, and ambient Cargo inputs captured for one run.
@@ -1979,8 +1982,11 @@ struct CapturedCargoInputs {
     environment: configuration::InheritedEnvironment,
     /// Non-secret identity stored in the repository snapshot.
     identity: CargoExecutionInputs,
+    /// Canonical immutable dependency sources from captured Cargo home.
+    immutable_roots: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 impl<'invocation> CargoExecutionContext<'invocation> {
     /// Binds admitted tools to the effective Cargo axes they must reproduce.
     #[inline]
@@ -1992,6 +1998,7 @@ impl<'invocation> CargoExecutionContext<'invocation> {
         Self {
             versions,
             configuration,
+            immutable_roots: &[],
         }
     }
 }
@@ -2332,7 +2339,11 @@ where
                 )
                 .and_then(|(discovery, run_selection)| {
                     let configuration = snapshot.build_configuration().clone();
-                    let cargo = CargoExecutionContext::new(&versions, &configuration);
+                    let cargo = CargoExecutionContext {
+                        versions: &versions,
+                        configuration: &configuration,
+                        immutable_roots: &cargo_inputs.immutable_roots,
+                    };
                     invocation_attempt_for_run(
                         executor,
                         &discovery,
@@ -5039,6 +5050,7 @@ where
                 &plan,
                 cargo.versions,
                 cargo.configuration,
+                cargo.immutable_roots,
             ),
             control.cancellation,
         )
@@ -5075,6 +5087,7 @@ fn tasks<E>(
     plan: &Plan,
     versions: &ToolVersions,
     configuration: &BuildConfiguration,
+    immutable_roots: &[PathBuf],
 ) -> NextestRunner<E>
 where
     E: Executor + Sync,
@@ -5099,6 +5112,7 @@ where
         lockfile: owned.join("Cargo.lock"),
         configuration: configuration.clone(),
         roots,
+        immutable_roots: immutable_roots.to_vec(),
     }
 }
 
@@ -5119,6 +5133,8 @@ struct NextestRunner<E> {
     configuration: BuildConfiguration,
     /// Each task's invocation-owned target directory, by root name.
     roots: Vec<(String, PathBuf)>,
+    /// The captured immutable sources allowed into dependency-only task copies.
+    immutable_roots: Vec<PathBuf>,
 }
 
 impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
@@ -5148,6 +5164,14 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
                         &source.to_string(),
                     ));
                 }
+            }
+            if !cancellation.requested() {
+                let _copied = dependency_seed::seed(
+                    &self.owned.join("inventory"),
+                    &directory,
+                    &self.workspace,
+                    &self.immutable_roots,
+                );
             }
             let context = Context {
                 package: task.target().key().target.package.clone(),
@@ -5523,13 +5547,18 @@ fn cargo_configuration_inputs(
         Path::new(&workspace_root.to_string()),
     )
     .map_err(configuration_snapshot_error)?;
-    captured_cargo_inputs(configuration, environment)
+    captured_cargo_inputs(
+        configuration,
+        environment,
+        dependency_seed::immutable_roots(&cargo_home),
+    )
 }
 
 /// Joins captured filesystem and ambient Cargo inputs into one snapshot atom.
 fn captured_cargo_inputs(
     configuration: configuration::ConfigurationInputs,
     environment: configuration::InheritedEnvironment,
+    immutable_roots: Vec<PathBuf>,
 ) -> Result<CapturedCargoInputs, snapshot::Error> {
     let identity = configuration
         .execution_inputs(&environment)
@@ -5538,6 +5567,7 @@ fn captured_cargo_inputs(
         configuration,
         environment,
         identity,
+        immutable_roots,
     })
 }
 
@@ -7043,6 +7073,7 @@ mod tests {
                             }
                         }
                         let runner = NextestRunner {
+                            immutable_roots: Vec::new(),
                             executor: ArtifactExecutor {
                                 calls: Mutex::new(0),
                             },
@@ -7077,6 +7108,7 @@ mod tests {
                         let selected = task();
                         let directory = parent.join(task_root_name(selected.id()));
                         let runner = NextestRunner {
+                            immutable_roots: Vec::new(),
                             executor: ArtifactExecutor {
                                 calls: Mutex::new(0),
                             },
@@ -7378,6 +7410,7 @@ mod tests {
                             ),
                         ];
                         let runner = NextestRunner {
+                            immutable_roots: Vec::new(),
                             executor: ScopedExecutor {
                                 case,
                                 leaf: leaf.to_owned(),
@@ -7514,6 +7547,388 @@ mod tests {
                         }
                     }
                     Ok(())
+                }
+                use crate::contracts::inventory::SUPPORTED_RUNNER;
+                use crate::model::contract::{
+                    BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                    TestName, Unit,
+                };
+                use crate::model::function::{
+                    CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+                    Owner, SourceRange, TargetFunction, Visibility,
+                };
+                use crate::model::repository::{RepositoryPath, Version};
+                use crate::model::task::{Task, TaskScope};
+                use crate::pipeline::{
+                    NextestRunner, fixture_build_configuration, fixture_source_target,
+                };
+                use crate::plan::task_root_name;
+                use crate::process::{
+                    Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError,
+                    Executor,
+                };
+                use std::path::PathBuf;
+                use std::sync::Mutex;
+                use tempfile::tempdir;
+
+                const LIST: &str = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
+
+                /// The complete nextest result stream for the exact selected unit test.
+                const SEED_RUN: &str = concat!(
+                    r#"{"type":"suite","event":"started","test_count":1,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                    "\n",
+                    r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+                    "\n",
+                    r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+                    "\n",
+                    r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+                );
+
+                /// Checks what the actual runner exposes to both nextest children.
+                #[derive(Debug)]
+                pub(in crate::pipeline) struct ArtifactExecutor {
+                    pub expected: Option<Vec<u8>>,
+                    pub target: PathBuf,
+                    pub calls: Mutex<usize>,
+                }
+
+                #[expect(
+                    clippy::missing_trait_methods,
+                    reason = "the fake inherits the cancellation admission boundary"
+                )]
+                impl Executor for ArtifactExecutor {
+                    #[expect(
+                        clippy::unwrap_in_result,
+                        clippy::panic_in_result_fn,
+                        reason = "broken wiring fixtures fail immediately"
+                    )]
+                    fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                        let mut calls = self.calls.lock().expect("calls");
+                        if *calls == 0 {
+                            if let Some(bytes) = &self.expected {
+                                assert_eq!(
+                                    fs::read(
+                                        self.target
+                                            .join("debug/deps/liboutside-000000000000abcd.rlib")
+                                    )
+                                    .expect("seed exposed to child"),
+                                    *bytes
+                                );
+                                fs::write(
+                                    self.target
+                                        .join("debug/deps/liboutside-000000000000abcd.rlib"),
+                                    b"task-private",
+                                )
+                                .expect("private write");
+                            } else {
+                                assert!(!self.target.join("partial").exists());
+                            }
+                        }
+                        *calls = calls.checked_add(1).expect("small child count");
+                        drop(calls);
+                        let stdout = if request.arguments.iter().any(|argument| argument == "list")
+                        {
+                            LIST
+                        } else {
+                            SEED_RUN
+                        };
+                        let count = u64::try_from(stdout.len()).expect("length");
+                        Ok(ChildResult {
+                            completion: Completion::Succeeded,
+                            observation: Observation::captured(
+                                Capture::new(stdout, count).expect("capture"),
+                                Capture::empty(),
+                            ),
+                        })
+                    }
+                }
+
+                /// Builds one ordinary unit task through the public contract carriers.
+                fn task() -> Task {
+                    let cargo_target = fixture_source_target().target;
+                    let key = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("double").expect("name"),
+                    };
+                    let target = TargetFunction::new(
+                        FunctionId {
+                            key: key.clone(),
+                            file: RepositoryPath::parse("src/lib.rs").expect("path"),
+                            span: SourceRange::new(0, 32).expect("span"),
+                        },
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                        &CfgActivity::Active,
+                    )
+                    .expect("target");
+                    let test = TestId {
+                        binary: TestBinaryId {
+                            package: cargo_target.package,
+                            target: cargo_target.name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("alpha").expect("runner id"),
+                        },
+                        name: TestName::parse("tests::double::doubles_two").expect("test"),
+                    };
+                    let unit = ContractSet::<Unit>::new(
+                        key.clone(),
+                        ContractPrefix::new(ModulePath::default(), key.name),
+                        vec![test],
+                    )
+                    .expect("contract");
+                    Task::new(target, TaskScope::TestUnit { unit }).expect("task")
+                }
+
+                /// Owns the arranged paths and dependency source until the direct runner Act ends.
+                #[derive(Debug)]
+                pub(in crate::pipeline) struct SeedFixture {
+                    pub _root: tempfile::TempDir,
+                    pub source: Option<tempfile::TempDir>,
+                    pub runner: NextestRunner<ArtifactExecutor>,
+                    pub selected: Task,
+                    pub cancellation: Cancellation,
+                    pub seed: PathBuf,
+                    pub target: PathBuf,
+                }
+
+                /// Arranges the shared task, private paths and replay data without a runner call.
+                fn seed_fixture(expected: Option<Vec<u8>>) -> SeedFixture {
+                    let root = tempdir().expect("root");
+                    let canonical = fs::canonicalize(root.path()).expect("canonical fixture root");
+                    let owned = canonical.join("owned");
+                    let workspace = canonical.join("workspace");
+                    fs::create_dir_all(&owned).expect("owned");
+                    fs::create_dir_all(&workspace).expect("workspace");
+                    let target = owned.join("task");
+                    let seed = owned.join("inventory");
+                    let selected = task();
+                    let runner = NextestRunner {
+                        executor: ArtifactExecutor {
+                            expected,
+                            target: target.clone(),
+                            calls: Mutex::new(0),
+                        },
+                        workspace,
+                        owned: owned.clone(),
+                        runner: Version::parse(SUPPORTED_RUNNER).expect("version"),
+                        lockfile: owned.join("Cargo.lock"),
+                        configuration: fixture_build_configuration(),
+                        roots: vec![(task_root_name(selected.id()), target.clone())],
+                        immutable_roots: Vec::new(),
+                    };
+                    SeedFixture {
+                        _root: root,
+                        source: None,
+                        runner,
+                        selected,
+                        cancellation: Cancellation::new(),
+                        seed,
+                        target,
+                    }
+                }
+
+                /// Arranges one retained dependency source and exact donor payload.
+                fn dependency_fixture(bytes: &[u8], expected: Option<Vec<u8>>) -> SeedFixture {
+                    use crate::dependency_seed::fixture_unit;
+                    let mut fixture = seed_fixture(expected);
+                    let source =
+                        fixture_unit(&fixture.seed, "outside", "000000000000abcd", &[], false);
+                    fs::write(
+                        fixture
+                            .seed
+                            .join("debug/deps/liboutside-000000000000abcd.rlib"),
+                        bytes,
+                    )
+                    .expect("seed");
+                    fixture
+                        .runner
+                        .immutable_roots
+                        .push(source.path().to_path_buf());
+                    fixture.source = Some(source);
+                    fixture
+                }
+
+                pub(in crate::pipeline) fn eligible_fixture(bytes: &[u8]) -> SeedFixture {
+                    dependency_fixture(bytes, Some(bytes.to_vec()))
+                }
+
+                pub(in crate::pipeline) fn cancelled_fixture(bytes: &[u8]) -> SeedFixture {
+                    let fixture = dependency_fixture(bytes, None);
+                    fixture.cancellation.interrupt();
+                    fixture
+                }
+
+                pub(in crate::pipeline) fn malformed_fixture() -> SeedFixture {
+                    let fixture = dependency_fixture(b"dependency", None);
+                    fs::write(
+                        fixture
+                            .seed
+                            .join("debug/.fingerprint/outside-000000000000abcd/lib-outside.json"),
+                        b"malformed",
+                    )
+                    .expect("corrupt seed");
+                    fixture
+                }
+
+                pub(in crate::pipeline) fn existing_file_fixture(bytes: &[u8]) -> SeedFixture {
+                    let fixture = seed_fixture(None);
+                    fs::write(&fixture.target, bytes).expect("target file");
+                    fixture
+                }
+
+                /// Arranges the exact successful child observation expected from the replay.
+                pub(in crate::pipeline) fn seed_passed(fixture: &SeedFixture) -> TerminalState {
+                    let arguments = vec![
+                        "nextest".to_owned(),
+                        "run".to_owned(),
+                        "--message-format".to_owned(),
+                        "libtest-json-plus".to_owned(),
+                        "--message-format-version".to_owned(),
+                        "0.1".to_owned(),
+                        "--ignore-default-filter".to_owned(),
+                        "--no-fail-fast".to_owned(),
+                        "-E".to_owned(),
+                        "package(=alpha) & ((binary_id(=alpha) & test(=tests::double::doubles_two)))".to_owned(),
+                        "--package".to_owned(),
+                        "alpha".to_owned(),
+                        "--config-file".to_owned(),
+                        fixture.runner.owned.join("rust-test-isolator-nextest.toml").to_string_lossy().into_owned(),
+                        "--target-dir".to_owned(),
+                        fixture.target.to_string_lossy().into_owned(),
+                        "--target".to_owned(),
+                        "x86_64-unknown-linux-gnu".to_owned(),
+                        "--cargo-profile".to_owned(),
+                        "test".to_owned(),
+                        "--locked".to_owned(),
+                    ];
+                    TerminalState::Passed {
+                        observation: Observation::captured(
+                            Capture::new(SEED_RUN, u64::try_from(SEED_RUN.len()).expect("length"))
+                                .expect("capture"),
+                            Capture::empty(),
+                        )
+                        .with_command(ExternalCommand::new("cargo".to_owned(), arguments)),
+                    }
+                }
+
+                #[test]
+                fn clones_dependencies_without_sharing_child_writes() {
+                    let fixture = eligible_fixture(b"dependency");
+                    let expected = seed_passed(&fixture);
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    assert_eq!(result.expect("runner completes"), expected);
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                    assert_eq!(
+                        fs::read(
+                            fixture
+                                .seed
+                                .join("debug/deps/liboutside-000000000000abcd.rlib")
+                        )
+                        .expect("donor remains"),
+                        b"dependency"
+                    );
+                    assert_eq!(
+                        fs::read(
+                            fixture
+                                .target
+                                .join("debug/deps/liboutside-000000000000abcd.rlib")
+                        )
+                        .expect("private child write"),
+                        b"task-private"
+                    );
+                }
+
+                #[test]
+                fn clones_empty_dependency_bytes_without_sharing_child_writes() {
+                    let fixture = eligible_fixture(b"");
+                    let expected = seed_passed(&fixture);
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    assert_eq!(result.expect("runner completes"), expected);
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                    assert_eq!(
+                        fs::read(
+                            fixture
+                                .seed
+                                .join("debug/deps/liboutside-000000000000abcd.rlib")
+                        )
+                        .expect("donor remains"),
+                        b""
+                    );
+                    assert_eq!(
+                        fs::read(
+                            fixture
+                                .target
+                                .join("debug/deps/liboutside-000000000000abcd.rlib")
+                        )
+                        .expect("private child write"),
+                        b"task-private"
+                    );
+                }
+
+                #[test]
+                fn leaves_cancelled_task_target_absent() {
+                    let fixture = cancelled_fixture(b"unused");
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    assert_eq!(
+                        result.expect("cancelled runner completes"),
+                        TerminalState::Withheld {
+                            reason: Withheld::Cancelled
+                        }
+                    );
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                    assert_eq!(
+                        fs::read(
+                            fixture
+                                .seed
+                                .join("debug/deps/liboutside-000000000000abcd.rlib")
+                        )
+                        .expect("donor remains"),
+                        b"unused"
+                    );
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+
+                #[test]
+                fn runs_cold_after_seed_refusal_without_partial_target() {
+                    let fixture = malformed_fixture();
+                    let expected = seed_passed(&fixture);
+
+                    let result =
+                        TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                    assert_eq!(result.expect("runner completes"), expected);
+                    assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                    assert_eq!(
+                        fs::symlink_metadata(&fixture.target)
+                            .expect_err("target remains absent")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                    assert_eq!(
+                        fs::read(
+                            fixture.seed.join(
+                                "debug/.fingerprint/outside-000000000000abcd/lib-outside.json"
+                            )
+                        )
+                        .expect("refused seed remains"),
+                        b"malformed"
+                    );
                 }
             }
         }
@@ -15810,7 +16225,7 @@ fn main() {
             let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
                 .expect("the fixture environment must capture");
 
-            let error = captured_cargo_inputs(configuration, environment)
+            let error = captured_cargo_inputs(configuration, environment, Vec::new())
                 .expect_err("the identity path must refuse composition");
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
@@ -21114,6 +21529,65 @@ mod proptests {
                                 }
                             }
                         }
+                    }
+                }
+                use crate::pipeline::tests::nextest_runner::task_runner::run::{
+                    cancelled_fixture, eligible_fixture, existing_file_fixture, malformed_fixture,
+                    seed_passed,
+                };
+                use proptest::test_runner::Config;
+                proptest! {
+                    #![proptest_config(Config::with_cases(16))]
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the direct filesystem property pins exact terminal evidence and donor/private artifact bytes")]
+                    fn preserves_generated_dependency_bytes_and_isolation(bytes in vec(any::<u8>(), 0..80)) {
+                        let fixture = eligible_fixture(&bytes);
+                        let expected = seed_passed(&fixture);
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        prop_assert_eq!(result.expect("runner completes"), expected);
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                        prop_assert_eq!(fs::read(fixture.seed.join("debug/deps/liboutside-000000000000abcd.rlib")).expect("donor remains"), bytes);
+                        prop_assert_eq!(fs::read(fixture.target.join("debug/deps/liboutside-000000000000abcd.rlib")).expect("private child write"), b"task-private");
+                    }
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the direct filesystem property pins the complete cold fallback and untouched refused donor")]
+                    fn preserves_malformed_seed_refusal(_bytes in vec(any::<u8>(), 0..80)) {
+                        let fixture = malformed_fixture();
+                        let expected = seed_passed(&fixture);
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        prop_assert_eq!(result.expect("cold runner completes"), expected);
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 2);
+                        prop_assert_eq!(fs::symlink_metadata(&fixture.target).expect_err("target remains absent").kind(), ErrorKind::NotFound);
+                        prop_assert_eq!(fs::read(fixture.seed.join("debug/.fingerprint/outside-000000000000abcd/lib-outside.json")).expect("refused seed remains"), b"malformed");
+                    }
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the direct filesystem property pins the occupied-node refusal and unchanged arbitrary file bytes")]
+                    fn preserves_generated_existing_seed_target_refusal(bytes in vec(any::<u8>(), 0..80)) {
+                        let fixture = existing_file_fixture(&bytes);
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        let error = result.expect_err("occupied target refuses before either child");
+                        prop_assert_eq!(error.class, FailureClass::Tooling);
+                        prop_assert_eq!(error.detail.to_string(), "task target already exists");
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::read(&fixture.target).expect("existing file remains"), bytes);
+                    }
+                    #[test]
+                    #[expect(clippy::expect_used, reason = "the direct filesystem property pins exact cancellation evidence and untouched donor/target effects")]
+                    fn preserves_cancelled_task_and_seed_for_every_generated_payload(bytes in vec(any::<u8>(), 0..80)) {
+                        let fixture = cancelled_fixture(&bytes);
+
+                        let result = TaskRunner::run(&fixture.runner, &fixture.selected, &fixture.cancellation);
+
+                        prop_assert_eq!(result.expect("cancelled runner completes"), TerminalState::Withheld { reason: Withheld::Cancelled });
+                        prop_assert_eq!(*fixture.runner.executor.calls.lock().expect("calls"), 0);
+                        prop_assert_eq!(fs::symlink_metadata(&fixture.target).expect_err("target remains absent").kind(), ErrorKind::NotFound);
+                        prop_assert_eq!(fs::read(fixture.seed.join("debug/deps/liboutside-000000000000abcd.rlib")).expect("donor remains"), bytes);
                     }
                 }
             }

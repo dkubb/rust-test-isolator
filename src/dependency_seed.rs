@@ -1,0 +1,10331 @@
+//! Copies recognized immutable leaf libraries into private Cargo targets.
+#![expect(
+    clippy::implicit_return,
+    clippy::question_mark_used,
+    reason = "fallible filesystem composition preserves its original cause"
+)]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "only private pipeline consumers share this boundary"
+)]
+#![cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the first default worker caller owns these private admission boundaries"
+    )
+)]
+use crate::target_budget::TargetBudget;
+use alloc::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::env::temp_dir;
+use std::fs::{self, File, FileTimes, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Resolves immutable Cargo sources from the invocation's captured Cargo home.
+pub(crate) fn immutable_roots(home: &Path) -> Vec<PathBuf> {
+    [home.join("registry/src"), home.join("git/checkouts")]
+        .into_iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .collect()
+}
+
+/// Copies only fixed-layout, immutable leaf library units into a fresh target.
+/// Unknown formats remain cold; the donor is never a writable worker target.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one complete leaf admission precedes atomic publication"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+pub(crate) fn seed(
+    source: &Path,
+    destination: &Path,
+    workspace: &Path,
+    immutable: &[PathBuf],
+) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| invalid("destination has no parent"))?;
+    let destination_name = destination
+        .file_name()
+        .ok_or_else(|| invalid("destination has no name"))?;
+    [source, workspace, parent]
+        .into_iter()
+        .try_for_each(|root| {
+            fs::canonicalize(root).and_then(|canonical| {
+                if canonical != root {
+                    return Err(invalid("leaf copying requires canonical real roots"));
+                }
+                fs::symlink_metadata(root).and_then(|metadata| {
+                    if !metadata.is_dir()
+                        || root
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .iter()
+                            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b':' | b'\\'))
+                    {
+                        Err(invalid("leaf copying requires canonical real roots"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+        })?;
+    let resolved_destination = parent.join(destination_name);
+    if source.starts_with(&resolved_destination) || resolved_destination.starts_with(source) {
+        return Err(invalid("dependency seed roots must be disjoint"));
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return Err(invalid("dependency destination already exists")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let mut budget = TargetBudget::new(source, 2 * 1024 * 1024 * 1024);
+    let profiles = budget.read_directory(source).map(|entries| {
+        let mut profiles = vec![source.join("debug")];
+        for entry in entries {
+            let candidate = entry.path();
+            if candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.contains('-')
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+            {
+                profiles.push(candidate.join("debug"));
+            }
+        }
+        profiles
+    })?;
+    let mut payloads = Vec::new();
+    let mut hashes = BTreeSet::new();
+    for profile in profiles {
+        let deps = profile.join("deps");
+        let fingerprints = profile.join(".fingerprint");
+        profile_fingerprints(&profile, &deps, &fingerprints, &mut budget).and_then(
+            |admitted_roots| {
+                let Some(fingerprint_roots) = admitted_roots else {
+                    return Ok(());
+                };
+                budget.read_directory(&deps).and_then(|entries| {
+                    for entry in entries {
+                        let path = entry.path();
+                        if path.extension().is_none_or(|extension| extension != "d") {
+                            continue;
+                        }
+                        let stem = path
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                            .ok_or_else(|| invalid("non-Unicode depinfo name"))?;
+                        let Some((crate_name, hash)) = stem.rsplit_once('-') else {
+                            continue;
+                        };
+                        if hash.len() != 16
+                            || !hash
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        {
+                            continue;
+                        }
+                        if !hashes.insert(hash.to_owned()) {
+                            return Err(invalid("duplicate Cargo unit hash"));
+                        }
+                        let fingerprint = fingerprint_roots
+                            .get(hash)
+                            .ok_or_else(|| invalid("missing Cargo fingerprint"))?
+                            .as_ref()
+                            .ok_or_else(|| invalid("ambiguous Cargo fingerprint"))?;
+                        fs::symlink_metadata(fingerprint).and_then(|metadata| {
+                            metadata
+                                .is_dir()
+                                .then_some(())
+                                .ok_or_else(|| invalid("fingerprint must be a real directory"))
+                        })?;
+                        if !immutable_sources(
+                            &deps,
+                            stem,
+                            workspace,
+                            source,
+                            immutable,
+                            &mut budget,
+                        )? {
+                            continue;
+                        }
+                        let control = fingerprint.join(format!("lib-{crate_name}.json"));
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&budget.read_control(&control)?)
+                                .map_err(|_source| invalid("malformed Cargo fingerprint"))?;
+                        if json
+                            .get("deps")
+                            .and_then(serde_json::Value::as_array)
+                            .is_none_or(|dependencies| !dependencies.is_empty())
+                        {
+                            continue;
+                        }
+                        let identity =
+                            budget.read_control(&fingerprint.join(format!("lib-{crate_name}")))?;
+                        if identity.len() != 16
+                            || !identity
+                                .iter()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                        {
+                            continue;
+                        }
+                        if ["so", "dylib", "dll"]
+                            .iter()
+                            .any(|extension| deps.join(format!("lib{stem}.{extension}")).exists())
+                        {
+                            continue;
+                        }
+                        let mut unit = vec![path.clone()];
+                        for extension in ["rlib", "rmeta"] {
+                            let library = deps.join(format!("lib{stem}.{extension}"));
+                            match regular_metadata(&library, "library must be a regular file") {
+                                Ok(_) => unit.push(library),
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if unit.len() == 1 {
+                            continue;
+                        }
+                        budget.read_directory(fingerprint).and_then(|controls| {
+                            for control_entry in controls {
+                                let file = control_entry.path();
+                                let name = file
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .ok_or_else(|| invalid("non-Unicode control name"))?;
+                                if ![
+                                    format!("lib-{crate_name}"),
+                                    format!("lib-{crate_name}.json"),
+                                    format!("dep-lib-{crate_name}"),
+                                    format!("output-lib-{crate_name}"),
+                                    "invoked.timestamp".to_owned(),
+                                ]
+                                .contains(&name.to_owned())
+                                {
+                                    return Err(invalid("unsupported library control file"));
+                                }
+                                budget.read_control(&file)?;
+                                unit.push(file);
+                            }
+                            payloads.extend(unit);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+    }
+    if payloads.is_empty() {
+        return Err(invalid("no relocatable dependency units"));
+    }
+    tempfile::tempdir_in(parent).and_then(|staging| {
+        payloads
+            .into_iter()
+            .try_for_each(|path| copy_artifact(source, staging.path(), &path))
+            .and_then(|()| {
+                fs::write(
+                    staging.path().join("CACHEDIR.TAG"),
+                    b"Signature: 8a477f597d28d172789f06886806bc55\n",
+                )
+            })
+            .and_then(|()| fs::rename(staging.path(), destination))
+    })
+}
+
+/// Requires paired containers without looking up the second after an absent first.
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "profile admission owns paired container lookup"
+)]
+fn paired_containers(deps: &Path, fingerprints: &Path) -> io::Result<bool> {
+    deps.try_exists().and_then(|present| {
+        if present {
+            fingerprints.try_exists()
+        } else {
+            Ok(false)
+        }
+    })
+}
+
+/// Admits canonical profile containers before indexing their Cargo identities.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed owns one complete profile admission"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn profile_fingerprints(
+    profile: &Path,
+    deps: &Path,
+    fingerprints: &Path,
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<Option<BTreeMap<String, Option<PathBuf>>>> {
+    paired_containers(deps, fingerprints).and_then(|present| {
+        if !present {
+            return Ok(None);
+        }
+        [profile, deps, fingerprints]
+            .into_iter()
+            .try_for_each(canonical_directory)
+            .and_then(|()| unit_fingerprints(fingerprints, budget).map(Some))
+    })
+}
+
+/// Checks real-directory kind before resolving its exact canonical location.
+#[expect(
+    clippy::single_call_fn,
+    reason = "profile admission owns canonical container checks"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn canonical_directory(directory: &Path) -> io::Result<()> {
+    fs::symlink_metadata(directory)
+        .and_then(|metadata| {
+            if !metadata.is_dir() {
+                return Ok(false);
+            }
+            fs::canonicalize(directory).map(|canonical| canonical == directory)
+        })
+        .and_then(|admitted| {
+            admitted
+                .then_some(())
+                .ok_or_else(|| invalid("leaf containers must be canonical real directories"))
+        })
+}
+
+/// Refuses links and special nodes at both admission and late copy validation.
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn regular_metadata(path: &Path, message: &str) -> io::Result<Metadata> {
+    fs::symlink_metadata(path).and_then(|metadata| {
+        if metadata.is_file() {
+            Ok(metadata)
+        } else {
+            Err(invalid(message))
+        }
+    })
+}
+
+/// Copies one revalidated payload and preserves its original Cargo timestamps.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed owns private artifact publication"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn copy_artifact(source: &Path, staging: &Path, path: &Path) -> io::Result<()> {
+    regular_metadata(path, "artifact must remain a regular file").and_then(|metadata| {
+        path.strip_prefix(source)
+            .map_err(io::Error::other)
+            .and_then(|relative| {
+                let copied = staging.join(relative);
+                // Every admitted payload names a file beneath the private staging root.
+                fs::create_dir_all(copied.with_file_name(""))
+                    .and_then(|()| fs::copy(path, &copied))
+                    .and_then(|_bytes| File::open(&copied))
+                    .and_then(|file| preserve_file_times(&file, &metadata))
+            })
+    })
+}
+
+/// Reads accessed then modified time only after the private copy has opened.
+#[expect(
+    clippy::single_call_fn,
+    reason = "artifact copying owns Cargo timestamp preservation"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
+)]
+fn preserve_file_times(file: &File, metadata: &Metadata) -> io::Result<()> {
+    metadata
+        .accessed()
+        .and_then(|accessed| {
+            metadata.modified().map(|modified| {
+                FileTimes::new()
+                    .set_accessed(accessed)
+                    .set_modified(modified)
+            })
+        })
+        .and_then(|times| file.set_times(times))
+}
+
+/// Indexes each bounded legacy fingerprint entry once, retaining ambiguity.
+#[expect(
+    clippy::single_call_fn,
+    reason = "seed owns the per-profile hash index"
+)]
+fn unit_fingerprints(
+    fingerprints: &Path,
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<BTreeMap<String, Option<PathBuf>>> {
+    budget.read_directory(fingerprints).map(|entries| {
+        let mut roots = BTreeMap::new();
+        for fingerprint in entries {
+            let root = fingerprint.path();
+            let Some((_, hash)) = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit_once('-'))
+                .filter(|pair| {
+                    pair.1.len() == 16
+                        && pair
+                            .1
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+            else {
+                continue;
+            };
+            roots
+                .entry(hash.to_owned())
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(root));
+        }
+        roots
+    })
+}
+
+/// Refuses unknown depinfo syntax rather than guessing source authority.
+#[expect(clippy::single_call_fn, reason = "seed is the sole admission boundary")]
+fn immutable_sources(
+    parent: &Path,
+    stem: &str,
+    workspace: &Path,
+    source: &Path,
+    immutable: &[PathBuf],
+    budget: &mut TargetBudget<'_>,
+) -> io::Result<bool> {
+    let path = parent.join(format!("{stem}.d"));
+    let document = String::from_utf8(budget.read_control(&path)?)
+        .map_err(|_source| invalid("non-Unicode Cargo depinfo"))?;
+    let producers = [
+        path,
+        parent.join(format!("lib{stem}.rlib")),
+        parent.join(format!("lib{stem}.rmeta")),
+    ];
+    let mut saw_source = false;
+    for line in document.split('\n').filter(|line| !line.is_empty()) {
+        if line.contains('\\')
+            || line.starts_with('#')
+            || line
+                .chars()
+                .any(|character| character.is_whitespace() && character != ' ')
+        {
+            return Err(invalid("unsupported leaf depinfo"));
+        }
+        let (target, dependencies) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("missing rule delimiter"))?;
+        if target.is_empty() || target.contains(' ') || dependencies.contains(':') {
+            return Err(invalid("unsupported leaf rule"));
+        }
+        if dependencies.is_empty() {
+            let phony = Path::new(target);
+            if !phony.is_absolute()
+                || fs::canonicalize(phony).is_ok_and(|canonical| {
+                    canonical != phony || !immutable.iter().any(|root| canonical.starts_with(root))
+                })
+            {
+                return Ok(false);
+            }
+            continue;
+        }
+        if !producers
+            .iter()
+            .any(|producer| producer == Path::new(target))
+        {
+            return Err(invalid("unsupported leaf producer"));
+        }
+        let words = dependencies
+            .strip_prefix(' ')
+            .ok_or_else(|| invalid("unsupported source delimiter"))?;
+        for word in words.split(' ') {
+            if word.is_empty() {
+                return Err(invalid("empty source path"));
+            }
+            saw_source = true;
+            let dependency = Path::new(word);
+            let Ok(canonical) = fs::canonicalize(dependency) else {
+                return Ok(false);
+            };
+            if !dependency.is_absolute()
+                || canonical != dependency
+                || canonical.starts_with(workspace)
+                || canonical.starts_with(source)
+                || !immutable.iter().any(|root| canonical.starts_with(root))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if !saw_source {
+        return Err(invalid("depinfo contains no source rules"));
+    }
+    Ok(true)
+}
+
+/// Carries a cold optimization miss without manufacturing verification success.
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+/// Creates an owned immutable-source fixture without changing global Cargo environment.
+#[cfg(test)]
+#[expect(
+    clippy::redundant_pub_crate,
+    clippy::expect_used,
+    reason = "caller seam contracts share an owned Cargo-layout fixture"
+)]
+pub(crate) fn fixture_unit(
+    target: &Path,
+    name: &str,
+    hash: &str,
+    dependencies: &[&str],
+    dynamic: bool,
+) -> tempfile::TempDir {
+    const PACKAGE: u64 = 1;
+    let parent = fs::canonicalize(temp_dir()).expect("canonical fixture parent");
+    let source = tempfile::tempdir_in(parent).expect("owned fixture source");
+    let source_file = source.path().join("lib.rs");
+    fs::write(&source_file, b"pub fn value() -> u8 { 7 }").expect("source");
+    fs::create_dir_all(target.join("debug/deps")).expect("deps");
+    let fingerprint = target.join(format!("debug/.fingerprint/{name}-{hash}"));
+    fs::create_dir_all(&fingerprint).expect("fingerprint");
+    let deps = dependencies
+        .iter()
+        .map(|dependency| (PACKAGE, dependency, false, fixture_identity(dependency)))
+        .collect::<Vec<_>>();
+    fs::write(
+        fingerprint.join(format!("lib-{name}.json")),
+        format!(
+            "{{\"deps\":{}}}",
+            serde_json::to_string(&deps).expect("JSON")
+        ),
+    )
+    .expect("fingerprint JSON");
+    fs::write(
+        fingerprint.join(format!("lib-{name}")),
+        format!("{:016x}", fixture_identity(name).swap_bytes()),
+    )
+    .expect("unit fingerprint");
+    fs::write(
+        target.join(format!("debug/deps/{name}-{hash}.d")),
+        fixture_depinfo(
+            &target
+                .join(format!("debug/deps/{name}-{hash}"))
+                .display()
+                .to_string(),
+            &[source_file.display().to_string()],
+        ),
+    )
+    .expect("depinfo");
+    fs::write(
+        target.join(format!(
+            "debug/deps/lib{name}-{hash}.{}",
+            if dynamic { "dylib" } else { "rlib" }
+        )),
+        b"dependency",
+    )
+    .expect("artifact");
+    source
+}
+
+/// Models rustc's escaped source lists and individual phony source records.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the caller fixture emits the same strict native leaf producers"
+)]
+fn fixture_depinfo(target: &str, sources: &[String]) -> String {
+    let names = sources
+        .iter()
+        .map(|source| source.replace(' ', "\\ "))
+        .collect::<Vec<_>>();
+    let dependencies = names.join(" ");
+    let phony = names.join(":\n");
+    let producer = Path::new(target);
+    let library = producer.parent().expect("fixture container").join(format!(
+        "lib{}.rlib",
+        producer
+            .file_name()
+            .expect("fixture stem")
+            .to_string_lossy()
+    ));
+    format!(
+        "{target}.d: {dependencies}\n\n{}: {dependencies}\n\n{phony}:\n",
+        library.display()
+    )
+}
+
+/// Assigns distinct fingerprints to the small named fixture units.
+#[cfg(test)]
+#[expect(
+    clippy::little_endian_bytes,
+    reason = "the fixture names the byte order Cargo uses for unit fingerprints"
+)]
+fn fixture_identity(name: &str) -> u64 {
+    let mut bytes: [u8; 8] = [0; 8];
+    for (slot, byte) in bytes.iter_mut().zip(name.bytes()) {
+        *slot = byte;
+    }
+    u64::from_le_bytes(bytes)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    clippy::inline_modules,
+    reason = "direct inline filesystem contracts fail loudly on fixture errors"
+)]
+mod tests {
+    mod immutable_roots {
+        use std::fs;
+
+        #[test]
+        fn captures_only_existing_immutable_source_roots() {
+            let root = tempfile::tempdir().expect("Cargo home");
+            fs::create_dir_all(root.path().join("registry/src")).expect("registry");
+            assert_eq!(
+                super::super::immutable_roots(root.path()),
+                vec![
+                    fs::canonicalize(root.path().join("registry/src")).expect("canonical registry")
+                ]
+            );
+        }
+    }
+    pub(in crate::dependency_seed) mod seed {
+        use super::super::{fixture_depinfo, fixture_unit, seed};
+        use alloc::collections::BTreeSet;
+        #[cfg(unix)]
+        use rustix::io::Errno;
+        use std::env::temp_dir;
+        use std::ffi::OsString;
+        use std::fs;
+        #[cfg(unix)]
+        use std::io::Error;
+        use std::io::ErrorKind;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        use std::path::{Path, PathBuf};
+
+        const HASH: u64 = 0xdddd_dddd_dddd_dddd;
+        pub(in crate::dependency_seed) struct SeedInputFrames {
+            pub directories: Vec<(PathBuf, BTreeSet<OsString>)>,
+            pub files: Vec<(PathBuf, Vec<u8>)>,
+            pub links: Vec<(PathBuf, PathBuf)>,
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) struct SeedRefusalFixture {
+            pub admission: AdmissionFixture,
+            pub expected_error: String,
+            pub expected_kind: ErrorKind,
+            pub frames: SeedInputFrames,
+            pub workspace: PathBuf,
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) struct DepinfoReadFixture {
+            pub admission: AdmissionFixture,
+            pub contents: Result<BTreeSet<OsString>, ErrorKind>,
+            pub kind: (bool, bool, bool),
+            pub link: Result<PathBuf, ErrorKind>,
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) struct DepinfoReadFrame {
+            pub directories: Vec<(PathBuf, BTreeSet<OsString>)>,
+            pub files: Vec<(PathBuf, Vec<u8>)>,
+        }
+
+        pub(in crate::dependency_seed) struct ControlBudgetFixture {
+            pub _bytes: Vec<u8>,
+            pub _owned: tempfile::TempDir,
+            pub control: PathBuf,
+            pub donor: PathBuf,
+            pub immutable: tempfile::TempDir,
+            pub root: PathBuf,
+            pub worker: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct AdmissionFixture {
+            pub control: PathBuf,
+            pub depinfo: PathBuf,
+            pub donor: PathBuf,
+            pub owned: tempfile::TempDir,
+            pub source: tempfile::TempDir,
+            pub worker: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct ManyUnitsFixture {
+            pub _sources: Vec<tempfile::TempDir>,
+            pub _temporary: tempfile::TempDir,
+            pub donor: PathBuf,
+            pub immutable: Vec<PathBuf>,
+            pub root: PathBuf,
+            pub worker: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct LeafFixture {
+            pub _immutable: tempfile::TempDir,
+            pub _temporary: tempfile::TempDir,
+            pub _workspace: tempfile::TempDir,
+            pub allowed: Vec<PathBuf>,
+            pub artifact: &'static str,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub root: PathBuf,
+        }
+
+        fn seed_admission_input_frames(
+            fixture: &AdmissionFixture,
+            donor: &Path,
+            controls: &[OsString],
+            extra_fingerprints: &[&str],
+        ) -> SeedInputFrames {
+            let stem = format!("dependency-{HASH:016x}");
+            let deps = donor.join("debug/deps");
+            let fingerprint = donor.join("debug/.fingerprint").join(&stem);
+            let mut frames = seed_donor_input_frames(donor, fixture.source.path());
+            let debug_names =
+                BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]);
+            let mut fingerprint_names = BTreeSet::from([OsString::from(stem.as_str())]);
+            fingerprint_names.extend(extra_fingerprints.iter().copied().map(OsString::from));
+            let files = [
+                deps.join(format!("{stem}.d")),
+                deps.join(format!("lib{stem}.rlib")),
+            ]
+            .into_iter()
+            .chain(controls.iter().map(|name| fingerprint.join(name)))
+            .collect();
+            let unit = seed_input_frames(
+                files,
+                vec![
+                    (donor.join("debug"), debug_names),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (donor.join("debug/.fingerprint"), fingerprint_names),
+                    (fingerprint, controls.iter().cloned().collect()),
+                ],
+                vec![],
+            );
+            frames.files.extend(unit.files);
+            frames.directories.extend(unit.directories);
+            frames
+        }
+
+        #[expect(
+            clippy::single_call_fn,
+            reason = "the leaf fixture owns this Arrange data"
+        )]
+        fn seed_donor_input_frames(donor: &Path, immutable: &Path) -> SeedInputFrames {
+            seed_input_frames(
+                vec![immutable.join("lib.rs")],
+                vec![
+                    (
+                        donor.to_path_buf(),
+                        BTreeSet::from([OsString::from("debug")]),
+                    ),
+                    (
+                        immutable.to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            )
+        }
+
+        #[expect(
+            clippy::single_call_fn,
+            reason = "the leaf fixture owns this Arrange data"
+        )]
+        fn seed_worker_output_frames(fixture: &AdmissionFixture) -> SeedInputFrames {
+            let stem = format!("dependency-{HASH:016x}");
+            let fingerprint = format!("debug/.fingerprint/{stem}");
+            let payloads = [
+                format!("debug/deps/{stem}.d"),
+                format!("debug/deps/lib{stem}.rlib"),
+                format!("{fingerprint}/lib-dependency"),
+                format!("{fingerprint}/lib-dependency.json"),
+            ];
+            let mut files = payloads
+                .into_iter()
+                .map(|relative| {
+                    let expected = fs::read(fixture.donor.join(&relative))
+                        .expect("arranged donor payload bytes");
+                    (fixture.worker.join(relative), expected)
+                })
+                .collect::<Vec<_>>();
+            files.push((
+                fixture.worker.join("CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n".to_vec(),
+            ));
+            SeedInputFrames {
+                directories: vec![
+                    (
+                        fixture.worker.clone(),
+                        BTreeSet::from([OsString::from("CACHEDIR.TAG"), OsString::from("debug")]),
+                    ),
+                    (
+                        fixture.worker.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        fixture.worker.join("debug/deps"),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        fixture.worker.join("debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem)]),
+                    ),
+                    (
+                        fixture.worker.join(fingerprint),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                ],
+                files,
+                links: vec![],
+            }
+        }
+
+        /// Directory entry order is unspecified; complete name sets retain every entry.
+        fn seed_input_frames(
+            files: Vec<PathBuf>,
+            directories: Vec<(PathBuf, BTreeSet<OsString>)>,
+            links: Vec<(PathBuf, PathBuf)>,
+        ) -> SeedInputFrames {
+            let file_frames = files
+                .into_iter()
+                .map(|path| {
+                    let bytes = fs::read(&path).expect("arranged regular input bytes");
+                    (path, bytes)
+                })
+                .collect();
+            SeedInputFrames {
+                directories,
+                files: file_frames,
+                links,
+            }
+        }
+
+        #[cfg(unix)]
+        fn seed_refusal_fixture(
+            admission: AdmissionFixture,
+            workspace: PathBuf,
+            expected: &Error,
+            frames: SeedInputFrames,
+        ) -> SeedRefusalFixture {
+            SeedRefusalFixture {
+                admission,
+                expected_error: expected.to_string(),
+                expected_kind: expected.kind(),
+                frames,
+                workspace,
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_destination_without_parent_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.worker = PathBuf::new();
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "destination has no parent"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_destination_without_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.worker = admission.owned.path().join("..");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "destination has no name"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_aliased_source_root_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.donor = admission.donor.join("../donor");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_file_source_root_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.donor = admission.owned.path().join("source-file");
+            fs::write(&admission.donor, b"source sentinel").expect("source file");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    admission.owned.path().join("source-file"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor"), OsString::from("source-file")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_file_workspace_root_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            let workspace = admission.owned.path().join("workspace-file");
+            fs::write(&workspace, b"workspace sentinel").expect("workspace file");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    admission.owned.path().join("workspace-file"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor"), OsString::from("workspace-file")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_source_root_with_space_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let stem = format!("dependency-{hash:016x}");
+            let renamed = admission.owned.path().join("donor space");
+            fs::rename(&admission.donor, &renamed).expect("punctuated source root");
+            admission.donor = renamed;
+            let donor = admission.donor.clone();
+            let frames = seed_input_frames(
+                vec![
+                    donor.join("debug/deps").join(format!("{stem}.d")),
+                    donor.join("debug/deps").join(format!("lib{stem}.rlib")),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency.json"),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor space")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        donor.join("debug/deps"),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem.clone())]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint").join(&stem),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_source_root_with_colon_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let stem = format!("dependency-{hash:016x}");
+            let renamed = admission.owned.path().join("donor:colon");
+            fs::rename(&admission.donor, &renamed).expect("punctuated source root");
+            admission.donor = renamed;
+            let donor = admission.donor.clone();
+            let frames = seed_input_frames(
+                vec![
+                    donor.join("debug/deps").join(format!("{stem}.d")),
+                    donor.join("debug/deps").join(format!("lib{stem}.rlib")),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency.json"),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor:colon")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        donor.join("debug/deps"),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem.clone())]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint").join(&stem),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_source_root_with_backslash_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let stem = format!("dependency-{hash:016x}");
+            let renamed = admission.owned.path().join(r"donor\backslash");
+            fs::rename(&admission.donor, &renamed).expect("punctuated source root");
+            admission.donor = renamed;
+            let donor = admission.donor.clone();
+            let frames = seed_input_frames(
+                vec![
+                    donor.join("debug/deps").join(format!("{stem}.d")),
+                    donor.join("debug/deps").join(format!("lib{stem}.rlib")),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency.json"),
+                    donor
+                        .join("debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from(r"donor\backslash")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        donor.join("debug/deps"),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem.clone())]),
+                    ),
+                    (
+                        donor.join("debug/.fingerprint").join(&stem),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf copying requires canonical real roots",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_ancestor_destination_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.worker = admission.owned.path().to_path_buf();
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "dependency seed roots must be disjoint",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_descendant_destination_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.worker = admission.donor.join("worker");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "dependency seed roots must be disjoint",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_absent_dependency_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            fs::remove_dir_all(&deps).expect("absent deps");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from(".fingerprint")]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_absent_fingerprint_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let stem = format!("dependency-{hash:016x}");
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::remove_dir_all(&fingerprints).expect("absent fingerprints");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_file_dependency_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            fs::remove_dir_all(&deps).expect("remove deps");
+            fs::write(&deps, b"container sentinel").expect("file deps");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    deps,
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf containers must be canonical real directories",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_symlink_dependency_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let retained = admission.owned.path().join("retained-deps");
+            fs::rename(&deps, &retained).expect("retained deps");
+            symlink(&retained, &deps).expect("alias deps");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    retained.join(format!("{stem}.d")),
+                    retained.join(format!("lib{stem}.rlib")),
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor"), OsString::from("retained-deps")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        retained.clone(),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![(deps, retained.clone())],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf containers must be canonical real directories",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_file_fingerprint_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let stem = format!("dependency-{hash:016x}");
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::remove_dir_all(&fingerprints).expect("remove fingerprints");
+            fs::write(&fingerprints, b"container sentinel").expect("file fingerprints");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.source.path().join("lib.rs"),
+                    fingerprints,
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf containers must be canonical real directories",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_symlink_fingerprint_container_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            let retained = admission.owned.path().join("retained-fingerprints");
+            fs::rename(&fingerprints, &retained).expect("retained fingerprints");
+            symlink(&retained, &fingerprints).expect("alias fingerprints");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    retained.join(&stem).join("lib-dependency.json"),
+                    retained.join(&stem).join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([
+                            OsString::from("donor"),
+                            OsString::from("retained-fingerprints"),
+                        ]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        retained.clone(),
+                        BTreeSet::from([OsString::from(stem.clone())]),
+                    ),
+                    (
+                        retained.join(&stem),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![(fingerprints, retained.clone())],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "leaf containers must be canonical real directories",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in crate::dependency_seed) fn seed_non_unicode_depinfo_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            use std::os::unix::ffi::OsStringExt as _;
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::rename(
+                &admission.depinfo,
+                deps.join(OsString::from_vec(vec![0xff, b'.', b'd'])),
+            )
+            .expect("non Unicode depinfo");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    deps.join(OsString::from_vec(vec![0xff, b'.', b'd'])),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps.clone(),
+                        BTreeSet::from([
+                            OsString::from_vec(vec![0xff, b'.', b'd']),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "non-Unicode depinfo name"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_depinfo_without_hash_separator_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::rename(&admission.depinfo, deps.join("dependency.d")).expect("no separator");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    deps.join("dependency.d"),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps.clone(),
+                        BTreeSet::from([
+                            OsString::from("dependency.d"),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_short_depinfo_hash_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::rename(&admission.depinfo, deps.join("dependency-abcd.d")).expect("short hash");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    deps.join("dependency-abcd.d"),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps.clone(),
+                        BTreeSet::from([
+                            OsString::from("dependency-abcd.d"),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_non_hex_depinfo_hash_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::rename(
+                &admission.depinfo,
+                deps.join("dependency-gggggggggggggggg.d"),
+            )
+            .expect("non hex hash");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    deps.join("dependency-gggggggggggggggg.d"),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps.clone(),
+                        BTreeSet::from([
+                            OsString::from("dependency-gggggggggggggggg.d"),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_duplicate_unit_hash_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            let second = admission.donor.join("other-target/debug");
+            fs::create_dir_all(second.join("deps")).expect("second deps");
+            fs::create_dir_all(second.join(".fingerprint")).expect("second fingerprint container");
+            fs::write(
+                second.join("deps").join(format!("other-{hash:016x}.d")),
+                b"unused after duplicate hash refusal",
+            )
+            .expect("duplicate hash");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    second.join("deps").join(format!("other-{hash:016x}.d")),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (
+                        donor.clone(),
+                        BTreeSet::from([OsString::from("debug"), OsString::from("other-target")]),
+                    ),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                    (
+                        donor.join("other-target"),
+                        BTreeSet::from([OsString::from("debug")]),
+                    ),
+                    (
+                        second.clone(),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        second.join("deps"),
+                        BTreeSet::from([OsString::from(format!("other-{hash:016x}.d"))]),
+                    ),
+                    (second.join(".fingerprint"), BTreeSet::new()),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "duplicate Cargo unit hash"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_malformed_fingerprint_json_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(admission.control.join("lib-dependency.json"), b"{malformed")
+                .expect("malformed JSON");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "malformed Cargo fingerprint"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_non_array_dependency_graph_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(
+                admission.control.join("lib-dependency.json"),
+                b"{\"deps\":null}",
+            )
+            .expect("non array deps");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_short_unit_identity_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(admission.control.join("lib-dependency"), b"abc").expect("short identity");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_non_hex_unit_identity_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(
+                admission.control.join("lib-dependency"),
+                b"gggggggggggggggg",
+            )
+            .expect("non hex identity");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_dynamic_library_sibling_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(deps.join(format!("lib{stem}.so")), b"dynamic sentinel")
+                .expect("dynamic sibling");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    deps.join(format!("lib{stem}.so")),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps.clone(),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                            OsString::from(format!("lib{stem}.so")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_absent_library_payloads_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::remove_file(&library).expect("missing library");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (deps, BTreeSet::from([OsString::from(format!("{stem}.d"))])),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_directory_library_payload_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::remove_file(&library).expect("remove library");
+            fs::create_dir_all(&library).expect("directory library");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                    (library, BTreeSet::new()),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "library must be a regular file"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_unknown_control_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(
+                admission.control.join("unknown-control"),
+                b"control sentinel",
+            )
+            .expect("unknown control");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    admission.control.join("unknown-control"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                            OsString::from("unknown-control"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "unsupported library control file"),
+                frames,
+            )
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in crate::dependency_seed) fn seed_non_unicode_control_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            use std::os::unix::ffi::OsStringExt as _;
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::write(
+                admission.control.join(OsString::from_vec(vec![0xff])),
+                b"control sentinel",
+            )
+            .expect("non Unicode control");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                    admission.control.join(OsString::from_vec(vec![0xff])),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                            OsString::from_vec(vec![0xff]),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "non-Unicode control name"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_directory_optional_control_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::create_dir_all(admission.control.join("output-lib-dependency"))
+                .expect("directory control");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                            OsString::from("output-lib-dependency"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                    (
+                        admission.control.join("output-lib-dependency"),
+                        BTreeSet::new(),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "control must be a regular file"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_unsupported_target_directory_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let stem = format!("dependency-{hash:016x}");
+            fs::rename(
+                admission.donor.join("debug"),
+                admission.owned.path().join("retained-debug"),
+            )
+            .expect("retain original profile");
+            fs::create_dir_all(admission.donor.join("invalid-!target/debug"))
+                .expect("unknown profile");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission
+                        .owned
+                        .path()
+                        .join("retained-debug/deps")
+                        .join(format!("{stem}.d")),
+                    admission
+                        .owned
+                        .path()
+                        .join("retained-debug/deps")
+                        .join(format!("lib{stem}.rlib")),
+                    admission
+                        .owned
+                        .path()
+                        .join("retained-debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency.json"),
+                    admission
+                        .owned
+                        .path()
+                        .join("retained-debug/.fingerprint")
+                        .join(&stem)
+                        .join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor"), OsString::from("retained-debug")]),
+                    ),
+                    (
+                        donor.clone(),
+                        BTreeSet::from([OsString::from("invalid-!target")]),
+                    ),
+                    (
+                        admission.owned.path().join("retained-debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        admission.owned.path().join("retained-debug/deps"),
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (
+                        admission.owned.path().join("retained-debug/.fingerprint"),
+                        BTreeSet::from([OsString::from(stem.clone())]),
+                    ),
+                    (
+                        admission
+                            .owned
+                            .path()
+                            .join("retained-debug/.fingerprint")
+                            .join(&stem),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                    (
+                        donor.join("invalid-!target"),
+                        BTreeSet::from([OsString::from("debug")]),
+                    ),
+                    (donor.join("invalid-!target/debug"), BTreeSet::new()),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(ErrorKind::InvalidData, "no relocatable dependency units"),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_file_fingerprint_entry_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            fs::remove_dir_all(&admission.control).expect("remove fingerprint");
+            fs::write(&admission.control, b"fingerprint sentinel").expect("file fingerprint");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.source.path().join("lib.rs"),
+                    admission.control.clone(),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "fingerprint must be a real directory",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_symlink_fingerprint_entry_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            let retained = admission.owned.path().join("retained-fingerprint");
+            fs::rename(&admission.control, &retained).expect("retained fingerprint");
+            symlink(&retained, &admission.control).expect("alias fingerprint");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    retained.join("lib-dependency.json"),
+                    retained.join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([
+                            OsString::from("donor"),
+                            OsString::from("retained-fingerprint"),
+                        ]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        retained.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![(admission.control.clone(), retained.clone())],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::new(
+                    ErrorKind::InvalidData,
+                    "fingerprint must be a real directory",
+                ),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_absent_source_root_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.donor = admission.owned.path().join("missing-source");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::from_raw_os_error(Errno::NOENT.raw_os_error()),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_oversized_destination_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let stem = format!("dependency-{hash:016x}");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            admission.worker = admission.owned.path().join("x".repeat(300));
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.clone().join("lib-dependency.json"),
+                    admission.control.clone().join("lib-dependency"),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from("lib-dependency"),
+                            OsString::from("lib-dependency.json"),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::from_raw_os_error(Errno::NAMETOOLONG.raw_os_error()),
+                frames,
+            )
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn seed_oversized_library_name_fixture(
+            hash: u64,
+        ) -> SeedRefusalFixture {
+            let mut admission = admission_fixture(hash);
+            let stem = format!("dependency-{hash:016x}");
+            let workspace = admission.owned.path().to_path_buf();
+            let deps = admission.donor.join("debug/deps");
+            let fingerprints = admission.donor.join("debug/.fingerprint");
+            let library = deps.join(format!("lib{stem}.rlib"));
+            let name = "n".repeat(236);
+            let long_stem = format!("{name}-{hash:016x}");
+            fs::remove_file(&admission.depinfo).expect("remove short depinfo");
+            fs::remove_dir_all(&admission.control).expect("remove short fingerprint");
+            admission.control = fingerprints.join(&long_stem);
+            admission.depinfo = deps.join(format!("{long_stem}.d"));
+            fs::create_dir_all(&admission.control).expect("long fingerprint");
+            fs::write(
+                admission.control.join(format!("lib-{name}.json")),
+                b"{\"deps\":[]}",
+            )
+            .expect("long control");
+            fs::write(
+                admission.control.join(format!("lib-{name}")),
+                b"0000000000000001",
+            )
+            .expect("long identity");
+            fs::write(
+                &admission.depinfo,
+                fixture_depinfo(
+                    &deps.join(&long_stem).display().to_string(),
+                    &[admission.source.path().join("lib.rs").display().to_string()],
+                ),
+            )
+            .expect("long depinfo");
+            let donor = admission.owned.path().join("donor");
+            let frames = seed_input_frames(
+                vec![
+                    admission.depinfo.clone(),
+                    library,
+                    admission.control.join(format!("lib-{name}.json")),
+                    admission.control.join(format!("lib-{name}")),
+                    admission.source.path().join("lib.rs"),
+                ],
+                vec![
+                    (
+                        admission.owned.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("donor")]),
+                    ),
+                    (donor.clone(), BTreeSet::from([OsString::from("debug")])),
+                    (
+                        donor.join("debug"),
+                        BTreeSet::from([OsString::from("deps"), OsString::from(".fingerprint")]),
+                    ),
+                    (
+                        deps,
+                        BTreeSet::from([
+                            OsString::from(format!("{long_stem}.d")),
+                            OsString::from(format!("lib{stem}.rlib")),
+                        ]),
+                    ),
+                    (fingerprints, BTreeSet::from([OsString::from(long_stem)])),
+                    (
+                        admission.control.clone(),
+                        BTreeSet::from([
+                            OsString::from(format!("lib-{name}.json")),
+                            OsString::from(format!("lib-{name}")),
+                        ]),
+                    ),
+                    (
+                        admission.source.path().to_path_buf(),
+                        BTreeSet::from([OsString::from("lib.rs")]),
+                    ),
+                ],
+                vec![],
+            );
+            seed_refusal_fixture(
+                admission,
+                workspace,
+                &Error::from_raw_os_error(Errno::NAMETOOLONG.raw_os_error()),
+                frames,
+            )
+        }
+
+        #[test]
+        fn ignores_unrecognized_fingerprint_names() {
+            let fixture = admission_fixture(HASH);
+            for name in [
+                "unrelated",
+                "dependency-ddddddddddddddd",
+                "dependency-gggggggggggggggg",
+            ] {
+                fs::create_dir_all(fixture.donor.join("debug/.fingerprint").join(name))
+                    .expect("unrecognized fingerprint directory");
+            }
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[
+                    "unrelated",
+                    "dependency-ddddddddddddddd",
+                    "dependency-gggggggggggggggg",
+                ],
+            );
+            frames.directories.extend([
+                (
+                    fixture.donor.join("debug/.fingerprint/unrelated"),
+                    BTreeSet::from([]),
+                ),
+                (
+                    fixture
+                        .donor
+                        .join("debug/.fingerprint/dependency-ddddddddddddddd"),
+                    BTreeSet::from([]),
+                ),
+                (
+                    fixture
+                        .donor
+                        .join("debug/.fingerprint/dependency-gggggggggggggggg"),
+                    BTreeSet::from([]),
+                ),
+            ]);
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor"), OsString::from("worker")]),
+            ));
+            let worker_frames = seed_worker_output_frames(&fixture);
+            frames.files.extend(worker_frames.files);
+            frames.directories.extend(worker_frames.directories);
+
+            seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect("recognized unit survives unrelated fingerprints");
+
+            let library = format!("debug/deps/libdependency-{HASH:016x}.rlib");
+            assert_eq!(
+                fs::read(fixture.worker.join(&library)).expect("private library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::read(fixture.donor.join(library)).expect("unchanged donor"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::read_dir(fixture.worker.join("debug/.fingerprint"))
+                    .expect("private fingerprint directory")
+                    .count(),
+                1
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_missing_workspace_root_before_publication() {
+            let fixture = admission_fixture(HASH);
+            let workspace = fixture.owned.path().join("missing-workspace");
+            let expected = fs::canonicalize(&workspace).expect_err("workspace absent");
+            let depinfo = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(
+                &fixture.donor,
+                &fixture.worker,
+                &workspace,
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("workspace admission failure");
+
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_missing_destination_parent_before_publication() {
+            let fixture = admission_fixture(HASH);
+            let parent = fixture.owned.path().join("missing-parent");
+            let worker = parent.join("worker");
+            let expected = fs::canonicalize(&parent).expect_err("parent absent");
+            let depinfo = fs::read(&fixture.depinfo).expect("donor depinfo");
+
+            let mut frames = seed_admission_input_frames(
+                &fixture,
+                &fixture.donor,
+                &[
+                    OsString::from("lib-dependency"),
+                    OsString::from("lib-dependency.json"),
+                ],
+                &[],
+            );
+            frames.directories.push((
+                fixture.owned.path().to_path_buf(),
+                BTreeSet::from([OsString::from("donor")]),
+            ));
+
+            let error = seed(
+                &fixture.donor,
+                &worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            )
+            .expect_err("destination parent admission failure");
+
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::symlink_metadata(parent)
+                    .expect_err("parent remains absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            for frame in &frames.directories {
+                let path = &frame.0;
+                let expected_names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let observed_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("retained entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&observed_names, expected_names);
+            }
+            for frame in &frames.files {
+                let path = &frame.0;
+                let expected_bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                assert_eq!(
+                    &fs::read(path).expect("retained file bytes"),
+                    expected_bytes
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_destination_without_parent_without_input_changes() {
+            let fixture = seed_destination_without_parent_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_destination_without_name_without_input_changes() {
+            let fixture = seed_destination_without_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_aliased_source_root_without_input_changes() {
+            let fixture = seed_aliased_source_root_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_file_source_root_without_input_changes() {
+            let fixture = seed_file_source_root_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_file_workspace_root_without_input_changes() {
+            let fixture = seed_file_workspace_root_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_source_root_with_space_without_input_changes() {
+            let fixture = seed_source_root_with_space_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_source_root_with_colon_without_input_changes() {
+            let fixture = seed_source_root_with_colon_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_source_root_with_backslash_without_input_changes() {
+            let fixture = seed_source_root_with_backslash_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_ancestor_destination_without_input_changes() {
+            let fixture = seed_ancestor_destination_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_descendant_destination_without_input_changes() {
+            let fixture = seed_descendant_destination_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_absent_dependency_container_without_input_changes() {
+            let fixture = seed_absent_dependency_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_absent_fingerprint_container_without_input_changes() {
+            let fixture = seed_absent_fingerprint_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_file_dependency_container_without_input_changes() {
+            let fixture = seed_file_dependency_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_symlink_dependency_container_without_input_changes() {
+            let fixture = seed_symlink_dependency_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_file_fingerprint_container_without_input_changes() {
+            let fixture = seed_file_fingerprint_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_symlink_fingerprint_container_without_input_changes() {
+            let fixture = seed_symlink_fingerprint_container_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refuses_non_unicode_depinfo_name_without_input_changes() {
+            let fixture = seed_non_unicode_depinfo_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_depinfo_without_hash_separator_without_input_changes() {
+            let fixture = seed_depinfo_without_hash_separator_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_short_depinfo_hash_without_input_changes() {
+            let fixture = seed_short_depinfo_hash_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_non_hex_depinfo_hash_without_input_changes() {
+            let fixture = seed_non_hex_depinfo_hash_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_duplicate_unit_hash_without_input_changes() {
+            let fixture = seed_duplicate_unit_hash_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_malformed_fingerprint_json_without_input_changes() {
+            let fixture = seed_malformed_fingerprint_json_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_non_array_dependency_graph_without_input_changes() {
+            let fixture = seed_non_array_dependency_graph_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_short_unit_identity_without_input_changes() {
+            let fixture = seed_short_unit_identity_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_non_hex_unit_identity_without_input_changes() {
+            let fixture = seed_non_hex_unit_identity_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_dynamic_library_sibling_without_input_changes() {
+            let fixture = seed_dynamic_library_sibling_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_absent_library_payloads_without_input_changes() {
+            let fixture = seed_absent_library_payloads_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_directory_library_payload_without_input_changes() {
+            let fixture = seed_directory_library_payload_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_unknown_control_name_without_input_changes() {
+            let fixture = seed_unknown_control_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn refuses_non_unicode_control_name_without_input_changes() {
+            let fixture = seed_non_unicode_control_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_directory_optional_control_without_input_changes() {
+            let fixture = seed_directory_optional_control_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_unsupported_target_directory_name_without_input_changes() {
+            let fixture = seed_unsupported_target_directory_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_file_fingerprint_entry_without_input_changes() {
+            let fixture = seed_file_fingerprint_entry_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_symlink_fingerprint_entry_without_input_changes() {
+            let fixture = seed_symlink_fingerprint_entry_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_absent_source_root_without_input_changes() {
+            let fixture = seed_absent_source_root_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_oversized_destination_name_without_input_changes() {
+            let fixture = seed_oversized_destination_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_oversized_library_name_without_input_changes() {
+            let fixture = seed_oversized_library_name_fixture(HASH);
+
+            let result = seed(
+                &fixture.admission.donor,
+                &fixture.admission.worker,
+                &fixture.workspace,
+                &[fixture.admission.source.path().to_path_buf()],
+            );
+
+            let error = result.expect_err("specific public seed refusal");
+            assert_eq!(error.kind(), fixture.expected_kind);
+            assert_eq!(error.to_string(), fixture.expected_error);
+            for frame in &fixture.frames.directories {
+                let path = &frame.0;
+                let names = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained directory kind")
+                        .is_dir()
+                );
+                let actual_names = fs::read_dir(path)
+                    .expect("retained directory")
+                    .map(|entry| entry.expect("entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(&actual_names, names);
+            }
+            for frame in &fixture.frames.files {
+                let path = &frame.0;
+                let bytes = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained file kind")
+                        .is_file()
+                );
+                let actual_bytes = fs::read(path).expect("retained file bytes");
+                assert_eq!(&actual_bytes, bytes);
+            }
+            for frame in &fixture.frames.links {
+                let path = &frame.0;
+                let target = &frame.1;
+                assert!(
+                    fs::symlink_metadata(path)
+                        .expect("retained link kind")
+                        .is_symlink()
+                );
+                let actual_target = fs::read_link(path).expect("retained link target");
+                assert_eq!(&actual_target, target);
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn directory_depinfo_read_fixture() -> DepinfoReadFixture {
+            let admission = admission_fixture(HASH);
+            fs::rename(
+                &admission.depinfo,
+                admission.owned.path().join("retained-depinfo"),
+            )
+            .expect("retain valid depinfo bytes");
+            fs::create_dir_all(&admission.depinfo).expect("directory depinfo");
+            DepinfoReadFixture {
+                admission,
+                kind: (false, true, false),
+                link: Err(ErrorKind::InvalidInput),
+                contents: Ok(BTreeSet::new()),
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::dependency_seed) fn depinfo_read_frame(
+            fixture: &AdmissionFixture,
+        ) -> DepinfoReadFrame {
+            let files = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+                fixture.owned.path().join("retained-depinfo"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("arranged regular input bytes");
+                (path, bytes)
+            })
+            .to_vec();
+            // Filesystem directory entry order is unspecified; every name remains exact.
+            let directories = [
+                (
+                    fixture.owned.path().to_path_buf(),
+                    vec!["donor".to_owned(), "retained-depinfo".to_owned()],
+                ),
+                (fixture.donor.clone(), vec!["debug".to_owned()]),
+                (
+                    fixture.donor.join("debug"),
+                    vec![".fingerprint".to_owned(), "deps".to_owned()],
+                ),
+                (
+                    fixture.donor.join("debug/.fingerprint"),
+                    vec![format!("dependency-{HASH:016x}")],
+                ),
+                (
+                    fixture.control.clone(),
+                    vec![
+                        "lib-dependency".to_owned(),
+                        "lib-dependency.json".to_owned(),
+                    ],
+                ),
+                (
+                    fixture.donor.join("debug/deps"),
+                    vec![
+                        format!("dependency-{HASH:016x}.d"),
+                        format!("libdependency-{HASH:016x}.rlib"),
+                    ],
+                ),
+                (
+                    fixture.source.path().to_path_buf(),
+                    vec!["lib.rs".to_owned()],
+                ),
+            ]
+            .map(|(path, names)| (path, names.into_iter().map(OsString::from).collect()))
+            .to_vec();
+            DepinfoReadFrame { directories, files }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_directory_depinfo_before_parsing() {
+            let fixture = directory_depinfo_read_fixture();
+            let admission = &fixture.admission;
+            let frame = depinfo_read_frame(admission);
+            let allowed = [admission.source.path().to_path_buf()];
+
+            let result = seed(
+                &admission.donor,
+                &admission.worker,
+                admission.owned.path(),
+                &allowed,
+            );
+
+            let error = result.expect_err("directory depinfo must refuse before parsing");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(
+                fs::symlink_metadata(&admission.worker)
+                    .expect_err("no private target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            let metadata = fs::symlink_metadata(&admission.depinfo).expect("depinfo kind retained");
+            assert_eq!(
+                (
+                    metadata.is_file(),
+                    metadata.is_dir(),
+                    metadata.file_type().is_symlink()
+                ),
+                fixture.kind
+            );
+            let link = fs::read_link(&admission.depinfo).map_err(|link_error| link_error.kind());
+            assert_eq!(link, fixture.link);
+            let contents = fs::read_dir(&admission.depinfo)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.expect("depinfo entry").file_name())
+                        .collect::<BTreeSet<_>>()
+                })
+                .map_err(|directory_error| directory_error.kind());
+            assert_eq!(contents, fixture.contents);
+            for (path, bytes) in frame.files {
+                assert!(
+                    fs::symlink_metadata(&path)
+                        .expect("input kind retained")
+                        .is_file()
+                );
+                assert_eq!(fs::read(&path).expect("input bytes retained"), bytes);
+            }
+            for (path, expected_names) in frame.directories {
+                assert!(
+                    fs::symlink_metadata(&path)
+                        .expect("directory kind retained")
+                        .is_dir()
+                );
+                let names = fs::read_dir(&path)
+                    .expect("input directory retained")
+                    .map(|entry| entry.expect("input entry").file_name())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(names, expected_names);
+            }
+        }
+
+        pub(in crate::dependency_seed) fn control_budget_fixture(
+            extra: usize,
+        ) -> ControlBudgetFixture {
+            const LIMIT: usize = 8 * 1024 * 1024;
+            let owned = tempfile::tempdir().expect("seed budget fixture");
+            let root = fs::canonicalize(owned.path()).expect("canonical root");
+            let donor = root.join("donor");
+            let immutable =
+                super::super::fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let control =
+                donor.join("debug/.fingerprint/dependency-000000000000abcd/lib-dependency.json");
+            let mut bytes = vec![b' '; LIMIT.checked_add(extra).expect("bounded extra")];
+            let json = b"{\"deps\":[]}";
+            bytes
+                .get_mut(..json.len())
+                .expect("control prefix capacity")
+                .copy_from_slice(json);
+            fs::write(&control, &bytes).expect("regular bounded control");
+            let worker = root.join("worker");
+            ControlBudgetFixture {
+                _owned: owned,
+                root,
+                donor,
+                immutable,
+                control,
+                _bytes: bytes,
+                worker,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn admission_fixture(hash: u64) -> AdmissionFixture {
+            let parent = fs::canonicalize(temp_dir()).expect("canonical fixture parent");
+            let owned = tempfile::tempdir_in(parent).expect("owned admission fixture");
+            let donor = owned.path().join("donor");
+            let worker = owned.path().join("worker");
+            let unit_hash = format!("{hash:016x}");
+            let source = fixture_unit(&donor, "dependency", &unit_hash, &[], false);
+            let control = donor.join(format!("debug/.fingerprint/dependency-{unit_hash}"));
+            let depinfo = donor.join(format!("debug/deps/dependency-{unit_hash}.d"));
+            AdmissionFixture {
+                control,
+                depinfo,
+                donor,
+                owned,
+                source,
+                worker,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn copies_every_indexed_unit_fixture(
+            count: u16,
+        ) -> ManyUnitsFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let worker = root.join("worker");
+            let sources = (0..count)
+                .map(|index| {
+                    fixture_unit(
+                        &donor,
+                        &format!("u{index:07}"),
+                        &format!("{index:016x}"),
+                        &[],
+                        false,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let immutable = sources
+                .iter()
+                .map(|source| source.path().to_path_buf())
+                .collect::<Vec<_>>();
+
+            ManyUnitsFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                worker,
+                _sources: sources,
+                immutable,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn copies_immutable_leaf_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+            {}
+            let allowed = { vec![immutable.path().to_path_buf()] };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_non_leaf_dependency_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable =
+                fixture_unit(&donor, "dependency", "000000000000abcd", &["other"], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+            {}
+            let allowed = { vec![immutable.path().to_path_buf()] };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_mutable_leaf_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+            {}
+            let allowed = { Vec::new() };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn preserves_existing_leaf_destination_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+
+            fs::write(&destination, b"preserved").expect("foreign destination");
+            let allowed = { vec![immutable.path().to_path_buf()] };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn refuses_mutable_non_leaf_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable =
+                fixture_unit(&donor, "dependency", "000000000000abcd", &["other"], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+            {}
+            let allowed = { Vec::new() };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn preserves_existing_non_leaf_destination_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable =
+                fixture_unit(&donor, "dependency", "000000000000abcd", &["other"], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+
+            fs::write(&destination, b"preserved").expect("foreign destination");
+            let allowed = { vec![immutable.path().to_path_buf()] };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn preserves_existing_mutable_leaf_destination_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable = fixture_unit(&donor, "dependency", "000000000000abcd", &[], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+
+            fs::write(&destination, b"preserved").expect("foreign destination");
+            let allowed = { Vec::new() };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn preserves_existing_mutable_non_leaf_destination_fixture(
+            bytes: &[u8],
+        ) -> LeafFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let immutable =
+                fixture_unit(&donor, "dependency", "000000000000abcd", &["other"], false);
+            let workspace_source = root.join("lib.rs");
+            fs::write(&workspace_source, b"workspace source").expect("workspace source");
+            let workspace_owner = fixture_unit(&donor, "workspace", "000000000000abce", &[], false);
+            let workspace_control = donor.join("debug/.fingerprint/workspace-000000000000abce");
+            fs::rename(
+                workspace_control.join("lib-workspace.json"),
+                workspace_control.join("test-lib-workspace.json"),
+            )
+            .expect("test unit control");
+            fs::rename(
+                workspace_control.join("lib-workspace"),
+                workspace_control.join("test-lib-workspace"),
+            )
+            .expect("test unit identity");
+            fs::write(
+                donor.join("debug/deps/workspace-000000000000abce.d"),
+                fixture_depinfo(
+                    &donor
+                        .join("debug/deps/workspace-000000000000abce")
+                        .display()
+                        .to_string(),
+                    &[workspace_source.display().to_string()],
+                ),
+            )
+            .expect("workspace depinfo");
+            let artifact = "debug/deps/libdependency-000000000000abcd.rlib";
+            fs::write(donor.join(artifact), bytes).expect("payload");
+
+            fs::write(&destination, b"preserved").expect("foreign destination");
+            let allowed = { Vec::new() };
+
+            LeafFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                _immutable: immutable,
+                _workspace: workspace_owner,
+                artifact,
+                allowed,
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_non_unicode_depinfo() {
+            let fixture = admission_fixture(HASH);
+            let document = vec![255];
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "non-Unicode Cargo depinfo");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_backslash_depinfo() {
+            let fixture = admission_fixture(HASH);
+            let document = b"\\".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_comment_depinfo() {
+            let fixture = admission_fixture(HASH);
+            let document = b"# unsupported".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_tab_depinfo() {
+            let fixture = admission_fixture(HASH);
+            let document = b"\t".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_missing_rule_delimiter() {
+            let fixture = admission_fixture(HASH);
+            let document = b"missing delimiter".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "missing rule delimiter");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_empty_rule_target() {
+            let fixture = admission_fixture(HASH);
+            let document = b": source".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_space_in_rule_target() {
+            let fixture = admission_fixture(HASH);
+            let document = b"a b: source".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_colon_in_dependencies() {
+            let fixture = admission_fixture(HASH);
+            let document = b"producer: source:other".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_relative_phony() {
+            let fixture = admission_fixture(HASH);
+            let document = b"relative:".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_foreign_phony() {
+            let fixture = admission_fixture(HASH);
+            let document = format!("{}:", fixture.owned.path().display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_aliased_phony() {
+            let fixture = admission_fixture(HASH);
+            let alias = fixture.owned.path().join("source-alias");
+            symlink(fixture.source.path(), &alias).expect("alias");
+            let document = format!("{}:", alias.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_foreign_producer() {
+            let fixture = admission_fixture(HASH);
+            let document = format!(
+                "foreign: {}",
+                fixture.source.path().join("lib.rs").display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf producer");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_missing_source_delimiter() {
+            let fixture = admission_fixture(HASH);
+            let document = format!("{}:source", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported source delimiter");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_empty_source_word() {
+            let fixture = admission_fixture(HASH);
+            let document = format!("{}:  source", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "empty source path");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_missing_source() {
+            let fixture = admission_fixture(HASH);
+            let document = format!(
+                "{}: {}",
+                fixture.depinfo.display(),
+                fixture.source.path().join("missing").display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_relative_source() {
+            let fixture = admission_fixture(HASH);
+            let document = format!("{}: .", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_aliased_source() {
+            let fixture = admission_fixture(HASH);
+            let alias = fixture.owned.path().join("source-alias");
+            symlink(fixture.source.path(), &alias).expect("alias");
+            let document = format!(
+                "{}: {}",
+                fixture.depinfo.display(),
+                alias.join("lib.rs").display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_workspace_source() {
+            let fixture = admission_fixture(HASH);
+            let workspace_source = fixture.owned.path().join("lib.rs");
+            fs::write(&workspace_source, b"workspace").expect("workspace source");
+            let document = format!(
+                "{}: {}",
+                fixture.depinfo.display(),
+                workspace_source.display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[
+                    fixture.source.path().to_path_buf(),
+                    fixture.owned.path().to_path_buf(),
+                ],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(workspace_source).expect("mutable workspace source retained"),
+                b"workspace"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_donor_source() {
+            let fixture = admission_fixture(HASH);
+            let workspace = tempfile::tempdir().expect("separate workspace");
+            let workspace_path = fs::canonicalize(workspace.path()).expect("workspace root");
+            let document = format!(
+                "{}: {}",
+                fixture.depinfo.display(),
+                fixture.donor.join("debug/deps").display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                &workspace_path,
+                &[fixture.source.path().to_path_buf(), fixture.donor.clone()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_unallowlisted_source() {
+            let fixture = admission_fixture(HASH);
+            let workspace = tempfile::tempdir().expect("separate workspace");
+            let workspace_path = fs::canonicalize(workspace.path()).expect("workspace root");
+            let document = format!(
+                "{}: {}",
+                fixture.depinfo.display(),
+                fixture.owned.path().display()
+            )
+            .into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                &workspace_path,
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("no admitted payload").to_string(),
+                "no relocatable dependency units"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_source_free_depinfo() {
+            let fixture = admission_fixture(HASH);
+            let document =
+                format!("{}:", fixture.source.path().join("lib.rs").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+                fixture
+                    .donor
+                    .join(format!("debug/deps/libdependency-{HASH:016x}.rlib")),
+                fixture.source.path().join("lib.rs"),
+            ]
+            .map(|path| {
+                let bytes = fs::read(&path).expect("retained input");
+                (path, bytes)
+            });
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "depinfo contains no source rules");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, bytes) in retained {
+                assert_eq!(fs::read(path).expect("retained input"), bytes);
+            }
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("retained control"),
+                document
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_nonregular_library_control() {
+            let fixture = admission_fixture(HASH);
+            let control = fixture.control.join("lib-dependency.json");
+            let original = fs::read(&control).expect("original control");
+            fs::remove_file(&control).expect("remove regular control");
+            fs::create_dir_all(&control).expect("directory control");
+            let retained_control = control.join("retained");
+            fs::write(&retained_control, &original).expect("retain original");
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let library = fixture
+                .donor
+                .join(format!("debug/deps/libdependency-{HASH:016x}.rlib"));
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("nonregular control refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(retained_control).expect("original control retained"),
+                original
+            );
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                depinfo
+            );
+            assert_eq!(fs::read(library).expect("payload retained"), payload);
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(
+                fs::symlink_metadata(control)
+                    .expect("control kind retained")
+                    .is_dir()
+            );
+        }
+        #[cfg(unix)]
+        #[test]
+        fn refuses_symlinked_library_control() {
+            let fixture = admission_fixture(HASH);
+            let control = fixture.control.join("lib-dependency.json");
+            let original = fs::read(&control).expect("original control");
+            let retained_control = fixture.control.join("original.json");
+            fs::rename(&control, &retained_control).expect("retain original");
+            symlink(&retained_control, &control).expect("control alias");
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let library = fixture
+                .donor
+                .join(format!("debug/deps/libdependency-{HASH:016x}.rlib"));
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            let error = result.expect_err("nonregular control refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no published target")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(retained_control).expect("original control retained"),
+                original
+            );
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                depinfo
+            );
+            assert_eq!(fs::read(library).expect("payload retained"), payload);
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(
+                fs::symlink_metadata(control)
+                    .expect("control kind retained")
+                    .is_symlink()
+            );
+        }
+        #[test]
+        fn refuses_exact_control_aggregate_exhaustion() {
+            let fixture = control_budget_fixture(0);
+            let allowed = [fixture.immutable.path().to_path_buf()];
+            let control_before = fs::read(&fixture.control).expect("control before");
+            let depinfo = fixture
+                .donor
+                .join("debug/deps/dependency-000000000000abcd.d");
+            let depinfo_before = fs::read(&depinfo).expect("depinfo before");
+
+            let result = seed(&fixture.donor, &fixture.worker, &fixture.root, &allowed);
+
+            assert_eq!(
+                result.expect_err("control admission").to_string(),
+                "dependency aggregate control bytes exhausted"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("worker absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(&fixture.control).expect("donor control"),
+                control_before
+            );
+            assert_eq!(
+                fs::read(depinfo).expect("depinfo preserved"),
+                depinfo_before
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .donor
+                        .join("debug/deps/libdependency-000000000000abcd.rlib")
+                )
+                .expect("donor library"),
+                b"dependency"
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.root)
+                    .expect("root retained")
+                    .is_dir()
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.donor)
+                    .expect("donor retained")
+                    .is_dir()
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+        #[test]
+        fn refuses_individual_control_ceiling_plus_one() {
+            let fixture = control_budget_fixture(1);
+            let allowed = [fixture.immutable.path().to_path_buf()];
+            let control_before = fs::read(&fixture.control).expect("control before");
+            let depinfo = fixture
+                .donor
+                .join("debug/deps/dependency-000000000000abcd.d");
+            let depinfo_before = fs::read(&depinfo).expect("depinfo before");
+
+            let result = seed(&fixture.donor, &fixture.worker, &fixture.root, &allowed);
+
+            assert_eq!(
+                result.expect_err("control admission").to_string(),
+                "control exceeds read bound"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("worker absent")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(&fixture.control).expect("donor control"),
+                control_before
+            );
+            assert_eq!(
+                fs::read(depinfo).expect("depinfo preserved"),
+                depinfo_before
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .donor
+                        .join("debug/deps/libdependency-000000000000abcd.rlib")
+                )
+                .expect("donor library"),
+                b"dependency"
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.root)
+                    .expect("root retained")
+                    .is_dir()
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.donor)
+                    .expect("donor retained")
+                    .is_dir()
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no worker tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+        #[test]
+        fn admits_exact_aggregate_control_bytes() {
+            let bytes: &[u8] = b"control";
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let controls = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+            ];
+            let controls_before = controls.map(|path| {
+                let control_bytes = fs::read(&path).expect("control frame");
+                (path, control_bytes)
+            });
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let charged = depinfo.len()
+                + 2 * controls_before
+                    .iter()
+                    .map(|control| control.1.len())
+                    .sum::<usize>();
+            let opaque = fixture.control.join("output-lib-dependency");
+            let mut expected =
+                vec![0; limit.checked_sub(charged).expect("room for opaque control")];
+            expected
+                .get_mut(..bytes.len())
+                .expect("generated prefix fits")
+                .copy_from_slice(bytes);
+            fs::write(&opaque, &expected).expect("opaque control");
+            let library = fixture
+                .donor
+                .join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            result.expect("exact aggregate admitted");
+            assert_eq!(
+                fs::read(
+                    fixture.worker.join(
+                        "debug/.fingerprint/dependency-dddddddddddddddd/output-lib-dependency"
+                    )
+                )
+                .expect("private opaque copy"),
+                expected
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .worker
+                        .join("debug/deps/libdependency-dddddddddddddddd.rlib")
+                )
+                .expect("private library"),
+                payload
+            );
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .worker
+                        .join("debug/deps/dependency-dddddddddddddddd.d")
+                )
+                .expect("private depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(fixture.worker.join("CACHEDIR.TAG")).expect("private tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            for control in &controls_before {
+                let path = &control.0;
+                let expected_bytes = &control.1;
+                let relative = path.strip_prefix(&fixture.donor).expect("relative control");
+                assert_eq!(
+                    fs::read(fixture.worker.join(relative)).expect("private control"),
+                    *expected_bytes
+                );
+            }
+            for (path, expected_bytes) in controls_before {
+                assert_eq!(fs::read(path).expect("unchanged control"), expected_bytes);
+            }
+            assert_eq!(fs::read(opaque).expect("unchanged opaque"), expected);
+            assert_eq!(fs::read(library).expect("unchanged library"), payload);
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("unchanged source"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+        #[test]
+        fn refuses_aggregate_control_byte_after_ceiling() {
+            let bytes: &[u8] = b"control";
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let controls = [
+                fixture.control.join("lib-dependency.json"),
+                fixture.control.join("lib-dependency"),
+            ];
+            let controls_before = controls.map(|path| {
+                let control_bytes = fs::read(&path).expect("control frame");
+                (path, control_bytes)
+            });
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let charged = depinfo.len()
+                + 2 * controls_before
+                    .iter()
+                    .map(|control| control.1.len())
+                    .sum::<usize>();
+            let opaque = fixture.control.join("output-lib-dependency");
+            let mut expected =
+                vec![0; limit.checked_sub(charged).expect("room for opaque control") + 1];
+            expected
+                .get_mut(..bytes.len())
+                .expect("generated prefix fits")
+                .copy_from_slice(bytes);
+            fs::write(&opaque, &expected).expect("opaque control");
+            let library = fixture
+                .donor
+                .join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("one byte beyond aggregate").to_string(),
+                "dependency aggregate control bytes exhausted"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no worker")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            for (path, expected_bytes) in controls_before {
+                assert_eq!(fs::read(path).expect("unchanged control"), expected_bytes);
+            }
+            assert_eq!(fs::read(opaque).expect("unchanged opaque"), expected);
+            assert_eq!(fs::read(library).expect("unchanged library"), payload);
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("unchanged depinfo"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("unchanged source"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag publication")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+        }
+
+        #[test]
+        fn refuses_identity_control_after_exhausting_aggregate() {
+            let bytes: &[u8] = b"control";
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let control = fixture.control.join("lib-dependency.json");
+            let identity = fixture.control.join("lib-dependency");
+            let mut identity_bytes = bytes.to_vec();
+            identity_bytes.push(b'x');
+            let remaining = 0;
+            let json_length = limit
+                .checked_sub(depinfo.len())
+                .expect("depinfo charge")
+                .checked_sub(remaining)
+                .expect("identity remainder");
+            let mut json = vec![b' '; json_length];
+            let prefix = b"{\"deps\":[]}";
+            json.get_mut(..prefix.len())
+                .expect("JSON room")
+                .copy_from_slice(prefix);
+            fs::write(&control, &json).expect("padded JSON");
+            fs::write(&identity, &identity_bytes).expect("identity stimulus");
+            let library = fixture
+                .donor
+                .join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result
+                    .expect_err("identity exceeds remaining aggregate")
+                    .to_string(),
+                "dependency aggregate control bytes exhausted"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no private root")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no private tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(control).expect("JSON retained"), json);
+            assert_eq!(
+                fs::read(identity).expect("identity retained"),
+                identity_bytes
+            );
+            assert_eq!(fs::read(library).expect("library retained"), payload);
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.donor)
+                    .expect("donor retained")
+                    .is_dir()
+            );
+            assert!(
+                fs::symlink_metadata(fixture.owned.path())
+                    .expect("workspace retained")
+                    .is_dir()
+            );
+        }
+        #[test]
+        fn refuses_identity_control_with_one_byte_short_aggregate() {
+            let bytes: &[u8] = b"control";
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let control = fixture.control.join("lib-dependency.json");
+            let identity = fixture.control.join("lib-dependency");
+            let mut identity_bytes = bytes.to_vec();
+            identity_bytes.push(b'x');
+            let remaining = identity_bytes
+                .len()
+                .checked_sub(1)
+                .expect("nonempty identity");
+            let json_length = limit
+                .checked_sub(depinfo.len())
+                .expect("depinfo charge")
+                .checked_sub(remaining)
+                .expect("identity remainder");
+            let mut json = vec![b' '; json_length];
+            let prefix = b"{\"deps\":[]}";
+            json.get_mut(..prefix.len())
+                .expect("JSON room")
+                .copy_from_slice(prefix);
+            fs::write(&control, &json).expect("padded JSON");
+            fs::write(&identity, &identity_bytes).expect("identity stimulus");
+            let library = fixture
+                .donor
+                .join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result
+                    .expect_err("identity exceeds remaining aggregate")
+                    .to_string(),
+                "dependency aggregate control bytes exhausted"
+            );
+            assert_eq!(
+                fs::symlink_metadata(&fixture.worker)
+                    .expect_err("no private root")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG"))
+                    .expect_err("no private tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(control).expect("JSON retained"), json);
+            assert_eq!(
+                fs::read(identity).expect("identity retained"),
+                identity_bytes
+            );
+            assert_eq!(fs::read(library).expect("library retained"), payload);
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                depinfo
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG"))
+                    .expect_err("no donor tag")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert!(
+                fs::symlink_metadata(&fixture.donor)
+                    .expect("donor retained")
+                    .is_dir()
+            );
+            assert!(
+                fs::symlink_metadata(fixture.owned.path())
+                    .expect("workspace retained")
+                    .is_dir()
+            );
+        }
+        #[test]
+        fn refuses_a_missing_indexed_fingerprint() {
+            let fixture = admission_fixture(HASH);
+            let before = fs::read(&fixture.depinfo).expect("depinfo before refusal");
+            fs::remove_dir_all(&fixture.control).expect("remove fingerprint");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("refused admission").to_string(),
+                "missing Cargo fingerprint"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                before
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+        }
+
+        #[test]
+        fn refuses_an_ambiguous_indexed_fingerprint() {
+            let fixture = admission_fixture(HASH);
+            let before = fs::read(&fixture.depinfo).expect("depinfo before refusal");
+            let duplicate = fixture
+                .donor
+                .join("debug/.fingerprint/other-dddddddddddddddd");
+            fs::create_dir_all(&duplicate).expect("second fingerprint directory");
+            let result = seed(
+                &fixture.donor,
+                &fixture.worker,
+                fixture.owned.path(),
+                &[fixture.source.path().to_path_buf()],
+            );
+            assert_eq!(
+                result.expect_err("refused admission").to_string(),
+                "ambiguous Cargo fingerprint"
+            );
+            assert_eq!(
+                fs::symlink_metadata(fixture.worker)
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(&fixture.depinfo).expect("depinfo retained"),
+                before
+            );
+            assert_eq!(
+                fs::read(fixture.source.path().join("lib.rs")).expect("source retained"),
+                b"pub fn value() -> u8 { 7 }"
+            );
+        }
+
+        #[test]
+        fn copies_every_indexed_unit() {
+            let count: u16 = 300;
+            let fixture = copies_every_indexed_unit_fixture(300);
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let worker = fixture.worker.clone();
+            let immutable = fixture.immutable;
+
+            seed(&donor, &worker, &root, &immutable).expect("bounded unique-unit index");
+            for index in 0..count {
+                let relative = format!("debug/deps/libu{index:07}-{index:016x}.rlib");
+                assert_eq!(
+                    fs::read(worker.join(&relative)).expect("each admitted unit"),
+                    b"dependency"
+                );
+                assert_eq!(
+                    fs::read(donor.join(relative)).expect("donor unchanged"),
+                    b"dependency"
+                );
+            }
+        }
+
+        #[test]
+        fn copies_immutable_leaf() {
+            let bytes: &[u8] = b"original";
+            let fixture = copies_immutable_leaf_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+
+            result.expect("eligible leaf beside a workspace test unit");
+            assert_eq!(
+                fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n"
+            );
+            assert_eq!(
+                fs::symlink_metadata(destination.join("debug/deps/workspace-000000000000abce.d"))
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::symlink_metadata(
+                    destination.join("debug/.fingerprint/workspace-000000000000abce")
+                )
+                .expect_err("no published entry")
+                .kind(),
+                ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::read(destination.join(artifact)).expect("private copy"),
+                bytes
+            );
+            fs::write(destination.join(artifact), b"changed").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn refuses_non_leaf_dependency() {
+            let bytes: &[u8] = b"original";
+            let fixture = refuses_non_leaf_dependency_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(
+                        fs::symlink_metadata(destination)
+                            .expect_err("no published entry")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn refuses_mutable_leaf() {
+            let bytes: &[u8] = b"original";
+            let fixture = refuses_mutable_leaf_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(
+                        fs::symlink_metadata(destination)
+                            .expect_err("no published entry")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn preserves_existing_leaf_destination() {
+            let bytes: &[u8] = b"original";
+            let fixture = preserves_existing_leaf_destination_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn refuses_mutable_non_leaf() {
+            let bytes: &[u8] = b"original";
+            let fixture = refuses_mutable_non_leaf_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(
+                        fs::symlink_metadata(destination)
+                            .expect_err("no published entry")
+                            .kind(),
+                        ErrorKind::NotFound
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn preserves_existing_non_leaf_destination() {
+            let bytes: &[u8] = b"original";
+            let fixture = preserves_existing_non_leaf_destination_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn preserves_existing_mutable_leaf_destination() {
+            let bytes: &[u8] = b"original";
+            let fixture = preserves_existing_mutable_leaf_destination_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+
+        #[test]
+        fn preserves_existing_mutable_non_leaf_destination() {
+            let bytes: &[u8] = b"original";
+            let fixture = preserves_existing_mutable_non_leaf_destination_fixture(b"original");
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let artifact = fixture.artifact;
+            let allowed = fixture.allowed.clone();
+
+            let result = seed(&donor, &destination, &root, &allowed);
+            {
+                result.expect_err("foreign input is refused");
+                {
+                    assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                }
+            }
+            assert_eq!(
+                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                bytes
+            );
+        }
+    }
+}
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    clippy::inline_modules,
+    reason = "generated caller contracts fail loudly on fixture errors"
+)]
+mod proptests {
+    mod immutable_roots {
+        use proptest::prelude::*;
+        use std::fs;
+
+        proptest! {
+            #[test]
+            fn captures_existing_sources_for_each_generated_home(name in "[a-z]{1,12}") {
+                let temporary = tempfile::tempdir().expect("Cargo home parent");
+                let home = temporary.path().join(name);
+                fs::create_dir_all(home.join("registry/src")).expect("registry");
+                prop_assert_eq!(super::super::immutable_roots(&home), vec![fs::canonicalize(home.join("registry/src")).expect("canonical registry")]);
+            }
+        }
+    }
+    mod seed {
+        use super::super::seed;
+        use super::super::tests::seed::*;
+        #[cfg(unix)]
+        use alloc::collections::BTreeSet;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use std::fs;
+        use std::io::ErrorKind;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        const MAX_INDEXED_UNITS: u16 = 260;
+        const HASH: u64 = 0xdddd_dddd_dddd_dddd;
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_destination_without_parent_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_destination_without_parent_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_destination_without_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_destination_without_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_aliased_source_root_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_aliased_source_root_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_file_source_root_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_file_source_root_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_file_workspace_root_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_file_workspace_root_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_source_root_with_space_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_source_root_with_space_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_source_root_with_colon_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_source_root_with_colon_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_source_root_with_backslash_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_source_root_with_backslash_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_ancestor_destination_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_ancestor_destination_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_descendant_destination_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_descendant_destination_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_absent_dependency_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_absent_dependency_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_absent_fingerprint_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_absent_fingerprint_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_file_dependency_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_file_dependency_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_symlink_dependency_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_symlink_dependency_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_file_fingerprint_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_file_fingerprint_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_symlink_fingerprint_container_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_symlink_fingerprint_container_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_unicode_depinfo_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_non_unicode_depinfo_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_depinfo_without_hash_separator_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_depinfo_without_hash_separator_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_short_depinfo_hash_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_short_depinfo_hash_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_hex_depinfo_hash_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_non_hex_depinfo_hash_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_duplicate_unit_hash_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_duplicate_unit_hash_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_malformed_fingerprint_json_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_malformed_fingerprint_json_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_array_dependency_graph_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_non_array_dependency_graph_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_short_unit_identity_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_short_unit_identity_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_hex_unit_identity_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_non_hex_unit_identity_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_dynamic_library_sibling_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_dynamic_library_sibling_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_absent_library_payloads_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_absent_library_payloads_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_directory_library_payload_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_directory_library_payload_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_unknown_control_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_unknown_control_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_unicode_control_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_non_unicode_control_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_directory_optional_control_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_directory_optional_control_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_unsupported_target_directory_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_unsupported_target_directory_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_file_fingerprint_entry_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_file_fingerprint_entry_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_symlink_fingerprint_entry_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_symlink_fingerprint_entry_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_absent_source_root_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_absent_source_root_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_oversized_destination_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_oversized_destination_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_oversized_library_name_for_each_unit_hash(hash in any::<u64>()) {
+                let fixture = seed_oversized_library_name_fixture(hash);
+
+                let result = seed(&fixture.admission.donor, &fixture.admission.worker, &fixture.workspace, &[fixture.admission.source.path().to_path_buf()]);
+
+                let error = result.expect_err("specific public seed refusal");
+                prop_assert_eq!(error.kind(), fixture.expected_kind);
+                prop_assert_eq!(error.to_string(), fixture.expected_error);
+                for frame in &fixture.frames.directories {
+                    let path = &frame.0;
+                    let names = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained directory kind").is_dir());
+                    let actual_names = fs::read_dir(path).expect("retained directory").map(|entry| entry.expect("entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_names, names);
+                }
+                for frame in &fixture.frames.files {
+                    let path = &frame.0;
+                    let bytes = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained file kind").is_file());
+                    let actual_bytes = fs::read(path).expect("retained file bytes");
+                    prop_assert_eq!(&actual_bytes, bytes);
+                }
+                for frame in &fixture.frames.links {
+                    let path = &frame.0;
+                    let target = &frame.1;
+                    prop_assert!(fs::symlink_metadata(path).expect("retained link kind").is_symlink());
+                    let actual_target = fs::read_link(path).expect("retained link target");
+                    prop_assert_eq!(&actual_target, target);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(2))]
+            #[test]
+            fn refuses_nonregular_depinfo_for_each_sampled_kind(arrange in prop::sample::select::<fn() -> DepinfoReadFixture>(vec![
+                directory_depinfo_read_fixture,
+                || {
+                    let admission = admission_fixture(HASH);
+                    let retained = admission.owned.path().join("retained-depinfo");
+                    fs::rename(&admission.depinfo, &retained).expect("retain valid depinfo bytes");
+                    symlink(&retained, &admission.depinfo).expect("symlink depinfo");
+                    DepinfoReadFixture {
+                        admission,
+                        kind: (false, false, true),
+                        link: Ok(retained),
+                        contents: Err(ErrorKind::NotADirectory),
+                    }
+                },
+            ])) {
+                let fixture = arrange();
+                let admission = &fixture.admission;
+                let frame = depinfo_read_frame(admission);
+                let allowed = [admission.source.path().to_path_buf()];
+
+                let result = seed(&admission.donor, &admission.worker, admission.owned.path(), &allowed);
+
+                let error = result.expect_err("nonregular depinfo must refuse before parsing");
+                prop_assert_eq!(error.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(error.to_string(), "control must be a regular file");
+                prop_assert_eq!(fs::symlink_metadata(&admission.worker).expect_err("no private target").kind(), ErrorKind::NotFound);
+                let metadata = fs::symlink_metadata(&admission.depinfo).expect("depinfo kind retained");
+                prop_assert_eq!((metadata.is_file(), metadata.is_dir(), metadata.file_type().is_symlink()), fixture.kind);
+                let link = fs::read_link(&admission.depinfo).map_err(|link_error| link_error.kind());
+                prop_assert_eq!(&link, &fixture.link);
+                let contents = fs::read_dir(&admission.depinfo).map(|entries| entries.map(|entry| entry.expect("depinfo entry").file_name()).collect::<BTreeSet<_>>()).map_err(|directory_error| directory_error.kind());
+                prop_assert_eq!(&contents, &fixture.contents);
+                for (path, bytes) in frame.files {
+                    prop_assert!(fs::symlink_metadata(&path).expect("input kind retained").is_file());
+                    prop_assert_eq!(fs::read(&path).expect("input bytes retained"), bytes);
+                }
+                for (path, expected_names) in frame.directories {
+                    prop_assert!(fs::symlink_metadata(&path).expect("directory kind retained").is_dir());
+                    let names = fs::read_dir(&path).expect("input directory retained").map(|entry| entry.expect("input entry").file_name()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(names, expected_names);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_identity_control_after_exhausting_aggregate_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let control = fixture.control.join("lib-dependency.json");
+            let identity = fixture.control.join("lib-dependency");
+            let mut identity_bytes = bytes;
+            identity_bytes.push(b'x');
+            let remaining = 0;
+            let json_length = limit.checked_sub(depinfo.len()).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
+            let mut json = vec![b' '; json_length];
+            let prefix = b"{\"deps\":[]}";
+            json.get_mut(..prefix.len()).expect("JSON room").copy_from_slice(prefix);
+            fs::write(&control, &json).expect("padded JSON");
+            fs::write(&identity, &identity_bytes).expect("identity stimulus");
+            let library = fixture.donor.join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("identity exceeds remaining aggregate").to_string(), "dependency aggregate control bytes exhausted");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no private root").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG")).expect_err("no private tag").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::read(control).expect("JSON retained"), json);
+            assert_eq!(fs::read(identity).expect("identity retained"), identity_bytes);
+            assert_eq!(fs::read(library).expect("library retained"), payload);
+            assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), depinfo);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag").kind(), ErrorKind::NotFound);
+            assert!(fs::symlink_metadata(&fixture.donor).expect("donor retained").is_dir());
+            assert!(fs::symlink_metadata(fixture.owned.path()).expect("workspace retained").is_dir());
+            }
+        }
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_identity_control_with_one_byte_short_aggregate_for_each_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let control = fixture.control.join("lib-dependency.json");
+            let identity = fixture.control.join("lib-dependency");
+            let mut identity_bytes = bytes;
+            identity_bytes.push(b'x');
+            let remaining = identity_bytes.len().checked_sub(1).expect("nonempty identity");
+            let json_length = limit.checked_sub(depinfo.len()).expect("depinfo charge").checked_sub(remaining).expect("identity remainder");
+            let mut json = vec![b' '; json_length];
+            let prefix = b"{\"deps\":[]}";
+            json.get_mut(..prefix.len()).expect("JSON room").copy_from_slice(prefix);
+            fs::write(&control, &json).expect("padded JSON");
+            fs::write(&identity, &identity_bytes).expect("identity stimulus");
+            let library = fixture.donor.join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("identity exceeds remaining aggregate").to_string(), "dependency aggregate control bytes exhausted");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no private root").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG")).expect_err("no private tag").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::read(control).expect("JSON retained"), json);
+            assert_eq!(fs::read(identity).expect("identity retained"), identity_bytes);
+            assert_eq!(fs::read(library).expect("library retained"), payload);
+            assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), depinfo);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag").kind(), ErrorKind::NotFound);
+            assert!(fs::symlink_metadata(&fixture.donor).expect("donor retained").is_dir());
+            assert!(fs::symlink_metadata(fixture.owned.path()).expect("workspace retained").is_dir());
+            }
+        }
+        proptest! {
+         #![proptest_config(Config::with_cases(16))]
+         #[test]
+         fn refuses_exact_control_aggregate_exhaustion_for_each_json_padding(padding in prop::sample::select(vec![b' ', b'\t', b'\r', b'\n'])) {
+        let fixture = super::super::tests::seed::control_budget_fixture(0);
+        let allowed = [fixture.immutable.path().to_path_buf()];
+        let mut control_before = fs::read(&fixture.control).expect("control before");
+        let prefix = b"{\"deps\":[]}";
+        control_before.get_mut(prefix.len()..).expect("trailing JSON padding").fill(padding);
+        fs::write(&fixture.control, &control_before).expect("generated valid JSON padding");
+        let depinfo = fixture.donor.join("debug/deps/dependency-000000000000abcd.d");
+        let depinfo_before = fs::read(&depinfo).expect("depinfo before");
+
+        let result = super::super::seed(&fixture.donor, &fixture.worker, &fixture.root, &allowed);
+
+        assert_eq!(result.expect_err("control admission").to_string(), "dependency aggregate control bytes exhausted");
+        assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("worker absent").kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read(&fixture.control).expect("donor control"), control_before);
+        assert_eq!(fs::read(depinfo).expect("depinfo preserved"), depinfo_before);
+        assert_eq!(fs::read(fixture.donor.join("debug/deps/libdependency-000000000000abcd.rlib")).expect("donor library"), b"dependency");
+        assert!(fs::symlink_metadata(&fixture.root).expect("root retained").is_dir());
+        assert!(fs::symlink_metadata(&fixture.donor).expect("donor retained").is_dir());
+        assert_eq!(fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG")).expect_err("no worker tag").kind(), ErrorKind::NotFound);
+
+         }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(16))]
+         #[test]
+         fn refuses_individual_control_ceiling_plus_one_for_each_json_padding(padding in prop::sample::select(vec![b' ', b'\t', b'\r', b'\n'])) {
+        let fixture = super::super::tests::seed::control_budget_fixture(1);
+        let allowed = [fixture.immutable.path().to_path_buf()];
+        let mut control_before = fs::read(&fixture.control).expect("control before");
+        let prefix = b"{\"deps\":[]}";
+        control_before.get_mut(prefix.len()..).expect("trailing JSON padding").fill(padding);
+        fs::write(&fixture.control, &control_before).expect("generated valid JSON padding");
+        let depinfo = fixture.donor.join("debug/deps/dependency-000000000000abcd.d");
+        let depinfo_before = fs::read(&depinfo).expect("depinfo before");
+
+        let result = super::super::seed(&fixture.donor, &fixture.worker, &fixture.root, &allowed);
+
+        assert_eq!(result.expect_err("control admission").to_string(), "control exceeds read bound");
+        assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("worker absent").kind(), ErrorKind::NotFound);
+        assert_eq!(fs::read(&fixture.control).expect("donor control"), control_before);
+        assert_eq!(fs::read(depinfo).expect("depinfo preserved"), depinfo_before);
+        assert_eq!(fs::read(fixture.donor.join("debug/deps/libdependency-000000000000abcd.rlib")).expect("donor library"), b"dependency");
+        assert!(fs::symlink_metadata(&fixture.root).expect("root retained").is_dir());
+        assert!(fs::symlink_metadata(&fixture.donor).expect("donor retained").is_dir());
+        assert_eq!(fs::symlink_metadata(fixture.worker.join("CACHEDIR.TAG")).expect_err("no worker tag").kind(), ErrorKind::NotFound);
+
+         }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn admits_exact_aggregate_control_bytes_for_each_opaque_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let controls = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency")];
+            let controls_before = controls.map(|path| { let control_bytes = fs::read(&path).expect("control frame"); (path, control_bytes) });
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let charged = controls_before.iter().map(|control| control.1.len()).sum::<usize>().checked_mul(2).and_then(|control_length| depinfo.len().checked_add(control_length)).expect("small fixture controls");
+            let opaque = fixture.control.join("output-lib-dependency");
+            let mut expected = vec![0; limit.checked_sub(charged).expect("room for opaque control")];
+            expected.get_mut(..bytes.len()).expect("generated prefix fits").copy_from_slice(&bytes);
+            fs::write(&opaque, &expected).expect("opaque control");
+            let library = fixture.donor.join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            result.expect("exact aggregate admitted");
+            assert_eq!(fs::read(fixture.worker.join("debug/.fingerprint/dependency-dddddddddddddddd/output-lib-dependency")).expect("private opaque copy"), expected);
+            assert_eq!(fs::read(fixture.worker.join("debug/deps/libdependency-dddddddddddddddd.rlib")).expect("private library"), payload);
+            assert_eq!(fs::read(fixture.worker.join("debug/deps/dependency-dddddddddddddddd.d")).expect("private depinfo"), depinfo);
+            assert_eq!(fs::read(fixture.worker.join("CACHEDIR.TAG")).expect("private tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+            for control in &controls_before { let path = &control.0; let expected_bytes = &control.1; let relative = path.strip_prefix(&fixture.donor).expect("relative control"); assert_eq!(fs::read(fixture.worker.join(relative)).expect("private control"), *expected_bytes); }
+            for (path, expected_bytes) in controls_before { assert_eq!(fs::read(path).expect("unchanged control"), expected_bytes); }
+            assert_eq!(fs::read(opaque).expect("unchanged opaque"), expected);
+            assert_eq!(fs::read(library).expect("unchanged library"), payload);
+            assert_eq!(fs::read(&fixture.depinfo).expect("unchanged depinfo"), depinfo);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("unchanged source"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_aggregate_control_byte_after_ceiling_for_each_opaque_payload(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let fixture = admission_fixture(HASH);
+            let limit: usize = 8 * 1024 * 1024;
+            let controls = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency")];
+            let controls_before = controls.map(|path| { let control_bytes = fs::read(&path).expect("control frame"); (path, control_bytes) });
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let charged = controls_before.iter().map(|control| control.1.len()).sum::<usize>().checked_mul(2).and_then(|control_length| depinfo.len().checked_add(control_length)).expect("small fixture controls");
+            let opaque = fixture.control.join("output-lib-dependency");
+            let mut expected = vec![0; limit.checked_sub(charged).and_then(|remaining| remaining.checked_add(1)).expect("room plus sentinel")];
+            expected.get_mut(..bytes.len()).expect("generated prefix fits").copy_from_slice(&bytes);
+            fs::write(&opaque, &expected).expect("opaque control");
+            let library = fixture.donor.join("debug/deps/libdependency-dddddddddddddddd.rlib");
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("one byte beyond aggregate").to_string(), "dependency aggregate control bytes exhausted");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no worker").kind(), ErrorKind::NotFound);
+            for (path, expected_bytes) in controls_before { assert_eq!(fs::read(path).expect("unchanged control"), expected_bytes); }
+            assert_eq!(fs::read(opaque).expect("unchanged opaque"), expected);
+            assert_eq!(fs::read(library).expect("unchanged library"), payload);
+            assert_eq!(fs::read(&fixture.depinfo).expect("unchanged depinfo"), depinfo);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("unchanged source"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_nonregular_library_control_for_each_unit_hash(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let hash = HASH;
+            let fixture = admission_fixture(hash);
+            let control = fixture.control.join("lib-dependency.json");
+            fs::write(&control, &bytes).expect("generated control bytes");
+            let original = fs::read(&control).expect("original control");
+            fs::remove_file(&control).expect("remove regular control");
+            fs::create_dir_all(&control).expect("directory control");
+            let retained_control = control.join("retained");
+            fs::write(&retained_control, &original).expect("retain original");
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let library = fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib"));
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("nonregular control refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published target").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::read(retained_control).expect("original control retained"), original);
+            assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), depinfo);
+            assert_eq!(fs::read(library).expect("payload retained"), payload);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            assert!(fs::symlink_metadata(control).expect("control kind retained").is_dir());
+            }
+        }
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_symlinked_library_control_for_each_unit_hash(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+            let hash = HASH;
+            let fixture = admission_fixture(hash);
+            let control = fixture.control.join("lib-dependency.json");
+            fs::write(&control, &bytes).expect("generated control bytes");
+            let original = fs::read(&control).expect("original control");
+            let retained_control = fixture.control.join("original.json");
+            fs::rename(&control, &retained_control).expect("retain original");
+            symlink(&retained_control, &control).expect("control alias");
+            let depinfo = fs::read(&fixture.depinfo).expect("depinfo frame");
+            let library = fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib"));
+            let payload = fs::read(&library).expect("payload frame");
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("nonregular control refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "control must be a regular file");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published target").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::read(retained_control).expect("original control retained"), original);
+            assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), depinfo);
+            assert_eq!(fs::read(library).expect("payload retained"), payload);
+            assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            assert!(fs::symlink_metadata(control).expect("control kind retained").is_symlink());
+            }
+        }
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_non_unicode_depinfo_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = vec![255];
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "non-Unicode Cargo depinfo");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_backslash_depinfo_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"\\".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_comment_depinfo_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"# unsupported".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_tab_depinfo_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"\t".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf depinfo");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_missing_rule_delimiter_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"missing delimiter".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "missing rule delimiter");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_empty_rule_target_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b": source".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_space_in_rule_target_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"a b: source".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_colon_in_dependencies_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"producer: source:other".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf rule");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_relative_phony_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = b"relative:".to_vec();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_foreign_phony_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}:", fixture.owned.path().display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_aliased_phony_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let alias = fixture.owned.path().join("source-alias");
+            symlink(fixture.source.path(), &alias).expect("alias");
+            let document = format!("{}:", alias.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_foreign_producer_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("foreign: {}", fixture.source.path().join("lib.rs").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported leaf producer");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_missing_source_delimiter_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}:source", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "unsupported source delimiter");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_empty_source_word_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}:  source", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "empty source path");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_missing_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}: {}", fixture.depinfo.display(), fixture.source.path().join("missing").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_relative_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}: .", fixture.depinfo.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_aliased_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let alias = fixture.owned.path().join("source-alias");
+            symlink(fixture.source.path(), &alias).expect("alias");
+            let document = format!("{}: {}", fixture.depinfo.display(), alias.join("lib.rs").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_workspace_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let workspace_source = fixture.owned.path().join("lib.rs");
+            fs::write(&workspace_source, b"workspace").expect("workspace source");
+            let document = format!("{}: {}", fixture.depinfo.display(), workspace_source.display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf(), fixture.owned.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            assert_eq!(fs::read(workspace_source).expect("mutable workspace source retained"), b"workspace");
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_donor_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let workspace = tempfile::tempdir().expect("separate workspace");
+            let workspace_path = fs::canonicalize(workspace.path()).expect("workspace root");
+            let document = format!("{}: {}", fixture.depinfo.display(), fixture.donor.join("debug/deps").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, &workspace_path, &[fixture.source.path().to_path_buf(), fixture.donor.clone()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_unallowlisted_source_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let workspace = tempfile::tempdir().expect("separate workspace");
+            let workspace_path = fs::canonicalize(workspace.path()).expect("workspace root");
+            let document = format!("{}: {}", fixture.depinfo.display(), fixture.owned.path().display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, &workspace_path, &[fixture.source.path().to_path_buf()]);
+            assert_eq!(result.expect_err("no admitted payload").to_string(), "no relocatable dependency units");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_source_free_depinfo_for_each_unit_hash(hash in any::<u64>()) {
+            let fixture = admission_fixture(hash);
+            let document = format!("{}:", fixture.source.path().join("lib.rs").display()).into_bytes();
+            fs::write(&fixture.depinfo, &document).expect("arranged control");
+            let retained = [fixture.control.join("lib-dependency.json"), fixture.control.join("lib-dependency"), fixture.donor.join(format!("debug/deps/libdependency-{hash:016x}.rlib")), fixture.source.path().join("lib.rs")].map(|path| { let bytes = fs::read(&path).expect("retained input"); (path, bytes) });
+            let result = seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+            let error = result.expect_err("invalid control");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "depinfo contains no source rules");
+            assert_eq!(fs::symlink_metadata(&fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+            for (path, bytes) in retained { assert_eq!(fs::read(path).expect("retained input"), bytes); }
+            assert_eq!(fs::read(&fixture.depinfo).expect("retained control"), document);
+            assert_eq!(fs::symlink_metadata(fixture.donor.join("CACHEDIR.TAG")).expect_err("no donor tag publication").kind(), ErrorKind::NotFound);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_a_missing_indexed_fingerprint(hash in any::<u64>()) {
+                let fixture = super::super::tests::seed::admission_fixture(hash);
+                let before = fs::read(&fixture.depinfo).expect("depinfo before refusal");
+                fs::remove_dir_all(&fixture.control).expect("remove fingerprint");
+                let result = super::super::seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+                assert_eq!(result.expect_err("refused admission").to_string(), "missing Cargo fingerprint");
+                assert_eq!(fs::symlink_metadata(fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), before);
+                assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn refuses_an_ambiguous_indexed_fingerprint(hash in any::<u64>()) {
+                let fixture = super::super::tests::seed::admission_fixture(hash);
+                let before = fs::read(&fixture.depinfo).expect("depinfo before refusal");
+                let duplicate = fixture.donor.join(format!("debug/.fingerprint/other-{hash:016x}"));
+                fs::create_dir_all(&duplicate).expect("second fingerprint directory");
+                let result = super::super::seed(&fixture.donor, &fixture.worker, fixture.owned.path(), &[fixture.source.path().to_path_buf()]);
+                assert_eq!(result.expect_err("refused admission").to_string(), "ambiguous Cargo fingerprint");
+                assert_eq!(fs::symlink_metadata(fixture.worker).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                assert_eq!(fs::read(&fixture.depinfo).expect("depinfo retained"), before);
+                assert_eq!(fs::read(fixture.source.path().join("lib.rs")).expect("source retained"), b"pub fn value() -> u8 { 7 }");
+            }
+        }
+
+        proptest! {
+         #![proptest_config(Config::with_cases(2))]
+         #[test]
+         fn copies_every_indexed_unit_for_each_generated_input(count in 257..=MAX_INDEXED_UNITS) {
+        let fixture = copies_every_indexed_unit_fixture(count);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let worker = fixture.worker.clone();
+        let immutable = fixture.immutable;
+
+        seed(&donor, &worker, &root, &immutable).expect("bounded unique-unit index");
+                    for index in 0..count {
+                        let relative = format!("debug/deps/libu{index:07}-{index:016x}.rlib");
+                        assert_eq!(
+                            fs::read(worker.join(&relative)).expect("each admitted unit"),
+                            b"dependency"
+                        );
+                        assert_eq!(
+                            fs::read(donor.join(relative)).expect("donor unchanged"),
+                            b"dependency"
+                        );
+                    }
+
+         }
+        }
+
+        proptest! {
+                 #[test]
+                 fn copies_immutable_leaf_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+                let fixture = copies_immutable_leaf_fixture(&bytes);
+                let root = fixture.root.clone();
+                let donor = fixture.donor.clone();
+                let destination = fixture.destination.clone();
+                let artifact = fixture.artifact;
+                let allowed = fixture.allowed.clone();
+
+                let result = seed(&donor, &destination, &root, &allowed);
+
+                                result.expect("eligible leaf beside a workspace test unit");
+        assert_eq!(fs::read(destination.join("CACHEDIR.TAG")).expect("published target tag"), b"Signature: 8a477f597d28d172789f06886806bc55\n");
+                                assert_eq!(fs::symlink_metadata(destination
+                                        .join("debug/deps/workspace-000000000000abce.d")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                                assert_eq!(fs::symlink_metadata(destination
+                                        .join("debug/.fingerprint/workspace-000000000000abce")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                                assert_eq!(
+                                    fs::read(destination.join(artifact)).expect("private copy"),
+                                    bytes
+                                );
+                                fs::write(destination.join(artifact), b"changed").expect("private write");
+                            assert_eq!(
+                                fs::read(donor.join(artifact)).expect("unchanged donor"),
+                                bytes
+                            );
+
+                 }
+                }
+
+        proptest! {
+         #[test]
+         fn refuses_non_leaf_dependency_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = refuses_non_leaf_dependency_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_mutable_leaf_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = refuses_mutable_leaf_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn preserves_existing_leaf_destination_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = preserves_existing_leaf_destination_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn refuses_mutable_non_leaf_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = refuses_mutable_non_leaf_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::symlink_metadata(destination).expect_err("no published entry").kind(), ErrorKind::NotFound);
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn preserves_existing_non_leaf_destination_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = preserves_existing_non_leaf_destination_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn preserves_existing_mutable_leaf_destination_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = preserves_existing_mutable_leaf_destination_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn preserves_existing_mutable_non_leaf_destination_for_each_generated_input(bytes in prop::collection::vec(any::<u8>(), 0..80)) {
+        let fixture = preserves_existing_mutable_non_leaf_destination_fixture(&bytes);
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let artifact = fixture.artifact;
+        let allowed = fixture.allowed.clone();
+
+        let result = seed(&donor, &destination, &root, &allowed);
+                    {
+                        result.expect_err("foreign input is refused");
+                        {
+                            assert_eq!(fs::read(&destination).expect("preserved"), b"preserved");
+                        }
+                    }
+                    assert_eq!(
+                        fs::read(donor.join(artifact)).expect("unchanged donor"),
+                        bytes
+                    );
+
+         }
+        }
+    }
+}
