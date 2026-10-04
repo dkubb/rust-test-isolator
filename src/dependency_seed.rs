@@ -231,10 +231,6 @@ pub(crate) fn seed(
     clippy::return_and_then,
     reason = "filesystem errors are delegated without separate race-dependent branches"
 )]
-#[expect(
-    clippy::single_call_fn,
-    reason = "profile admission owns paired container lookup"
-)]
 fn paired_containers(deps: &Path, fingerprints: &Path) -> io::Result<bool> {
     deps.try_exists().and_then(|present| {
         if present {
@@ -483,21 +479,44 @@ fn canonical_roots<'destination>(
     Ok((parent, canonical_source, canonical_workspace))
 }
 
-/// Discovers legacy debug profiles at the target root and beneath target triples.
+/// Discovers only the dependency profile layouts supported by this prefix.
 #[expect(
     clippy::single_call_fn,
     reason = "seed owns dependency profile discovery"
+)]
+#[expect(
+    clippy::return_and_then,
+    reason = "filesystem errors are delegated without separate race-dependent branches"
 )]
 fn dependency_profiles(
     source: &Path,
     profiles: &mut Vec<PathBuf>,
     budget: &mut TargetBudget<'_>,
 ) -> io::Result<()> {
-    profiles.push(source.join("debug"));
-    budget.read_directory(source).map(|entries| {
+    let mut discovered = BTreeSet::from([source.join("debug")]);
+    budget.read_directory(source).and_then(|entries| {
         for entry in entries {
-            let candidate = entry.path();
-            if candidate
+            let path = entry.path();
+            if matches!(
+                entry.file_name().to_str(),
+                Some("build" | "incremental" | "tmp" | "examples" | "nextest" | "mutants.out")
+            ) {
+                continue;
+            }
+            entry.file_type().and_then(|kind| {
+                if kind.is_dir() {
+                    paired_containers(&path.join("deps"), &path.join(".fingerprint")).map(
+                        |present| {
+                            if present {
+                                discovered.insert(path.clone());
+                            }
+                        },
+                    )
+                } else {
+                    Ok(())
+                }
+            })?;
+            if path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
@@ -507,9 +526,11 @@ fn dependency_profiles(
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
                 })
             {
-                profiles.push(candidate.join("debug"));
+                discovered.insert(path.join("debug"));
             }
         }
+        profiles.extend(discovered);
+        Ok(())
     })
 }
 
@@ -975,6 +996,16 @@ mod tests {
             pub destination: PathBuf,
             pub document: String,
             pub donor: PathBuf,
+            pub origin: tempfile::TempDir,
+            pub root: PathBuf,
+        }
+
+        pub(in crate::dependency_seed) struct LayoutFixture {
+            pub _profile: PathBuf,
+            pub _temporary: tempfile::TempDir,
+            pub destination: PathBuf,
+            pub donor: PathBuf,
+            pub generated: tempfile::TempDir,
             pub origin: tempfile::TempDir,
             pub root: PathBuf,
         }
@@ -11560,6 +11591,171 @@ mod tests {
                 b"dependency"
             );
         }
+
+        pub(in crate::dependency_seed) fn copies_release_profile_fixture() -> LayoutFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let profile = donor.join("release");
+            fs::create_dir_all(profile.parent().expect("profile parent")).expect("parents");
+            fs::rename(donor.join("debug"), &profile).expect("profile layout");
+            let depinfo = profile.join("deps/origin-cccccccccccccccc.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug").display().to_string(),
+                    &profile.display().to_string(),
+                ),
+            )
+            .expect("native layout producers");
+            let generated_root = donor.join("generated");
+            let generated =
+                fixture_unit(&generated_root, "generated", "dddddddddddddddd", &[], false);
+            let generated_profile = donor.join("build");
+            fs::rename(generated_root.join("debug"), &generated_profile)
+                .expect("direct generated profile");
+            let generated_depinfo = generated_profile.join("deps/generated-dddddddddddddddd.d");
+            let generated_document =
+                fs::read_to_string(&generated_depinfo).expect("generated depinfo");
+            fs::write(
+                &generated_depinfo,
+                generated_document.replace(
+                    &generated_root.join("debug").display().to_string(),
+                    &generated_profile.display().to_string(),
+                ),
+            )
+            .expect("generated producer paths");
+            LayoutFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                _profile: profile,
+                generated,
+            }
+        }
+
+        pub(in crate::dependency_seed) fn copies_custom_profile_fixture() -> LayoutFixture {
+            let temporary = tempfile::tempdir().expect("fixture");
+            let root = fs::canonicalize(temporary.path()).expect("canonical fixture");
+            let donor = root.join("donor");
+            let destination = root.join("destination");
+            let origin = fixture_unit(&donor, "origin", "cccccccccccccccc", &[], false);
+            let profile = donor.join("custom-profile");
+            fs::create_dir_all(profile.parent().expect("profile parent")).expect("parents");
+            fs::rename(donor.join("debug"), &profile).expect("profile layout");
+            let depinfo = profile.join("deps/origin-cccccccccccccccc.d");
+            let document = fs::read_to_string(&depinfo).expect("depinfo");
+            fs::write(
+                &depinfo,
+                document.replace(
+                    &donor.join("debug").display().to_string(),
+                    &profile.display().to_string(),
+                ),
+            )
+            .expect("native layout producers");
+            let generated_root = donor.join("generated");
+            let generated =
+                fixture_unit(&generated_root, "generated", "dddddddddddddddd", &[], false);
+            let generated_profile = donor.join("build");
+            fs::rename(generated_root.join("debug"), &generated_profile)
+                .expect("direct generated profile");
+            let generated_depinfo = generated_profile.join("deps/generated-dddddddddddddddd.d");
+            let generated_document =
+                fs::read_to_string(&generated_depinfo).expect("generated depinfo");
+            fs::write(
+                &generated_depinfo,
+                generated_document.replace(
+                    &generated_root.join("debug").display().to_string(),
+                    &generated_profile.display().to_string(),
+                ),
+            )
+            .expect("generated producer paths");
+            LayoutFixture {
+                _temporary: temporary,
+                root,
+                donor,
+                destination,
+                origin,
+                _profile: profile,
+                generated,
+            }
+        }
+
+        #[test]
+        fn copies_release_profile() {
+            let fixture = copies_release_profile_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let generated = &fixture.generated;
+
+            seed(
+                &donor,
+                &destination,
+                &root,
+                &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+            )
+            .expect("nested profile");
+            let library = PathBuf::from("release").join("deps/liborigin-cccccccccccccccc.rlib");
+            assert_eq!(
+                fs::read(destination.join(&library)).expect("retained library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(destination.join("build"))
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            fs::write(destination.join(&library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(&library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
+
+        #[test]
+        fn copies_custom_profile() {
+            let fixture = copies_custom_profile_fixture();
+            let root = fixture.root.clone();
+            let donor = fixture.donor.clone();
+            let destination = fixture.destination.clone();
+            let origin = &fixture.origin;
+            let generated = &fixture.generated;
+
+            seed(
+                &donor,
+                &destination,
+                &root,
+                &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+            )
+            .expect("nested profile");
+            let library =
+                PathBuf::from("custom-profile").join("deps/liborigin-cccccccccccccccc.rlib");
+            assert_eq!(
+                fs::read(destination.join(&library)).expect("retained library"),
+                b"dependency"
+            );
+            assert_eq!(
+                fs::symlink_metadata(destination.join("build"))
+                    .expect_err("no published entry")
+                    .kind(),
+                ErrorKind::NotFound
+            );
+
+            fs::write(destination.join(&library), b"private").expect("private write");
+            assert_eq!(
+                fs::read(donor.join(&library)).expect("unchanged donor"),
+                b"dependency"
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -11594,6 +11790,8 @@ mod proptests {
         use std::io::ErrorKind;
         #[cfg(unix)]
         use std::os::unix::fs::symlink;
+
+        use std::path::PathBuf;
         const MAX_INDEXED_UNITS: u16 = 260;
         const HASH: u64 = 0xdddd_dddd_dddd_dddd;
         #[cfg(unix)]
@@ -14865,5 +15063,71 @@ mod proptests {
 
                  }
                 }
+
+        proptest! {
+         #[test]
+         fn copies_release_profile_for_each_layout(_layout in prop::sample::select(vec!["release"])) {
+        let fixture = copies_release_profile_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let generated = &fixture.generated;
+
+        seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+                    )
+                    .expect("nested profile");
+                    let library = PathBuf::from("release").join("deps/liborigin-cccccccccccccccc.rlib");
+                    assert_eq!(
+                        fs::read(destination.join(&library)).expect("retained library"),
+                        b"dependency"
+                    );
+                    assert_eq!(fs::symlink_metadata(destination.join("build")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+
+                    fs::write(destination.join(&library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(&library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
+
+        proptest! {
+         #[test]
+         fn copies_custom_profile_for_each_layout(_layout in prop::sample::select(vec!["custom-profile"])) {
+        let fixture = copies_custom_profile_fixture();
+        let root = fixture.root.clone();
+        let donor = fixture.donor.clone();
+        let destination = fixture.destination.clone();
+        let origin = &fixture.origin;
+        let generated = &fixture.generated;
+
+        seed(
+                        &donor,
+                        &destination,
+                        &root,
+                        &[origin.path().to_path_buf(), generated.path().to_path_buf()],
+                    )
+                    .expect("nested profile");
+                    let library = PathBuf::from("custom-profile").join("deps/liborigin-cccccccccccccccc.rlib");
+                    assert_eq!(
+                        fs::read(destination.join(&library)).expect("retained library"),
+                        b"dependency"
+                    );
+                    assert_eq!(fs::symlink_metadata(destination.join("build")).expect_err("no published entry").kind(), ErrorKind::NotFound);
+
+                    fs::write(destination.join(&library), b"private").expect("private write");
+                    assert_eq!(
+                        fs::read(donor.join(&library)).expect("unchanged donor"),
+                        b"dependency"
+                    );
+
+         }
+        }
     }
 }
