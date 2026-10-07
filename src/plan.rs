@@ -663,10 +663,22 @@ fn require_exact_probe(
     })
 }
 
-/// Refuses a tool table without the exact compiler and runner identities.
-fn require_common_tools(versions: &ToolVersions) -> Result<(), Error> {
-    require_exact_probe(versions, ToolName::Cargo, SUPPORTED_CARGO, "every")?;
-    require_exact_probe(versions, ToolName::Rustc, SUPPORTED_COMPILER, "every")?;
+/// Refuses a tool table without a matching exact Cargo/compiler pair and runner.
+///
+/// # Errors
+///
+/// Returns a tooling refusal for missing, drifted, or mixed tool identities.
+pub(crate) fn require_common_tools(versions: &ToolVersions) -> Result<(), Error> {
+    let (cargo, compiler) = if versions
+        .version(ToolName::Rustc)
+        .is_some_and(|version| version.pre_release.is_some())
+    {
+        (SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER)
+    } else {
+        (SUPPORTED_CARGO, SUPPORTED_COMPILER)
+    };
+    require_exact_probe(versions, ToolName::Cargo, cargo, "every")?;
+    require_exact_probe(versions, ToolName::Rustc, compiler, "every")?;
     require_exact_probe(
         versions,
         ToolName::CargoNextest,
@@ -872,13 +884,16 @@ mod tests {
         .expect("the cross-package fixture set must build")
     }
 
-    /// The pinned tool table.
+    /// The pinned stable tool table.
     pub(super) fn versions() -> ToolVersions {
+        versions_with_common(super::SUPPORTED_CARGO, super::SUPPORTED_COMPILER)
+    }
+
+    /// A tool table with explicit common Cargo and compiler identities.
+    pub(super) fn versions_with_common(cargo: &str, compiler: &str) -> ToolVersions {
         ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
-                .expect("the Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
-                .expect("the compiler probe must parse"),
+            ToolProbe::parse(ToolName::Cargo, cargo).expect("the Cargo probe must parse"),
+            ToolProbe::parse(ToolName::Rustc, compiler).expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,
                 "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
@@ -1639,6 +1654,38 @@ mod tests {
         }
     }
 
+    mod require_common_tools {
+        use super::super::{
+            SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER, SUPPORTED_CARGO, SUPPORTED_COMPILER,
+            require_common_tools,
+        };
+        use super::versions_with_common;
+
+        #[test]
+        fn accepts_only_matching_exact_stable_or_branch_coverage_pairs() {
+            for (cargo, compiler, accepted) in [
+                (SUPPORTED_CARGO, SUPPORTED_COMPILER, true),
+                (SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER, true),
+                (SUPPORTED_CARGO, SUPPORTED_BRANCH_COMPILER, false),
+                (SUPPORTED_BRANCH_CARGO, SUPPORTED_COMPILER, false),
+                (
+                    SUPPORTED_BRANCH_CARGO,
+                    "rustc 1.100.0-nightly (aaaaaaaaa 2026-09-02)",
+                    false,
+                ),
+                (
+                    "cargo 1.100.0-nightly (aaaaaaaaa 2026-09-02)",
+                    SUPPORTED_BRANCH_COMPILER,
+                    false,
+                ),
+            ] {
+                let versions = versions_with_common(cargo, compiler);
+
+                assert_eq!(require_common_tools(&versions).is_ok(), accepted);
+            }
+        }
+    }
+
     mod task_root_name {
         use super::super::task_root_name;
         use super::{contracts, jobs, target, versions};
@@ -1741,7 +1788,7 @@ mod proptests {
     /// The `plan_default` contract.
     mod plan_default {
         use crate::model::task::JobLimit;
-        use crate::plan::{plan_default, tests};
+        use crate::plan::{SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER, plan_default, tests};
         use core::num::NonZeroUsize;
         use proptest::bool::ANY as ANY_BOOL;
         use proptest::prelude::{prop_assert_eq, proptest};
@@ -1751,9 +1798,10 @@ mod proptests {
 
         proptest! {
             #[test]
-            fn accepts_the_required_stable_patch_for_every_execution_policy(
+            fn accepts_either_exact_toolchain_for_every_execution_policy(
                 generated_jobs in 1..=MAX_JOBS,
                 fail_fast in ANY_BOOL,
+                nightly in ANY_BOOL,
             ) {
                 let targets = vec![tests::target("beta", "describe")];
                 let mapped = tests::contracts(&targets);
@@ -1763,14 +1811,19 @@ mod proptests {
                 )
                 .expect("the generated job limit is valid");
 
+                let versions = if nightly {
+                    tests::versions_with_common(SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER)
+                } else {
+                    tests::versions()
+                };
                 let plan = plan_default(
                     &targets,
                     &mapped,
-                    &tests::versions(),
+                    &versions,
                     job_limit,
                     fail_fast,
                 )
-                .expect("the required stable patch release should plan");
+                .expect("either exact supported toolchain should plan");
 
                 prop_assert_eq!((plan.jobs(), plan.fail_fast()), (job_limit, fail_fast));
             }

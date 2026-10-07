@@ -6294,9 +6294,13 @@ fn coverage_tool_probes(
 
 /// Builds one exact tool table while retaining its verification mode.
 fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersions, Error> {
-    ToolVersions::from_probes(probes).map_err(|source| Error::Tooling {
+    let versions = ToolVersions::from_probes(probes).map_err(|source| Error::Tooling {
         detail: format!("the exact {mode} tool table is unusable: {source}"),
-    })
+    })?;
+    plan::require_common_tools(&versions).map_err(|source| Error::Tooling {
+        detail: format!("the exact {mode} common tool pair is unusable: {source}"),
+    })?;
+    Ok(versions)
 }
 
 /// Proves Cargo before trusting its external lockfile interface.
@@ -6315,13 +6319,17 @@ fn exact_cargo_version(
         cancellation,
     )?;
     found.project(|stdout| {
-        if stdout.lines().next() == Some(plan::SUPPORTED_CARGO) {
+        if matches!(
+            stdout.lines().next(),
+            Some(plan::SUPPORTED_CARGO | plan::SUPPORTED_BRANCH_CARGO)
+        ) {
             Ok(())
         } else {
             Err(Error::Tooling {
                 detail: format!(
-                    "Cargo has an unsupported exact identity; expected {}",
-                    plan::SUPPORTED_CARGO
+                    "Cargo has an unsupported exact identity; expected {} or {}",
+                    plan::SUPPORTED_CARGO,
+                    plan::SUPPORTED_BRANCH_CARGO
                 ),
             })
         }
@@ -6455,7 +6463,18 @@ fn exact_tool_probe(
         let expected = ToolProbe::parse(tool, supported).map_err(|source| Error::Tooling {
             detail: format!("the supported {tool} probe is unusable: {source}"),
         })?;
-        if found == expected {
+        let alternate = match tool {
+            ToolName::Cargo => Some(plan::SUPPORTED_BRANCH_CARGO),
+            ToolName::Rustc => Some(plan::SUPPORTED_BRANCH_COMPILER),
+            ToolName::CargoBranchCoverage
+            | ToolName::RustcBranchCoverage
+            | ToolName::CargoNextest
+            | ToolName::CargoLlvmCov
+            | ToolName::CargoMutants => None,
+        };
+        let matches_alternate = alternate
+            .is_some_and(|report| ToolProbe::parse(tool, report).is_ok_and(|probe| found == probe));
+        if found == expected || matches_alternate {
             return Ok(found);
         }
         Err(Error::Tooling {
@@ -9159,6 +9178,7 @@ mod tests {
         use crate::cli::{Mode, Workflow};
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe};
         use crate::model::task::{Capture, JobLimit, Observation};
+        use crate::plan::{SUPPORTED_BRANCH_CARGO, SUPPORTED_BRANCH_COMPILER};
         use crate::process::{
             CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
             ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
@@ -9748,6 +9768,76 @@ mod tests {
                 );
 
                 assert_eq!(rendered, expected);
+            }
+        }
+
+        #[test]
+        fn refuses_mixed_common_toolchains_before_inventory_in_every_workflow() {
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)\n",
+                refuses: None,
+            };
+            for workflow in [
+                Workflow::Test,
+                Workflow::Coverage,
+                Workflow::Mutation,
+                Workflow::CoverageMutation,
+            ] {
+                let error = preflight_tool_versions(
+                    workflow,
+                    &executor,
+                    Path::new("/workspace"),
+                    &[],
+                    &Cancellation::new(),
+                )
+                .expect_err("a stable Cargo with nightly rustc must refuse before inventory");
+
+                assert!(matches!(error, Error::Tooling { .. }));
+                assert!(error.to_string().contains("common tool pair is unusable"));
+            }
+        }
+
+        #[test]
+        fn accepts_the_pinned_nightly_common_probes_in_every_workflow() {
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)\n",
+                refuses: None,
+            };
+            let environment = vec![(
+                "RUSTUP_TOOLCHAIN".to_owned(),
+                "nightly-2026-09-03".to_owned(),
+            )];
+            for workflow in [
+                Workflow::Test,
+                Workflow::Coverage,
+                Workflow::Mutation,
+                Workflow::CoverageMutation,
+            ] {
+                let versions = preflight_tool_versions(
+                    workflow,
+                    &executor,
+                    Path::new("/workspace"),
+                    &environment,
+                    &Cancellation::new(),
+                )
+                .expect("the pinned nightly must pass every workflow preflight");
+
+                assert_eq!(
+                    versions.exact(ToolName::Cargo),
+                    Some(
+                        &ToolProbe::parse(ToolName::Cargo, SUPPORTED_BRANCH_CARGO)
+                            .expect("the nightly Cargo probe must parse")
+                    ),
+                );
+                assert_eq!(
+                    versions.exact(ToolName::Rustc),
+                    Some(
+                        &ToolProbe::parse(ToolName::Rustc, SUPPORTED_BRANCH_COMPILER)
+                            .expect("the nightly rustc probe must parse")
+                    ),
+                );
             }
         }
 
@@ -15397,6 +15487,16 @@ fn main() {
             let error = configuration_snapshot_error(ConfigurationError::EnvironmentDrift);
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
+
+        #[test]
+        fn exact_cargo_preflight_accepts_the_branch_coverage_nightly() {
+            let executor = Replay::new(vec![Ok(success(
+                "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)\n",
+            ))]);
+
+            exact_cargo_version(&executor, Path::new("/workspace"), &Cancellation::new())
+                .expect("the exact branch-coverage Cargo must pass early admission");
         }
 
         #[test]

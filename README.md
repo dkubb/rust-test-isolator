@@ -28,7 +28,7 @@ planners compare those identities with the exact Stage 0 compatibility pins:
 
 | Boundary | Required compatibility |
 | --- | --- |
-| every plan | `cargo 1.98.1 (797e8a9bc 2026-08-05)`, `rustc 1.98.1 (48a229cea 2026-09-01)`, and `cargo-nextest 0.9.122 (14513ce84 2026-01-14)` identities |
+| every plan | matching stable `cargo 1.98.1 (797e8a9bc 2026-08-05)`, `rustc 1.98.1 (48a229cea 2026-09-01)`, or the exact nightly Cargo/compiler pair below, and `cargo-nextest 0.9.122 (14513ce84 2026-01-14)` identities |
 | coverage plan | normalized `cargo-llvm-cov 0.8.7`, `cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)`, and `rustc 1.100.0-nightly (2e2b193f8 2026-09-02)` identities |
 | mutation plan | normalized `cargo-mutants 27.1.0` identity |
 | coverage report parser | `llvm.coverage.json.export` schema version `3.1.0` |
@@ -36,6 +36,18 @@ planners compare those identities with the exact Stage 0 compatibility pins:
 The comparison includes normalized build metadata, so another build with the
 same semantic version refuses. It does not compare irrelevant trailing lines or
 whitespace from `--version` output.
+
+To use one toolchain throughout local discovery, inventory, tests, coverage, and
+mutation, select the pinned branch-coverage nightly explicitly:
+
+```console
+RUSTUP_TOOLCHAIN=nightly-2026-09-03 rust-test-isolator HEAD --coverage --mutate
+```
+
+Without this override, ordinary tests and mutation inherit the workspace's
+selected toolchain, which must match the exact stable or nightly pair above.
+Coverage always uses `nightly-2026-09-03`. Stable and nightly tool identities
+remain distinct in invocation evidence; a nightly result does not qualify stable.
 
 ## Use
 

@@ -53,9 +53,6 @@ use std::sync::{Arc, Mutex};
 /// The program every cargo-mutants invocation runs through.
 pub const PROGRAM: &str = "cargo";
 
-/// The stable toolchain whose exact rustc report planning accepted.
-pub const STABLE_TOOLCHAIN: &str = "1.98.1";
-
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
 pub const MUTANT_TIMEOUT_SECONDS: u16 = 120;
 
@@ -98,9 +95,6 @@ const OUTCOME_ARTIFACT_LIMIT: NonZeroU64 = {
     };
     limit
 };
-
-/// The environment variable that pins the proven stable toolchain.
-pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 
 /// Why one mutation listing child stopped.
 #[expect(
@@ -2288,12 +2282,10 @@ fn execution_request(
         program: PROGRAM.to_owned(),
         arguments,
         directory: PathBuf::from(workspace.to_string()),
-        environment: {
-            let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
-            let mut environment = cargo_environment(&target, &lockfile);
-            environment.push((TOOLCHAIN_VARIABLE.to_owned(), STABLE_TOOLCHAIN.to_owned()));
-            environment
-        },
+        environment: cargo_environment(
+            &target,
+            &PathBuf::from(owned.to_string()).join("Cargo.lock"),
+        ),
         stdout_capture: StdoutCapture::Diagnostic,
     }
 }
@@ -11884,7 +11876,6 @@ mod tests {
                             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
                             format!("{owned_path}/Cargo.lock"),
                         ),
-                        ("RUSTUP_TOOLCHAIN".to_owned(), "1.98.1".to_owned()),
                     ],
                     stdout_capture: StdoutCapture::Diagnostic,
                 }
