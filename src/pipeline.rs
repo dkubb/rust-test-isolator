@@ -5300,15 +5300,13 @@ fn inventory_request(
     }
 }
 
-/// One parsed inventory inseparable from the child that supplied it.
+/// Parsed inventory inseparable from the children that supplied it.
 #[derive(Debug)]
 struct CompletedInventory {
-    /// The validated inventory projected from the child output.
+    /// The validated inventory projected from completed listings.
     inventory: TestInventory,
-    /// The exact nextest-list request.
-    request: ChildRequest,
-    /// The bounded successful child result.
-    child: ChildResult,
+    /// Every exact request and bounded result in issue order.
+    children: CompletedChildren,
 }
 
 impl CompletedInventory {
@@ -5319,13 +5317,11 @@ impl CompletedInventory {
         &self.inventory
     }
 
-    /// Attaches this exact inventory child to one later mapping refusal.
+    /// Attaches every inventory child to one later mapping refusal.
     fn contract_refusal(&self, primary: Error) -> RunFailure {
-        before_report_observed_child(
+        before_report_child(
             PlanlessChildStage::ContractMapping,
-            primary,
-            self.request.clone(),
-            self.child.clone(),
+            completed_children_refusal(primary, self.children.clone()),
         )
     }
 }
@@ -5388,8 +5384,7 @@ fn inventory_for_run(
     match parsed {
         Ok(inventory) => Ok(CompletedInventory {
             inventory,
-            request,
-            child: result,
+            children: CompletedChildren::one(CompletedChild::new(request, result)),
         }),
         Err(primary) => Err(before_report_observed_child(
             PlanlessChildStage::Probe,
