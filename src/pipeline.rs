@@ -2472,32 +2472,7 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
     let detail = failure_source.to_string();
     let evidence = match &failure_source {
         Error::PrePlanCancelled { failure } => {
-            let cause = match failure.cause() {
-                PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
-                PrePlanCancellationCause::Interrupt => PlanlessCancellationCause::Interrupt,
-                PrePlanCancellationCause::Poisoned => PlanlessCancellationCause::Poisoned,
-            };
-            failure.child().map_or_else(
-                || {
-                    PlanlessFailure::child_before_start(
-                        stage,
-                        failure.request().clone(),
-                        cause,
-                        class,
-                        &detail,
-                    )
-                },
-                |child| {
-                    PlanlessFailure::child_started(
-                        stage,
-                        failure.request().clone(),
-                        cause,
-                        class,
-                        &detail,
-                        child.clone(),
-                    )
-                },
-            )
+            child_cancellation_presentation(stage, failure, class, &detail)
         }
         Error::Selection { .. }
         | Error::Selector { .. }
@@ -2543,6 +2518,27 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
         primary: failure_source,
         evidence: Ok(evidence),
     }))
+}
+
+/// Projects one exact before-start or reaped cancellation presentation.
+fn child_cancellation_presentation(
+    stage: PlanlessChildStage,
+    failure: &PrePlanCancellation,
+    class: FailureClass,
+    detail: &str,
+) -> PlanlessFailure {
+    let cause = match failure.cause() {
+        PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
+        PrePlanCancellationCause::Interrupt => PlanlessCancellationCause::Interrupt,
+        PrePlanCancellationCause::Poisoned => PlanlessCancellationCause::Poisoned,
+    };
+    let request = failure.request().clone();
+    match failure.child() {
+        None => PlanlessFailure::child_before_start(stage, request, cause, class, detail),
+        Some(child) => {
+            PlanlessFailure::child_started(stage, request, cause, class, detail, child.clone())
+        }
+    }
 }
 
 /// Attaches source-proven evidence to one required pre-plan probe refusal.
