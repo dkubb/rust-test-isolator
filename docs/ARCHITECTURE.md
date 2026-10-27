@@ -614,6 +614,65 @@ type exists and rustc would resolve that particular program to the type. Other
 bare paths are accepted as nominal source syntax, not as evidence that the
 parser resolved their semantic namespace.
 
+#### Planned Reference and Lifetime Projection
+
+Status: accepted design, pending the reference/lifetime stage in PLAN.md.
+The existing nominal-only implementation remains the current capability.
+
+Extend the bounded argument model with an ordered generic-argument distinction
+between types and lifetimes. A type is either the existing nominal path or a
+reference containing mutability, an elided or explicit lifetime, and a supported
+referent type. Nominal paths recursively contain generic arguments. Use typed
+constructors; do not introduce an arbitrary Rust token-string fallback.
+Explicit lifetimes distinguish named identifiers, static, and placeholder forms.
+Preserve spelling and occurrence positions without binder renaming or semantic
+lifetime inference. Reject malformed syntax at ingress.
+
+Keep the aggregate 16-node budget. Each nominal argument node, reference node,
+and explicit lifetime occurrence consumes one node; an elided lifetime adds
+none. The trait root remains excluded. Count before allocating retained children
+or rendering source identity, preserving the existing nominal-only boundary.
+
+For an implementation on `RoutingInput`, the proposed prefixes are:
+
+| Trait argument | Unit contract prefix |
+| --- | --- |
+| `Input` | `tests::routing_input::try_from::input` |
+| `&Input` | `tests::routing_input::try_from::shared_ref::input` |
+| `&mut Input` | `tests::routing_input::try_from::mut_ref::input` |
+| `&str` | `tests::routing_input::try_from::shared_ref::str` |
+| `&'a Input` | `tests::routing_input::try_from::shared_ref::input` |
+| `&&Input` | `tests::routing_input::try_from::shared_ref::shared_ref::input` |
+| `&mut &Input` | `tests::routing_input::try_from::mut_ref::shared_ref::input` |
+| `Wrapper<&Input>` | `tests::routing_input::try_from::wrapper` |
+
+Replace `tests` with `proptests` for property contracts. For each top-level type
+argument, emit its leading reference markers, then its nominal carrier path;
+concatenate projections in argument order. Skip top-level lifetime arguments.
+Once the nominal carrier is reached, its nested arguments remain exclusively in
+structured identity, preserving existing nested-generic projection behavior.
+A trait with only lifetime arguments adds no argument namespace components.
+
+Markers are ordinary namespace components, not an escaping scheme. A nominal
+path such as `shared_ref::Input` can collide with `&Input`; the existing complete
+projection preflight must reject equal and ancestor-related prefixes. The same
+refusal covers lifetime-only distinctions and hidden nested arguments. Never
+resolve a collision by widening test selection or adding an ad hoc suffix.
+
+Source discovery, historical/current matching, function queries, function keys,
+tasks, and run evidence must use the same validated identity. Reference syntax
+must not be accepted by discovery before its downstream representation is ready.
+Mutation and coverage adapters must either match that identity exactly or return
+an explicit unsupported/refusal result; no name-flattening fallback is allowed.
+
+Introduce the next available evidence schema version for the extended owner
+shape; do not redefine frozen schemas. Preserve existing nominal-only output.
+For newly supported owners, older schema renderers must refuse the whole
+requested document before emission rather than silently erase references or
+lifetimes. Existing legacy handling for nominal-only owners remains unchanged.
+All structured owner coordinates, including query and refusal provenance, must
+retain the extended identity in the new schema.
+
 Exactly one test-function name MUST follow the prefix. At least one exact unit
 leaf is required. At least one property leaf is required when the function
 accepts a receiver or value parameter. For a function with no such input,

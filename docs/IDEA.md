@@ -356,6 +356,33 @@ proved their semantic namespace. Generic arguments on the implementing type
 remain outside owner identity; otherwise identical implementations
 distinguished only by those arguments still collide and refuse as ambiguous.
 
+### Planned Reference and Lifetime Arguments
+
+Status: accepted design, not implemented. This extension supersedes the
+reference and lifetime exclusions above only when its implementation stage
+passes acceptance; other exclusions remain in force.
+
+Trait arguments MUST support shared and mutable references to supported types,
+including nested references and references inside nominal generic arguments.
+Explicit lifetime arguments and reference lifetimes MUST retain their source
+identity, including named lifetimes, `'static`, and `'_`; an elided reference
+lifetime MUST remain distinguishable from an explicit lifetime. This is a
+bounded syntax identity, not Rust type resolution or lifetime equivalence.
+Lifetime binder renaming is not normalized in this stage.
+
+Owned argument contract namespaces MUST remain unchanged. Each leading shared
+reference contributes `shared_ref`, and each leading mutable reference
+contributes `mut_ref`, before the referent's existing nominal carrier path.
+Lifetimes MUST NOT contribute namespace components. Equal or ancestor-related
+contract projections MUST still refuse before inventory or execution; lifetime
+erasure MUST NOT permit unrelated implementations to share verification credit.
+The same rules apply below both `tests` and `proptests`.
+
+Tuples remain out of scope, including tuples nested inside otherwise supported
+references or generic paths. Slices, arrays, const arguments, qualified-self
+paths, associated bindings or constraints, function types, trait objects, and
+generics on non-final path segments also remain outside this extension.
+
 The production current-schema structured owner evidence MUST retain that full
 generic trait identity. Compatibility renderers MUST preserve every published
 non-colliding schema value: schemas V7 through V10 project a supported generic

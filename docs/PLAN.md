@@ -66,6 +66,79 @@ subject or a passing unit test.
 | 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
 | 14 | Delivered | Typed projection, strict-antichain refusal, and IDEA/ARCHITECTURE ratification are accepted incrementally as PRs #11 through #13 with exact-tree gates, independent review, and hosted CI; the earlier TDD atoms remain historical evidence only. |
 | 15 | In progress | Combined Coverage then Mutation orchestration, a stable phase barrier, and schema-V14 workflow evidence are implemented locally; the frozen-range RTI invocation and full repository gates remain. |
+| Reference/lifetime arguments | Planned | Accepted namespace and identity design; implementation and end-to-end qualification remain. |
+
+## Planned Stage: Reference and Lifetime Trait Arguments
+
+Status: planned; no runtime support is claimed by this documentation change.
+Depends on the delivered nominal-owner model and collision preflight (Stages
+12–14). Reconcile with the current evidence schema when implementation begins;
+this stage does not depend on completion of unrelated execution workflows.
+
+Goal: select methods such as `TryFrom<&str>` without changing valid consumer
+APIs, while keeping owned namespaces stable and borrowed contracts explicit.
+The normative scope is IDEA's planned reference/lifetime extension and
+ARCHITECTURE's projection rules. Tuples remain unsupported at every nesting
+level. Do not add slices, arrays, const evaluation, qualified-self paths,
+associated constraints, function types, or lifetime equivalence machinery.
+
+Implement the following dependency-ordered steps in small, gate-green commits.
+Each capability includes its direct unit/property tests; split independent
+behaviors where they can remain valid alone. Do not expose partially wired
+selection merely to obtain smaller commits.
+
+1. **Characterize the boundary.** Preserve current nominal identities,
+   namespaces, budget limits, legacy evidence, and tuple exclusions with focused
+   witnesses. Build compiling fixtures for shared/mutable references, explicit
+   and elided lifetimes, top-level lifetime arguments, and nested forms. Keep
+   today's unsupported outcomes as passing characterization tests until each
+   capability changes them. This establishes the oracle for subsequent steps.
+2. **Extend validated identity.** Depending on step 1, introduce the minimal
+   type/reference and lifetime argument representation described in ARCHITECTURE.
+   Extend canonical parsing, rendering, equality, ordering, and shared budgeting
+   together. Verify round trips, malformed input, exact lifetime preservation,
+   and the 16/17-node boundary. Retain nominal-only behavior byte for byte.
+   Keep source discovery restricted until downstream consumers are ready.
+3. **Extend contract projection.** Depending on step 2, add ordered `shared_ref`
+   and `mut_ref` components for leading references. Preserve owned and nested
+   nominal carrier projection. Exercise both unit/property prefixes, repeated
+   references, skipped lifetime components, and collisions involving literal
+   marker-named paths, nested arguments, and equal/ancestor prefixes. Refuse
+   collisions before listing tests or starting children.
+4. **Extend evidence.** Depending on step 2, allocate the next available schema
+   version and carry the full identity through every structured owner coordinate.
+   Test query, task, run, and refusal evidence. Frozen schemas refuse new owner
+   shapes before writing any document; nominal-only compatibility remains
+   unchanged. Schema support and its renderer tests form one coherent change.
+5. **Enable source selection.** Depending on steps 3 and 4, connect source
+   projection to the new identity across current/historical indexing, Git hunk
+   selection, explicit function queries, deduplication, and task construction.
+   Enable shared references, mutable references, and lifetime-bearing forms in
+   separately complete capabilities where possible. Test changes to method
+   bodies and reference/lifetime-bearing impl headers, plus changed/deleted
+   historical owners. Unsupported tuples must not enter the target set.
+6. **Qualify execution.** Depending on step 5, use real compiling consumer
+   fixtures with owned, shared, and mutable implementations together. Prove the
+   exact expected unit/property tests are scheduled, unrelated siblings are
+   excluded, and default, coverage, and mutation adapters preserve ownership.
+   Any unsupported external-tool representation must be an explicit refusal,
+   never an empty selection or borrowed verification credit for a selected
+   supported method. Repair adapter gaps before declaring the stage delivered.
+
+Acceptance requires an end-to-end changed-commit witness for `TryFrom<&str>`
+and `TryFrom<&mut Input>`, plus direct queries and range/query intersections.
+Named, static, placeholder, and elided lifetime forms must have parser witnesses;
+use compiling impl fixtures wherever Rust permits the specific form. Include
+lifetime arguments on traits and nested nominal types. Prove lifetime spelling
+is preserved rather than alpha-normalized. Assert exact prefixes from the
+architecture table and unchanged existing owned prefixes.
+
+Run focused tests for each changed behavior and the repository development
+protocol's required full gates at completion. Record exact commit/tree evidence
+and fresh default, coverage, and mutation acceptance results. A successful
+`empty_selection` is not acceptance. Reuse gates only under the established
+unchanged-patch rules. Update delivery status only after all acceptance evidence
+is present; retain Stage 13's exclusions as historical delivered scope.
 
 ## Stage 15: Combined Coverage then Mutation
 
