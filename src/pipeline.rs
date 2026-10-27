@@ -15819,6 +15819,148 @@ mod proptests {
         use std::sync::{Arc, Mutex, Once};
         use tempfile::{TempDir, tempdir};
 
+        pub(in crate::pipeline) mod child_cancellation_projection {
+            use super::request;
+            use crate::model::task::{Capture, FailedExit, Observation};
+            use crate::pipeline::{
+                Error, PrePlanCancellation, PrePlanCancellationCause, RunFailure, before_report,
+            };
+            use crate::process::{
+                Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult,
+                Completion, ProcessExecutor, StdoutCapture, execute_cancellable,
+                materialize_cancellation_poison,
+            };
+            use core::num::NonZeroU8;
+            use std::path::PathBuf;
+
+            /// Exact ordinary cancellation evidence with no process or task authority.
+            pub(in crate::pipeline) fn primary(
+                cause: PrePlanCancellationCause,
+                reaped: bool,
+                payload: &str,
+            ) -> Error {
+                let cancellation = Cancellation::new();
+                match cause {
+                    PrePlanCancellationCause::FailFast => cancellation.request(),
+                    PrePlanCancellationCause::Interrupt => cancellation.interrupt(),
+                    PrePlanCancellationCause::Poisoned => {
+                        materialize_cancellation_poison(&cancellation);
+                    }
+                }
+                let request = ChildRequest {
+                    program: "cancelled-probe".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: PathBuf::from("/workspace"),
+                    environment: vec![("MODE".to_owned(), "projection".to_owned())],
+                    stdout_capture: StdoutCapture::Structured,
+                };
+                let cancelled = if reaped {
+                    let child = ChildResult {
+                        completion: Completion::Failed {
+                            exit: FailedExit::Code {
+                                code: NonZeroU8::MIN,
+                            },
+                        },
+                        observation: Observation::captured(
+                            Capture::new(
+                                payload,
+                                u64::try_from(payload.len()).expect("bounded payload"),
+                            )
+                            .expect("complete stdout"),
+                            Capture::new("stopped", 7).expect("complete stderr"),
+                        ),
+                    };
+                    CancelledChild::started_and_reaped(request, child, &cancellation)
+                        .expect("the token is already cancelled")
+                } else {
+                    match execute_cancellable(&ProcessExecutor, &request, &cancellation)
+                        .expect("pre-requested cancellation must not spawn")
+                    {
+                        ChildExecution::Cancelled(child) => Some(child),
+                        ChildExecution::Completed(_child) => None,
+                    }
+                    .expect("the child must be refused before start")
+                };
+                Error::PrePlanCancelled {
+                    failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+                }
+            }
+
+            /// Independently arranged request fields, including nonempty arguments/environment.
+            pub(in crate::pipeline) fn expected_request() -> serde_json::Value {
+                serde_json::json!({"program":"cancelled-probe","arguments":["--version"],
+                    "directory":"/workspace","environment":[{"name":"MODE","value":"projection"}],
+                    "stdout_capture":"structured"})
+            }
+
+            /// The complete expected lifecycle frame, without production renderers.
+            pub(in crate::pipeline) fn expected_state(
+                reaped: bool,
+                payload: &str,
+            ) -> serde_json::Value {
+                if reaped {
+                    serde_json::json!({"kind":"started_and_reaped","child":{
+                        "completion":{"kind":"failed","exit":"exit code 1"},
+                        "stdout":{"retained":payload,"total_bytes":payload.len(),"truncated":false},
+                        "stderr":{"retained":"stopped","total_bytes":7,"truncated":false}}})
+                } else {
+                    serde_json::json!({"kind":"before_start"})
+                }
+            }
+
+            /// Composes the public event after the adapter under test has returned.
+            pub(in crate::pipeline) fn event(failure: &RunFailure) -> serde_json::Value {
+                let source = failure
+                    .source_evidence()
+                    .expect("source-authored cancellation");
+                let report = before_report(&request(), source, Vec::new()).expect("failure event");
+                serde_json::from_str(report.events.trim()).expect("one failure event")
+            }
+        }
+
+        #[test]
+        fn preserves_every_cause_and_exact_child_lifecycle() {
+            use crate::pipeline::before_report_probe;
+            use child_cancellation_projection::{event, expected_request, expected_state, primary};
+
+            for (cause, label) in [
+                (PrePlanCancellationCause::FailFast, "fail_fast"),
+                (PrePlanCancellationCause::Interrupt, "interrupt"),
+                (PrePlanCancellationCause::Poisoned, "poisoned"),
+            ] {
+                for reaped in [false, true] {
+                    let primary = primary(cause, reaped, "partial");
+                    let request = expected_request();
+                    let state = expected_state(reaped, "partial");
+
+                    let failure = before_report_probe(primary);
+                    let observed = event(&failure);
+
+                    assert_eq!(
+                        observed
+                            .pointer("/failure/kind")
+                            .and_then(serde_json::Value::as_str),
+                        Some("child_cancellation")
+                    );
+                    assert_eq!(
+                        observed
+                            .pointer("/failure/stage")
+                            .and_then(serde_json::Value::as_str),
+                        Some("probe")
+                    );
+                    assert_eq!(
+                        observed
+                            .pointer("/failure/cause")
+                            .and_then(serde_json::Value::as_str),
+                        Some(label)
+                    );
+                    assert_eq!(observed.pointer("/failure/request"), Some(&request));
+                    assert_eq!(observed.pointer("/failure/state"), Some(&state));
+                    assert!(observed.pointer("/failure/children").is_none());
+                }
+            }
+        }
+
         #[test]
         fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
             let root = AbsolutePath::parse("/workspace").expect("the root must parse");
@@ -21649,6 +21791,36 @@ mod proptests {
         use proptest::collection::vec;
         use proptest::prelude::*;
         use std::path::Path;
+
+        proptest! {
+            #[test]
+            fn preserves_each_generated_payload_for_every_cause_and_lifecycle(payload in "[a-z]{0,12}") {
+                use crate::pipeline::tests::run::child_cancellation_projection::{event, expected_request, expected_state, primary};
+                use crate::pipeline::{PrePlanCancellationCause, before_report_probe};
+
+                for (cause, label) in [
+                    (PrePlanCancellationCause::FailFast, "fail_fast"),
+                    (PrePlanCancellationCause::Interrupt, "interrupt"),
+                    (PrePlanCancellationCause::Poisoned, "poisoned"),
+                ] {
+                    for reaped in [false, true] {
+                        let primary = primary(cause, reaped, &payload);
+                        let request = expected_request();
+                        let state = expected_state(reaped, &payload);
+
+                        let failure = before_report_probe(primary);
+                        let observed = event(&failure);
+
+                        prop_assert_eq!(observed.pointer("/failure/kind").and_then(serde_json::Value::as_str), Some("child_cancellation"));
+                        prop_assert_eq!(observed.pointer("/failure/stage").and_then(serde_json::Value::as_str), Some("probe"));
+                        prop_assert_eq!(observed.pointer("/failure/cause").and_then(serde_json::Value::as_str), Some(label));
+                        prop_assert_eq!(observed.pointer("/failure/request"), Some(&request));
+                        prop_assert_eq!(observed.pointer("/failure/state"), Some(&state));
+                        prop_assert!(observed.pointer("/failure/children").is_none());
+                    }
+                }
+            }
+        }
 
         const MIN_JOBS: u8 = 1;
         const MIN_OVERFLOW: usize = 1;
