@@ -17800,6 +17800,115 @@ mod proptests {
             (repo, expected)
         }
 
+        /// Two selected owners whose joint build would enable a dependency feature.
+        fn feature_unification_witness(predicate: &str) -> Repo {
+            const OWNER: &str = "pub fn probe(value: i32) -> i32 { value * 1 }
+#[cfg(test)]
+mod tests {
+    mod probe {
+        #[test]
+        fn always_present() { assert_eq!(crate::probe(1), 1); }
+        #[cfg(FEATURE_PREDICATE)]
+        #[test]
+        fn feature_gated_contract() { assert_eq!(crate::probe(2), 999); }
+    }
+}
+#[cfg(test)]
+mod proptests {
+    mod probe {
+        #[test]
+        fn identity_for_examples() { assert_eq!(crate::probe(-1), -1); }
+    }
+}
+";
+            const ENABLER: &str = "pub fn consume(value: i32) -> i32 { owner::probe(value) * 1 }
+#[cfg(test)]
+mod tests {
+    mod consume {
+        #[test]
+        fn always_present() { assert_eq!(crate::consume(1), 1); }
+    }
+}
+#[cfg(test)]
+mod proptests {
+    mod consume {
+        #[test]
+        fn identity_for_examples() { assert_eq!(crate::consume(-1), -1); }
+    }
+}
+";
+            let repo = Repo::init().expect("feature workspace");
+            let owner = OWNER.replace("FEATURE_PREDICATE", predicate);
+            for (path, contents) in [
+                (
+                    "Cargo.toml",
+                    "[workspace]\nresolver='3'\nmembers=['owner','enabler']\n",
+                ),
+                (".gitignore", "target\nCargo.lock\n"),
+                (
+                    "owner/Cargo.toml",
+                    "[package]\nname='owner'\nversion='0.0.0'\nedition='2024'\n[features]\nextra=[]\n",
+                ),
+                (
+                    "enabler/Cargo.toml",
+                    "[package]\nname='enabler'\nversion='0.0.0'\nedition='2024'\n[dependencies]\nowner={path='../owner',features=['extra']}\n",
+                ),
+                ("owner/src/lib.rs", owner.as_str()),
+                ("enabler/src/lib.rs", ENABLER),
+            ] {
+                repo.write_file(path, contents).expect("workspace source");
+            }
+            repo.commit_all("Add feature-context contracts")
+                .expect("fixture base");
+            repo.write_file("owner/src/lib.rs", &owner.replace(" * 1", " + 0"))
+                .expect("owner change");
+            repo.write_file("enabler/src/lib.rs", &ENABLER.replace(" * 1", " + 0"))
+                .expect("enabler change");
+            repo
+        }
+
+        #[test]
+        fn exposes_joint_inventory_feature_unification() {
+            for (predicate, expected, unit_count) in [
+                ("not(feature = \"extra\")", ExitStatus::Success, 1),
+                (
+                    "feature = \"extra\"",
+                    ExitStatus::Failed(FailureClass::Contract),
+                    2,
+                ),
+            ] {
+                let repo = feature_unification_witness(predicate);
+
+                let report = run(&request(), repo.path()).expect("ordinary feature-context run");
+
+                assert_eq!(report.status, expected, "{}", report.events);
+                let owner = report
+                    .events
+                    .lines()
+                    .map(|line| {
+                        serde_json::from_str::<serde_json::Value>(line).expect("event JSON")
+                    })
+                    .find(|event| {
+                        event
+                            .pointer("/target_detail/package")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("owner")
+                    })
+                    .expect("selected owner task");
+                assert_eq!(
+                    owner
+                        .pointer("/contracts/0/test_count")
+                        .and_then(serde_json::Value::as_u64),
+                    Some(unit_count)
+                );
+                if unit_count == 2 {
+                    assert!(report.events.contains("feature_gated_contract"));
+                }
+                assert!(report.events.contains("\"state\":\"stable\""));
+                assert!(report.events.contains("\"state\":\"removed\""));
+            }
+        }
+
         #[test]
         fn discovers_selected_contracts_without_compiling_an_unrelated_workspace_member() {
             let repo = witness();
