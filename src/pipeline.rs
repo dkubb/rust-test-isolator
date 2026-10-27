@@ -5338,18 +5338,39 @@ fn inventory_for_run(
             detail: "cargo-nextest is not pinned".to_owned(),
         })
         .map_err(before_report_probe)?;
+    inventory_package(
+        executor,
+        directory,
+        owned,
+        pinned,
+        configuration,
+        cancellation,
+        packages,
+    )
+    .map_err(before_report_probe)
+}
+
+/// Acquires one inventory build without erasing its completed or cancelled child.
+fn inventory_package(
+    executor: &dyn Executor,
+    directory: &Path,
+    owned: &Path,
+    pinned: &Version,
+    configuration: &BuildConfiguration,
+    cancellation: &Cancellation,
+    packages: BTreeSet<&PackageName>,
+) -> Result<CompletedInventory, Error> {
     let request = inventory_request(directory, owned, configuration, packages);
-    let execution = execute_cancellable(executor, &request, cancellation)
-        .map_err(|source| Error::Tooling {
+    let execution =
+        execute_cancellable(executor, &request, cancellation).map_err(|source| Error::Tooling {
             detail: source.to_string(),
-        })
-        .map_err(before_report_probe)?;
+        })?;
     let result = match execution {
         ChildExecution::Completed(result) => result,
         ChildExecution::Cancelled(cancelled) => {
-            return Err(before_report_probe(Error::PrePlanCancelled {
+            return Err(Error::PrePlanCancelled {
                 failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
-            }));
+            });
         }
     };
     let parsed = match result.completion {
@@ -5382,12 +5403,7 @@ fn inventory_for_run(
             inventory,
             children: CompletedChildren::one(CompletedChild::new(request, result)),
         }),
-        Err(primary) => Err(before_report_observed_child(
-            PlanlessChildStage::Probe,
-            primary,
-            request,
-            result,
-        )),
+        Err(primary) => Err(completed_child_refusal(primary, request, result)),
     }
 }
 
