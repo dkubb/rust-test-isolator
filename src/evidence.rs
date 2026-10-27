@@ -1191,6 +1191,8 @@ enum PlanlessFailureKind {
         detail: Diagnostic,
         /// Exact prestart or reaped state.
         state: PlanlessChildState,
+        /// Earlier completed inventory children, in their exact issue order.
+        prior_children: Vec<CompletedChildPresentation>,
     },
     /// Git cancellation retaining exact logical and optional process evidence.
     GitCancellation {
@@ -1365,6 +1367,7 @@ impl PlanlessFailure {
         cause: PlanlessCancellationCause,
         class: FailureClass,
         detail: &str,
+        prior_children: Vec<CompletedChildPresentation>,
     ) -> Self {
         Self(PlanlessFailureKind::ChildCancellation {
             stage,
@@ -1373,6 +1376,7 @@ impl PlanlessFailure {
             class,
             detail: Diagnostic::bounded(detail),
             state: PlanlessChildState::BeforeStart,
+            prior_children,
         })
     }
 
@@ -1386,6 +1390,7 @@ impl PlanlessFailure {
         class: FailureClass,
         detail: &str,
         child: ChildResult,
+        prior_children: Vec<CompletedChildPresentation>,
     ) -> Self {
         Self(PlanlessFailureKind::ChildCancellation {
             stage,
@@ -1394,6 +1399,7 @@ impl PlanlessFailure {
             class,
             detail: Diagnostic::bounded(detail),
             state: PlanlessChildState::StartedAndReaped { child },
+            prior_children,
         })
     }
 
@@ -1651,7 +1657,7 @@ impl PlanlessFailure {
         class: FailureClass,
         detail: &str,
     ) -> Self {
-        Self::child_before_start(stage, request, cause, class, detail)
+        Self::child_before_start(stage, request, cause, class, detail, Vec::new())
     }
 
     /// Constructs one started child cancellation in boundary tests.
@@ -1666,7 +1672,7 @@ impl PlanlessFailure {
         detail: &str,
         child: ChildResult,
     ) -> Self {
-        Self::child_started(stage, request, cause, class, detail, child)
+        Self::child_started(stage, request, cause, class, detail, child, Vec::new())
     }
 
     /// Constructs one before-start listing cancellation in boundary tests.
@@ -3330,7 +3336,7 @@ fn wire_verdict(schema_version: SchemaVersion, verdict: AggregateVerdict) -> &'s
     reason = "one exhaustive match keeps the closed taskless wire domain visible together"
 )]
 fn planless_failure(failure: &PlanlessFailure) -> Value {
-    let entries = match &failure.0 {
+    let mut entries = match &failure.0 {
         PlanlessFailureKind::Refusal {
             stage,
             class,
@@ -3371,6 +3377,7 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             class,
             detail,
             state,
+            ..
         } => vec![
             (
                 KnownKey::Kind.into(),
@@ -3549,6 +3556,24 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
         ],
     };
+    if let PlanlessFailureKind::ChildCancellation { prior_children, .. } = &failure.0
+        && !prior_children.is_empty()
+    {
+        entries.push((
+            KnownKey::Children.into(),
+            Value::Array(
+                prior_children
+                    .iter()
+                    .map(|completed| {
+                        Value::Object(Object::from_known(vec![
+                            (KnownKey::Request.into(), child_request(&completed.request)),
+                            (KnownKey::Child.into(), child_result(&completed.child)),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ));
+    }
     Value::Object(Object::from_known(entries))
 }
 
@@ -8505,7 +8530,7 @@ mod tests {
         use std::sync::Once;
 
         /// One presentation-only child request.
-        fn child_request() -> ChildRequest {
+        pub(in crate::evidence) fn child_request() -> ChildRequest {
             ChildRequest {
                 program: "rustc".to_owned(),
                 arguments: vec!["--version".to_owned()],
@@ -8516,12 +8541,53 @@ mod tests {
         }
 
         /// One successful, constructively reaped child presentation.
-        fn child_result() -> ChildResult {
+        pub(in crate::evidence) fn child_result() -> ChildResult {
             ChildResult {
                 completion: Completion::Succeeded,
                 observation: Observation::captured(
                     Capture::new("", 0).expect("the empty stdout fixture must build"),
                     Capture::new("", 0).expect("the empty stderr fixture must build"),
+                ),
+            }
+        }
+
+        /// Distinct completed requests in their actual issue order.
+        pub(in crate::evidence) fn prior_children(count: usize) -> Vec<CompletedChildPresentation> {
+            (0..count)
+                .map(|index| {
+                    let mut request = child_request();
+                    request.program = format!("prior-{index}");
+                    let mut result = child_with_stdout(&format!("prior-output-{index}"));
+                    result.completion = Completion::Succeeded;
+                    CompletedChildPresentation::new(request, result)
+                })
+                .collect()
+        }
+
+        /// Complete expected prior frames arranged without the production renderers.
+        pub(in crate::evidence) fn expected_prior_children(count: usize) -> Vec<serde_json::Value> {
+            (0..count).map(|index| {
+                let length = format!("prior-output-{index}").len();
+                let document = format!(r#"{{"request":{{"program":"prior-{index}","arguments":["--version"],"directory":"/repo","environment":[],"stdout_capture":"structured"}},"child":{{"completion":{{"kind":"succeeded"}},"stdout":{{"retained":"prior-output-{index}","total_bytes":{length},"truncated":false}},"stderr":{{"retained":"","total_bytes":0,"truncated":false}}}}}}"#);
+                serde_json::from_str(&document).expect("independently arranged complete prior frame")
+            }).collect()
+        }
+
+        /// One nonempty bounded observation with a distinctive terminal exit.
+        pub(in crate::evidence) fn child_with_stdout(stdout: &str) -> ChildResult {
+            ChildResult {
+                completion: Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(9).expect("nonzero exit"),
+                    },
+                },
+                observation: Observation::captured(
+                    Capture::new(
+                        stdout,
+                        u64::try_from(stdout.len()).expect("bounded fixture"),
+                    )
+                    .expect("stdout capture"),
+                    Capture::empty(),
                 ),
             }
         }
@@ -9259,8 +9325,134 @@ mod tests {
         }
     }
 
-    /// The `PlanlessFailure::child_refusal` contract.
+    /// The `PlanlessFailure` constructor contracts.
     mod planless_failure {
+        mod child_before_start {
+            use crate::evidence::tests::render::expected_prior_children;
+            use crate::evidence::tests::render::{child_request, prior_children};
+            use crate::evidence::{
+                PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, planless_failure,
+            };
+            use crate::failure::FailureClass;
+
+            #[test]
+            fn retains_exact_cancellation_with_empty_or_ordered_prior_children() {
+                for count in [0, 2] {
+                    let expected_children =
+                        serde_json::Value::Array(expected_prior_children(count));
+                    let failure = PlanlessFailure::child_before_start(
+                        PlanlessChildStage::Probe,
+                        child_request(),
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        "cancelled",
+                        prior_children(count),
+                    );
+
+                    let value: serde_json::Value =
+                        serde_json::from_str(&planless_failure(&failure).render())
+                            .expect("cancellation JSON");
+
+                    for (path, expected) in [
+                        ("/kind", "child_cancellation"),
+                        ("/cause", "interrupt"),
+                        ("/state/kind", "before_start"),
+                        ("/request/program", "rustc"),
+                    ] {
+                        assert_eq!(
+                            value.pointer(path).and_then(serde_json::Value::as_str),
+                            Some(expected)
+                        );
+                    }
+                    assert_eq!(
+                        value
+                            .get("children")
+                            .and_then(serde_json::Value::as_array)
+                            .map(Vec::len),
+                        (count > 0).then_some(count)
+                    );
+                    assert!(value.pointer("/state/child").is_none());
+                    assert_eq!(
+                        value.get("children"),
+                        (count > 0).then_some(&expected_children)
+                    );
+                    if count == 0 {
+                        assert!(value.get("children").is_none());
+                    }
+                }
+            }
+        }
+
+        mod child_started {
+            use crate::evidence::tests::render::expected_prior_children;
+            use crate::evidence::tests::render::{
+                child_request, child_with_stdout, prior_children,
+            };
+            use crate::evidence::{
+                PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, planless_failure,
+            };
+            use crate::failure::FailureClass;
+
+            #[test]
+            fn retains_exact_cancellation_with_empty_or_ordered_prior_children() {
+                for count in [0, 2] {
+                    let expected_children =
+                        serde_json::Value::Array(expected_prior_children(count));
+                    let failure = PlanlessFailure::child_started(
+                        PlanlessChildStage::Probe,
+                        child_request(),
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        "cancelled",
+                        child_with_stdout("partial"),
+                        prior_children(count),
+                    );
+
+                    let value: serde_json::Value =
+                        serde_json::from_str(&planless_failure(&failure).render())
+                            .expect("cancellation JSON");
+
+                    for (path, expected) in [
+                        ("/kind", "child_cancellation"),
+                        ("/cause", "interrupt"),
+                        ("/state/kind", "started_and_reaped"),
+                        ("/request/program", "rustc"),
+                    ] {
+                        assert_eq!(
+                            value.pointer(path).and_then(serde_json::Value::as_str),
+                            Some(expected)
+                        );
+                    }
+                    assert_eq!(
+                        value
+                            .get("children")
+                            .and_then(serde_json::Value::as_array)
+                            .map(Vec::len),
+                        (count > 0).then_some(count)
+                    );
+                    assert_eq!(
+                        value
+                            .pointer("/state/child/stdout/retained")
+                            .and_then(serde_json::Value::as_str),
+                        Some("partial")
+                    );
+                    assert_eq!(
+                        value
+                            .pointer("/state/child/completion/exit")
+                            .and_then(serde_json::Value::as_str),
+                        Some("exit code 9")
+                    );
+                    assert_eq!(
+                        value.get("children"),
+                        (count > 0).then_some(&expected_children)
+                    );
+                    if count == 0 {
+                        assert!(value.get("children").is_none());
+                    }
+                }
+            }
+        }
+
         mod child_refusal {
             use super::super::super::planless_failure;
             use crate::evidence::{PlanlessChildStage, PlanlessFailure};
@@ -12681,6 +12873,7 @@ mod proptests {
                         PlanlessCancellationCause::FailFast,
                         FailureClass::Tooling,
                         &detail,
+                        Vec::new(),
                     ),
                     PlanlessFailure::child_started(
                         PlanlessChildStage::Probe,
@@ -12689,6 +12882,7 @@ mod proptests {
                         FailureClass::Tooling,
                         &detail,
                         child_result(),
+                        Vec::new(),
                     ),
                     PlanlessFailure::git_boundary_before_start(
                         PlanlessGitStage::Preflight,
@@ -14336,6 +14530,90 @@ mod proptests {
     }
 
     mod planless_failure {
+        #[expect(
+            clippy::expect_used,
+            reason = "generated valid cancellation presentations must parse"
+        )]
+        mod child_before_start {
+            use crate::evidence::tests::render::expected_prior_children;
+            use crate::evidence::tests::render::{child_request, prior_children};
+            use crate::evidence::{
+                PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, planless_failure,
+            };
+            use crate::failure::FailureClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_cause_and_prior_child_order(
+                    count in usize::MIN..4,
+                    (cause, expected_cause) in prop_oneof![
+                        Just((PlanlessCancellationCause::Interrupt, "interrupt")),
+                        Just((PlanlessCancellationCause::FailFast, "fail_fast")),
+                        Just((PlanlessCancellationCause::Poisoned, "poisoned")),
+                    ],
+                ) {
+                    let expected_children = serde_json::Value::Array(expected_prior_children(count));
+                    let failure = PlanlessFailure::child_before_start(
+                        PlanlessChildStage::Probe, child_request(), cause, FailureClass::Tooling,
+                        "cancelled", prior_children(count),
+                    );
+
+                    let value: serde_json::Value = serde_json::from_str(&planless_failure(&failure).render()).expect("generated cancellation JSON");
+
+                    prop_assert_eq!(value.pointer("/cause").and_then(serde_json::Value::as_str), Some(expected_cause));
+                    prop_assert_eq!(value.pointer("/state/kind").and_then(serde_json::Value::as_str), Some("before_start"));
+                    prop_assert_eq!(value.get("children"), (count > 0).then_some(&expected_children));
+                    if count == 0 { prop_assert!(value.get("children").is_none()); }
+                    prop_assert!(value.pointer("/state/child").is_none());
+                }
+            }
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "generated valid cancellation presentations must parse"
+        )]
+        mod child_started {
+            use crate::evidence::tests::render::expected_prior_children;
+            use crate::evidence::tests::render::{
+                child_request, child_with_stdout, prior_children,
+            };
+            use crate::evidence::{
+                PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, planless_failure,
+            };
+            use crate::failure::FailureClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_cause_and_prior_child_order(
+                    count in usize::MIN..4,
+                    (cause, expected_cause) in prop_oneof![
+                        Just((PlanlessCancellationCause::Interrupt, "interrupt")),
+                        Just((PlanlessCancellationCause::FailFast, "fail_fast")),
+                        Just((PlanlessCancellationCause::Poisoned, "poisoned")),
+                    ],
+                    payload in "[a-z]{1,12}",
+                ) {
+                    let expected_children = serde_json::Value::Array(expected_prior_children(count));
+                    let failure = PlanlessFailure::child_started(
+                        PlanlessChildStage::Probe, child_request(), cause, FailureClass::Tooling,
+                        "cancelled", child_with_stdout(&payload), prior_children(count),
+                    );
+
+                    let value: serde_json::Value = serde_json::from_str(&planless_failure(&failure).render()).expect("generated cancellation JSON");
+
+                    prop_assert_eq!(value.pointer("/cause").and_then(serde_json::Value::as_str), Some(expected_cause));
+                    prop_assert_eq!(value.pointer("/state/kind").and_then(serde_json::Value::as_str), Some("started_and_reaped"));
+                    prop_assert_eq!(value.get("children"), (count > 0).then_some(&expected_children));
+                    if count == 0 { prop_assert!(value.get("children").is_none()); }
+                    prop_assert_eq!(value.pointer("/state/child/stdout/retained").and_then(serde_json::Value::as_str), Some(payload.as_str()));
+                    prop_assert_eq!(value.pointer("/state/child/completion/exit").and_then(serde_json::Value::as_str), Some("exit code 9"));
+                }
+            }
+        }
+
         mod child_refusal {
             use crate::evidence::{PlanlessCause, PlanlessChildStage, PlanlessFailure};
             use crate::failure::FailureClass;

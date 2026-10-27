@@ -2534,10 +2534,18 @@ fn child_cancellation_presentation(
     };
     let request = failure.request().clone();
     match failure.child() {
-        None => PlanlessFailure::child_before_start(stage, request, cause, class, detail),
-        Some(child) => {
-            PlanlessFailure::child_started(stage, request, cause, class, detail, child.clone())
+        None => {
+            PlanlessFailure::child_before_start(stage, request, cause, class, detail, Vec::new())
         }
+        Some(child) => PlanlessFailure::child_started(
+            stage,
+            request,
+            cause,
+            class,
+            detail,
+            child.clone(),
+            Vec::new(),
+        ),
     }
 }
 
