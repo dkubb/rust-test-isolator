@@ -12120,10 +12120,11 @@ mod tests {
             PrimaryFailureKind, Request, RunFailure, before_report, before_report_listing,
             before_report_listing_with, compose_mutation_attempt_for_run,
             compose_mutation_dispatch, compose_mutation_dispatch_for_run,
-            finalize_owned_run_result_with, finish_mutation_attempt, inventory_request,
+            finalize_owned_run_result_with, finish_mutation_attempt, inventory_for_run,
             mutation_error, mutation_from_attempt, mutation_mode_attempt, mutation_run, owned_root,
             prepared_mutation_runner,
         };
+        use super::helper_boundaries::{Replay, success};
         use super::verified_coverage::{
             contract_inventory, inventory, summary_snapshot, with_changed_discovery,
             with_empty_discovery,
@@ -12140,11 +12141,10 @@ mod tests {
             AbsolutePath, Error as RepositoryError, MAX_PATH_BYTES, RepositoryPath, ToolName,
             ToolProbe, ToolVersions,
         };
-        use crate::model::task::{Capture, JobLimit, Observation};
+        use crate::model::task::JobLimit;
         use crate::process::{
-            Cancellation, ChildExecution, ChildRequest, ChildResult, Completion,
-            ProcessArtifactExecutor, StdoutCapture, materialize_cancellation_poison,
-            wait_for_process_identity,
+            Cancellation, ChildExecution, ChildRequest, Completion, ProcessArtifactExecutor,
+            StdoutCapture, materialize_cancellation_poison, wait_for_process_identity,
         };
         use crate::scheduler::RunnerFailure;
         use core::num::{NonZeroU64, NonZeroUsize};
@@ -12346,26 +12346,16 @@ fn main() {
         /// One parsed empty inventory inseparable from its completed child.
         fn completed_inventory(workspace: &Path, owned: &Path) -> CompletedInventory {
             const DOCUMENT: &str = r#"{"test-count":0,"rust-suites":{}}"#;
-            let total = DOCUMENT
-                .len()
-                .try_into()
-                .expect("the inventory length must fit");
-            CompletedInventory {
-                inventory: inventory(),
-                request: inventory_request(
-                    workspace,
-                    owned,
-                    &super::super::fixture_build_configuration(),
-                    BTreeSet::new(),
-                ),
-                child: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::captured(
-                        Capture::new(DOCUMENT, total).expect("the inventory capture must build"),
-                        Capture::empty(),
-                    ),
-                },
-            }
+            inventory_for_run(
+                &Replay::new(vec![Ok(success(DOCUMENT))]),
+                workspace,
+                owned,
+                &versions(),
+                &super::super::fixture_build_configuration(),
+                &Cancellation::new(),
+                BTreeSet::new(),
+            )
+            .expect("the completed inventory must retain its source child")
         }
 
         fn executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
@@ -14560,7 +14550,7 @@ mod proptests {
         use tempfile::tempdir;
 
         /// A deterministic child-result queue.
-        struct Replay {
+        pub(super) struct Replay {
             /// Answers returned in issue order.
             answers: RefCell<Vec<Result<ChildResult, ProcessError>>>,
             /// Requests issued through the boundary.
@@ -14569,7 +14559,7 @@ mod proptests {
 
         impl Replay {
             /// Builds one answer queue.
-            fn new(answers: Vec<Result<ChildResult, ProcessError>>) -> Self {
+            pub(super) fn new(answers: Vec<Result<ChildResult, ProcessError>>) -> Self {
                 Self {
                     answers: RefCell::new(answers),
                     requests: RefCell::new(Vec::new()),
@@ -14625,7 +14615,7 @@ mod proptests {
         }
 
         /// One successful child answer with complete output.
-        fn success(stdout: &str) -> ChildResult {
+        pub(super) fn success(stdout: &str) -> ChildResult {
             let total = u64::try_from(stdout.len()).unwrap_or(u64::MAX);
             child(stdout, total, "", Completion::Succeeded)
         }
