@@ -363,6 +363,14 @@ Explicit lifetimes remain in exact identity but contribute no namespace segment;
 equal or ancestor-related projections still refuse before test inventory.
 Tuples, including tuples behind references, remain unsupported.
 
+Owner-by-owner inventory adds optional `children` context to pre-plan
+`child_cancellation` refusals in V13, V14, and V15. It retains earlier
+completed owner listings in issue order beside the cancelled request, cause,
+and before-start or reaped state. This is an additive diagnostic extension
+within those versions. The field is omitted when empty, preserving earlier
+cancellation shapes; consumers with closed object schemas must admit this
+optional context.
+
 Every non-colliding schema-sensitive identity, task, and contract-scope set is
 canonically ordered after that projection. Legacy run IDs and task arrays
 therefore retain their published order even when V11 generic arguments would
@@ -420,8 +428,10 @@ through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
 after preparation also carries `--locked`, directly or as its driver-specific
 Cargo argument. Inventory and every verification task also select the captured
 host target and `test` profile explicitly. Inventory selects each package
-owning a selected function with `--package`; unrelated workspace members are
-not compiled for discovery. Default test and coverage tasks select their exact
+owning a selected function with a separate `--package` listing, so feature
+unification with another selected owner cannot hide or invent required tests.
+Unrelated workspace members are not compiled for inventory discovery.
+Default test and coverage tasks select their exact
 owning package too. Coverage forwards the profile to nextest as
 `--cargo-profile test`; it does not use nextest's distinct `--profile`
 configuration selector. Package scoping preserves every selected contract and

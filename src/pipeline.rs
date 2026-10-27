@@ -2447,19 +2447,36 @@ const fn resolve_error(source: normalize::Error) -> Error {
 
 /// Attaches a source-proven child-stage presentation before error erasure.
 fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunFailure {
+    before_report_child_after(stage, failure_source, None)
+}
+
+/// Retains prior ordinary completions without erasing a later cancellation.
+fn before_report_child_after(
+    stage: PlanlessChildStage,
+    failure_source: Error,
+    prior: Option<&CompletedChildren>,
+) -> RunFailure {
     if let Error::CompletedChild { failure } = failure_source {
         let (primary, children) = failure.into_parts();
         let class = primary.class();
         let detail = primary.to_string();
         let (first, rest) = children.into_parts();
+        let (leading, following) = if let Some(earlier) = prior {
+            let mut remaining = earlier.rest.clone();
+            remaining.push(first);
+            remaining.extend(rest);
+            (earlier.first.clone(), remaining)
+        } else {
+            (first, rest)
+        };
         let present = |completed: CompletedChild| {
             let (request, child) = completed.into_parts();
             CompletedChildPresentation::new(request, child)
         };
         let evidence = PlanlessFailure::causal_child_refusal(
             stage,
-            present(first),
-            rest.into_iter().map(present).collect(),
+            present(leading),
+            following.into_iter().map(present).collect(),
             class,
             &detail,
         );
@@ -2468,11 +2485,19 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
             evidence: Ok(evidence),
         }));
     }
+    if let Some(earlier) = prior
+        && !matches!(&failure_source, Error::PrePlanCancelled { .. })
+    {
+        return before_report_child(
+            stage,
+            completed_children_refusal(failure_source, earlier.clone()),
+        );
+    }
     let class = failure_source.class();
     let detail = failure_source.to_string();
     let evidence = match &failure_source {
         Error::PrePlanCancelled { failure } => {
-            child_cancellation_presentation(stage, failure, class, &detail)
+            child_cancellation_presentation(stage, failure, class, &detail, prior)
         }
         Error::Selection { .. }
         | Error::Selector { .. }
@@ -2520,12 +2545,13 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
     }))
 }
 
-/// Projects one exact before-start or reaped cancellation presentation.
+/// Projects the exact cancellation state beside earlier ordinary completions.
 fn child_cancellation_presentation(
     stage: PlanlessChildStage,
     failure: &PrePlanCancellation,
     class: FailureClass,
     detail: &str,
+    prior: Option<&CompletedChildren>,
 ) -> PlanlessFailure {
     let cause = match failure.cause() {
         PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
@@ -2533,10 +2559,15 @@ fn child_cancellation_presentation(
         PrePlanCancellationCause::Poisoned => PlanlessCancellationCause::Poisoned,
     };
     let request = failure.request().clone();
+    let children = prior
+        .into_iter()
+        .flat_map(CompletedChildren::iter)
+        .map(|completed| {
+            CompletedChildPresentation::new(completed.request.clone(), completed.child.clone())
+        })
+        .collect();
     match failure.child() {
-        None => {
-            PlanlessFailure::child_before_start(stage, request, cause, class, detail, Vec::new())
-        }
+        None => PlanlessFailure::child_before_start(stage, request, cause, class, detail, children),
         Some(child) => PlanlessFailure::child_started(
             stage,
             request,
@@ -2544,7 +2575,7 @@ fn child_cancellation_presentation(
             class,
             detail,
             child.clone(),
-            Vec::new(),
+            children,
         ),
     }
 }
@@ -5269,7 +5300,7 @@ fn inventory_request(
     directory: &Path,
     owned: &Path,
     configuration: &BuildConfiguration,
-    packages: BTreeSet<&PackageName>,
+    package: Option<&PackageName>,
 ) -> ChildRequest {
     let configuration_file = nextest::isolated_configuration_path(owned);
     let mut arguments = vec![
@@ -5288,12 +5319,10 @@ fn inventory_request(
         configuration.profile.name().to_owned(),
         "--locked".to_owned(),
     ];
-    if packages.is_empty() {
-        arguments.insert(2, "--workspace".to_owned());
+    if let Some(owner) = package {
+        arguments.extend(["--package".to_owned(), owner.to_string()]);
     } else {
-        for package in packages {
-            arguments.extend(["--package".to_owned(), package.to_string()]);
-        }
+        arguments.insert(2, "--workspace".to_owned());
     }
     ChildRequest {
         program: "cargo".to_owned(),
@@ -5330,7 +5359,7 @@ impl CompletedInventory {
     }
 }
 
-/// Acquires inventory without discarding a completed probe on later refusal.
+/// Lists each owner separately so discovery and execution resolve the same features.
 fn inventory_for_run(
     executor: &dyn Executor,
     directory: &Path,
@@ -5346,19 +5375,55 @@ fn inventory_for_run(
             detail: "cargo-nextest is not pinned".to_owned(),
         })
         .map_err(before_report_probe)?;
-    inventory_package(
+    let mut remaining = packages.into_iter();
+    let initial_scope = remaining.next();
+    let mut completed = inventory_package(
         executor,
         directory,
         owned,
         pinned,
         configuration,
         cancellation,
-        packages,
+        initial_scope,
     )
-    .map_err(before_report_probe)
+    .map_err(before_report_probe)?;
+    for package in remaining {
+        let next = inventory_package(
+            executor,
+            directory,
+            owned,
+            pinned,
+            configuration,
+            cancellation,
+            Some(package),
+        )
+        .map_err(|primary| {
+            before_report_child_after(
+                PlanlessChildStage::Probe,
+                primary,
+                Some(&completed.children),
+            )
+        })?;
+        let (next_child, rest) = next.children.into_parts();
+        completed.children.rest.push(next_child);
+        completed.children.rest.extend(rest);
+        completed
+            .inventory
+            .append(next.inventory)
+            .map_err(|source| {
+                before_report_child(
+                    PlanlessChildStage::Probe,
+                    completed_children_refusal(
+                        Error::Inventory { source },
+                        completed.children.clone(),
+                    ),
+                )
+            })?;
+    }
+    Ok(completed)
 }
 
-/// Acquires one inventory build without erasing its completed or cancelled child.
+/// Acquires one package inventory without erasing its completed or cancelled child.
 fn inventory_package(
     executor: &dyn Executor,
     directory: &Path,
@@ -5366,9 +5431,9 @@ fn inventory_package(
     pinned: &Version,
     configuration: &BuildConfiguration,
     cancellation: &Cancellation,
-    packages: BTreeSet<&PackageName>,
+    package: Option<&PackageName>,
 ) -> Result<CompletedInventory, Error> {
-    let request = inventory_request(directory, owned, configuration, packages);
+    let request = inventory_request(directory, owned, configuration, package);
     let execution =
         execute_cancellable(executor, &request, cancellation).map_err(|source| Error::Tooling {
             detail: source.to_string(),
@@ -7533,47 +7598,6 @@ mod tests {
             }
         }
     }
-    mod inventory_request {
-        use super::super::{fixture_build_configuration, inventory_request};
-        use crate::model::function::PackageName;
-        use std::collections::BTreeSet;
-        use std::path::Path;
-
-        #[test]
-        fn scopes_discovery_to_every_selected_package_once_in_canonical_order() {
-            let alpha = PackageName::parse("alpha").expect("package");
-            let beta = PackageName::parse("beta").expect("package");
-            let packages = BTreeSet::from([&beta, &alpha, &alpha]);
-            let request = inventory_request(
-                Path::new("/workspace"),
-                Path::new("/owned"),
-                &fixture_build_configuration(),
-                packages,
-            );
-            let unscoped = inventory_request(
-                Path::new("/workspace"),
-                Path::new("/owned"),
-                &fixture_build_configuration(),
-                BTreeSet::new(),
-            );
-            assert!(
-                !request
-                    .arguments
-                    .iter()
-                    .any(|argument| argument == "--workspace")
-            );
-            assert_eq!(
-                request
-                    .arguments
-                    .get(request.arguments.len() - 4..)
-                    .expect("package arguments"),
-                ["--package", "alpha", "--package", "beta"]
-            );
-            assert_eq!(request.environment, unscoped.environment);
-            assert_eq!(request.stdout_capture, unscoped.stdout_capture);
-            assert_eq!(request.directory, unscoped.directory);
-        }
-    }
 
     mod run_failure {
         use crate::failure::FailureClass;
@@ -9182,7 +9206,6 @@ mod tests {
         };
         use core::cell::{Cell, RefCell};
         use core::num::NonZeroUsize;
-        use std::collections::BTreeSet;
         use std::fs;
         use std::io;
         use std::path::{Path, PathBuf};
@@ -10129,7 +10152,7 @@ mod tests {
                             &directory,
                             &owned,
                             &super::super::fixture_build_configuration(),
-                            BTreeSet::new(),
+                            None,
                         );
                         completed_probe_with_capture_environment(
                             &executor,
@@ -14519,7 +14542,7 @@ mod proptests {
         clippy::panic,
         reason = "let-else destructuring in strict probe-carrier fixtures refuses by panicking"
     )]
-    mod helper_boundaries {
+    pub(super) mod helper_boundaries {
         use super::super::{
             CompletedProbe, Error, PrimaryFailure, Request, RunFailure, absolute_directory,
             before_report, before_report_discovery, before_report_mode, before_report_preflight,
@@ -14565,7 +14588,7 @@ mod proptests {
         use tempfile::tempdir;
 
         /// A deterministic child-result queue.
-        pub(super) struct Replay {
+        pub(in crate::pipeline) struct Replay {
             /// Answers returned in issue order.
             answers: RefCell<Vec<Result<ChildResult, ProcessError>>>,
             /// Requests issued through the boundary.
@@ -14574,7 +14597,9 @@ mod proptests {
 
         impl Replay {
             /// Builds one answer queue.
-            pub(super) fn new(answers: Vec<Result<ChildResult, ProcessError>>) -> Self {
+            pub(in crate::pipeline) fn new(
+                answers: Vec<Result<ChildResult, ProcessError>>,
+            ) -> Self {
                 Self {
                     answers: RefCell::new(answers),
                     requests: RefCell::new(Vec::new()),
@@ -14612,7 +14637,7 @@ mod proptests {
         }
 
         /// One completed child answer.
-        fn child(
+        pub(in crate::pipeline) fn child(
             stdout: &str,
             stdout_total: u64,
             stderr: &str,
@@ -14630,7 +14655,7 @@ mod proptests {
         }
 
         /// One successful child answer with complete output.
-        pub(super) fn success(stdout: &str) -> ChildResult {
+        pub(in crate::pipeline) fn success(stdout: &str) -> ChildResult {
             let total = u64::try_from(stdout.len()).unwrap_or(u64::MAX);
             child(stdout, total, "", Completion::Succeeded)
         }
@@ -14651,7 +14676,7 @@ mod proptests {
         }
 
         /// The common tool table plus the exact inventory runner.
-        fn inventory_versions() -> ToolVersions {
+        pub(in crate::pipeline) fn inventory_versions() -> ToolVersions {
             ToolVersions::new(vec![
                 (
                     ToolName::Cargo,
@@ -16020,6 +16045,503 @@ mod proptests {
                     assert!(observed.pointer("/failure/children").is_none());
                 }
             }
+        }
+
+        pub(in crate::pipeline) mod inventory_for_run {
+            use super::super::helper_boundaries::{Replay, child, success};
+            use super::request;
+            use crate::model::function::PackageName;
+            use crate::model::task::FailedExit;
+            use crate::pipeline::{
+                CompletedChild, CompletedChildren, Error, PrePlanCancellation, RunFailure,
+                before_report, fixture_build_configuration, inventory_request,
+            };
+            use crate::process::{
+                CancellableChildExecution, Cancellation, CancelledChild, ChildRequest, ChildResult,
+                Completion, Error as ProcessError, Executor, default_execute_cancellable,
+            };
+            use core::num::NonZeroU8;
+            use std::path::Path;
+
+            /// One complete, unfiltered package inventory.
+            pub(in crate::pipeline) fn document(package: &str) -> String {
+                format!(
+                    r#"{{"test-count":1,"rust-suites":{{"{package}":{{"package-name":"{package}","binary-id":"{package}","binary-name":"{package}","kind":"lib","status":"listed","testcases":{{"tests::probe::works":{{"ignored":false,"filter-match":{{"status":"matches"}}}}}}}}}}}}"#
+                )
+            }
+
+            /// The public event produced from an exact source failure.
+            pub(in crate::pipeline) fn event(failure: &RunFailure) -> serde_json::Value {
+                let observed = failure
+                    .source_evidence()
+                    .expect("inventory source evidence");
+                let report =
+                    before_report(&request(), observed, Vec::new()).expect("failure event");
+                serde_json::from_str(report.events.trim()).expect("one JSON event")
+            }
+
+            /// Each exact completed child in issue order.
+            pub(super) fn children(event: &serde_json::Value) -> &[serde_json::Value] {
+                event
+                    .pointer("/failure/children")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("completed child observations")
+            }
+
+            /// The selected package on one exact inventory request.
+            pub(in crate::pipeline) fn package(child: &serde_json::Value) -> &str {
+                child
+                    .pointer("/request/arguments")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arguments| arguments.last())
+                    .and_then(serde_json::Value::as_str)
+                    .expect("single selected package")
+            }
+
+            /// The exact bounded stdout retained for one completed child.
+            pub(super) fn stdout(child: &serde_json::Value) -> &str {
+                child
+                    .pointer("/child/stdout/retained")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("retained child stdout")
+            }
+
+            /// Arranges exact reaped evidence beside a distinct earlier owner completion.
+            pub(in crate::pipeline) fn reaped_owner_cancellation(
+                payload: &str,
+                cancellation: &Cancellation,
+            ) -> (Error, CompletedChildren) {
+                let alpha = PackageName::parse("alpha").expect("prior owner");
+                let beta = PackageName::parse("beta").expect("cancelled owner");
+                let request = |owner| {
+                    inventory_request(
+                        Path::new("/workspace"),
+                        Path::new("/owned"),
+                        &fixture_build_configuration(),
+                        Some(owner),
+                    )
+                };
+                let prior = CompletedChildren::one(CompletedChild::new(
+                    request(&alpha),
+                    success(&document("alpha")),
+                ));
+                let result = child(
+                    payload,
+                    u64::try_from(payload.len()).expect("bounded payload"),
+                    "stopped",
+                    Completion::Failed {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                );
+                cancellation.interrupt();
+                let cancelled =
+                    CancelledChild::started_and_reaped(request(&beta), result, cancellation)
+                        .expect("the arranged token is interrupted");
+                let primary = Error::PrePlanCancelled {
+                    failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+                };
+                (primary, prior)
+            }
+
+            /// Requests interruption immediately after the first owned listing completes.
+            #[derive(Debug)]
+            pub(in crate::pipeline) struct CancelAfterFirst<'cancellation> {
+                inner: Replay,
+                cancellation: &'cancellation Cancellation,
+            }
+
+            impl<'cancellation> CancelAfterFirst<'cancellation> {
+                /// Arranges the replay and the exact token interrupted after its first answer.
+                pub(in crate::pipeline) const fn new(
+                    inner: Replay,
+                    cancellation: &'cancellation Cancellation,
+                ) -> Self {
+                    Self {
+                        inner,
+                        cancellation,
+                    }
+                }
+            }
+
+            impl Executor for CancelAfterFirst<'_> {
+                fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                    let result = self.inner.execute(request);
+                    self.cancellation.interrupt();
+                    result
+                }
+
+                fn execute_cancellable(
+                    &self,
+                    request: &ChildRequest,
+                    cancellation: &Cancellation,
+                ) -> Result<CancellableChildExecution, ProcessError> {
+                    default_execute_cancellable(self, request, cancellation)
+                }
+            }
+        }
+
+        #[test]
+        fn scopes_discovery_to_exactly_one_owner_or_the_legacy_workspace() {
+            use crate::model::function::PackageName;
+            use crate::pipeline::{fixture_build_configuration, inventory_request};
+            use std::path::Path;
+
+            let alpha = PackageName::parse("alpha").expect("package");
+
+            let request = inventory_request(
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &fixture_build_configuration(),
+                Some(&alpha),
+            );
+            let unscoped = inventory_request(
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &fixture_build_configuration(),
+                None,
+            );
+
+            assert!(
+                !request
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--workspace")
+            );
+            assert_eq!(
+                request
+                    .arguments
+                    .iter()
+                    .filter(|argument| *argument == "--package")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                request
+                    .arguments
+                    .get(request.arguments.len() - 2..)
+                    .expect("package arguments"),
+                ["--package", "alpha"]
+            );
+            assert!(
+                unscoped
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--workspace")
+            );
+            assert!(
+                !unscoped
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--package")
+            );
+            assert_eq!(request.environment, unscoped.environment);
+            assert_eq!(request.stdout_capture, unscoped.stdout_capture);
+            assert_eq!(request.directory, unscoped.directory);
+        }
+
+        #[test]
+        fn combines_separate_owner_builds_and_keeps_every_mapping_observation() {
+            use crate::model::function::PackageName;
+            use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+            use crate::pipeline::tests::run::inventory_for_run::{children, document, event};
+            use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+            use crate::process::Cancellation;
+            use std::collections::BTreeSet;
+            use std::path::Path;
+
+            let alpha = PackageName::parse("alpha").expect("owner");
+            let beta = PackageName::parse("beta").expect("owner");
+            let executor = Replay::new(vec![
+                Ok(success(&document("alpha"))),
+                Ok(success(&document("beta"))),
+            ]);
+
+            let completed = inventory_for_run(
+                &executor,
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &inventory_versions(),
+                &fixture_build_configuration(),
+                &Cancellation::new(),
+                BTreeSet::from([&alpha, &beta]),
+            )
+            .expect("separate inventories");
+            let failure = completed.contract_refusal(Error::Tooling {
+                detail: "mapping witness".to_owned(),
+            });
+            let observed = event(&failure);
+
+            assert_eq!(completed.inventory().entries().len(), 2);
+            let observations = children(&observed);
+            assert_eq!(observations.len(), 2);
+            for (child, expected) in observations.iter().zip(["alpha", "beta"]) {
+                let arguments = child
+                    .pointer("/request/arguments")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("request arguments");
+                assert_eq!(
+                    arguments
+                        .iter()
+                        .filter(|argument| argument.as_str() == Some("--package"))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    arguments.last().and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+                assert!(
+                    !arguments
+                        .iter()
+                        .any(|argument| argument.as_str() == Some("--workspace"))
+                );
+            }
+        }
+
+        #[test]
+        fn retains_prior_owner_before_later_parse_or_exit_refusal() {
+            use crate::model::function::PackageName;
+            use crate::model::task::FailedExit;
+            use crate::pipeline::tests::helper_boundaries::child;
+            use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+            use crate::pipeline::tests::run::inventory_for_run::{
+                children, document, event, package, stdout,
+            };
+            use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+            use crate::process::Cancellation;
+            use crate::process::Completion;
+            use core::num::NonZeroU8;
+            use std::collections::BTreeSet;
+            use std::path::Path;
+
+            let alpha = PackageName::parse("alpha").expect("owner");
+            let beta = PackageName::parse("beta").expect("owner");
+            for (refused, duplicate) in [
+                (success("not inventory"), false),
+                (
+                    child(
+                        "",
+                        0,
+                        "runner failed",
+                        Completion::Failed {
+                            exit: FailedExit::Code {
+                                code: NonZeroU8::MIN,
+                            },
+                        },
+                    ),
+                    false,
+                ),
+                // Valid separately, this later listing repeats the first test identity.
+                (success(&document("alpha")), true),
+            ] {
+                let executor =
+                    Replay::new(vec![Ok(success(&document("alpha"))), Ok(refused.clone())]);
+
+                let failure = inventory_for_run(
+                    &executor,
+                    Path::new("/workspace"),
+                    Path::new("/owned"),
+                    &inventory_versions(),
+                    &fixture_build_configuration(),
+                    &Cancellation::new(),
+                    BTreeSet::from([&alpha, &beta]),
+                )
+                .expect_err("the second owner refuses");
+                let observed = event(&failure);
+
+                let completed = children(&observed);
+                assert_eq!(completed.len(), 2);
+                assert_eq!(
+                    completed.iter().map(package).collect::<Vec<_>>(),
+                    vec!["alpha", "beta"]
+                );
+                assert_eq!(
+                    completed.iter().map(stdout).collect::<Vec<_>>(),
+                    vec![
+                        document("alpha"),
+                        refused.observation.stdout().retained().to_owned()
+                    ]
+                );
+                if duplicate {
+                    assert!(
+                        observed
+                            .pointer("/failure/detail")
+                            .and_then(serde_json::Value::as_str)
+                            .expect("inventory refusal diagnostic")
+                            .contains("duplicate test identity")
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn retains_the_completed_owner_when_the_next_process_cannot_start() {
+            use crate::model::function::PackageName;
+            use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+            use crate::pipeline::tests::run::inventory_for_run::{
+                children, document, event, package,
+            };
+            use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+            use crate::process::Cancellation;
+            use crate::process::Error as ProcessError;
+            use std::collections::BTreeSet;
+            use std::path::Path;
+
+            let alpha = PackageName::parse("alpha").expect("owner");
+            let beta = PackageName::parse("beta").expect("owner");
+            let executor = Replay::new(vec![
+                Ok(success(&document("alpha"))),
+                Err(ProcessError::Spawn {
+                    command: "cargo nextest list --package beta".to_owned(),
+                    detail: "cannot start beta".to_owned(),
+                }),
+            ]);
+
+            let failure = inventory_for_run(
+                &executor,
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &inventory_versions(),
+                &fixture_build_configuration(),
+                &Cancellation::new(),
+                BTreeSet::from([&alpha, &beta]),
+            )
+            .expect_err("a later spawn refusal must retain the prior completed child");
+            let observed = event(&failure);
+
+            assert_eq!(
+                children(&observed).iter().map(package).collect::<Vec<_>>(),
+                vec!["alpha"]
+            );
+            assert!(
+                observed
+                    .pointer("/failure/detail")
+                    .and_then(serde_json::Value::as_str)
+                    .expect("spawn diagnostic")
+                    .contains("cannot start beta")
+            );
+        }
+
+        #[test]
+        fn retains_the_reaped_cancelled_owner_beside_the_completed_owner() {
+            use crate::evidence::PlanlessChildStage;
+            use crate::pipeline::before_report_child_after;
+            use crate::pipeline::tests::run::inventory_for_run::{
+                children, document, event, package, reaped_owner_cancellation, stdout,
+            };
+            use crate::process::Cancellation;
+
+            let cancellation = Cancellation::new();
+            let (primary, prior) = reaped_owner_cancellation("partial", &cancellation);
+
+            let failure =
+                before_report_child_after(PlanlessChildStage::Probe, primary, Some(&prior));
+            let observed = event(&failure);
+
+            for (path, expected) in [
+                ("/failure/kind", "child_cancellation"),
+                ("/failure/cause", "interrupt"),
+                ("/failure/state/kind", "started_and_reaped"),
+                ("/failure/state/child/stdout/retained", "partial"),
+                ("/failure/state/child/stderr/retained", "stopped"),
+                ("/failure/state/child/completion/exit", "exit code 1"),
+            ] {
+                assert_eq!(
+                    observed.pointer(path).and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+            }
+            assert_eq!(
+                children(&observed).iter().map(package).collect::<Vec<_>>(),
+                vec!["alpha"]
+            );
+            assert_eq!(
+                stdout(children(&observed).first().expect("prior child")),
+                document("alpha")
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/request/arguments")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arguments| arguments.last())
+                    .and_then(serde_json::Value::as_str),
+                Some("beta")
+            );
+        }
+
+        #[test]
+        fn retains_the_first_owner_when_cancellation_prevents_the_second() {
+            use crate::model::function::PackageName;
+            use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+            use crate::pipeline::tests::run::inventory_for_run::{
+                CancelAfterFirst, document, event,
+            };
+            use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+            use crate::process::Cancellation;
+            use std::collections::BTreeSet;
+            use std::path::Path;
+
+            let alpha = PackageName::parse("alpha").expect("owner");
+            let beta = PackageName::parse("beta").expect("owner");
+            let cancellation = Cancellation::new();
+            let executor = CancelAfterFirst::new(
+                Replay::new(vec![Ok(success(&document("alpha")))]),
+                &cancellation,
+            );
+
+            let failure = inventory_for_run(
+                &executor,
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &inventory_versions(),
+                &fixture_build_configuration(),
+                &cancellation,
+                BTreeSet::from([&alpha, &beta]),
+            )
+            .expect_err("the next owner must retain exact before-start cancellation");
+            let observed = event(&failure);
+
+            assert_eq!(
+                observed
+                    .pointer("/failure/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("child_cancellation")
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/cause")
+                    .and_then(serde_json::Value::as_str),
+                Some("interrupt")
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/state/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("before_start")
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/children")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/children/0/child/stdout/retained")
+                    .and_then(serde_json::Value::as_str),
+                Some(document("alpha").as_str())
+            );
+            assert_eq!(
+                observed
+                    .pointer("/failure/request/arguments")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arguments| arguments.last())
+                    .and_then(serde_json::Value::as_str),
+                Some("beta")
+            );
         }
 
         #[test]
@@ -17868,14 +18390,14 @@ mod proptests {
         }
 
         #[test]
-        fn exposes_joint_inventory_feature_unification() {
+        fn keeps_contracts_in_each_owners_feature_context() {
             for (predicate, expected, unit_count) in [
-                ("not(feature = \"extra\")", ExitStatus::Success, 1),
                 (
-                    "feature = \"extra\"",
-                    ExitStatus::Failed(FailureClass::Contract),
+                    "not(feature = \"extra\")",
+                    ExitStatus::Failed(FailureClass::Verification),
                     2,
                 ),
+                ("feature = \"extra\"", ExitStatus::Success, 1),
             ] {
                 let repo = feature_unification_witness(predicate);
 
@@ -21699,32 +22221,6 @@ mod proptests {
             }
         }
     }
-    #[expect(
-        clippy::expect_used,
-        reason = "generated packages and complete argument pairs are valid fixtures"
-    )]
-    mod inventory_request {
-        use crate::model::function::PackageName;
-        use crate::pipeline::{fixture_build_configuration, inventory_request};
-        use proptest::prelude::*;
-        use std::path::Path;
-
-        proptest! {
-            #[test]
-            fn scopes_every_generated_package_set(names in prop::collection::vec("[a-z][a-z0-9_]{0,10}", 1..8)) {
-                let packages = names.iter().map(|name| PackageName::parse(name).expect("generated package")).collect::<Vec<_>>();
-                let selected = packages.iter().collect();
-                let request = inventory_request(Path::new("/workspace"), Path::new("/owned"), &fixture_build_configuration(), selected);
-                let mut expected = names;
-                expected.sort();
-                expected.dedup();
-                let actual = request.arguments.windows(2).filter(|pair| pair.first().is_some_and(|argument| argument == "--package")).map(|pair| pair.get(1).expect("argument pair").clone()).collect::<Vec<_>>();
-                prop_assert_eq!(actual, expected);
-                prop_assert!(!request.arguments.iter().any(|argument| argument == "--workspace"));
-            }
-        }
-    }
-
     mod cleanup_retention_reason {
         mod from {
             mod owned_root_retention_error {
@@ -22012,6 +22508,124 @@ mod proptests {
                         prop_assert!(observed.pointer("/failure/children").is_none());
                     }
                 }
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn scopes_each_generated_owner_or_legacy_workspace(name in prop::option::of("[a-z][a-z0-9_]{0,10}")) {
+                use crate::model::function::PackageName;
+                use crate::pipeline::{fixture_build_configuration, inventory_request};
+                use std::path::Path;
+
+                let package = name.as_deref().map(|owner| PackageName::parse(owner).expect("generated package"));
+
+                let request = inventory_request(Path::new("/workspace"), Path::new("/owned"), &fixture_build_configuration(), package.as_ref());
+
+                let actual = request.arguments.windows(2).filter(|pair| pair.first().is_some_and(|argument| argument == "--package")).map(|pair| pair.get(1).expect("argument pair").clone()).collect::<Vec<_>>();
+                prop_assert_eq!(actual, name.into_iter().collect::<Vec<_>>());
+                prop_assert_eq!(request.arguments.iter().any(|argument| argument == "--workspace"), package.is_none());
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn preserves_every_prior_owner_before_a_generated_later_refusal(
+                prior_count in usize::MIN..4, failure_kind in u8::MIN..4,
+            ) {
+                use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+                use crate::model::function::PackageName;
+                use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+                use crate::process::Cancellation;
+                use std::collections::BTreeSet;
+                use std::path::Path;
+                use crate::pipeline::tests::helper_boundaries::child;
+                use crate::model::task::FailedExit;
+                use crate::process::{Completion, Error as ProcessError};
+                use core::num::NonZeroU8;
+                use crate::pipeline::tests::run::inventory_for_run::{document, event, package};
+
+                let mut packages = (0..prior_count).map(|index| PackageName::parse(&format!("p{index}")).expect("owner")).collect::<Vec<_>>();
+                packages.push(PackageName::parse("z").expect("last owner"));
+                let mut answers = (0..prior_count).map(|index| Ok(success(&document(&format!("p{index}"))))).collect::<Vec<_>>();
+                answers.push(match failure_kind {
+                    0 => Ok(success("not inventory")),
+                    1 => Ok(child("", 0, "runner failed", Completion::Failed { exit: FailedExit::Code { code: NonZeroU8::MIN } })),
+                    2 => Err(ProcessError::Spawn { command: "cargo nextest list --package z".to_owned(), detail: "cannot start".to_owned() }),
+                    _ => Ok(success(&if prior_count == 0 { "not inventory".to_owned() } else { document("p0") })),
+                });
+                let executor = Replay::new(answers);
+
+                let failure = inventory_for_run(&executor, Path::new("/workspace"), Path::new("/owned"),
+                    &inventory_versions(), &fixture_build_configuration(), &Cancellation::new(), packages.iter().collect::<BTreeSet<_>>())
+                    .expect_err("the last owner must refuse");
+                let observed = event(&failure);
+
+                let completed = observed.pointer("/failure/children").and_then(serde_json::Value::as_array)
+                    .map_or_else(Vec::new, |children| children.iter().map(package).map(str::to_owned).collect::<Vec<_>>());
+                let mut expected = (0..prior_count).map(|index| format!("p{index}")).collect::<Vec<_>>();
+                if failure_kind != 2 { expected.push("z".to_owned()); }
+                prop_assert_eq!(completed, expected);
+                prop_assert_eq!(observed.pointer("/failure/cause").and_then(serde_json::Value::as_str), Some("open"));
+                if failure_kind == 3 && prior_count > 0 {
+                    prop_assert!(observed.pointer("/failure/detail").and_then(serde_json::Value::as_str)
+                        .expect("inventory refusal diagnostic").contains("duplicate test identity"));
+                }
+            }
+
+            #[test]
+            fn retains_each_reaped_cancelled_payload_beside_the_completed_owner(payload in "[a-z]{1,16}") {
+                use crate::evidence::PlanlessChildStage;
+                use crate::pipeline::before_report_child_after;
+                use crate::process::Cancellation;
+                use crate::pipeline::tests::run::inventory_for_run::{document, event, package, reaped_owner_cancellation};
+
+                let cancellation = Cancellation::new();
+                let (primary, prior) = reaped_owner_cancellation(&payload, &cancellation);
+                let prior_output = document("alpha");
+
+                let failure = before_report_child_after(
+                    PlanlessChildStage::Probe, primary, Some(&prior),
+                );
+                let observed = event(&failure);
+
+                prop_assert_eq!(observed.pointer("/failure/state/kind").and_then(serde_json::Value::as_str), Some("started_and_reaped"));
+                prop_assert_eq!(observed.pointer("/failure/cause").and_then(serde_json::Value::as_str), Some("interrupt"));
+                prop_assert_eq!(observed.pointer("/failure/state/child/stdout/retained").and_then(serde_json::Value::as_str), Some(payload.as_str()));
+                prop_assert_eq!(observed.pointer("/failure/state/child/stderr/retained").and_then(serde_json::Value::as_str), Some("stopped"));
+                prop_assert_eq!(observed.pointer("/failure/state/child/completion/exit").and_then(serde_json::Value::as_str), Some("exit code 1"));
+                let children = observed.pointer("/failure/children").and_then(serde_json::Value::as_array).expect("prior owner");
+                prop_assert_eq!(children.iter().map(package).collect::<Vec<_>>(), vec!["alpha"]);
+                prop_assert_eq!(observed.pointer("/failure/children/0/child/stdout/retained").and_then(serde_json::Value::as_str), Some(prior_output.as_str()));
+                prop_assert_eq!(observed.pointer("/failure/request/arguments").and_then(serde_json::Value::as_array)
+                    .and_then(|arguments| arguments.last()).and_then(serde_json::Value::as_str), Some("beta"));
+            }
+
+            #[test]
+            fn retains_each_generated_owner_before_exact_before_start_cancellation(owner in "[a-m][a-z]{0,6}") {
+                use crate::pipeline::tests::helper_boundaries::{Replay, inventory_versions, success};
+                use crate::model::function::PackageName;
+                use crate::pipeline::{fixture_build_configuration, inventory_for_run};
+                use crate::process::Cancellation;
+                use std::collections::BTreeSet;
+                use std::path::Path;
+                use crate::pipeline::tests::run::inventory_for_run::{CancelAfterFirst, document, event, package};
+
+                let alpha = PackageName::parse(&owner).expect("owner");
+                let beta = PackageName::parse("z").expect("last owner");
+                let cancellation = Cancellation::new();
+                let executor = CancelAfterFirst::new(Replay::new(vec![Ok(success(&document(&owner)))]), &cancellation);
+
+                let failure = inventory_for_run(&executor, Path::new("/workspace"), Path::new("/owned"),
+                    &inventory_versions(), &fixture_build_configuration(), &cancellation, BTreeSet::from([&alpha, &beta]))
+                    .expect_err("the second owner must not start");
+                let observed = event(&failure);
+
+                prop_assert_eq!(observed.pointer("/failure/kind").and_then(serde_json::Value::as_str), Some("child_cancellation"));
+                prop_assert_eq!(observed.pointer("/failure/cause").and_then(serde_json::Value::as_str), Some("interrupt"));
+                prop_assert_eq!(observed.pointer("/failure/state/kind").and_then(serde_json::Value::as_str), Some("before_start"));
+                let children = observed.pointer("/failure/children").and_then(serde_json::Value::as_array).expect("prior owner");
+                prop_assert_eq!(children.iter().map(package).collect::<Vec<_>>(), vec![owner.as_str()]);
             }
         }
 

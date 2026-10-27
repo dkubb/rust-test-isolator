@@ -256,6 +256,29 @@ pub struct TestInventory {
 }
 
 impl TestInventory {
+    /// Combines separately built owner inventories without changing test identity.
+    pub(crate) fn append(&mut self, mut other: Self) -> Result<(), Error> {
+        let listed = self
+            .listed
+            .checked_add(other.listed)
+            .ok_or_else(|| Error::Schema {
+                detail: "combined inventory test count exceeds u64".to_owned(),
+            })?;
+        if other.entries.iter().any(|candidate| {
+            self.entries
+                .binary_search_by(|entry| entry.id.cmp(&candidate.id))
+                .is_ok()
+        }) {
+            return Err(Error::Schema {
+                detail: "owner inventories contain a duplicate test identity".to_owned(),
+            });
+        }
+        self.entries.append(&mut other.entries);
+        self.entries.sort();
+        self.listed = listed;
+        Ok(())
+    }
+
     /// The runner version that produced the document.
     #[inline]
     #[must_use]
@@ -531,6 +554,93 @@ mod tests {
     /// filter masking an exactly selected test.
     const LIST_DEFAULT_FILTER: &str =
         include_str!("../../fixture-harness/fixtures/nextest/list-default-filter-mismatch.json");
+
+    mod test_inventory {
+        mod append {
+            use crate::contracts::inventory::{Error, SUPPORTED_RUNNER, TestInventory, parse};
+            use crate::model::repository::Version;
+            fn inventory(package: &str, listed: u64) -> TestInventory {
+                inventory_with_state(package, listed, false)
+            }
+
+            /// The same parsed identity may carry independently different valid metadata.
+            fn inventory_with_state(package: &str, listed: u64, ignored: bool) -> TestInventory {
+                let filter = if ignored {
+                    r#"{"status":"mismatch","reason":"ignored"}"#
+                } else {
+                    r#"{"status":"matches"}"#
+                };
+                let document = format!(
+                    r#"{{"test-count":{listed},"rust-suites":{{"{package}":{{"package-name":"{package}","binary-id":"{package}","binary-name":"{package}","kind":"lib","status":"listed","testcases":{{"tests::probe::works":{{"ignored":{ignored},"filter-match":{filter}}}}}}}}}}}"#
+                );
+                parse(
+                    &document,
+                    &Version::parse(SUPPORTED_RUNNER).expect("runner pin"),
+                )
+                .expect("valid owner inventory")
+            }
+
+            #[test]
+            fn combines_three_disjoint_packages_in_canonical_order() {
+                let alpha = inventory("alpha", 1);
+                let beta = inventory_with_state("beta", 1, true);
+                let gamma = inventory_with_state("gamma", 1, true);
+                let pair_entries = alpha
+                    .entries()
+                    .iter()
+                    .chain(beta.entries())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let final_entries = pair_entries
+                    .iter()
+                    .chain(gamma.entries())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut combined = beta;
+
+                combined.append(alpha).expect("second owner");
+                let pair = combined.clone();
+                combined.append(gamma).expect("third owner");
+
+                assert_eq!(pair.entries(), pair_entries.as_slice());
+                assert_eq!(pair.listed(), 2);
+                assert_eq!(pair.runner().to_string(), SUPPORTED_RUNNER);
+                assert_eq!(combined.entries(), final_entries.as_slice());
+                assert_eq!(combined.listed(), 3);
+                assert_eq!(combined.runner().to_string(), SUPPORTED_RUNNER);
+            }
+
+            #[test]
+            fn refuses_existing_identity_with_different_metadata_without_changing_the_accumulator()
+            {
+                let mut combined = inventory("alpha", 1);
+                combined.append(inventory("beta", 1)).expect("second owner");
+                let before = combined.clone();
+
+                let error = combined
+                    .append(inventory_with_state("alpha", 1, true))
+                    .expect_err("same identity despite metadata difference");
+
+                assert!(matches!(error, Error::Schema { .. }));
+                assert!(error.to_string().contains("duplicate test identity"));
+                assert_eq!(combined, before);
+            }
+
+            #[test]
+            fn refuses_count_overflow_without_changing_the_first_inventory() {
+                let mut combined = inventory("alpha", u64::MAX);
+                let before = combined.clone();
+
+                let error = combined
+                    .append(inventory("beta", 1))
+                    .expect_err("count overflow");
+
+                assert!(matches!(error, Error::Schema { .. }));
+                assert!(error.to_string().contains("test count exceeds u64"));
+                assert_eq!(combined, before);
+            }
+        }
+    }
 
     mod boundary_contract {
         use super::super::{RawSuite, binary_id_with};
@@ -985,6 +1095,101 @@ mod tests {
             let inventory = parse(LIST_ALL, &runner).expect("the document must parse");
 
             assert_eq!(inventory.listed(), reference.test_count);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated valid fixtures and explicit refusal checks report failures through the harness"
+)]
+mod proptests {
+    mod test_inventory {
+        mod append {
+            use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+            use crate::model::repository::Version;
+            use proptest::prelude::*;
+            fn inventory(package: &str, listed: u64) -> TestInventory {
+                inventory_with_state(package, listed, false)
+            }
+
+            /// The same parsed identity may carry independently different valid metadata.
+            fn inventory_with_state(package: &str, listed: u64, ignored: bool) -> TestInventory {
+                let filter = if ignored {
+                    r#"{"status":"mismatch","reason":"ignored"}"#
+                } else {
+                    r#"{"status":"matches"}"#
+                };
+                let document = format!(
+                    r#"{{"test-count":{listed},"rust-suites":{{"{package}":{{"package-name":"{package}","binary-id":"{package}","binary-name":"{package}","kind":"lib","status":"listed","testcases":{{"tests::probe::works":{{"ignored":{ignored},"filter-match":{filter}}}}}}}}}}}"#
+                );
+                parse(
+                    &document,
+                    &Version::parse(SUPPORTED_RUNNER).expect("runner pin"),
+                )
+                .expect("valid owner inventory")
+            }
+
+            proptest! {
+                #[test]
+                fn keeps_three_disjoint_owners_in_canonical_order(
+                    first in "[a-h][a-z]{0,6}", middle in "[i-q][a-z]{0,6}", last in "[r-z][a-z]{0,6}",
+                ) {
+                    let alpha = inventory(&first, 1);
+                    let beta = inventory_with_state(&middle, 1, true);
+                    let gamma = inventory_with_state(&last, 1, true);
+                    let pair_entries = alpha.entries().iter().chain(beta.entries()).cloned().collect::<Vec<_>>();
+                    let final_entries = pair_entries.iter().chain(gamma.entries()).cloned().collect::<Vec<_>>();
+                    let mut combined = beta;
+
+                    combined.append(alpha).expect("second owner");
+                    let pair = combined.clone();
+                    combined.append(gamma).expect("third owner");
+
+                    prop_assert_eq!(pair.entries(), pair_entries.as_slice());
+                    prop_assert_eq!(pair.listed(), 2);
+                    prop_assert_eq!(pair.runner().to_string(), SUPPORTED_RUNNER);
+                    prop_assert_eq!(combined.entries(), final_entries.as_slice());
+                    prop_assert_eq!(combined.listed(), 3);
+                    prop_assert_eq!(combined.runner().to_string(), SUPPORTED_RUNNER);
+                }
+
+                #[test]
+                fn preserves_each_disjoint_owner_or_refuses_count_overflow(
+                    alpha in "[a-m][a-z0-9_]{0,8}", beta in "[n-z][a-z0-9_]{0,8}", first in any::<u64>(), second in any::<u64>(),
+                ) {
+                    let mut combined = inventory(&beta, first);
+                    let before = combined.clone();
+                    let total = u128::from(first).checked_add(u128::from(second)).expect("two u64 counts fit u128");
+
+                    let result = combined.append(inventory(&alpha, second));
+
+                    if let Ok(expected) = u64::try_from(total) {
+                        prop_assert!(result.is_ok());
+                        prop_assert_eq!(combined.listed(), expected);
+                        let owners = combined.entries().iter().map(|entry| entry.id.binary.package.to_string()).collect::<Vec<_>>();
+                        prop_assert_eq!(owners, vec![alpha, beta]);
+                    } else {
+                        prop_assert!(result.is_err());
+                        prop_assert_eq!(combined, before);
+                    }
+                }
+
+                #[test]
+                fn refuses_each_existing_identity_despite_different_metadata(
+                    package in "[a-z][a-z0-9_]{0,8}", first in u64::MIN..1_000_000, second in u64::MIN..1_000_000,
+                ) {
+                    let mut combined = inventory(&package, first);
+                    combined.append(inventory(&format!("{package}-other"), 1)).expect("distinct second owner");
+                    let before = combined.clone();
+
+                    let error = combined.append(inventory_with_state(&package, second, true)).expect_err("duplicate identity");
+
+                    prop_assert!(error.to_string().contains("duplicate test identity"));
+                    prop_assert_eq!(combined, before);
+                }
+            }
         }
     }
 }

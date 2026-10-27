@@ -568,8 +568,10 @@ and `TestName` admits one or more `::`-joined ASCII identifier components.
 The renderer projects those closed types without a second string-validation
 state. Both qualifiers are required because an unqualified `test(=...)`
 filter can match across packages and across multiple test binaries in one
-package. The initial inventory selects all packages owning selected functions with
-`--package`; every exact-selection relist selects the task's owning package.
+package. The initial inventory lists each package owning selected functions
+separately with `--package`, using the same package scope as that owner's
+exact-selection relists and executions. Combining selected packages into one
+Cargo build could unify features and hide or invent required contracts.
 A root package cannot hide a selected member, and unrelated members do not
 compile merely to discover or run those contracts.
 `--ignore-default-filter` is REQUIRED: a repository
@@ -1104,6 +1106,13 @@ cargo-mutants listing. Current-directory and invocation-root creation failures
 occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
+
+Owner inventory cancellation retains any earlier completed listings in an
+optional `children` array of exact request/result pairs in issue order. The
+cancelled request, cause, and before-start or reaped state remain distinct.
+This is an additive diagnostic extension to V13, V14, and V15 refusal
+documents; empty context preserves the earlier wire shape.
+Closed object-schema consumers must admit this optional context.
 
 A planned combined workflow emits each completed phase as its ordinary V13
 task observations and run summary, in Coverage then Mutation order. Its final
