@@ -538,6 +538,16 @@ fn append_carrier_segments(argument: &TypeArgument, segments: &mut Vec<Identifie
     }
 }
 
+/// Finds reference or lifetime nodes at any nesting depth.
+fn argument_is_extended(argument: &TraitArgument) -> bool {
+    match argument {
+        TraitArgument::Type(TypeArgument::Nominal(path)) => {
+            path.arguments.iter().any(argument_is_extended)
+        }
+        TraitArgument::Lifetime(_) | TraitArgument::Type(TypeArgument::Reference { .. }) => true,
+    }
+}
+
 /// Splits one canonical nominal path into its base and raw argument text.
 fn nominal_path_parts(text: &str) -> Result<(&str, Option<&str>), Error> {
     let Some((path_text, raw_arguments)) = text.split_once('<') else {
@@ -724,6 +734,13 @@ impl TraitPath {
             }
         }
         segments.into_iter()
+    }
+
+    /// Whether this owner requires reference/lifetime-aware evidence.
+    #[inline]
+    #[must_use]
+    pub fn has_extended_arguments(&self) -> bool {
+        self.arguments.iter().any(argument_is_extended)
     }
 
     /// The same trait path with every generic argument projected away.
@@ -2266,6 +2283,26 @@ mod tests {
             }
         }
 
+        /// The `TraitPath::has_extended_arguments` contract.
+        mod has_extended_arguments {
+            use crate::model::function::TraitPath;
+
+            #[test]
+            fn detects_extended_nodes_at_every_depth() {
+                for (text, expected) in [
+                    ("Convert", false),
+                    ("Convert<Outer<Inner>>", false),
+                    ("Convert<&Input>", true),
+                    ("Convert<'a>", true),
+                    ("Convert<Outer<Inner<'a>>>", true),
+                    ("Convert<Outer<&Input>>", true),
+                ] {
+                    let path = TraitPath::parse(text).expect("supported trait path");
+                    assert_eq!(path.has_extended_arguments(), expected, "{text}");
+                }
+            }
+        }
+
         /// The `TraitPath::without_arguments` contract.
         mod without_arguments {
             use crate::model::function::TraitPath;
@@ -3343,6 +3380,27 @@ mod proptests {
     }
 
     mod trait_path {
+        mod has_extended_arguments {
+            use crate::model::function::TraitPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn finds_nested_extended_nodes(depth in usize::MIN..=8, lifetime in any::<bool>()) {
+                    let mut argument = if lifetime { "'a".to_owned() } else { "&Input".to_owned() };
+                    for _ in 0..depth {
+                        argument = format!("Wrapper<{argument}>");
+                    }
+                    let parsed = TraitPath::parse(&format!("Convert<{argument}>"))
+                        .expect("bounded nested arguments");
+                    prop_assert!(parsed.has_extended_arguments());
+                    prop_assert!(!parsed.without_arguments().has_extended_arguments());
+                    let owned = TraitPath::parse("Convert<Outer<Inner>,Input>").expect("nominal owner");
+                    prop_assert!(!owned.has_extended_arguments());
+                }
+            }
+        }
+
         mod base_segments {
             use super::super::trait_path;
             use crate::model::function::TraitPath;
