@@ -66,17 +66,27 @@ subject or a passing unit test.
 | 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
 | 14 | Delivered | Typed projection, strict-antichain refusal, and IDEA/ARCHITECTURE ratification are accepted incrementally as PRs #11 through #13 with exact-tree gates, independent review, and hosted CI; the earlier TDD atoms remain historical evidence only. |
 | 15 | In progress | Combined Coverage then Mutation orchestration, a stable phase barrier, and schema-V14 workflow evidence are implemented locally; the frozen-range RTI invocation and full repository gates remain. |
-| Reference/lifetime arguments | In progress | Identity, namespaces, source selection, and V15 evidence are implemented; complete gate and real-tool qualification remain. |
+| Reference/lifetime arguments | In progress | Implementation, Opus review follow-ups, and local qualification passed; PR #71 awaits hosted CI and approval. |
 
 ## Stage: Reference and Lifetime Trait Arguments
 
-Status: implementation in progress; final qualification remains.
+Status: Locally qualified after PR review; hosted CI and approval remain.
 Depends on the delivered nominal-owner model and collision preflight (Stages
-12–14). Reconcile with the current evidence schema when implementation begins;
-this stage does not depend on completion of unrelated execution workflows.
+12–14). Extended owners use schema V15; this stage does not depend on
+completion of unrelated execution workflows.
 
 Goal: select methods such as `TryFrom<&str>` without changing valid consumer
 APIs, while keeping owned namespaces stable and borrowed contracts explicit.
+
+The implementation and review-follow-up qualification results are recorded in
+[PR #71](https://github.com/dkubb/rust-test-isolator/pull/71). Opus review has no
+remaining agreed suggestions. Hosted CI is blocked by an account billing issue;
+local gates do not substitute for hosted verification.
+
+Separate pre-existing follow-up: audit inline-module attribute changes. Review
+noted that attributes outside the module identifier span can be classified as
+ignorable; this is outside the impl-header selection repair.
+
 The normative scope is IDEA's reference/lifetime extension and
 ARCHITECTURE's projection rules. Tuples remain unsupported at every nesting
 level. Do not add slices, arrays, const evaluation, qualified-self paths,
