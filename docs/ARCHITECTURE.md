@@ -623,10 +623,10 @@ type exists and rustc would resolve that particular program to the type. Other
 bare paths are accepted as nominal source syntax, not as evidence that the
 parser resolved their semantic namespace.
 
-#### Planned Reference and Lifetime Projection
+#### Reference and Lifetime Projection
 
-Status: accepted design, pending the reference/lifetime stage in PLAN.md.
-The existing nominal-only implementation remains the current capability.
+Implementation qualification is tracked in the reference/lifetime stage in
+PLAN.md. Existing nominal-only identities and projections remain unchanged.
 
 Extend the bounded argument model with an ordered generic-argument distinction
 between types and lifetimes. A type is either the existing nominal path or a
@@ -674,8 +674,10 @@ must not be accepted by discovery before its downstream representation is ready.
 Mutation and coverage adapters must either match that identity exactly or return
 an explicit unsupported/refusal result; no name-flattening fallback is allowed.
 
-Introduce the next available evidence schema version for the extended owner
-shape; do not redefine frozen schemas. Preserve existing nominal-only output.
+Schema V15 carries the extended owner shape without redefining frozen schemas.
+Select V15 when an owner in tasks, queries, inactive exclusions, or invocation
+query provenance requires it. Combined summaries use the newest phase schema,
+with V14 as their minimum. Preserve existing nominal-only output.
 For newly supported owners, older schema renderers must refuse the whole
 requested document before emission rather than silently erase references or
 lifetimes. Existing legacy handling for nominal-only owners remains unchanged.

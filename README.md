@@ -241,8 +241,8 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-Standalone workflows emit JSONL schema version `13`. A combined planned run
-emits the existing V13 Coverage and Mutation phase documents, followed by one
+For nominal-only owners, standalone workflows emit JSONL schema version `13`.
+A combined planned run emits the existing V13 phase documents, followed by one
 V14 `workflow_summary` with ordered phase status, phase-tagged terminal tasks,
 the workflow verdict, and cleanup state. When Mutation is skipped, its phase
 entry names the reason and has no fabricated Mutation run or task outcomes.
@@ -347,8 +347,21 @@ V1 through V11 refuse reports containing such targets before emitting events.
 Schema V13 adds exhaustive current-function selection and exclusion evidence
 without changing any V1-through-V12 compatibility rendering.
 
-Production standalone runs emit V13; combined runs end with V14. Consumers
-must reject every version they do not implement.
+Nominal-only standalone runs emit V13; nominal-only combined runs end with
+V14. Owners containing reference or lifetime arguments require V15, including
+query provenance and inactive exclusions. Combined summaries use V15 when a
+phase requires it. Frozen V1–V14 renderers refuse these owner shapes before
+emitting a document. Consumers must reject every version they do not implement.
+
+Reference trait arguments use distinct contract namespaces. For implementations
+on `RoutingInput`, `TryFrom<Input>` retains
+`tests::routing_input::try_from::input`, `TryFrom<&Input>` uses
+`tests::routing_input::try_from::shared_ref::input`, and `TryFrom<&mut Input>`
+uses `tests::routing_input::try_from::mut_ref::input`. Replace `tests` with
+`proptests` for property contracts. Leading nested references repeat the markers.
+Explicit lifetimes remain in exact identity but contribute no namespace segment;
+equal or ancestor-related projections still refuse before test inventory.
+Tuples, including tuples behind references, remain unsupported.
 
 Every non-colliding schema-sensitive identity, task, and contract-scope set is
 canonically ordered after that projection. Legacy run IDs and task arrays

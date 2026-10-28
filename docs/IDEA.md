@@ -356,11 +356,11 @@ proved their semantic namespace. Generic arguments on the implementing type
 remain outside owner identity; otherwise identical implementations
 distinguished only by those arguments still collide and refuse as ambiguous.
 
-### Planned Reference and Lifetime Arguments
+#### Reference and Lifetime Arguments
 
-Status: accepted design, not implemented. This extension supersedes the
-reference and lifetime exclusions above only when its implementation stage
-passes acceptance; other exclusions remain in force.
+This extension supersedes the reference and lifetime exclusions in the
+original nominal-only grammar above; other exclusions remain in force.
+Implementation qualification is tracked in PLAN.md.
 
 Trait arguments MUST support shared and mutable references to supported types,
 including nested references and references inside nominal generic arguments.

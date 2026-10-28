@@ -66,18 +66,18 @@ subject or a passing unit test.
 | 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
 | 14 | Delivered | Typed projection, strict-antichain refusal, and IDEA/ARCHITECTURE ratification are accepted incrementally as PRs #11 through #13 with exact-tree gates, independent review, and hosted CI; the earlier TDD atoms remain historical evidence only. |
 | 15 | In progress | Combined Coverage then Mutation orchestration, a stable phase barrier, and schema-V14 workflow evidence are implemented locally; the frozen-range RTI invocation and full repository gates remain. |
-| Reference/lifetime arguments | Planned | Accepted namespace and identity design; implementation and end-to-end qualification remain. |
+| Reference/lifetime arguments | In progress | Identity, namespaces, source selection, and V15 evidence are implemented; complete gate and real-tool qualification remain. |
 
-## Planned Stage: Reference and Lifetime Trait Arguments
+## Stage: Reference and Lifetime Trait Arguments
 
-Status: planned; no runtime support is claimed by this documentation change.
+Status: implementation in progress; final qualification remains.
 Depends on the delivered nominal-owner model and collision preflight (Stages
 12–14). Reconcile with the current evidence schema when implementation begins;
 this stage does not depend on completion of unrelated execution workflows.
 
 Goal: select methods such as `TryFrom<&str>` without changing valid consumer
 APIs, while keeping owned namespaces stable and borrowed contracts explicit.
-The normative scope is IDEA's planned reference/lifetime extension and
+The normative scope is IDEA's reference/lifetime extension and
 ARCHITECTURE's projection rules. Tuples remain unsupported at every nesting
 level. Do not add slices, arrays, const evaluation, qualified-self paths,
 associated constraints, function types, or lifetime equivalence machinery.
