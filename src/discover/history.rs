@@ -1609,7 +1609,7 @@ mod proptests {
             platform_change, platform_configuration, platform_twins, targets,
             unsupported_current_with_configuration,
         };
-        use crate::discover::history::{Error, Mapping, map as map_history};
+        use crate::discover::history::{Error, Mapping, map as map_history, map_hunks};
         use crate::discover::spans;
         use crate::model::repository::RepositoryPath;
         use core::fmt::Write as _;
@@ -1621,6 +1621,43 @@ mod proptests {
         const MAX_SELECTION_CARRIERS: usize = 5;
 
         proptest! {
+            #[test]
+            fn historical_constructs_preserve_precise_selection(suffix in "[a-z]{1,8}") {
+                let configuration = platform_configuration(false);
+                let retained = format!("fn retained_{suffix}() {{}}");
+                let raw_name = format!("r#item_{suffix}");
+                let module_name = format!("child_{suffix}");
+                let cases = [
+                    (format!("fn {raw_name}() {{}}"), Some(format!("function model::{raw_name} has an unsupported identity: src/model.rs names an unusable function name {raw_name}: identifier is malformed: character '#' is not allowed in an identifier")), None),
+                    (format!("mod {module_name} {{}}"), Some(format!("inline module {module_name} declaration")), Some(module_name.as_str())),
+                    (format!("struct Item_{suffix};"), Some("struct definition".to_owned()), None),
+                    (format!("macro_rules! generated_{suffix} {{ () => {{}} }}"), Some("macro definition or invocation".to_owned()), None),
+                    ("#[cfg(test)] mod tests { #[test] fn test_only() {} }".to_owned(), None, None),
+                ];
+                for (snippet, description, identity) in cases {
+                    for select_construct in [true, false] {
+                        let source = if select_construct {
+                            format!("\n{snippet}\n{retained}\n")
+                        } else {
+                            format!("\n{retained}\n{snippet}\n")
+                        };
+                        let current = current_with_configuration(&source, &configuration);
+                        let mapped = map_history(&platform_change(), &targets(&configuration), Some(&source), Some(&current), &configuration)
+                            .expect("historical constructs must retain their explicit selection");
+                        let expected_names = if select_construct { Vec::new() } else { vec![format!("model::retained_{suffix}")] };
+                        prop_assert_eq!(mapped.functions.iter().map(|function| function.id.key.qualified()).collect::<Vec<_>>(), expected_names);
+                        let expected_skips = if select_construct {
+                            description.as_ref().map(|expected_description| {
+                                let selected_text = identity.unwrap_or(&snippet);
+                                let start = source.find(selected_text).expect("the selected construct must occur");
+                                Skipped { description: expected_description.clone(), span: start..start.checked_add(selected_text.len()).expect("the span must fit") }
+                            }).into_iter().collect::<Vec<_>>()
+                        } else { Vec::new() };
+                        prop_assert_eq!(mapped.skipped, expected_skips);
+                    }
+                }
+            }
+
             #[test]
             fn one_active_carrier_preserves_platform_mapping(unix in any::<bool>()) {
                 let configuration = platform_configuration(unix);
@@ -1781,7 +1818,7 @@ mod proptests {
             }
 
             #[test]
-            fn current_projection_corruption_refuses_with_exact_evidence(
+            fn projection_corruption_refuses_with_exact_evidence(
                 suffix in "[a-z]{1,8}",
             ) {
                 let configuration = platform_configuration(false);
@@ -1797,6 +1834,14 @@ mod proptests {
                     &configuration,
                 );
 
+                let historical_corrupt = map_hunks(
+                    &platform_change(),
+                    &RepositoryPath::parse("src/model.rs").expect("the fixed path must parse"),
+                    &source,
+                    &current,
+                    None,
+                );
+                prop_assert_eq!(&historical_corrupt, &corrupt);
                 prop_assert_eq!(
                     corrupt,
                     Err(Error::Spans {
