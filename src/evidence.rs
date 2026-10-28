@@ -63,6 +63,7 @@ use crate::model::function::{
 };
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
+use crate::model::selection::FunctionQuery;
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
     AggregateVerdict, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
@@ -165,6 +166,11 @@ impl fmt::Display for LegacyContractPrefixWidening {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// A frozen schema cannot represent reference or lifetime arguments.
+    LegacyExtendedOwner {
+        /// The requested incompatible schema.
+        schema_version: SchemaVersion,
+    },
     /// An older schema cannot express exhaustive current-function selection.
     LegacyAllFunctions {
         /// The requested incompatible schema.
@@ -286,6 +292,10 @@ impl fmt::Display for Error {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyExtendedOwner { schema_version } => write!(
+                f,
+                "evidence schema {schema_version} cannot represent reference or lifetime arguments"
+            ),
             Self::LegacyAllFunctions { schema_version } => write!(
                 f,
                 "evidence schema {schema_version} cannot represent all-functions selection"
@@ -338,6 +348,7 @@ impl error::Error for Error {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
             Self::LegacyAllFunctions { .. }
+            | Self::LegacyExtendedOwner { .. }
             | Self::LegacyBinaryEntrypoint { .. }
             | Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
@@ -395,6 +406,8 @@ pub enum SchemaVersion {
     V13,
     /// Adds combined coverage-mutation workflow evidence.
     V14,
+    /// Retains reference and lifetime arguments in trait owner identity.
+    V15,
 }
 
 impl SchemaVersion {
@@ -420,6 +433,7 @@ impl SchemaVersion {
             Self::V12 => 12,
             Self::V13 => 13,
             Self::V14 => 14,
+            Self::V15 => 15,
         }
     }
 
@@ -448,6 +462,7 @@ impl SchemaVersion {
             "12" => Ok(Self::V12),
             "13" => Ok(Self::V13),
             "14" => Ok(Self::V14),
+            "15" => Ok(Self::V15),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1829,7 +1844,9 @@ impl InvocationFailure {
         retained_artifacts: Vec<AbsolutePath>,
     ) -> Self {
         Self {
-            schema_version: if workflow == Workflow::CoverageMutation {
+            schema_version: if queries_have_extended_owners(functions) {
+                SchemaVersion::V15
+            } else if workflow == Workflow::CoverageMutation {
                 SchemaVersion::V14
             } else {
                 SchemaVersion::CURRENT
@@ -1894,6 +1911,12 @@ impl InvocationFailure {
         reason = "the taskless event keeps its complete versioned field set together"
     )]
     pub fn event(&self) -> Result<Event, Error> {
+        if self.schema_version < SchemaVersion::V15 && queries_have_extended_owners(&self.functions)
+        {
+            return Err(Error::LegacyExtendedOwner {
+                schema_version: self.schema_version,
+            });
+        }
         if self.schema_version < SchemaVersion::V13 && self.all_functions {
             return Err(Error::LegacyAllFunctions {
                 schema_version: self.schema_version,
@@ -2045,6 +2068,29 @@ pub(crate) struct SelectionFunction {
     disposition: FunctionDisposition,
 }
 
+/// Whether any validated query needs the extended argument schema.
+fn queries_have_extended_owners(queries: &[String]) -> bool {
+    queries.iter().any(|text| {
+        FunctionQuery::parse_query(text).is_ok_and(|query| {
+            // The validated grammar confines both markers to trait arguments.
+            query.projection().contains(['&', '\''])
+        })
+    })
+}
+
+/// Whether a selected owner or task outcome needs the extended schema.
+fn run_has_extended_owners(selection: &RunSelection, summary: &RunSummary) -> bool {
+    selection.has_extended_owners()
+        || summary
+            .outcomes()
+            .any(|outcome| key_has_extended_owner(outcome.task.target().key()))
+}
+
+/// Whether one structured owner needs the extended argument schema.
+fn key_has_extended_owner(key: &FunctionKey) -> bool {
+    matches!(&key.owner, Owner::Trait { trait_path, .. } if trait_path.has_extended_arguments())
+}
+
 /// One normalized invocation target selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunSelection {
@@ -2100,6 +2146,24 @@ impl RunSelection {
         Self::ChangedFunctions {
             selector,
             functions: selection_functions(selection),
+        }
+    }
+
+    /// Whether any selected or excluded owner requires schema V15.
+    fn has_extended_owners(&self) -> bool {
+        match self {
+            Self::AllFunctions { selected, excluded } => {
+                selected
+                    .iter()
+                    .any(|target| key_has_extended_owner(target.key()))
+                    || excluded
+                        .iter()
+                        .any(|entry| key_has_extended_owner(&entry.function.id.key))
+            }
+            Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => functions
+                .iter()
+                .any(|function| key_has_extended_owner(function.target.key())),
+            Self::Change { .. } => false,
         }
     }
 
@@ -2333,18 +2397,6 @@ impl RunId {
         Self::finish(encoder, mode, options)
     }
 
-    /// The identity of one normalized schema-V9 target selection.
-    #[inline]
-    #[must_use]
-    fn of_selection(
-        snapshot: &RepositorySnapshot,
-        selection: &RunSelection,
-        mode: Mode,
-        options: RunOptions,
-    ) -> Self {
-        Self::of_selection_schema(snapshot, selection, mode, options, SchemaVersion::CURRENT)
-    }
-
     /// The identity of one normalized target selection under one schema.
     fn of_selection_schema(
         snapshot: &RepositorySnapshot,
@@ -2490,9 +2542,20 @@ impl Run {
         options: RunOptions,
         summary: RunSummary,
     ) -> Self {
-        let run_id = RunId::of_selection(summary.snapshot(), &selection, summary.mode(), options);
+        let schema_version = if run_has_extended_owners(&selection, &summary) {
+            SchemaVersion::V15
+        } else {
+            SchemaVersion::CURRENT
+        };
+        let run_id = RunId::of_selection_schema(
+            summary.snapshot(),
+            &selection,
+            summary.mode(),
+            options,
+            schema_version,
+        );
         Self {
-            schema_version: SchemaVersion::CURRENT,
+            schema_version,
             run_id,
             selection,
             options,
@@ -2647,6 +2710,13 @@ impl Run {
 
     /// Every outcome in one injective selected-schema task order.
     fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
+        if self.schema_version < SchemaVersion::V15
+            && run_has_extended_owners(&self.selection, &self.summary)
+        {
+            return Err(Error::LegacyExtendedOwner {
+                schema_version: self.schema_version,
+            });
+        }
         if self.schema_version < SchemaVersion::V13
             && matches!(&self.selection, RunSelection::AllFunctions { .. })
         {
@@ -2889,6 +2959,10 @@ impl Run {
     }
 
     /// The run summary event.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the summary keeps its complete versioned field set together"
+    )]
     fn summary_event(
         &self,
         outcomes: &[&TaskOutcome],
@@ -2925,7 +2999,8 @@ impl Run {
             | SchemaVersion::V11
             | SchemaVersion::V12
             | SchemaVersion::V13
-            | SchemaVersion::V14 => {
+            | SchemaVersion::V14
+            | SchemaVersion::V15 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -3022,8 +3097,9 @@ impl<'report> CombinedMutationRefusal<'report> {
     }
 }
 
-/// Renders two existing phase documents followed by one schema-V14 workflow
-/// summary. Standalone documents remain byte-compatible schema V13.
+/// Renders phase documents followed by a workflow summary at schema V14 or
+/// newer. Reference/lifetime owners promote their phase and summary to V15;
+/// nominal-only standalone documents remain byte-compatible schema V13.
 #[expect(
     clippy::too_many_lines,
     reason = "the V14 summary keeps its complete versioned field set together"
@@ -3107,8 +3183,16 @@ pub(crate) fn combined_document(
                 .filter(|execution| matches!(execution, RunExecution::Refused(_)))
         })
         .unwrap_or(&coverage.finalization.execution);
+    let schema_version = mutation
+        .map_or(coverage.schema_version, |run| {
+            coverage.schema_version.max(run.schema_version)
+        })
+        .max(SchemaVersion::V14);
     let event = Event(Object::from_known(vec![
-        (KnownKey::SchemaVersion.into(), Value::Number(14)),
+        (
+            KnownKey::SchemaVersion.into(),
+            Value::Number(schema_version.number()),
+        ),
         (
             KnownKey::Event.into(),
             Value::Text("workflow_summary".to_owned()),
@@ -3135,7 +3219,7 @@ pub(crate) fn combined_document(
         ),
         (
             KnownKey::Selection.into(),
-            selection_value(SchemaVersion::V13, &coverage.selection),
+            selection_value(schema_version, &coverage.selection),
         ),
         (
             KnownKey::Jobs.into(),
@@ -4847,7 +4931,7 @@ mod tests {
     }
 
     pub(super) mod combined_document {
-        use super::{contracts, key, options, snapshot, target};
+        use super::{contracts, options, snapshot, target};
         use crate::cli::Mode;
         use crate::evidence::{
             CombinedMutationRefusal, Error, Run, RunSelection, SchemaVersion, combined_document,
@@ -4862,21 +4946,33 @@ mod tests {
         use core::num::NonZeroUsize;
 
         pub(in crate::evidence) fn phase_with_state(mutation: bool, state: TerminalState) -> Run {
+            phase_with_argument(mutation, state, None)
+        }
+
+        pub(in crate::evidence) fn phase_with_argument(
+            mutation: bool,
+            state: TerminalState,
+            argument: Option<&str>,
+        ) -> Run {
             let (name, mode) = if mutation {
                 ("mutated", Mode::Mutation)
             } else {
                 ("covered", Mode::Coverage)
             };
+            let target = argument.map_or_else(
+                || target(name),
+                |trait_argument| super::generic_trait_task(trait_argument).target().clone(),
+            );
             let scope = if mutation {
                 TaskScope::MutationUnit {
-                    unit: contracts::<Unit>(&key(name)),
+                    unit: contracts::<Unit>(target.key()),
                 }
             } else {
                 TaskScope::CoverageUnit {
-                    unit: contracts::<Unit>(&key(name)),
+                    unit: contracts::<Unit>(target.key()),
                 }
             };
-            let task = Task::new(target(name), scope).expect("the phase task must build");
+            let task = Task::new(target, scope).expect("the phase task must build");
             let summary =
                 RunSummary::from_outcomes(snapshot('a'), mode, vec![TaskOutcome { task, state }])
                     .expect("the phase outcome must summarize");
@@ -4885,6 +4981,33 @@ mod tests {
                 options(),
                 summary,
             )
+        }
+
+        #[test]
+        fn extended_phase_owners_promote_the_combined_summary() {
+            let target = super::generic_trait_task("&str").target().clone();
+            let selection = RunSelection::AllFunctions {
+                selected: vec![target],
+                excluded: Vec::new(),
+            };
+            let phase = |mode| {
+                Run::selected(
+                    selection.clone(),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("empty phase must build"),
+                )
+            };
+            let coverage = phase(Mode::Coverage);
+            let mutation = phase(Mode::Mutation);
+            let document = combined_document(&coverage, Some(&mutation), None, None)
+                .expect("phases must compose");
+            assert!(
+                document
+                    .lines()
+                    .all(|line| line.contains("\"schema_version\":15"))
+            );
+            assert!(document.contains("From<&str>"));
         }
 
         #[test]
@@ -5108,12 +5231,23 @@ mod tests {
         }
 
         #[test]
-        fn marks_empty_coverage_and_nonapplicable_mutation_as_passed() {
-            let coverage = Run::selected(
-                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
-                    .expect("the empty coverage phase must summarize"),
+        fn marks_only_two_empty_phases_as_empty_selection() {
+            let empty_phase = |mode| {
+                Run::selected(
+                    RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("the empty phase must summarize"),
+                )
+            };
+            let empty_coverage = empty_phase(Mode::Coverage);
+            let empty_mutation = empty_phase(Mode::Mutation);
+            let coverage = phase_with_state(
+                false,
+                TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
+                },
             );
             let mutation = phase_with_state(
                 true,
@@ -5121,22 +5255,28 @@ mod tests {
                     reason: MutationApplicability::NoGeneratedMutants,
                 },
             );
-            let document = combined_document(&coverage, Some(&mutation), None, None)
-                .expect("the mixed phase verdict must compose");
-            let summary: serde_json::Value = serde_json::from_str(
-                document
-                    .lines()
-                    .last()
-                    .expect("the workflow summary must exist"),
-            )
-            .expect("the workflow summary must parse");
-
-            assert_eq!(
-                summary
-                    .pointer("/verdict")
-                    .and_then(serde_json::Value::as_str),
-                Some("passed"),
-            );
+            for (coverage_phase, mutation_phase, expected) in [
+                (&empty_coverage, &empty_mutation, "empty_selection"),
+                (&empty_coverage, &mutation, "passed"),
+                (&coverage, &empty_mutation, "passed"),
+                (&coverage, &mutation, "passed"),
+            ] {
+                let document = combined_document(coverage_phase, Some(mutation_phase), None, None)
+                    .expect("the completed phase verdict must compose");
+                let summary: serde_json::Value = serde_json::from_str(
+                    document
+                        .lines()
+                        .last()
+                        .expect("the workflow summary must exist"),
+                )
+                .expect("the workflow summary must parse");
+                assert_eq!(
+                    summary
+                        .pointer("/verdict")
+                        .and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+            }
         }
     }
 
@@ -5513,6 +5653,7 @@ mod tests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyExtendedOwner { .. }
                 | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
@@ -6719,10 +6860,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("15").expect_err("version fifteen is unsupported");
+            let error = SchemaVersion::parse("16").expect_err("version sixteen is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"15\" is not supported by this build"
+                "evidence schema version \"16\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -6833,10 +6974,17 @@ mod tests {
                         );
                         assert_eq!(
                             Error::UnsupportedSchemaVersion {
-                                version: "15".to_owned(),
+                                version: "16".to_owned(),
                             }
                             .to_string(),
-                            "evidence schema version \"15\" is not supported by this build"
+                            "evidence schema version \"16\" is not supported by this build"
+                        );
+                        assert_eq!(
+                            Error::LegacyExtendedOwner {
+                                schema_version: SchemaVersion::V14
+                            }
+                            .to_string(),
+                            "evidence schema 14 cannot represent reference or lifetime arguments"
                         );
                         assert_eq!(
                             Error::LegacyAllFunctions {
@@ -6942,11 +7090,14 @@ mod tests {
                                 },
                             },
                             Error::UnsupportedSchemaVersion {
-                                version: "15".to_owned(),
+                                version: "16".to_owned(),
                             },
                             Error::IntegerOutOfRange {
                                 domain: "generated function count",
                                 value: 1,
+                            },
+                            Error::LegacyExtendedOwner {
+                                schema_version: SchemaVersion::V14,
                             },
                             collision,
                             widening,
@@ -6958,6 +7109,7 @@ mod tests {
                             [
                                 Some("an object key must not be empty".to_owned()),
                                 Some("path is 5 bytes, above the 4-byte limit".to_owned()),
+                                None,
                                 None,
                                 None,
                                 None,
@@ -7047,6 +7199,11 @@ mod tests {
             }
 
             #[test]
+            fn accepts_the_reference_lifetime_version() {
+                assert_eq!(SchemaVersion::parse("15"), Ok(SchemaVersion::V15));
+            }
+
+            #[test]
             fn the_current_version_round_trips_through_its_rendering() {
                 let rendered = SchemaVersion::CURRENT.to_string();
                 assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -7055,9 +7212,9 @@ mod tests {
             #[test]
             fn fails_closed_on_a_newer_version() {
                 assert_eq!(
-                    SchemaVersion::parse("15"),
+                    SchemaVersion::parse("16"),
                     Err(Error::UnsupportedSchemaVersion {
-                        version: "15".to_owned()
+                        version: "16".to_owned()
                     })
                 );
             }
@@ -7114,11 +7271,12 @@ mod tests {
                     SchemaVersion::V12,
                     SchemaVersion::V13,
                     SchemaVersion::V14,
+                    SchemaVersion::V15,
                 ];
 
                 let numbers = versions.map(SchemaVersion::number);
 
-                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
             }
         }
     }
@@ -7199,6 +7357,38 @@ mod tests {
             }
 
             #[test]
+            fn selects_v15_for_reference_query_provenance() {
+                for query in [
+                    "<TryFrom<&str> for Input>::try_from",
+                    "<Borrow<'a> for Input>::borrow",
+                ] {
+                    let failure = InvocationFailure::new_workflow_selection(
+                        Some("HEAD"),
+                        &[query.to_owned()],
+                        false,
+                        Workflow::CoverageMutation,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        false,
+                        false,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Preflight,
+                            FailureClass::Tooling,
+                            "probe refused",
+                        ),
+                        Vec::new(),
+                    );
+                    assert_eq!(failure.schema_version, SchemaVersion::V15);
+                    assert!(
+                        failure
+                            .event()
+                            .expect("event must compose")
+                            .render()
+                            .contains("\"schema_version\":15")
+                    );
+                }
+            }
+
+            #[test]
             fn uses_the_current_schema_for_each_single_mode() {
                 for (workflow, mode) in [
                     (Workflow::Test, "test"),
@@ -7262,6 +7452,27 @@ mod tests {
             }
 
             #[test]
+            fn refuses_reference_query_provenance_in_frozen_schemas() {
+                let mut evidence = super::failure(false);
+                evidence.functions = vec!["<TryFrom<&str> for Input>::try_from".to_owned()];
+                for number in SchemaVersion::V1.number()..SchemaVersion::V15.number() {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the frozen schema must parse");
+                    assert_eq!(
+                        evidence
+                            .clone()
+                            .with_schema_version_for_test(schema_version)
+                            .event(),
+                        Err(Error::LegacyExtendedOwner { schema_version }),
+                    );
+                }
+                evidence
+                    .with_schema_version_for_test(SchemaVersion::V15)
+                    .event()
+                    .expect("the extended schema must compose");
+            }
+
+            #[test]
             fn refuses_exhaustive_selection_in_every_older_schema() {
                 for number in 1..SchemaVersion::V13.number() {
                     let schema_version = SchemaVersion::parse(&number.to_string())
@@ -7294,37 +7505,44 @@ mod tests {
             }
 
             #[test]
-            fn preserves_each_legacy_selection_shape() {
-                for (selector, functions, kind) in [
-                    (Some("HEAD"), vec![], "change"),
-                    (None, vec!["alpha"], "functions"),
-                    (Some("HEAD"), vec!["alpha"], "changed-functions"),
-                    (None, vec![], "missing"),
+            fn preserves_each_selection_shape_across_schemas() {
+                for schema_version in [
+                    SchemaVersion::V9,
+                    SchemaVersion::V13,
+                    SchemaVersion::V14,
+                    SchemaVersion::V15,
                 ] {
-                    let mut evidence =
-                        super::failure(false).with_schema_version_for_test(SchemaVersion::V9);
-                    evidence.selector = selector.map(str::to_owned);
-                    evidence.functions = functions.iter().map(ToString::to_string).collect();
+                    for (selector, functions, kind) in [
+                        (Some("HEAD"), vec![], "change"),
+                        (None, vec!["alpha"], "functions"),
+                        (Some("HEAD"), vec!["alpha"], "changed-functions"),
+                        (None, vec![], "missing"),
+                    ] {
+                        let mut evidence =
+                            super::failure(false).with_schema_version_for_test(schema_version);
+                        evidence.selector = selector.map(str::to_owned);
+                        evidence.functions = functions.iter().map(ToString::to_string).collect();
 
-                    let event: serde_json::Value = serde_json::from_str(
-                        &evidence.event().expect("event must compose").render(),
-                    )
-                    .expect("event must parse");
-                    let selection = event.get("selection").expect("selection must exist");
-                    assert_eq!(
-                        selection.get("kind").and_then(serde_json::Value::as_str),
-                        Some(kind)
-                    );
-                    assert_eq!(
-                        selection.get("queries"),
-                        Some(&serde_json::to_value(functions).expect("queries must serialize"))
-                    );
-                    assert_eq!(
-                        selection
-                            .get("selector")
-                            .and_then(serde_json::Value::as_str),
-                        selector
-                    );
+                        let event: serde_json::Value = serde_json::from_str(
+                            &evidence.event().expect("event must compose").render(),
+                        )
+                        .expect("event must parse");
+                        let selection = event.get("selection").expect("selection must exist");
+                        assert_eq!(
+                            selection.get("kind").and_then(serde_json::Value::as_str),
+                            Some(kind)
+                        );
+                        assert_eq!(
+                            selection.get("queries"),
+                            Some(&serde_json::to_value(functions).expect("queries must serialize"))
+                        );
+                        assert_eq!(
+                            selection
+                                .get("selector")
+                                .and_then(serde_json::Value::as_str),
+                            selector
+                        );
+                    }
                 }
             }
 
@@ -7441,17 +7659,17 @@ mod tests {
     }
 
     /// The schema-V9 normalized target-selection contract.
-    mod selection_evidence {
+    pub(in crate::evidence) mod selection_evidence {
         use super::super::coverage_claim;
         use super::{
-            FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
-            options, snapshot, target, task_with_owner, trait_owner,
+            FunctionDisposition, Mode, Run, function_selection, inherent_owner, options, snapshot,
+            target, task_with_owner, trait_owner,
         };
         use crate::discover::current::{AllFunctionSelection, ExcludedFunction, FunctionSelection};
         use crate::discover::spans::IndexedFunction;
         use crate::discover::targets::Discovery;
         use crate::evidence::json::{Key, KnownKey, Value};
-        use crate::evidence::{RunId, RunSelection, SchemaVersion};
+        use crate::evidence::{RunSelection, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::digest::Digest;
         use crate::model::function::{
@@ -7475,7 +7693,7 @@ mod tests {
         }
 
         /// One empty run carrying an exact completed selection.
-        fn run(selection: RunSelection) -> Run {
+        pub(in crate::evidence) fn run(selection: RunSelection) -> Run {
             run_with_outcomes(selection, Vec::new())
         }
 
@@ -7729,22 +7947,6 @@ mod tests {
                 run(RunSelection::functions(&outside)).run_id(),
                 run(RunSelection::functions(&other)).run_id()
             );
-        }
-
-        #[test]
-        fn selector_only_run_id_matches_the_public_change_identity() {
-            let selector = Selector::parse("HEAD").expect("the selector must parse");
-            let expected = RunId::of(
-                &snapshot('a'),
-                selector.kind(),
-                Mode::Test,
-                RunOptions {
-                    jobs: options().jobs,
-                    fail_fast: options().fail_fast,
-                },
-            );
-
-            assert_eq!(run(RunSelection::change(selector)).run_id(), expected);
         }
 
         #[test]
@@ -9777,6 +9979,122 @@ mod tests {
 
     /// The `Run` contracts.
     pub(super) mod run {
+        use crate::evidence::Run;
+
+        /// Runs retaining the supplied owner in each selection shape or a task outcome.
+        pub(in crate::evidence) fn selection_owner_runs(argument: &str) -> Vec<Run> {
+            use super::super::tests::{generic_trait_task, options, snapshot};
+            use crate::cli::Mode;
+            use crate::discover::current::{ExcludedFunction, FunctionDisposition};
+            use crate::discover::spans::IndexedFunction;
+            use crate::evidence::{RunSelection, SelectionFunction};
+            use crate::model::function::{
+                CfgActivity, ExplicitInputs, PredicateEvidence, Visibility,
+            };
+            use crate::model::selector::Selector;
+            use crate::model::task::{Observation, RunSummary, TaskOutcome, TerminalState};
+            let target = generic_trait_task(argument).target().clone();
+            let predicate =
+                PredicateEvidence::new("#[cfg(windows)]").expect("predicate must build");
+            let inactive = IndexedFunction::for_test(
+                target.id().clone(),
+                Visibility::PrivateImplementation,
+                CfgActivity::Inactive {
+                    predicate: predicate.clone(),
+                },
+                0..32,
+                1,
+                ExplicitInputs::Present,
+            );
+            let function = SelectionFunction {
+                query: format!("model::<From<{argument}> for Error>::from"),
+                target: target.clone(),
+                disposition: FunctionDisposition::Selected,
+            };
+            let mut runs: Vec<_> = [
+                RunSelection::AllFunctions {
+                    selected: vec![target],
+                    excluded: Vec::new(),
+                },
+                RunSelection::AllFunctions {
+                    selected: Vec::new(),
+                    excluded: vec![ExcludedFunction::for_test(inactive, predicate)],
+                },
+                RunSelection::Functions {
+                    functions: vec![function.clone()],
+                },
+                RunSelection::ChangedFunctions {
+                    selector: Selector::parse("HEAD").expect("selector must parse"),
+                    functions: vec![SelectionFunction {
+                        disposition: FunctionDisposition::OutsideChange,
+                        ..function
+                    }],
+                },
+            ]
+            .into_iter()
+            .map(|selection| {
+                Run::selected(
+                    selection,
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                        .expect("empty summary must build"),
+                )
+            })
+            .collect();
+            runs.push(Run::new(
+                Selector::parse("HEAD").expect("selector must parse"),
+                options(),
+                RunSummary::from_outcomes(
+                    snapshot('a'),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: generic_trait_task(argument),
+                        state: TerminalState::Passed {
+                            observation: Observation::blank(),
+                        },
+                    }],
+                )
+                .expect("task outcome must build"),
+            ));
+            runs
+        }
+
+        mod selected {
+            use super::super::selection_evidence::run;
+            use super::selection_owner_runs;
+            use crate::cli::Mode;
+            use crate::evidence::{RunId, RunOptions, RunSelection, SchemaVersion};
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn selector_only_run_id_matches_the_public_change_identity() {
+                let selector = Selector::parse("HEAD").expect("the selector must parse");
+                let expected = RunId::of(
+                    &super::super::snapshot('a'),
+                    selector.kind(),
+                    Mode::Test,
+                    RunOptions {
+                        jobs: super::super::options().jobs,
+                        fail_fast: super::super::options().fail_fast,
+                    },
+                );
+
+                assert_eq!(run(RunSelection::change(selector)).run_id(), expected);
+            }
+
+            #[test]
+            fn extended_owners_choose_v15_in_every_selection_shape() {
+                for argument in ["&str", "&'a Input", "'static", "Wrapper<&mut Input>"] {
+                    for evidence in selection_owner_runs(argument) {
+                        assert_eq!(evidence.schema_version(), SchemaVersion::V15);
+                    }
+                }
+                for evidence in selection_owner_runs("Input") {
+                    assert_eq!(evidence.schema_version(), SchemaVersion::CURRENT);
+                }
+            }
+        }
+
         /// The `Run::events` contract.
         pub(in crate::evidence) mod events {
             use super::super::super::{coverage_claim, failed};
@@ -9805,8 +10123,43 @@ mod tests {
             };
             use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
+            #[test]
+            fn extended_owners_select_v15_and_refuse_frozen_documents() {
+                for argument in [
+                    "&str",
+                    "&mut Input",
+                    "&'a Input",
+                    "'static",
+                    "Wrapper<&Input>",
+                ] {
+                    for run in super::selection_owner_runs(argument) {
+                        let rendered = run.render().expect("extended evidence must render");
+                        assert!(rendered.contains(&format!("From<{argument}>")));
+                        assert!(
+                            rendered
+                                .lines()
+                                .all(|line| line.contains("\"schema_version\":15"))
+                        );
+                        for number in SchemaVersion::V1.number()..SchemaVersion::V15.number() {
+                            let schema_version = SchemaVersion::parse(&number.to_string())
+                                .expect("schema must parse");
+                            let mut legacy = run.clone();
+                            legacy.schema_version = schema_version;
+                            assert_eq!(
+                                legacy.events(),
+                                Err(Error::LegacyExtendedOwner { schema_version })
+                            );
+                            assert_eq!(
+                                legacy.render(),
+                                Err(Error::LegacyExtendedOwner { schema_version })
+                            );
+                        }
+                    }
+                }
+            }
+
             /// A process contract whose evidence requires schema V12.
-            fn binary_entrypoint_run() -> Run {
+            pub(in crate::evidence) fn binary_entrypoint_run() -> Run {
                 use crate::discover::current::test_binary_entrypoint;
                 use crate::model::function::{ModulePath, TargetKind};
 
@@ -9919,12 +10272,10 @@ mod tests {
                 }
             }
 
-            #[test]
-            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+            /// One process owner retained only by a changed-function query.
+            pub(in crate::evidence) fn binary_entrypoint_selection_run() -> Run {
                 use crate::discover::current::FunctionDisposition;
                 use crate::evidence::{RunSelection, SelectionFunction};
-                use core::ops::Range;
-
                 let fixture = binary_entrypoint_run();
                 let target = fixture
                     .summary
@@ -9942,17 +10293,24 @@ mod tests {
                         disposition: FunctionDisposition::OutsideChange,
                     }],
                 };
+                Run::selected(
+                    selection,
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                        .expect("an empty outcome set must compose"),
+                )
+            }
+
+            #[test]
+            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+                use core::ops::Range;
+
                 let versions: Range<u64> = 1..12;
                 for number in versions {
                     let schema_version = SchemaVersion::parse(&number.to_string())
                         .expect("the legacy schema must parse");
-                    let run = Run::selected(
-                        selection.clone(),
-                        options(),
-                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
-                            .expect("an empty outcome set must compose"),
-                    )
-                    .with_schema_version_for_test(schema_version);
+                    let run = binary_entrypoint_selection_run()
+                        .with_schema_version_for_test(schema_version);
                     assert_eq!(
                         run.events(),
                         Err(Error::LegacyBinaryEntrypoint { schema_version })
@@ -9962,12 +10320,7 @@ mod tests {
                         Err(Error::LegacyBinaryEntrypoint { schema_version })
                     );
                 }
-                let current = Run::selected(
-                    selection,
-                    options(),
-                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
-                        .expect("an empty outcome set must compose"),
-                );
+                let current = binary_entrypoint_selection_run();
                 let rendered = current
                     .render()
                     .expect("the current schema must retain the excluded entrypoint");
@@ -11835,7 +12188,7 @@ mod proptests {
     )]
     mod combined_document {
         use crate::cli::Mode;
-        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::tests::combined_document::{phase_with_argument, phase_with_state};
         use crate::evidence::{
             CombinedMutationRefusal, Error, Run, RunSelection, SchemaVersion, combined_document,
         };
@@ -11879,8 +12232,9 @@ mod proptests {
             }
 
             #[test]
-            fn distinguishes_generated_empty_coverage_from_nonapplicable_mutation(
+            fn marks_exactly_two_generated_empty_phases_as_empty_selection(
                 coverage_empty in any::<bool>(),
+                mutation_empty in any::<bool>(),
             ) {
                 let coverage = if coverage_empty {
                     Run::selected(
@@ -11899,9 +12253,18 @@ mod proptests {
                         ),
                     })
                 };
-                let mutation = phase_with_state(true, TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                });
+                let mutation = if mutation_empty {
+                    Run::selected(
+                        RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(super::super::tests::snapshot('a'), Mode::Mutation, Vec::new())
+                            .expect("the generated empty mutation phase must compose"),
+                    )
+                } else {
+                    phase_with_state(true, TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    })
+                };
                 let document = combined_document(&coverage, Some(&mutation), None, None)
                     .expect("the mixed empty and non-applicable phases must compose");
                 let summary: serde_json::Value = serde_json::from_str(
@@ -11910,7 +12273,7 @@ mod proptests {
 
                 prop_assert_eq!(
                     summary.pointer("/verdict").and_then(serde_json::Value::as_str),
-                    Some("passed"),
+                    Some(if coverage_empty && mutation_empty { "empty_selection" } else { "passed" }),
                 );
             }
 
@@ -11918,6 +12281,7 @@ mod proptests {
             fn preserves_generated_completed_phase_verdicts(
                 coverage_fails in any::<bool>(),
                 mutation_fails in any::<bool>(),
+                borrowed in any::<bool>(),
             ) {
                 let coverage_state = if coverage_fails {
                     TerminalState::Refused {
@@ -11941,8 +12305,9 @@ mod proptests {
                         reason: MutationApplicability::NoGeneratedMutants,
                     }
                 };
-                let coverage = phase_with_state(false, coverage_state);
-                let mutation = phase_with_state(true, mutation_state);
+                let argument = borrowed.then_some("&'static Input");
+                let coverage = phase_with_argument(false, coverage_state, argument);
+                let mutation = phase_with_argument(true, mutation_state, argument);
                 let document = combined_document(
                     &coverage,
                     Some(&mutation),
@@ -11960,18 +12325,21 @@ mod proptests {
                     Some(if coverage_fails || mutation_fails { "failed" } else { "passed" }),
                 );
                 prop_assert_eq!(events.len(), 5);
+                prop_assert_eq!(summary.pointer("/schema_version").and_then(serde_json::Value::as_u64),
+                    Some(if borrowed { 15 } else { 14 }));
             }
 
             #[test]
             fn preserves_generated_skipped_mutation_refusals(
                 drift in any::<bool>(),
                 refusal_event in any::<bool>(),
+                borrowed in any::<bool>(),
             ) {
-                let coverage = phase_with_state(false, TerminalState::Passed {
+                let coverage = phase_with_argument(false, TerminalState::Passed {
                     observation: Observation::blank().with_coverage_claim(
                         CoverageClaim::source_level_union(NonZeroUsize::MIN),
                     ),
-                });
+                }, borrowed.then_some("&mut Input"));
                 let reason = if drift { "input_drift" } else { "coverage_failed" };
                 let refusal = CombinedMutationRefusal::new(
                     refusal_event.then_some("{\"event\":\"invocation_failure\"}\n"),
@@ -11987,6 +12355,8 @@ mod proptests {
                 let summary = events.last().expect("the workflow summary must exist");
 
                 prop_assert_eq!(events.len(), if refusal_event { 4 } else { 3 });
+                prop_assert_eq!(summary.pointer("/schema_version").and_then(serde_json::Value::as_u64),
+                    Some(if borrowed { 15 } else { 14 }));
                 prop_assert_eq!(
                     summary.pointer("/phases/1/reason").and_then(serde_json::Value::as_str),
                     Some(reason),
@@ -12115,6 +12485,7 @@ mod proptests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyExtendedOwner { .. }
                 | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
@@ -12435,8 +12806,41 @@ mod proptests {
         mod new_workflow_selection {
             use super::*;
             use crate::cli::Workflow;
+            use core::slice;
 
             proptest! {
+                #[test]
+                fn extended_queries_select_v15_for_every_workflow(
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
+                ) {
+                    let qualifier = if mutable { "mut " } else { "" };
+                    let borrowed = format!("<From<&'{lifetime} {qualifier}Input> for Error>::from");
+                    let lifetime_only = format!("<Borrow<'{lifetime}> for Error>::borrow");
+                    for workflow in [Workflow::Test, Workflow::Coverage, Workflow::Mutation, Workflow::CoverageMutation] {
+                        for (query, extended) in [
+                            (borrowed.as_str(), true), (lifetime_only.as_str(), true),
+                            ("<From<Input> for Error>::from", false), ("from", false),
+                            ("bad::<From<&Input> for Error>", false),
+                        ] {
+                            let owned_query = query.to_owned();
+                            let evidence = InvocationFailure::new_workflow_selection(
+                                Some("HEAD"), slice::from_ref(&owned_query), false, workflow,
+                                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                                false, false,
+                                PlanlessFailure::refusal(PlanlessStage::Discovery, FailureClass::Contract, "query refused"),
+                                Vec::new(),
+                            );
+                            let expected = if extended { SchemaVersion::V15 }
+                                else if workflow == Workflow::CoverageMutation { SchemaVersion::V14 }
+                                else { SchemaVersion::CURRENT };
+                            prop_assert_eq!(evidence.schema_version, expected);
+                            prop_assert_eq!(evidence.workflow, workflow);
+                            prop_assert_eq!(evidence.functions, vec![owned_query]);
+                        }
+                    }
+                }
+
                 #[test]
                 fn retains_generated_workflow_refusal_options(
                     workflow in prop_oneof![
@@ -12510,6 +12914,28 @@ mod proptests {
 
             proptest! {
                 #[test]
+                fn reference_queries_refuse_every_frozen_taskless_schema(
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
+                ) {
+                    let qualifier = if mutable { "mut " } else { "" };
+                    let query = format!("<From<&'{lifetime} {qualifier}Input> for Error>::from");
+                    let mut evidence = super::failure(false, "query refused");
+                    evidence.functions = vec![query.clone()];
+                    for number in SchemaVersion::V1.number()..SchemaVersion::V15.number() {
+                        let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                        prop_assert_eq!(evidence.clone().with_schema_version_for_test(schema_version).event(),
+                            Err(Error::LegacyExtendedOwner { schema_version }));
+                    }
+                    let event = evidence.with_schema_version_for_test(SchemaVersion::V15).event()
+                        .expect("V15 must preserve the query").render();
+                    let value: serde_json::Value = serde_json::from_str(&event).expect("event must parse");
+                    prop_assert_eq!(value.pointer("/selection/kind").and_then(serde_json::Value::as_str), Some("functions"));
+                    prop_assert_eq!(value.pointer("/schema_version").and_then(serde_json::Value::as_u64), Some(15));
+                    prop_assert_eq!(value.pointer("/selection/queries/0").and_then(serde_json::Value::as_str), Some(query.as_str()));
+                }
+
+                #[test]
                 fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
                     number in 1..SchemaVersion::V13.number(),
                 ) {
@@ -12538,7 +12964,7 @@ mod proptests {
 
                 #[test]
                 fn preserves_generated_selection_and_workflow(
-                    schema_number in 1..=SchemaVersion::V14.number(),
+                    schema_number in 1..=SchemaVersion::V15.number(),
                     selector in any::<bool>(),
                     functions in vec("[a-z]{1,8}", 0..3),
                     all_functions in any::<bool>(),
@@ -12875,6 +13301,34 @@ mod proptests {
     }
 
     mod run {
+        mod selected {
+            use super::selection_owner_runs;
+            use crate::evidence::{Run, SchemaVersion};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_selection_and_task_owner_identity(
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
+                ) {
+                    let qualifier = if mutable { "mut " } else { "" };
+                    let argument = format!("&'{lifetime} {qualifier}Input");
+                    for run in selection_owner_runs(&argument) {
+                        prop_assert_eq!(run.schema_version(), SchemaVersion::V15);
+                        let rebuilt = Run::selected(run.selection.clone(), run.options, run.summary.clone());
+                        prop_assert_eq!(run.run_id(), rebuilt.run_id());
+                        prop_assert_eq!(run, rebuilt);
+                    }
+                    for run in selection_owner_runs("Input") {
+                        prop_assert_eq!(run.schema_version(), SchemaVersion::CURRENT);
+                    }
+                }
+            }
+        }
+
+        use super::super::tests::run::selection_owner_runs;
+
         #[expect(
             clippy::expect_used,
             reason = "the generated schema witness must construct only valid fixture states"
@@ -12946,9 +13400,35 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
-                    number in 1..SchemaVersion::V13.number(),
+                fn selection_only_reference_owners_preserve_exact_identity(
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
                 ) {
+                    use crate::evidence::{Error, SchemaVersion};
+                    let qualifier = if mutable { "mut " } else { "" };
+                    for argument in [format!("&'{lifetime} {qualifier}Input"), format!("'{lifetime}"), "Wrapper<&Input>".to_owned()] {
+                        for evidence in super::selection_owner_runs(&argument) {
+                            proptest::prop_assert_eq!(evidence.schema_version(), SchemaVersion::V15);
+                            let document = evidence.events().expect("events must compose").into_iter().map(|event| event.render()).collect::<Vec<_>>().join("\n");
+                            let owner = format!("From<{argument}>");
+                            proptest::prop_assert!(document.contains(&owner));
+                            let count = format!("\"task_count\":{}", evidence.summary.count());
+                            proptest::prop_assert!(document.contains(&count));
+                            for number in SchemaVersion::V1.number()..SchemaVersion::V15.number() {
+                                let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                                let mut legacy = evidence.clone();
+                                legacy.schema_version = schema_version;
+                                proptest::prop_assert_eq!(legacy.events(), Err(Error::LegacyExtendedOwner { schema_version }));
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn preserves_capabilities_supported_by_each_generated_schema(
+                    number in 1..=SchemaVersion::V15.number(),
+                ) {
+                    use super::super::super::tests::run::events::{binary_entrypoint_run, binary_entrypoint_selection_run};
                     let schema_version = SchemaVersion::parse(&number.to_string())
                         .expect("the generated legacy schema must parse");
                     let run = Run::selected(
@@ -12962,10 +13442,25 @@ mod proptests {
                     )
                     .with_schema_version_for_test(schema_version);
 
-                    prop_assert_eq!(
-                        run.events(),
-                        Err(Error::LegacyAllFunctions { schema_version }),
-                    );
+                    if schema_version < SchemaVersion::V13 {
+                        prop_assert_eq!(run.events(), Err(Error::LegacyAllFunctions { schema_version }));
+                    } else {
+                        let document = run.events().expect("all-functions events must compose")
+                            .into_iter().map(|event| event.render()).collect::<Vec<_>>().join("\n");
+                        prop_assert!(document.contains("\"kind\":\"all-functions\""));
+                    }
+                    for version in [schema_version, SchemaVersion::V12] {
+                        for fixture in [binary_entrypoint_run(), binary_entrypoint_selection_run()] {
+                            let events = fixture.with_schema_version_for_test(version).events();
+                            if version < SchemaVersion::V12 {
+                                prop_assert_eq!(events, Err(Error::LegacyBinaryEntrypoint { schema_version: version }));
+                            } else {
+                                let document = events.expect("binary entrypoint events must compose")
+                                    .into_iter().map(|event| event.render()).collect::<Vec<_>>().join("\n");
+                                prop_assert!(document.contains("\"visibility\":\"binary-entrypoint\""));
+                            }
+                        }
+                    }
                 }
 
                 #[test]
@@ -13302,11 +13797,88 @@ mod proptests {
             reason = "the generated schema witness must construct only valid fixture states"
         )]
         mod render {
+            use crate::evidence::SchemaVersion;
             use crate::model::contract::TestClass;
             use proptest::prelude::{ProptestConfig, any, proptest};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn preserves_binary_entrypoint_documents_from_v12(
+                    number in SchemaVersion::V1.number()..=SchemaVersion::V15.number(),
+                ) {
+                    use super::super::super::tests::run::events::{binary_entrypoint_run, binary_entrypoint_selection_run};
+                    use crate::evidence::Error;
+                    let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                    for version in [schema_version, SchemaVersion::V12] {
+                        for fixture in [binary_entrypoint_run(), binary_entrypoint_selection_run()] {
+                            let document = fixture.with_schema_version_for_test(version).render();
+                            if version < SchemaVersion::V12 {
+                                proptest::prop_assert_eq!(document, Err(Error::LegacyBinaryEntrypoint { schema_version: version }));
+                            } else {
+                                let rendered = document.expect("binary entrypoint document must compose");
+                                proptest::prop_assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn selection_only_reference_owners_preserve_exact_identity(
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
+                ) {
+                    use crate::evidence::{Error, SchemaVersion};
+                    let qualifier = if mutable { "mut " } else { "" };
+                    for argument in [format!("&'{lifetime} {qualifier}Input"), format!("'{lifetime}"), "Wrapper<&Input>".to_owned()] {
+                        for evidence in super::selection_owner_runs(&argument) {
+                            proptest::prop_assert_eq!(evidence.schema_version(), SchemaVersion::V15);
+                            let document = evidence.render().expect("document must compose");
+                            let owner = format!("From<{argument}>");
+                            proptest::prop_assert!(document.contains(&owner));
+                            let count = format!("\"task_count\":{}", evidence.summary.count());
+                            proptest::prop_assert!(document.contains(&count));
+                            for number in SchemaVersion::V1.number()..SchemaVersion::V15.number() {
+                                let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                                let mut legacy = evidence.clone();
+                                legacy.schema_version = schema_version;
+                                proptest::prop_assert_eq!(legacy.render(), Err(Error::LegacyExtendedOwner { schema_version }));
+                            }
+                        }
+                    }
+                }
+
+                #[test]
+                fn reference_owner_documents_preserve_lifetimes_and_refuse_legacy(
+                    name in "[A-Z][a-z]{1,8}",
+                    lifetime in "life[a-z]{1,8}",
+                    mutable in any::<bool>(),
+                    version in SchemaVersion::V1.number()..SchemaVersion::V15.number(),
+                ) {
+                    use crate::cli::Mode;
+                    use crate::evidence::{Error, Run};
+                    use crate::model::selector::Selector;
+                    use crate::model::task::{Observation, RunSummary, TaskOutcome, TerminalState};
+                    let qualifier = if mutable { "mut " } else { "" };
+                    let argument = format!("&'{lifetime} {qualifier}{name}");
+                    let run = Run::new(
+                        Selector::parse("HEAD").expect("selector must parse"),
+                        super::super::super::tests::options(),
+                        RunSummary::from_outcomes(super::super::super::tests::snapshot('a'), Mode::Test,
+                            vec![TaskOutcome {
+                                task: super::super::super::tests::generic_trait_task(&argument),
+                                state: TerminalState::Passed { observation: Observation::blank() },
+                            }]).expect("summary must build"),
+                    );
+                    let rendered = run.render().expect("reference owner must render");
+                    proptest::prop_assert!(rendered.contains(&argument));
+                    let schema_version = SchemaVersion::parse(&version.to_string()).expect("schema must parse");
+                    proptest::prop_assert_eq!(
+                        run.with_schema_version_for_test(schema_version).render(),
+                        Err(Error::LegacyExtendedOwner { schema_version }),
+                    );
+                }
 
                 #[test]
                 fn refuses_every_generated_document_with_a_legacy_owner_collision(
@@ -13455,6 +14027,18 @@ mod proptests {
                     const ARTIFACT_END: usize = 2048;
 
                     proptest! {
+                        #[test]
+                        fn renders_capability_refusals_exactly(number in SchemaVersion::V1.number()..SchemaVersion::V15.number()) {
+                            let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                            for (error, capability) in [
+                                (Error::LegacyExtendedOwner { schema_version }, "reference or lifetime arguments"),
+                                (Error::LegacyAllFunctions { schema_version }, "all-functions selection"),
+                                (Error::LegacyBinaryEntrypoint { schema_version }, "binary-entrypoint contracts"),
+                            ] {
+                                prop_assert_eq!(error.to_string(), format!("evidence schema {number} cannot represent {capability}"));
+                            }
+                        }
+
                         #[test]
                         fn renders_every_generated_error_variant(
                             first in "[a-z][a-z0-9_]{0,7}::Error",
@@ -13613,6 +14197,7 @@ mod proptests {
                                     domain: "generated function count",
                                     value,
                                 },
+                                Error::LegacyExtendedOwner { schema_version: version },
                                 collision,
                                 widening,
                             ]
@@ -13625,6 +14210,7 @@ mod proptests {
                                     Some(format!(
                                         "path is {length} bytes, above the {limit}-byte limit"
                                     )),
+                                    None,
                                     None,
                                     None,
                                     None,
@@ -13657,6 +14243,7 @@ mod proptests {
             const VERSION_12: u64 = 12;
             const VERSION_13: u64 = 13;
             const VERSION_14: u64 = 14;
+            const VERSION_15: u64 = 15;
 
             proptest! {
                 #[test]
@@ -13676,6 +14263,7 @@ mod proptests {
                         Just((SchemaVersion::V12, VERSION_12)),
                         Just((SchemaVersion::V13, VERSION_13)),
                         Just((SchemaVersion::V14, VERSION_14)),
+                        Just((SchemaVersion::V15, VERSION_15)),
                     ],
                 ) {
                     prop_assert_eq!(version.number(), number);
@@ -13705,6 +14293,7 @@ mod proptests {
                         Just(("12", SchemaVersion::V12)),
                         Just(("13", SchemaVersion::V13)),
                         Just(("14", SchemaVersion::V14)),
+                        Just(("15", SchemaVersion::V15)),
                     ],
                 ) {
                     prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -13714,7 +14303,7 @@ mod proptests {
                 fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                     prop_assume!(!matches!(
                         wire.as_str(),
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
                     ));
                     let expected = Error::UnsupportedSchemaVersion {
                         version: wire.clone(),

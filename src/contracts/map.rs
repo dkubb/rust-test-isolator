@@ -622,6 +622,61 @@ mod tests {
         }
 
         #[test]
+        fn refuses_reference_projections_that_erase_distinct_owner_structure() {
+            for (first, second) in [
+                ("TryFrom<&Input>", "TryFrom<shared_ref::Input>"),
+                ("TryFrom<&mut Input>", "TryFrom<mut_ref::Input>"),
+                ("TryFrom<&'a Input>", "TryFrom<&'static Input>"),
+                ("TryFrom<Wrapper<&Input>>", "TryFrom<Wrapper<&mut Input>>"),
+                ("TryFrom<'a>", "TryFrom<'static>"),
+                ("TryFrom<&Input>", "TryFrom<&Input::Child>"),
+            ] {
+                let owner = |text| {
+                    key_with(
+                        "beta",
+                        "try_from",
+                        Owner::Trait {
+                            trait_path: TraitPath::parse(text).expect("the trait path must parse"),
+                            type_path: TypePath::parse("RoutingInput")
+                                .expect("the type must parse"),
+                        },
+                    )
+                };
+                let first_key = owner(first);
+                let module = [first_key.clone(), owner(second)]
+                    .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+                let error = preflight(&[public(first_key)], &module)
+                    .expect_err("erased reference owner distinctions must refuse");
+
+                let detail = error.to_string();
+                assert!(detail.contains(first), "{detail}");
+                assert!(detail.contains(second), "{detail}");
+            }
+        }
+
+        #[test]
+        fn permits_owned_shared_and_mutable_conversion_contracts_together() {
+            let keys = ["TryFrom<Input>", "TryFrom<&Input>", "TryFrom<&mut Input>"].map(|text| {
+                key_with(
+                    "beta",
+                    "try_from",
+                    Owner::Trait {
+                        trait_path: TraitPath::parse(text).expect("the trait must parse"),
+                        type_path: TypePath::parse("RoutingInput").expect("the type must parse"),
+                    },
+                )
+            });
+            let module = keys
+                .clone()
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+            let targets = keys.map(public);
+
+            preflight(&targets, &module)
+                .expect("owned and reference prefixes must remain distinct");
+        }
+
+        #[test]
         fn names_both_identities_in_an_ancestor_namespace_collision() {
             let free = key_with("beta", "url", Owner::Free);
             let method = key_with(

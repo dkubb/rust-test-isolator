@@ -541,7 +541,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let suffix = trait_path
                     .argument_carrier_segments()
-                    .map(snake_case)
+                    .map(|component| snake_case(&component))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut legacy = type_components.clone();
                 legacy.extend(trait_components.iter().cloned());

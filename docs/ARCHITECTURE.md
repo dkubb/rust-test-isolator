@@ -491,6 +491,15 @@ An owned span covers outer attributes, qualifiers, generic parameters,
 signature, where clause, and body. A changed current range that intersects an
 owned span selects that function. One hunk may select several spans.
 
+Methods also retain a separate selection-only span for their enclosing impl
+header, including its attributes, generic parameters, trait and self types,
+where clause, and opening brace. Inner impl attributes are included. A header
+change selects every method of that impl on both current and historical sides.
+The method's executable span remains unchanged for coverage and mutation
+ownership; a body-only change does not select sibling methods. A zero-width
+deletion point at a header boundary selects the impl's methods, consistent
+with the fail-safe boundary rule for function spans.
+
 The discovery index classifies, rather than discards:
 
 - production function-owned ranges;
@@ -613,6 +622,67 @@ syntactically ambiguous. This refusal is conservative even when a same-spelled
 type exists and rustc would resolve that particular program to the type. Other
 bare paths are accepted as nominal source syntax, not as evidence that the
 parser resolved their semantic namespace.
+
+#### Reference and Lifetime Projection
+
+Implementation qualification is tracked in the reference/lifetime stage in
+PLAN.md. Existing nominal-only identities and projections remain unchanged.
+
+Extend the bounded argument model with an ordered generic-argument distinction
+between types and lifetimes. A type is either the existing nominal path or a
+reference containing mutability, an elided or explicit lifetime, and a supported
+referent type. Nominal paths recursively contain generic arguments. Use typed
+constructors; do not introduce an arbitrary Rust token-string fallback.
+Explicit lifetimes distinguish named identifiers, static, and placeholder forms.
+Preserve spelling and occurrence positions without binder renaming or semantic
+lifetime inference. Reject malformed syntax at ingress.
+
+Keep the aggregate 16-node budget. Each nominal argument node, reference node,
+and explicit lifetime occurrence consumes one node; an elided lifetime adds
+none. The trait root remains excluded. Count before allocating retained children
+or rendering source identity, preserving the existing nominal-only boundary.
+
+For an implementation on `RoutingInput`, the proposed prefixes are:
+
+| Trait argument | Unit contract prefix |
+| --- | --- |
+| `Input` | `tests::routing_input::try_from::input` |
+| `&Input` | `tests::routing_input::try_from::shared_ref::input` |
+| `&mut Input` | `tests::routing_input::try_from::mut_ref::input` |
+| `&str` | `tests::routing_input::try_from::shared_ref::str` |
+| `&'a Input` | `tests::routing_input::try_from::shared_ref::input` |
+| `&&Input` | `tests::routing_input::try_from::shared_ref::shared_ref::input` |
+| `&mut &Input` | `tests::routing_input::try_from::mut_ref::shared_ref::input` |
+| `Wrapper<&Input>` | `tests::routing_input::try_from::wrapper` |
+
+Replace `tests` with `proptests` for property contracts. For each top-level type
+argument, emit its leading reference markers, then its nominal carrier path;
+concatenate projections in argument order. Skip top-level lifetime arguments.
+Once the nominal carrier is reached, its nested arguments remain exclusively in
+structured identity, preserving existing nested-generic projection behavior.
+A trait with only lifetime arguments adds no argument namespace components.
+
+Markers are ordinary namespace components, not an escaping scheme. A nominal
+path such as `shared_ref::Input` can collide with `&Input`; the existing complete
+projection preflight must reject equal and ancestor-related prefixes. The same
+refusal covers lifetime-only distinctions and hidden nested arguments. Never
+resolve a collision by widening test selection or adding an ad hoc suffix.
+
+Source discovery, historical/current matching, function queries, function keys,
+tasks, and run evidence must use the same validated identity. Reference syntax
+must not be accepted by discovery before its downstream representation is ready.
+Mutation and coverage adapters must either match that identity exactly or return
+an explicit unsupported/refusal result; no name-flattening fallback is allowed.
+
+Schema V15 carries the extended owner shape without redefining frozen schemas.
+Select V15 when an owner in tasks, queries, inactive exclusions, or invocation
+query provenance requires it. Combined summaries use the newest phase schema,
+with V14 as their minimum. Preserve existing nominal-only output.
+For newly supported owners, older schema renderers must refuse the whole
+requested document before emission rather than silently erase references or
+lifetimes. Existing legacy handling for nominal-only owners remains unchanged.
+All structured owner coordinates, including query and refusal provenance, must
+retain the extended identity in the new schema.
 
 Exactly one test-function name MUST follow the prefix. At least one exact unit
 leaf is required. At least one property leaf is required when the function

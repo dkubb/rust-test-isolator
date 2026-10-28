@@ -51,7 +51,7 @@ use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
 use crate::source::config::Configuration;
 use crate::source::index::Entry;
-use crate::source::intersect::{self, Lines, selects};
+use crate::source::intersect::{self, Lines, selects, selects_function};
 use core::error;
 use core::fmt;
 use core::ops::Range;
@@ -343,7 +343,7 @@ fn touched(
     for entry in parsed.raw().entries() {
         match entry {
             Entry::Function(function) => {
-                if selects(&function.span, range) {
+                if selects_function(function, range) {
                     match parsed.projection(function)? {
                         FunctionProjection::Lifted(lifted) => match lifted.activity {
                             CfgActivity::Active => selected.push(lifted.clone()),
@@ -548,7 +548,7 @@ mod tests {
     }
 
     /// The selected functions' qualified renderings.
-    fn selected(outcome: &Outcome) -> Vec<String> {
+    pub(super) fn selected(outcome: &Outcome) -> Vec<String> {
         match outcome {
             Outcome::Selected { functions, .. } => functions
                 .iter()
@@ -591,17 +591,16 @@ mod tests {
 
     /// Error taxonomy and invariant-boundary tests.
     mod boundary_contract {
-        use super::super::{Error, byte_range_with, classify_hunks, touches_current, unchanged};
-        use super::{Assembly, configuration, hunk, line_of, path, targets};
+        use super::super::{Error, byte_range_with, touches_current, unchanged};
+        use super::{configuration, hunk, path, targets};
         use crate::cargo;
-        use crate::discover::spans::{self, FileIndex};
+        use crate::discover::spans;
         use crate::failure::FailureClass;
         use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
         use crate::source::index;
         use crate::source::intersect::{self, Lines};
         use core::error::Error as _;
         use core::num::NonZeroU32;
-        use fixture_harness::source::FREE_FUNCTION;
 
         #[test]
         fn error_variants_retain_their_classes_sources_and_renderings() {
@@ -628,24 +627,6 @@ mod tests {
                 assert_eq!(error.source().is_some(), position < 3);
                 assert!(!error.to_string().is_empty());
             }
-        }
-
-        #[test]
-        fn classification_refuses_a_broken_raw_to_lifted_correspondence() {
-            let assembly = Assembly::new().with(FREE_FUNCTION);
-            let text = assembly.text();
-            let file = path("src/model.rs");
-            let location = targets()
-                .locate(&file)
-                .expect("the path must locate")
-                .expect("the target must own the path");
-            let parsed = FileIndex::parse(&text, file.clone(), location, &configuration())
-                .expect("the file must parse")
-                .without_lifted_functions();
-            let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
-            let error = classify_hunks(parsed, &hunks, &text, &file)
-                .expect_err("a broken index correspondence must refuse");
-            assert!(matches!(error, Error::Spans { .. }));
         }
 
         #[test]
@@ -723,16 +704,125 @@ mod tests {
     }
 
     mod classify {
-        use super::super::{Error, classify};
+        use super::super::{Error, classify, classify_hunks};
         use super::{
             Assembly, Outcome, Skipped, configuration, hunk, line_of, modified, outcome, path,
             selected, selected_skips, skipped, span_of, targets,
         };
-        use crate::model::selector::{ChangeKind, FileChange, Rename, SimilarityScore};
+        use crate::discover::spans::FileIndex;
+        use crate::model::selector::{
+            ChangeKind, FileChange, Hunk, LineSpan, Rename, SimilarityScore,
+        };
         use fixture_harness::source::{
             ALPHA_IMPL, CFG_CUSTOM_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION, LINE_COMMENT,
             MACRO_DEFINITION, MODULE_ITEMS, TEST_MODULE, TYPE_ITEMS,
         };
+
+        #[test]
+        fn classification_refuses_a_broken_raw_to_lifted_correspondence() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let file = path("src/model.rs");
+            let location = targets()
+                .locate(&file)
+                .expect("the path must locate")
+                .expect("the target must own the path");
+            let parsed = FileIndex::parse(&text, file.clone(), location, &configuration())
+                .expect("the file must parse")
+                .without_lifted_functions();
+            let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
+            let error = classify_hunks(parsed, &hunks, &text, &file)
+                .expect_err("a broken index correspondence must refuse");
+            assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn impl_header_changes_select_all_methods_without_widening_body_selection() {
+            let source = "#[allow(dead_code)]\nimpl<'a> Convert<&'a Input> for Target {\n    fn first() -> u8 {\n        1\n    }\n    fn second() -> u8 {\n        2\n    }\n}\n";
+            for (line, names) in [
+                (1, vec!["first", "second"]),
+                (2, vec!["first", "second"]),
+                (4, vec!["first"]),
+                (7, vec!["second"]),
+            ] {
+                let result = classify(
+                    &modified(vec![hunk(line, 1)]),
+                    &targets(),
+                    Some(source),
+                    &configuration(),
+                )
+                .expect("the impl change must classify");
+                assert_eq!(
+                    selected(&result),
+                    names
+                        .into_iter()
+                        .map(|name| format!("model::<Convert<&'a Input> for Target>::{name}"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        #[test]
+        fn deletion_at_an_impl_header_start_selects_its_methods_fail_safe() {
+            let source = "impl Convert<&Input> for Target {\n    fn first() {}\n    fn second() {}\n}\nimpl Convert<Owned> for Target {\n    fn untouched() {}\n}\n";
+            let deletion = Hunk::new(hunk(1, 1).before(), LineSpan::Absent { after: 0 })
+                .expect("the removed preceding item leaves a boundary point");
+            let result = classify(
+                &modified(vec![deletion]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the deletion boundary must classify");
+            assert_eq!(
+                selected(&result),
+                [
+                    "model::<Convert<&Input> for Target>::first",
+                    "model::<Convert<&Input> for Target>::second"
+                ]
+            );
+        }
+
+        #[test]
+        fn inner_impl_attributes_select_methods_without_selecting_an_adjacent_impl() {
+            let source = "impl Convert<&Input> for Target {\n    #![allow(dead_code)]\n    fn first() {}\n    fn second() {}\n}\nimpl Convert<Owned> for Target {\n    fn untouched() {}\n}\n";
+            let result = classify(
+                &modified(vec![hunk(2, 1)]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the inner attribute must classify");
+            assert_eq!(
+                selected(&result),
+                [
+                    "model::<Convert<&Input> for Target>::first",
+                    "model::<Convert<&Input> for Target>::second"
+                ]
+            );
+        }
+
+        #[test]
+        fn inactive_impl_header_changes_keep_explicit_method_skips() {
+            let source = "#[cfg(windows)]\nimpl Convert<&Input> for Target {\n    fn first() {}\n    fn second() {}\n}\n";
+            let result = classify(
+                &modified(vec![hunk(1, 1)]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the inactive header must classify");
+            assert_eq!(
+                skipped(result)
+                    .iter()
+                    .map(|skip| skip.description.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "function model::<Convert<&Input> for Target>::first is inactive",
+                    "function model::<Convert<&Input> for Target>::second is inactive"
+                ]
+            );
+        }
 
         #[test]
         fn selects_the_function_whose_body_changed() {
@@ -1123,42 +1213,137 @@ mod tests {
 }
 
 #[cfg(test)]
-/// Generated coverage for parser-confirmed identities outside the supported
-/// model.
+/// Generated classification contracts for selected, skipped, and refused source.
 mod proptests {
-    use super::tests::{configuration, hunk, modified, skipped, span_of, targets};
-    use super::{Skipped, classify};
-    use proptest::prelude::*;
+    mod classify {
+        use super::super::tests::{
+            configuration, hunk, modified, selected, skipped, span_of, targets,
+        };
+        use super::super::{Error, Outcome, Skipped, classify, classify_hunks};
+        use crate::discover::spans::{self, FileIndex};
+        use crate::model::repository::RepositoryPath;
+        use proptest::prelude::*;
 
-    proptest! {
-        #[test]
-        fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
-            let name = format!("caf\u{e9}_{suffix}");
-            let declaration = format!("pub fn {name}() {{}}");
-            let source = format!("{declaration}\n");
-            let change = modified(vec![hunk(1, 1)]);
+        proptest! {
+            #[test]
+            fn generated_hunks_retain_only_touched_constructs(suffix in "[a-z]{1,8}") {
+                enum Expected {
+                    Selected,
+                    Skipped { description: String, span_text: String },
+                    Ignorable,
+                }
+                let inactive = format!("#[cfg(windows)] fn inactive_{suffix}() {{}}");
+                let unknown = format!("#[cfg(custom)] fn unknown_{suffix}() {{}}");
+                let constant = format!("const LIMIT_{suffix}: u8 = 1;");
+                let macro_definition = format!("macro_rules! generated_{suffix} {{ () => {{}} }}");
+                let cases = [
+                    (format!("fn active_{suffix}() {{}}"), Expected::Selected),
+                    (inactive.clone(), Expected::Skipped {
+                        description: format!("function model::inactive_{suffix} is inactive"),
+                        span_text: inactive,
+                    }),
+                    (unknown.clone(), Expected::Skipped {
+                        description: format!("function model::unknown_{suffix} is of undecidable activity"),
+                        span_text: unknown,
+                    }),
+                    (constant.clone(), Expected::Skipped {
+                        description: "constant".to_owned(),
+                        span_text: constant,
+                    }),
+                    (format!("mod nested_{suffix} {{}}"), Expected::Skipped {
+                        description: format!("inline module nested_{suffix} declaration"),
+                        span_text: format!("nested_{suffix}"),
+                    }),
+                    (macro_definition.clone(), Expected::Skipped {
+                        description: "macro definition or invocation".to_owned(),
+                        span_text: macro_definition,
+                    }),
+                    ("#[cfg(test)] mod tests { fn witness() {} }".to_owned(), Expected::Ignorable),
+                    ("// inert trailing comment".to_owned(), Expected::Ignorable),
+                ];
+                let source = cases.iter().map(|(declaration, _)| declaration.as_str()).collect::<Vec<_>>().join("\n");
+                for (line, (_, expected)) in (1..).zip(cases.iter()) {
+                    let result = classify(&modified(vec![hunk(line, 1)]), &targets(), Some(&source), &configuration())
+                        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                    match expected {
+                        Expected::Selected => {
+                            prop_assert_eq!(selected(&result), vec![format!("model::active_{suffix}")]);
+                            let Outcome::Selected { skipped, .. } = result else {
+                                return Err(TestCaseError::fail("the active function must be selected"));
+                            };
+                            prop_assert!(skipped.is_empty());
+                        }
+                        Expected::Skipped { description, span_text } => {
+                            prop_assert_eq!(skipped(result), vec![Skipped {
+                                description: description.clone(),
+                                span: span_of(&source, span_text),
+                            }]);
+                        }
+                        Expected::Ignorable => prop_assert_eq!(result, Outcome::Ignorable),
+                    }
+                }
+            }
 
-            let classification = match classify(
-                &change,
-                &targets(),
-                Some(&source),
-                &configuration(),
-            ) {
-                Ok(classification) => classification,
-                Err(error) => return Err(TestCaseError::fail(format!(
-                    "a parser-confirmed non-ASCII identifier must be admissible: {error}",
-                ))),
-            };
+            #[test]
+            fn generated_projection_mismatches_refuse(suffix in "[a-z]{1,8}") {
+                let declaration = format!("fn active_{suffix}() {{}}");
+                let source = format!("{declaration}\n");
+                let file = RepositoryPath::parse("src/model.rs").map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let location = targets().locate(&file).map_err(|error| TestCaseError::fail(error.to_string()))?
+                    .ok_or_else(|| TestCaseError::fail("the target must own the generated file"))?;
+                let parsed = FileIndex::parse(&source, file.clone(), location, &configuration())
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?.without_lifted_functions();
+                let result = classify_hunks(parsed, &[hunk(1, 1)], &source, &file);
+                prop_assert_eq!(result, Err(Error::Spans {
+                    source: spans::Error::Correspondence {
+                        file,
+                        span: span_of(&source, &declaration),
+                        raw_matches: 1,
+                        projected_matches: 0,
+                    },
+                }));
+            }
 
-            prop_assert_eq!(
-                skipped(classification),
-                vec![Skipped {
-                    description: format!(
-                        "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier is malformed: character '\u{e9}' is not allowed in an identifier"
-                    ),
-                    span: span_of(&source, &declaration),
-                }]
-            );
+            #[test]
+            fn generated_impl_headers_select_siblings_but_bodies_do_not(suffix in "[a-z]{1,8}") {
+                let source = format!("impl<'life> Convert<&'life Input> for Target {{\n    fn first_{suffix}() -> u8 {{\n        1\n    }}\n    fn second_{suffix}() -> u8 {{\n        2\n    }}\n}}\n");
+                for (line, names) in [(1, vec!["first", "second"]), (3, vec!["first"])] {
+                    let result = classify(&modified(vec![hunk(line, 1)]), &targets(), Some(&source), &configuration())
+                        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                    let expected = names.into_iter().map(|name| format!("model::<Convert<&'life Input> for Target>::{name}_{suffix}")).collect::<Vec<_>>();
+                    prop_assert_eq!(selected(&result), expected);
+                }
+            }
+
+            #[test]
+            fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
+                let name = format!("caf\u{e9}_{suffix}");
+                let declaration = format!("pub fn {name}() {{}}");
+                let source = format!("{declaration}\n");
+                let change = modified(vec![hunk(1, 1)]);
+
+                let classification = match classify(
+                    &change,
+                    &targets(),
+                    Some(&source),
+                    &configuration(),
+                ) {
+                    Ok(classification) => classification,
+                    Err(error) => return Err(TestCaseError::fail(format!(
+                        "a parser-confirmed non-ASCII identifier must be admissible: {error}",
+                    ))),
+                };
+
+                prop_assert_eq!(
+                    skipped(classification),
+                    vec![Skipped {
+                        description: format!(
+                            "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier is malformed: character '\u{e9}' is not allowed in an identifier"
+                        ),
+                        span: span_of(&source, &declaration),
+                    }]
+                );
+            }
         }
     }
 }
