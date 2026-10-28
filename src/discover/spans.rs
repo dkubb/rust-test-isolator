@@ -774,6 +774,7 @@ mod tests {
         Function {
             identity,
             span,
+            impl_header: None,
             line: 1,
             activity: Activity::Active,
             evidence: None,

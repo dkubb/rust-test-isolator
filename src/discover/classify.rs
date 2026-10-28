@@ -51,7 +51,7 @@ use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
 use crate::source::config::Configuration;
 use crate::source::index::Entry;
-use crate::source::intersect::{self, Lines, selects};
+use crate::source::intersect::{self, Lines, selects, selects_function};
 use core::error;
 use core::fmt;
 use core::ops::Range;
@@ -343,7 +343,7 @@ fn touched(
     for entry in parsed.raw().entries() {
         match entry {
             Entry::Function(function) => {
-                if selects(&function.span, range) {
+                if selects_function(function, range) {
                     match parsed.projection(function)? {
                         FunctionProjection::Lifted(lifted) => match lifted.activity {
                             CfgActivity::Active => selected.push(lifted.clone()),
@@ -710,7 +710,9 @@ mod tests {
             selected, selected_skips, skipped, span_of, targets,
         };
         use crate::discover::spans::FileIndex;
-        use crate::model::selector::{ChangeKind, FileChange, Rename, SimilarityScore};
+        use crate::model::selector::{
+            ChangeKind, FileChange, Hunk, LineSpan, Rename, SimilarityScore,
+        };
         use fixture_harness::source::{
             ALPHA_IMPL, CFG_CUSTOM_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION, LINE_COMMENT,
             MACRO_DEFINITION, MODULE_ITEMS, TEST_MODULE, TYPE_ITEMS,
@@ -732,6 +734,94 @@ mod tests {
             let error = classify_hunks(parsed, &hunks, &text, &file)
                 .expect_err("a broken index correspondence must refuse");
             assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn impl_header_changes_select_all_methods_without_widening_body_selection() {
+            let source = "#[allow(dead_code)]\nimpl<'a> Convert<&'a Input> for Target {\n    fn first() -> u8 {\n        1\n    }\n    fn second() -> u8 {\n        2\n    }\n}\n";
+            for (line, names) in [
+                (1, vec!["first", "second"]),
+                (2, vec!["first", "second"]),
+                (4, vec!["first"]),
+                (7, vec!["second"]),
+            ] {
+                let result = classify(
+                    &modified(vec![hunk(line, 1)]),
+                    &targets(),
+                    Some(source),
+                    &configuration(),
+                )
+                .expect("the impl change must classify");
+                assert_eq!(
+                    selected(&result),
+                    names
+                        .into_iter()
+                        .map(|name| format!("model::<Convert<&'a Input> for Target>::{name}"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+
+        #[test]
+        fn deletion_at_an_impl_header_start_selects_its_methods_fail_safe() {
+            let source = "impl Convert<&Input> for Target {\n    fn first() {}\n    fn second() {}\n}\nimpl Convert<Owned> for Target {\n    fn untouched() {}\n}\n";
+            let deletion = Hunk::new(hunk(1, 1).before(), LineSpan::Absent { after: 0 })
+                .expect("the removed preceding item leaves a boundary point");
+            let result = classify(
+                &modified(vec![deletion]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the deletion boundary must classify");
+            assert_eq!(
+                selected(&result),
+                [
+                    "model::<Convert<&Input> for Target>::first",
+                    "model::<Convert<&Input> for Target>::second"
+                ]
+            );
+        }
+
+        #[test]
+        fn inner_impl_attributes_select_methods_without_selecting_an_adjacent_impl() {
+            let source = "impl Convert<&Input> for Target {\n    #![allow(dead_code)]\n    fn first() {}\n    fn second() {}\n}\nimpl Convert<Owned> for Target {\n    fn untouched() {}\n}\n";
+            let result = classify(
+                &modified(vec![hunk(2, 1)]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the inner attribute must classify");
+            assert_eq!(
+                selected(&result),
+                [
+                    "model::<Convert<&Input> for Target>::first",
+                    "model::<Convert<&Input> for Target>::second"
+                ]
+            );
+        }
+
+        #[test]
+        fn inactive_impl_header_changes_keep_explicit_method_skips() {
+            let source = "#[cfg(windows)]\nimpl Convert<&Input> for Target {\n    fn first() {}\n    fn second() {}\n}\n";
+            let result = classify(
+                &modified(vec![hunk(1, 1)]),
+                &targets(),
+                Some(source),
+                &configuration(),
+            )
+            .expect("the inactive header must classify");
+            assert_eq!(
+                skipped(result)
+                    .iter()
+                    .map(|skip| skip.description.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "function model::<Convert<&Input> for Target>::first is inactive",
+                    "function model::<Convert<&Input> for Target>::second is inactive"
+                ]
+            );
         }
 
         #[test]
@@ -1212,6 +1302,17 @@ mod proptests {
                         projected_matches: 0,
                     },
                 }));
+            }
+
+            #[test]
+            fn generated_impl_headers_select_siblings_but_bodies_do_not(suffix in "[a-z]{1,8}") {
+                let source = format!("impl<'life> Convert<&'life Input> for Target {{\n    fn first_{suffix}() -> u8 {{\n        1\n    }}\n    fn second_{suffix}() -> u8 {{\n        2\n    }}\n}}\n");
+                for (line, names) in [(1, vec!["first", "second"]), (3, vec!["first"])] {
+                    let result = classify(&modified(vec![hunk(line, 1)]), &targets(), Some(&source), &configuration())
+                        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                    let expected = names.into_iter().map(|name| format!("model::<Convert<&'life Input> for Target>::{name}_{suffix}")).collect::<Vec<_>>();
+                    prop_assert_eq!(selected(&result), expected);
+                }
             }
 
             #[test]

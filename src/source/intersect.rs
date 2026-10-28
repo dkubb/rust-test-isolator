@@ -28,6 +28,7 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 
+use crate::source::index::Function;
 use core::error;
 use core::fmt;
 use core::ops::Range;
@@ -48,6 +49,20 @@ pub const fn selects(span: &Range<usize>, hunk: &Range<usize>) -> bool {
     } else {
         span.start < hunk.end && hunk.start < span.end
     }
+}
+
+/// Whether a hunk selects a method body or its enclosing impl header.
+///
+/// Both ranges retain `selects`' inclusive deletion-point boundary policy.
+/// The header is a selection range and never widens the executable span.
+#[inline]
+#[must_use]
+pub(crate) fn selects_function(function: &Function, hunk: &Range<usize>) -> bool {
+    selects(&function.span, hunk)
+        || function
+            .impl_header
+            .as_ref()
+            .is_some_and(|header| selects(header, hunk))
 }
 
 /// One failure while converting line coordinates.
@@ -170,6 +185,71 @@ impl Lines {
 /// Intersection tests: the boundary matrix of half-open selection
 /// and line conversion, grouped by contract function.
 mod tests {
+    use crate::source::config::Activity;
+    use crate::source::index::{ExplicitInputs, Exposure, Function, Identity, Owner};
+    use core::ops::Range;
+
+    /// A source report with independently controlled selection ranges.
+    pub(super) fn function(span: Range<usize>, impl_header: Option<Range<usize>>) -> Function {
+        Function {
+            identity: Identity {
+                module_path: Vec::new(),
+                owner: if impl_header.is_some() {
+                    Owner::Inherent {
+                        type_name: "Target".to_owned(),
+                    }
+                } else {
+                    Owner::Free
+                },
+                name: "run".to_owned(),
+            },
+            span,
+            impl_header,
+            line: 1,
+            activity: Activity::Active,
+            evidence: None,
+            exposure: Exposure::Exported,
+            explicit_inputs: ExplicitInputs::None,
+        }
+    }
+
+    mod selects_function {
+        use super::function;
+        use crate::source::intersect::selects_function;
+
+        #[test]
+        fn body_and_header_keep_separate_selection_ranges() {
+            let method = function(20..30, Some(0..10));
+            for (hunk, expected) in [
+                (0..1, true),
+                (9..10, true),
+                (10..11, false),
+                (15..16, false),
+                (20..21, true),
+                (30..31, false),
+            ] {
+                assert_eq!(selects_function(&method, &hunk), expected);
+            }
+        }
+
+        #[test]
+        fn deletion_points_select_each_range_boundary() {
+            let method = function(20..30, Some(0..10));
+            for point in [0, 10, 20, 30] {
+                assert!(selects_function(&method, &(point..point)));
+            }
+            assert!(!selects_function(&method, &(15..15)));
+            assert!(!selects_function(&method, &(31..31)));
+        }
+
+        #[test]
+        fn a_function_without_a_header_uses_only_its_body() {
+            let free = function(20..30, None);
+            assert!(!selects_function(&free, &(0..1)));
+            assert!(selects_function(&free, &(20..21)));
+        }
+    }
+
     mod selects {
         use super::super::selects;
 
@@ -326,6 +406,31 @@ mod tests {
     reason = "generated operands are byte-bounded, so fixture arithmetic cannot overflow"
 )]
 mod proptests {
+    mod selects_function {
+        use crate::source::intersect::selects_function;
+        use crate::source::intersect::tests::function;
+        use proptest::prelude::{any, prop_assert, proptest};
+
+        proptest! {
+            #[test]
+            fn translated_ranges_preserve_body_header_and_gap_selection(offset in any::<u8>()) {
+                let start = usize::from(offset);
+                let method = function(start + 20..start + 30, Some(start..start + 10));
+                let free = function(start + 20..start + 30, None);
+                for point in [start, start + 10, start + 20, start + 30] {
+                    prop_assert!(selects_function(&method, &(point..point)));
+                }
+                prop_assert!(selects_function(&method, &(start..start + 1)));
+                prop_assert!(!selects_function(&free, &(start..start + 1)));
+                prop_assert!(selects_function(&free, &(start + 20..start + 21)));
+                prop_assert!(!selects_function(&method, &(start + 10..start + 11)));
+                prop_assert!(!selects_function(&method, &(start + 15..start + 15)));
+                prop_assert!(!selects_function(&method, &(start + 15..start + 16)));
+                prop_assert!(!selects_function(&method, &(start + 31..start + 31)));
+            }
+        }
+    }
+
     mod selects {
         use super::super::selects;
         use core::ops::Range;

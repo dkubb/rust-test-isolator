@@ -51,7 +51,7 @@ use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange};
 use crate::source::config::{Activity, Configuration};
 use crate::source::index::{Entry, Function, Identity};
-use crate::source::intersect::{Lines, selects};
+use crate::source::intersect::{Lines, selects, selects_function};
 use crate::source::mapping::{ExactCarriers, Outcome as MappingOutcome, map_function};
 use core::error;
 use core::fmt;
@@ -389,7 +389,7 @@ fn touched<'index>(
     for entry in parsed.raw().entries() {
         match entry {
             Entry::Function(function) => {
-                if selects(&function.span, range) {
+                if selects_function(function, range) {
                     match parsed.projection(function)? {
                         FunctionProjection::Lifted(_) => selected.push(function),
                         FunctionProjection::Unsupported(unsupported) => {
@@ -832,6 +832,54 @@ mod tests {
                 assert_eq!(error.source().is_some(), position < 3);
                 assert!(!error.to_string().is_empty());
             }
+        }
+
+        #[test]
+        fn impl_headers_map_siblings_without_widening_method_body_selection() {
+            let source = "impl Convert<&Input> for Target {\n    fn first() -> u8 {\n        1\n    }\n    fn second() -> u8 {\n        2\n    }\n}\n";
+            for (line, names) in [(1, vec!["first", "second"]), (3, vec!["first"])] {
+                let result = map(
+                    &modified(vec![hunk(line, 1)]),
+                    &targets(),
+                    Some(source),
+                    Some(&current(source)),
+                    &configuration(),
+                )
+                .expect("the historical impl change must map");
+                let expected = names
+                    .into_iter()
+                    .map(|name| format!("model::<Convert<&Input> for Target>::{name}"))
+                    .collect::<Vec<_>>();
+                assert_eq!(qualified(&result), expected);
+                assert!(result.skipped.is_empty());
+            }
+        }
+
+        #[test]
+        fn lifetime_header_changes_record_the_old_exact_owner_as_deleted() {
+            let before =
+                "impl Convert<&Input> for Target {\n    fn first() {}\n    fn second() {}\n}\n";
+            let after = before.replace("impl Convert<&Input>", "impl<'a> Convert<&'a Input>");
+            let result = map(
+                &modified(vec![hunk(1, 1)]),
+                &targets(),
+                Some(before),
+                Some(&current(&after)),
+                &configuration(),
+            )
+            .expect("changed lifetime ownership must map explicitly");
+            assert!(result.functions.is_empty());
+            assert_eq!(
+                result
+                    .skipped
+                    .iter()
+                    .map(|skip| skip.description.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "deleted function <Convert<&Input> for Target>::first",
+                    "deleted function <Convert<&Input> for Target>::second"
+                ]
+            );
         }
 
         #[test]
@@ -1621,6 +1669,19 @@ mod proptests {
         const MAX_SELECTION_CARRIERS: usize = 5;
 
         proptest! {
+            #[test]
+            fn lifetime_header_changes_preserve_exact_deleted_owners(suffix in "[a-z]{1,8}") {
+                let configuration = platform_configuration(false);
+                let before = format!("\nimpl Convert<&Input> for Target {{\n    fn first_{suffix}() {{}}\n    fn second_{suffix}() {{}}\n}}\n");
+                let after = before.replace("impl Convert<&Input>", "impl<'life> Convert<&'life Input>");
+                let current = current_with_configuration(&after, &configuration);
+                let result = map_history(&platform_change(), &targets(&configuration), Some(&before), Some(&current), &configuration)
+                    .expect("the changed lifetime header must map explicitly");
+                prop_assert!(result.functions.is_empty());
+                let expected = ["first", "second"].map(|name| format!("deleted function <Convert<&Input> for Target>::{name}_{suffix}"));
+                prop_assert_eq!(result.skipped.iter().map(|skip| skip.description.clone()).collect::<Vec<_>>(), expected);
+            }
+
             #[test]
             fn historical_constructs_preserve_precise_selection(suffix in "[a-z]{1,8}") {
                 let configuration = platform_configuration(false);

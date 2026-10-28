@@ -491,6 +491,15 @@ An owned span covers outer attributes, qualifiers, generic parameters,
 signature, where clause, and body. A changed current range that intersects an
 owned span selects that function. One hunk may select several spans.
 
+Methods also retain a separate selection-only span for their enclosing impl
+header, including its attributes, generic parameters, trait and self types,
+where clause, and opening brace. Inner impl attributes are included. A header
+change selects every method of that impl on both current and historical sides.
+The method's executable span remains unchanged for coverage and mutation
+ownership; a body-only change does not select sibling methods. A zero-width
+deletion point at a header boundary selects the impl's methods, consistent
+with the fail-safe boundary rule for function spans.
+
 The discovery index classifies, rather than discards:
 
 - production function-owned ranges;

@@ -18409,6 +18409,113 @@ mod proptests {
         }
 
         #[test]
+        fn retains_reference_owner_history_when_lifetimes_change_or_methods_are_deleted() {
+            let repo = packaged(MANIFEST, REFERENCE_CONVERSION_LIBRARY);
+            let verbose_request = Request {
+                verbose: true,
+                ..request()
+            };
+            let explicit = REFERENCE_CONVERSION_LIBRARY
+                .replace("impl TryFrom<&str>", "impl<'a> TryFrom<&'a str>");
+            write(&repo, &explicit);
+            repo.commit_all("Name the reference lifetime")
+                .expect("the lifetime change must commit");
+
+            let changed =
+                run(&verbose_request, repo.path()).expect("the changed lifetime owner must verify");
+            assert_eq!(changed.status, ExitStatus::Success, "{}", changed.events);
+            assert!(changed.events.contains("\"task_count\":1"));
+            assert!(
+                changed
+                    .events
+                    .contains("tests::routing_input::try_from::shared_ref::str")
+            );
+            assert!(
+                changed
+                    .events
+                    .contains("proptests::routing_input::try_from::shared_ref::str")
+            );
+            assert!(changed.events.contains("TryFrom<&'a str>"));
+            assert!(
+                changed
+                    .summary
+                    .contains("deleted function <TryFrom<&str> for RoutingInput>::try_from")
+            );
+            assert!(
+                !changed
+                    .events
+                    .contains("tests::routing_input::try_from::input")
+            );
+            assert!(
+                !changed
+                    .events
+                    .contains("tests::routing_input::try_from::mut_ref::input")
+            );
+
+            let (before_impl, remaining) = explicit
+                .split_once("impl<'a> TryFrom<&'a str>")
+                .expect("the named reference implementation must exist");
+            let (_, following_impl) = remaining
+                .split_once("impl TryFrom<&mut Input>")
+                .expect("the surviving mutable implementation must exist");
+            // Isolate deletion evidence from the fail-safe boundary rule:
+            // a deletion point touching the surviving header selects its methods.
+            let deleted = format!("{before_impl}\nimpl TryFrom<&mut Input>{following_impl}")
+                .replace("crate::RoutingInput::try_from(\"abc\").unwrap().0", "3")
+                .replace(
+                    "crate::RoutingInput::try_from(text).unwrap().0",
+                    "text.len() as u8",
+                );
+            write(&repo, &deleted);
+            repo.commit_all("Remove the shared reference conversion")
+                .expect("the reference deletion must commit");
+
+            let removed = run(&verbose_request, repo.path())
+                .expect("the deleted reference owner must be explicitly skipped");
+            assert_eq!(removed.status, ExitStatus::Success, "{}", removed.events);
+            assert!(removed.events.contains("\"task_count\":0"));
+            assert!(removed.events.contains("\"verdict\":\"empty_selection\""));
+            assert!(
+                removed
+                    .summary
+                    .contains("deleted function <TryFrom<&'a str> for RoutingInput>::try_from")
+            );
+            assert!(!removed.events.contains("\"event\":\"task_report\""));
+
+            let survivors = run(
+                &Request {
+                    selector: None,
+                    all_functions: true,
+                    ..request()
+                },
+                repo.path(),
+            )
+            .expect("the remaining owned and mutable conversions must compile and verify");
+            assert_eq!(
+                survivors.status,
+                ExitStatus::Success,
+                "{}",
+                survivors.events
+            );
+            assert!(survivors.events.contains("\"task_count\":2"));
+            for class in ["tests", "proptests"] {
+                assert!(
+                    survivors
+                        .events
+                        .contains(&format!("{class}::routing_input::try_from::input"))
+                );
+                assert!(
+                    survivors
+                        .events
+                        .contains(&format!("{class}::routing_input::try_from::mut_ref::input"))
+                );
+                assert!(!survivors.events.contains(&format!(
+                    "{class}::routing_input::try_from::shared_ref::str"
+                )));
+            }
+        }
+
+        #[test]
         fn intersects_one_exact_function_with_the_selected_change() {
             let repo = witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));

@@ -363,6 +363,9 @@ pub struct Function {
     pub identity: Identity,
     /// The owned byte span: outer attributes through closing brace.
     pub span: Range<usize>,
+    /// The enclosing impl header, including outer and inner attributes.
+    /// This selects affected methods without widening their executable spans.
+    pub impl_header: Option<Range<usize>>,
     /// The one-based line the owned span starts on; corroborating
     /// evidence only, never identity.
     pub line: usize,
@@ -378,9 +381,11 @@ pub struct Function {
     pub explicit_inputs: ExplicitInputs,
 }
 
-/// One classified source range of ARCHITECTURE Section 7.3. Bytes
-/// outside every entry are parser-confirmed trivia: a successful
-/// parse puts every non-trivia byte inside some item's token span.
+/// One classified source range of ARCHITECTURE Section 7.3.
+///
+/// Method entries also carry their enclosing impl header as a selection
+/// range. Bytes outside entries and header ranges are not function-owned
+/// and are currently classified as ignorable.
 #[expect(
     clippy::exhaustive_enums,
     reason = "the classification set is closed by ARCHITECTURE Section 7.3: adding one must break every match"
@@ -549,6 +554,7 @@ fn walk_item(
                     name: function.sig.ident.to_string(),
                 },
                 span: span.byte_range(),
+                impl_header: None,
                 line: span.start().line,
                 activity: gate.activity,
                 evidence: gate.evidence().cloned(),
@@ -682,6 +688,12 @@ fn walk_impl(
     let block_gate = ancestors
         .clone()
         .and(attributes_gate(&block.attrs, configuration)?);
+    let header_end = block
+        .attrs
+        .iter()
+        .map(|attribute| attribute.span().byte_range().end)
+        .fold(block.brace_token.span.open().byte_range().end, usize::max);
+    let impl_header = block.span().byte_range().start..header_end;
     for associated in &block.items {
         match associated {
             ImplItem::Fn(method) => {
@@ -696,6 +708,7 @@ fn walk_impl(
                         name: method.sig.ident.to_string(),
                     },
                     span: span.byte_range(),
+                    impl_header: Some(impl_header.clone()),
                     line: span.start().line,
                     activity: gate.activity,
                     evidence: gate.evidence().cloned(),
@@ -1478,6 +1491,30 @@ mod tests {
             #[test]
             fn empty_trait_argument_lists_are_non_targeting() {
                 super::super::assert_trait_path_non_targeting("From<>");
+            }
+
+            #[test]
+            fn impl_headers_are_separate_from_method_spans() {
+                let source = "#[allow(dead_code)]\nimpl<'a> Convert<&'a Input> for Target {\n    #![allow(unused)]\n    fn first() {}\n    fn second() {}\n}\nfn free() {}\n";
+                let index = Index::parse(source, &unix_configuration())
+                    .expect("the method ownership witness must parse");
+                for found in index.functions() {
+                    let expected_header = if found.identity.name == "free" {
+                        None
+                    } else {
+                        Some(
+                            "#[allow(dead_code)]\nimpl<'a> Convert<&'a Input> for Target {\n    #![allow(unused)]",
+                        )
+                    };
+                    assert_eq!(
+                        found.impl_header.clone().and_then(|span| source.get(span)),
+                        expected_header
+                    );
+                    assert_eq!(
+                        source.get(found.span.clone()),
+                        Some(format!("fn {}() {{}}", found.identity.name).as_str())
+                    );
+                }
             }
 
             #[test]
@@ -2630,6 +2667,20 @@ mod proptests {
             }
 
             proptest! {
+                #[test]
+                fn impl_header_ranges_do_not_include_method_bodies(suffix in "[a-z]{1,8}") {
+                    let header = "#[allow(dead_code)]\nimpl<'life> Convert<&'life Input> for Target {\n    #![allow(unused)]";
+                    let source = format!("{header}\n    fn first_{suffix}() {{}}\n    fn second_{suffix}() {{}}\n}}\nfn free_{suffix}() {{}}\n");
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("the generated impl must parse");
+                    for found in index.functions() {
+                        let expected = if found.identity.name.starts_with("free_") { None } else { Some(header) };
+                        prop_assert_eq!(found.impl_header.clone().and_then(|span| source.get(span)), expected);
+                        let method = format!("fn {}() {{}}", found.identity.name);
+                        prop_assert_eq!(source.get(found.span.clone()), Some(method.as_str()));
+                    }
+                }
+
                 #[test]
                 fn every_generated_source_nominal_path_round_trips_through_the_model(
                     text in source_nominal_path(),
