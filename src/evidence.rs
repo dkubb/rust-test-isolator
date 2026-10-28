@@ -7444,14 +7444,14 @@ mod tests {
     mod selection_evidence {
         use super::super::coverage_claim;
         use super::{
-            FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
-            options, snapshot, target, task_with_owner, trait_owner,
+            FunctionDisposition, Mode, Run, function_selection, inherent_owner, options, snapshot,
+            target, task_with_owner, trait_owner,
         };
         use crate::discover::current::{AllFunctionSelection, ExcludedFunction, FunctionSelection};
         use crate::discover::spans::IndexedFunction;
         use crate::discover::targets::Discovery;
         use crate::evidence::json::{Key, KnownKey, Value};
-        use crate::evidence::{RunId, RunSelection, SchemaVersion};
+        use crate::evidence::{RunSelection, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::digest::Digest;
         use crate::model::function::{
@@ -7475,7 +7475,7 @@ mod tests {
         }
 
         /// One empty run carrying an exact completed selection.
-        fn run(selection: RunSelection) -> Run {
+        pub(super) fn run(selection: RunSelection) -> Run {
             run_with_outcomes(selection, Vec::new())
         }
 
@@ -7729,22 +7729,6 @@ mod tests {
                 run(RunSelection::functions(&outside)).run_id(),
                 run(RunSelection::functions(&other)).run_id()
             );
-        }
-
-        #[test]
-        fn selector_only_run_id_matches_the_public_change_identity() {
-            let selector = Selector::parse("HEAD").expect("the selector must parse");
-            let expected = RunId::of(
-                &snapshot('a'),
-                selector.kind(),
-                Mode::Test,
-                RunOptions {
-                    jobs: options().jobs,
-                    fail_fast: options().fail_fast,
-                },
-            );
-
-            assert_eq!(run(RunSelection::change(selector)).run_id(), expected);
         }
 
         #[test]
@@ -9777,6 +9761,29 @@ mod tests {
 
     /// The `Run` contracts.
     pub(super) mod run {
+        mod selected {
+            use super::super::selection_evidence::run;
+            use crate::cli::Mode;
+            use crate::evidence::{RunId, RunOptions, RunSelection};
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn selector_only_run_id_matches_the_public_change_identity() {
+                let selector = Selector::parse("HEAD").expect("the selector must parse");
+                let expected = RunId::of(
+                    &super::super::snapshot('a'),
+                    selector.kind(),
+                    Mode::Test,
+                    RunOptions {
+                        jobs: super::super::options().jobs,
+                        fail_fast: super::super::options().fail_fast,
+                    },
+                );
+
+                assert_eq!(run(RunSelection::change(selector)).run_id(), expected);
+            }
+        }
+
         /// The `Run::events` contract.
         pub(in crate::evidence) mod events {
             use super::super::super::{coverage_claim, failed};
