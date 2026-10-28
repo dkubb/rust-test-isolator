@@ -9830,7 +9830,7 @@ mod tests {
             use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
             /// A process contract whose evidence requires schema V12.
-            fn binary_entrypoint_run() -> Run {
+            pub(in crate::evidence) fn binary_entrypoint_run() -> Run {
                 use crate::discover::current::test_binary_entrypoint;
                 use crate::model::function::{ModulePath, TargetKind};
 
@@ -9943,12 +9943,10 @@ mod tests {
                 }
             }
 
-            #[test]
-            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+            /// One process owner retained only by a changed-function query.
+            pub(in crate::evidence) fn binary_entrypoint_selection_run() -> Run {
                 use crate::discover::current::FunctionDisposition;
                 use crate::evidence::{RunSelection, SelectionFunction};
-                use core::ops::Range;
-
                 let fixture = binary_entrypoint_run();
                 let target = fixture
                     .summary
@@ -9966,17 +9964,24 @@ mod tests {
                         disposition: FunctionDisposition::OutsideChange,
                     }],
                 };
+                Run::selected(
+                    selection,
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                        .expect("an empty outcome set must compose"),
+                )
+            }
+
+            #[test]
+            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+                use core::ops::Range;
+
                 let versions: Range<u64> = 1..12;
                 for number in versions {
                     let schema_version = SchemaVersion::parse(&number.to_string())
                         .expect("the legacy schema must parse");
-                    let run = Run::selected(
-                        selection.clone(),
-                        options(),
-                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
-                            .expect("an empty outcome set must compose"),
-                    )
-                    .with_schema_version_for_test(schema_version);
+                    let run = binary_entrypoint_selection_run()
+                        .with_schema_version_for_test(schema_version);
                     assert_eq!(
                         run.events(),
                         Err(Error::LegacyBinaryEntrypoint { schema_version })
@@ -9986,12 +9991,7 @@ mod tests {
                         Err(Error::LegacyBinaryEntrypoint { schema_version })
                     );
                 }
-                let current = Run::selected(
-                    selection,
-                    options(),
-                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
-                        .expect("an empty outcome set must compose"),
-                );
+                let current = binary_entrypoint_selection_run();
                 let rendered = current
                     .render()
                     .expect("the current schema must retain the excluded entrypoint");
@@ -12980,9 +12980,10 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
-                    number in 1..SchemaVersion::V13.number(),
+                fn preserves_capabilities_supported_by_each_generated_schema(
+                    number in 1..=SchemaVersion::V14.number(),
                 ) {
+                    use super::super::super::tests::run::events::{binary_entrypoint_run, binary_entrypoint_selection_run};
                     let schema_version = SchemaVersion::parse(&number.to_string())
                         .expect("the generated legacy schema must parse");
                     let run = Run::selected(
@@ -12996,10 +12997,25 @@ mod proptests {
                     )
                     .with_schema_version_for_test(schema_version);
 
-                    prop_assert_eq!(
-                        run.events(),
-                        Err(Error::LegacyAllFunctions { schema_version }),
-                    );
+                    if schema_version < SchemaVersion::V13 {
+                        prop_assert_eq!(run.events(), Err(Error::LegacyAllFunctions { schema_version }));
+                    } else {
+                        let document = run.events().expect("all-functions events must compose")
+                            .into_iter().map(|event| event.render()).collect::<Vec<_>>().join("\n");
+                        prop_assert!(document.contains("\"kind\":\"all-functions\""));
+                    }
+                    for version in [schema_version, SchemaVersion::V12] {
+                        for fixture in [binary_entrypoint_run(), binary_entrypoint_selection_run()] {
+                            let events = fixture.with_schema_version_for_test(version).events();
+                            if version < SchemaVersion::V12 {
+                                prop_assert_eq!(events, Err(Error::LegacyBinaryEntrypoint { schema_version: version }));
+                            } else {
+                                let document = events.expect("binary entrypoint events must compose")
+                                    .into_iter().map(|event| event.render()).collect::<Vec<_>>().join("\n");
+                                prop_assert!(document.contains("\"visibility\":\"binary-entrypoint\""));
+                            }
+                        }
+                    }
                 }
 
                 #[test]
