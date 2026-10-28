@@ -548,7 +548,7 @@ mod tests {
     }
 
     /// The selected functions' qualified renderings.
-    fn selected(outcome: &Outcome) -> Vec<String> {
+    pub(super) fn selected(outcome: &Outcome) -> Vec<String> {
         match outcome {
             Outcome::Selected { functions, .. } => functions
                 .iter()
@@ -1123,15 +1123,97 @@ mod tests {
 }
 
 #[cfg(test)]
-/// Generated coverage for parser-confirmed identities outside the supported
-/// model.
+/// Generated classification contracts for selected, skipped, and refused source.
 mod proptests {
     mod classify {
-        use super::super::tests::{configuration, hunk, modified, skipped, span_of, targets};
-        use super::super::{Skipped, classify};
+        use super::super::tests::{
+            configuration, hunk, modified, selected, skipped, span_of, targets,
+        };
+        use super::super::{Error, Outcome, Skipped, classify, classify_hunks};
+        use crate::discover::spans::{self, FileIndex};
+        use crate::model::repository::RepositoryPath;
         use proptest::prelude::*;
 
         proptest! {
+            #[test]
+            fn generated_hunks_retain_only_touched_constructs(suffix in "[a-z]{1,8}") {
+                enum Expected {
+                    Selected,
+                    Skipped { description: String, span_text: String },
+                    Ignorable,
+                }
+                let inactive = format!("#[cfg(windows)] fn inactive_{suffix}() {{}}");
+                let unknown = format!("#[cfg(custom)] fn unknown_{suffix}() {{}}");
+                let constant = format!("const LIMIT_{suffix}: u8 = 1;");
+                let macro_definition = format!("macro_rules! generated_{suffix} {{ () => {{}} }}");
+                let cases = [
+                    (format!("fn active_{suffix}() {{}}"), Expected::Selected),
+                    (inactive.clone(), Expected::Skipped {
+                        description: format!("function model::inactive_{suffix} is inactive"),
+                        span_text: inactive,
+                    }),
+                    (unknown.clone(), Expected::Skipped {
+                        description: format!("function model::unknown_{suffix} is of undecidable activity"),
+                        span_text: unknown,
+                    }),
+                    (constant.clone(), Expected::Skipped {
+                        description: "constant".to_owned(),
+                        span_text: constant,
+                    }),
+                    (format!("mod nested_{suffix} {{}}"), Expected::Skipped {
+                        description: format!("inline module nested_{suffix} declaration"),
+                        span_text: format!("nested_{suffix}"),
+                    }),
+                    (macro_definition.clone(), Expected::Skipped {
+                        description: "macro definition or invocation".to_owned(),
+                        span_text: macro_definition,
+                    }),
+                    ("#[cfg(test)] mod tests { fn witness() {} }".to_owned(), Expected::Ignorable),
+                    ("// inert trailing comment".to_owned(), Expected::Ignorable),
+                ];
+                let source = cases.iter().map(|(declaration, _)| declaration.as_str()).collect::<Vec<_>>().join("\n");
+                for (line, (_, expected)) in (1..).zip(cases.iter()) {
+                    let result = classify(&modified(vec![hunk(line, 1)]), &targets(), Some(&source), &configuration())
+                        .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                    match expected {
+                        Expected::Selected => {
+                            prop_assert_eq!(selected(&result), vec![format!("model::active_{suffix}")]);
+                            let Outcome::Selected { skipped, .. } = result else {
+                                return Err(TestCaseError::fail("the active function must be selected"));
+                            };
+                            prop_assert!(skipped.is_empty());
+                        }
+                        Expected::Skipped { description, span_text } => {
+                            prop_assert_eq!(skipped(result), vec![Skipped {
+                                description: description.clone(),
+                                span: span_of(&source, span_text),
+                            }]);
+                        }
+                        Expected::Ignorable => prop_assert_eq!(result, Outcome::Ignorable),
+                    }
+                }
+            }
+
+            #[test]
+            fn generated_projection_mismatches_refuse(suffix in "[a-z]{1,8}") {
+                let declaration = format!("fn active_{suffix}() {{}}");
+                let source = format!("{declaration}\n");
+                let file = RepositoryPath::parse("src/model.rs").map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let location = targets().locate(&file).map_err(|error| TestCaseError::fail(error.to_string()))?
+                    .ok_or_else(|| TestCaseError::fail("the target must own the generated file"))?;
+                let parsed = FileIndex::parse(&source, file.clone(), location, &configuration())
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?.without_lifted_functions();
+                let result = classify_hunks(parsed, &[hunk(1, 1)], &source, &file);
+                prop_assert_eq!(result, Err(Error::Spans {
+                    source: spans::Error::Correspondence {
+                        file,
+                        span: span_of(&source, &declaration),
+                        raw_matches: 1,
+                        projected_matches: 0,
+                    },
+                }));
+            }
+
             #[test]
             fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
                 let name = format!("caf\u{e9}_{suffix}");
