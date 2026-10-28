@@ -591,17 +591,16 @@ mod tests {
 
     /// Error taxonomy and invariant-boundary tests.
     mod boundary_contract {
-        use super::super::{Error, byte_range_with, classify_hunks, touches_current, unchanged};
-        use super::{Assembly, configuration, hunk, line_of, path, targets};
+        use super::super::{Error, byte_range_with, touches_current, unchanged};
+        use super::{configuration, hunk, path, targets};
         use crate::cargo;
-        use crate::discover::spans::{self, FileIndex};
+        use crate::discover::spans;
         use crate::failure::FailureClass;
         use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
         use crate::source::index;
         use crate::source::intersect::{self, Lines};
         use core::error::Error as _;
         use core::num::NonZeroU32;
-        use fixture_harness::source::FREE_FUNCTION;
 
         #[test]
         fn error_variants_retain_their_classes_sources_and_renderings() {
@@ -628,24 +627,6 @@ mod tests {
                 assert_eq!(error.source().is_some(), position < 3);
                 assert!(!error.to_string().is_empty());
             }
-        }
-
-        #[test]
-        fn classification_refuses_a_broken_raw_to_lifted_correspondence() {
-            let assembly = Assembly::new().with(FREE_FUNCTION);
-            let text = assembly.text();
-            let file = path("src/model.rs");
-            let location = targets()
-                .locate(&file)
-                .expect("the path must locate")
-                .expect("the target must own the path");
-            let parsed = FileIndex::parse(&text, file.clone(), location, &configuration())
-                .expect("the file must parse")
-                .without_lifted_functions();
-            let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
-            let error = classify_hunks(parsed, &hunks, &text, &file)
-                .expect_err("a broken index correspondence must refuse");
-            assert!(matches!(error, Error::Spans { .. }));
         }
 
         #[test]
@@ -723,16 +704,35 @@ mod tests {
     }
 
     mod classify {
-        use super::super::{Error, classify};
+        use super::super::{Error, classify, classify_hunks};
         use super::{
             Assembly, Outcome, Skipped, configuration, hunk, line_of, modified, outcome, path,
             selected, selected_skips, skipped, span_of, targets,
         };
+        use crate::discover::spans::FileIndex;
         use crate::model::selector::{ChangeKind, FileChange, Rename, SimilarityScore};
         use fixture_harness::source::{
             ALPHA_IMPL, CFG_CUSTOM_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION, LINE_COMMENT,
             MACRO_DEFINITION, MODULE_ITEMS, TEST_MODULE, TYPE_ITEMS,
         };
+
+        #[test]
+        fn classification_refuses_a_broken_raw_to_lifted_correspondence() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let file = path("src/model.rs");
+            let location = targets()
+                .locate(&file)
+                .expect("the path must locate")
+                .expect("the target must own the path");
+            let parsed = FileIndex::parse(&text, file.clone(), location, &configuration())
+                .expect("the file must parse")
+                .without_lifted_functions();
+            let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
+            let error = classify_hunks(parsed, &hunks, &text, &file)
+                .expect_err("a broken index correspondence must refuse");
+            assert!(matches!(error, Error::Spans { .. }));
+        }
 
         #[test]
         fn selects_the_function_whose_body_changed() {
@@ -1126,39 +1126,41 @@ mod tests {
 /// Generated coverage for parser-confirmed identities outside the supported
 /// model.
 mod proptests {
-    use super::tests::{configuration, hunk, modified, skipped, span_of, targets};
-    use super::{Skipped, classify};
-    use proptest::prelude::*;
+    mod classify {
+        use super::super::tests::{configuration, hunk, modified, skipped, span_of, targets};
+        use super::super::{Skipped, classify};
+        use proptest::prelude::*;
 
-    proptest! {
-        #[test]
-        fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
-            let name = format!("caf\u{e9}_{suffix}");
-            let declaration = format!("pub fn {name}() {{}}");
-            let source = format!("{declaration}\n");
-            let change = modified(vec![hunk(1, 1)]);
+        proptest! {
+            #[test]
+            fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
+                let name = format!("caf\u{e9}_{suffix}");
+                let declaration = format!("pub fn {name}() {{}}");
+                let source = format!("{declaration}\n");
+                let change = modified(vec![hunk(1, 1)]);
 
-            let classification = match classify(
-                &change,
-                &targets(),
-                Some(&source),
-                &configuration(),
-            ) {
-                Ok(classification) => classification,
-                Err(error) => return Err(TestCaseError::fail(format!(
-                    "a parser-confirmed non-ASCII identifier must be admissible: {error}",
-                ))),
-            };
+                let classification = match classify(
+                    &change,
+                    &targets(),
+                    Some(&source),
+                    &configuration(),
+                ) {
+                    Ok(classification) => classification,
+                    Err(error) => return Err(TestCaseError::fail(format!(
+                        "a parser-confirmed non-ASCII identifier must be admissible: {error}",
+                    ))),
+                };
 
-            prop_assert_eq!(
-                skipped(classification),
-                vec![Skipped {
-                    description: format!(
-                        "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier is malformed: character '\u{e9}' is not allowed in an identifier"
-                    ),
-                    span: span_of(&source, &declaration),
-                }]
-            );
+                prop_assert_eq!(
+                    skipped(classification),
+                    vec![Skipped {
+                        description: format!(
+                            "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier is malformed: character '\u{e9}' is not allowed in an identifier"
+                        ),
+                        span: span_of(&source, &declaration),
+                    }]
+                );
+            }
         }
     }
 }
