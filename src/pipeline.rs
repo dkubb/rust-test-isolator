@@ -15819,6 +15819,47 @@ mod proptests {
         use std::sync::{Arc, Mutex, Once};
         use tempfile::{TempDir, tempdir};
 
+        pub(in crate::pipeline) mod ordinary_child_refusal_projection {
+            use super::request;
+            use crate::pipeline::{RunFailure, before_report};
+
+            /// Composes the public failure event after the adapter has returned.
+            pub(in crate::pipeline) fn event(failure: &RunFailure) -> serde_json::Value {
+                let source = failure.source_evidence().expect("source-authored refusal");
+                let report = before_report(&request(), source, Vec::new()).expect("failure event");
+                serde_json::from_str(report.events.trim()).expect("one failure event")
+            }
+
+            /// Independently arranged ordinary refusal fields, with no child frame.
+            pub(in crate::pipeline) fn expected(stage: &str, detail: &str) -> serde_json::Value {
+                serde_json::json!({"kind":"refusal","stage":stage,
+                    "cause":"open","class":"tooling","detail":detail})
+            }
+        }
+
+        #[test]
+        fn preserves_every_ordinary_child_stage_without_child_evidence() {
+            use crate::evidence::PlanlessChildStage;
+            use crate::pipeline::before_report_child;
+            use ordinary_child_refusal_projection::{event, expected};
+
+            for (stage, label) in [
+                (PlanlessChildStage::Metadata, "metadata"),
+                (PlanlessChildStage::Probe, "probe"),
+                (PlanlessChildStage::ContractMapping, "contract_mapping"),
+            ] {
+                let primary = Error::Tooling {
+                    detail: "refused before child evidence".to_owned(),
+                };
+                let expected = expected(label, "refused before child evidence");
+
+                let failure = before_report_child(stage, primary);
+                let observed = event(&failure);
+
+                assert_eq!(observed.get("failure"), Some(&expected));
+            }
+        }
+
         pub(in crate::pipeline) mod child_cancellation_projection {
             use super::request;
             use crate::model::task::{Capture, FailedExit, Observation};
@@ -21791,6 +21832,29 @@ mod proptests {
         use proptest::collection::vec;
         use proptest::prelude::*;
         use std::path::Path;
+
+        proptest! {
+            #[test]
+            fn preserves_each_generated_detail_for_every_ordinary_child_stage(detail in "[a-z]{1,12}") {
+                use crate::evidence::PlanlessChildStage;
+                use crate::pipeline::tests::run::ordinary_child_refusal_projection::{event, expected};
+                use crate::pipeline::before_report_child;
+
+                for (stage, label) in [
+                    (PlanlessChildStage::Metadata, "metadata"),
+                    (PlanlessChildStage::Probe, "probe"),
+                    (PlanlessChildStage::ContractMapping, "contract_mapping"),
+                ] {
+                    let primary = Error::Tooling { detail: detail.clone() };
+                    let expected = expected(label, &detail);
+
+                    let failure = before_report_child(stage, primary);
+                    let observed = event(&failure);
+
+                    prop_assert_eq!(observed.get("failure"), Some(&expected));
+                }
+            }
+        }
 
         proptest! {
             #[test]
