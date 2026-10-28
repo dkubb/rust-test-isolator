@@ -381,41 +381,159 @@ impl fmt::Display for TypePath {
 /// One nominal path whose generic arguments attach only to its final segment.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NominalPath {
-    /// The path before its final segment's generic arguments.
+    /// The named carrier before its final generic arguments.
     path: TypePath,
-    /// The recursively nested nominal arguments in source order.
-    arguments: Vec<Self>,
+    /// Ordered arguments retained in exact identity.
+    arguments: Vec<TraitArgument>,
 }
 
-impl NominalPath {
-    /// Parses one nominal path while consuming the shared argument budget.
-    fn parse(text: &str, argument_count: &mut usize) -> Result<Self, Error> {
-        let (path_text, optional_arguments) = nominal_path_parts(text)?;
-        let path = TypePath::parse(path_text)?;
-        let mut arguments = Vec::new();
-        if let Some(raw_arguments) = optional_arguments {
-            let mut cursor = Some(raw_arguments);
-            while let Some(next_argument) = next_nominal_argument(&mut cursor)? {
-                let length = argument_count.wrapping_add(1);
-                if length > MAX_TRAIT_ARGUMENTS {
-                    return Err(Error::TooLong {
-                        domain: "trait generic argument count",
-                        limit: MAX_TRAIT_ARGUMENTS,
-                        length,
-                    });
-                }
-                *argument_count = length;
-                arguments.push(Self::parse(next_argument, argument_count)?);
+/// Generic lifetimes are distinct from types, including reference referents.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TraitArgument {
+    /// A supported type argument.
+    Type(TypeArgument),
+    /// An explicit lifetime spelling without its apostrophe.
+    Lifetime(Identifier),
+}
+
+/// The supported type grammar excludes tuples and other structural types.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TypeArgument {
+    /// A named type with optional generic arguments.
+    Nominal(NominalPath),
+    /// A shared or mutable borrow of another supported type.
+    Reference {
+        /// Whether the borrow is mutable.
+        mutable: bool,
+        /// Explicit spelling, or an elided lifetime.
+        lifetime: Option<Identifier>,
+        /// The borrowed type.
+        referent: Box<Self>,
+    },
+}
+
+/// Charges one retained node before parsing or allocating its children.
+const fn charge_argument(argument_count: &mut usize) -> Result<(), Error> {
+    let length = argument_count.wrapping_add(1);
+    if length > MAX_TRAIT_ARGUMENTS {
+        return Err(Error::TooLong {
+            domain: "trait generic argument count",
+            limit: MAX_TRAIT_ARGUMENTS,
+            length,
+        });
+    }
+    *argument_count = length;
+    Ok(())
+}
+
+/// Validates a lifetime spelling without adding semantic name resolution.
+fn parse_lifetime(text: &str) -> Result<Identifier, Error> {
+    let identifier = Identifier::parse(text)?;
+    if text != "_" && text != "static" && syn::parse_str::<syn::Ident>(text).is_err() {
+        return Err(Error::Malformed {
+            domain: "lifetime",
+            detail: "a named lifetime cannot be a Rust keyword".to_owned(),
+        });
+    }
+    Ok(identifier)
+}
+
+/// Parses ordered generic arguments under one shared allocation budget.
+fn parse_arguments(
+    text: Option<&str>,
+    argument_count: &mut usize,
+) -> Result<Vec<TraitArgument>, Error> {
+    let mut arguments = Vec::new();
+    let mut cursor = text;
+    while let Some(argument) = next_nominal_argument(&mut cursor)? {
+        let parsed = if let Some(lifetime) = argument.strip_prefix('\'') {
+            charge_argument(argument_count)?;
+            TraitArgument::Lifetime(parse_lifetime(lifetime)?)
+        } else {
+            TraitArgument::Type(parse_type_argument(argument, argument_count)?)
+        };
+        arguments.push(parsed);
+    }
+    Ok(arguments)
+}
+
+/// Parses a supported type without admitting a lifetime as a referent.
+fn parse_type_argument(text: &str, argument_count: &mut usize) -> Result<TypeArgument, Error> {
+    charge_argument(argument_count)?;
+    if let Some(after_reference) = text.strip_prefix('&') {
+        let (lifetime, referent) = if let Some(explicit) = after_reference.strip_prefix('\'') {
+            let (name, referent) = explicit.split_once(' ').ok_or_else(|| Error::Malformed {
+                domain: "reference lifetime",
+                detail: "an explicit lifetime is followed by a space and referent".to_owned(),
+            })?;
+            charge_argument(argument_count)?;
+            (Some(parse_lifetime(name)?), referent)
+        } else {
+            (None, after_reference)
+        };
+        if referent == "mut" {
+            return Err(Error::Empty {
+                domain: "reference referent",
+            });
+        }
+        let (mutable, referent_type) = referent
+            .strip_prefix("mut ")
+            .map_or((false, referent), |after_mut| (true, after_mut));
+        return Ok(TypeArgument::Reference {
+            mutable,
+            lifetime,
+            referent: Box::new(parse_type_argument(referent_type, argument_count)?),
+        });
+    }
+    let (path, arguments) = nominal_path_parts(text)?;
+    Ok(TypeArgument::Nominal(NominalPath {
+        path: TypePath::parse(path)?,
+        arguments: parse_arguments(arguments, argument_count)?,
+    }))
+}
+
+/// Visits identifiers without conflating them with reference punctuation.
+fn append_argument_segments<'path>(
+    argument: &'path TraitArgument,
+    segments: &mut Vec<&'path Identifier>,
+) {
+    match argument {
+        TraitArgument::Lifetime(lifetime) => segments.push(lifetime),
+        TraitArgument::Type(type_argument) => append_type_segments(type_argument, segments),
+    }
+}
+
+/// Appends every nominal and lifetime identifier within a supported type.
+fn append_type_segments<'path>(
+    argument: &'path TypeArgument,
+    segments: &mut Vec<&'path Identifier>,
+) {
+    match argument {
+        TypeArgument::Nominal(path) => {
+            segments.extend(path.path.segments());
+            for nested_argument in &path.arguments {
+                append_argument_segments(nested_argument, segments);
             }
         }
-        Ok(Self { path, arguments })
+        TypeArgument::Reference {
+            lifetime, referent, ..
+        } => {
+            segments.extend(lifetime.iter());
+            append_type_segments(referent, segments);
+        }
     }
+}
 
-    /// Appends this node's identifier components in recursive preorder.
-    fn append_segments<'path>(&'path self, segments: &mut Vec<&'path Identifier>) {
-        segments.extend(self.path.segments());
-        for argument in &self.arguments {
-            argument.append_segments(segments);
+/// Projects leading references, stopping at the first nominal carrier.
+fn append_carrier_segments(argument: &TypeArgument, segments: &mut Vec<Identifier>) {
+    match argument {
+        TypeArgument::Nominal(path) => segments.extend(path.path.segments().cloned()),
+        TypeArgument::Reference {
+            mutable, referent, ..
+        } => {
+            let marker = if *mutable { "mut_ref" } else { "shared_ref" };
+            segments.push(Identifier(marker.to_owned()));
+            append_carrier_segments(referent, segments);
         }
     }
 }
@@ -440,6 +558,10 @@ fn nominal_path_parts(text: &str) -> Result<(&str, Option<&str>), Error> {
 }
 
 /// Yields the next top-level nominal argument without allocating a child.
+#[expect(
+    clippy::single_call_fn,
+    reason = "delimiter scanning is separate from recursive argument construction"
+)]
 fn next_nominal_argument<'text>(
     cursor: &mut Option<&'text str>,
 ) -> Result<Option<&'text str>, Error> {
@@ -491,20 +613,49 @@ fn next_nominal_argument<'text>(
 fn write_nominal_path(
     formatter: &mut fmt::Formatter<'_>,
     path: &TypePath,
-    arguments: &[NominalPath],
+    arguments: &[TraitArgument],
 ) -> fmt::Result {
     write!(formatter, "{path}")?;
     let mut remaining_arguments = arguments.iter();
     if let Some(first) = remaining_arguments.next() {
         write!(formatter, "<")?;
-        write_nominal_path(formatter, &first.path, &first.arguments)?;
+        write_argument(formatter, first)?;
         for argument in remaining_arguments {
             write!(formatter, ",")?;
-            write_nominal_path(formatter, &argument.path, &argument.arguments)?;
+            write_argument(formatter, argument)?;
         }
         write!(formatter, ">")?;
     }
     Ok(())
+}
+
+/// Renders an argument in the canonical syntax accepted by the model.
+fn write_argument(formatter: &mut fmt::Formatter<'_>, argument: &TraitArgument) -> fmt::Result {
+    match argument {
+        TraitArgument::Lifetime(lifetime) => write!(formatter, "'{lifetime}"),
+        TraitArgument::Type(type_argument) => write_type_argument(formatter, type_argument),
+    }
+}
+
+/// Renders a supported type, preserving reference qualifiers.
+fn write_type_argument(formatter: &mut fmt::Formatter<'_>, argument: &TypeArgument) -> fmt::Result {
+    match argument {
+        TypeArgument::Nominal(path) => write_nominal_path(formatter, &path.path, &path.arguments),
+        TypeArgument::Reference {
+            mutable,
+            lifetime,
+            referent,
+        } => {
+            write!(formatter, "&")?;
+            if let Some(explicit) = lifetime {
+                write!(formatter, "'{explicit} ")?;
+            }
+            if *mutable {
+                write!(formatter, "mut ")?;
+            }
+            write_type_argument(formatter, referent)
+        }
+    }
 }
 
 /// One trait path with zero or more bounded recursive nominal arguments.
@@ -518,7 +669,7 @@ pub struct TraitPath {
     /// The trait's own path.
     path: TypePath,
     /// The trait's recursive nominal arguments in source order.
-    arguments: Vec<NominalPath>,
+    arguments: Vec<TraitArgument>,
 }
 
 impl TraitPath {
@@ -533,35 +684,22 @@ impl TraitPath {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let (path_text, optional_arguments) = nominal_path_parts(text)?;
         let mut argument_count: usize = 0;
-        let mut arguments = Vec::new();
-        if let Some(raw_arguments) = optional_arguments {
-            let mut cursor = Some(raw_arguments);
-            while let Some(next_argument) = next_nominal_argument(&mut cursor)? {
-                let length = argument_count.wrapping_add(1);
-                if length > MAX_TRAIT_ARGUMENTS {
-                    return Err(Error::TooLong {
-                        domain: "trait generic argument count",
-                        limit: MAX_TRAIT_ARGUMENTS,
-                        length,
-                    });
-                }
-                argument_count = length;
-                arguments.push(NominalPath::parse(next_argument, &mut argument_count)?);
-            }
-        }
+        let arguments = parse_arguments(optional_arguments, &mut argument_count)?;
         Ok(Self {
             path: TypePath::parse(path_text)?,
             arguments,
         })
     }
 
-    /// The base and recursive argument identifier segments in structured
-    /// identity order.
+    /// Walks base and argument identifiers in source order, including lifetimes.
+    ///
+    /// This is not an identity projection: reference markers, mutability, and
+    /// the distinction between lifetime and type identifiers are omitted.
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &Identifier> {
         let mut segments = self.path.segments().collect::<Vec<_>>();
         for argument in &self.arguments {
-            argument.append_segments(&mut segments);
+            append_argument_segments(argument, &mut segments);
         }
         segments.into_iter()
     }
@@ -578,10 +716,14 @@ impl TraitPath {
     /// identity. Contract namespaces project only these carrier roots; the
     /// collision preflight refuses distinct owners when that projection is
     /// equal or ancestor-related.
-    pub(crate) fn argument_carrier_segments(&self) -> impl Iterator<Item = &Identifier> {
-        self.arguments
-            .iter()
-            .flat_map(|argument| argument.path.segments())
+    pub(crate) fn argument_carrier_segments(&self) -> impl Iterator<Item = Identifier> {
+        let mut segments = Vec::new();
+        for argument in &self.arguments {
+            if let TraitArgument::Type(type_argument) = argument {
+                append_carrier_segments(type_argument, &mut segments);
+            }
+        }
+        segments.into_iter()
     }
 
     /// The same trait path with every generic argument projected away.
@@ -1943,9 +2085,90 @@ mod tests {
             }
 
             #[test]
-            fn rejects_a_lifetime_argument() {
-                TraitPath::parse("Borrow<'a>")
-                    .expect_err("a lifetime is outside the nominal argument grammar");
+            fn retains_reference_and_lifetime_structure() {
+                for text in [
+                    "From<&str>",
+                    "From<&mut Input>",
+                    "From<&'a Input>",
+                    "From<&'static mut Input>",
+                    "From<&'_ Input>",
+                    "From<&&mut Input>",
+                    "Convert<'a,Wrapper<&'b Input>,&mut &'static Input,'_>",
+                ] {
+                    let path = TraitPath::parse(text).expect("supported argument must parse");
+                    assert_eq!(path.to_string(), text);
+                    assert_eq!(TraitPath::parse(&path.to_string()), Ok(path));
+                }
+                let elided = TraitPath::parse("From<&Input>").expect("elided reference");
+                let explicit = TraitPath::parse("From<&'_ Input>").expect("explicit placeholder");
+                assert_ne!(elided, explicit);
+                assert_ne!(
+                    TraitPath::parse("From<&'a Input>"),
+                    TraitPath::parse("From<&'b Input>")
+                );
+            }
+
+            #[test]
+            fn rejects_malformed_references_and_lifetimes() {
+                for text in [
+                    "From<&>",
+                    "From<&mut >",
+                    "From<&mut>",
+                    "From<&'a mut>",
+                    "From<&'a>",
+                    "From<&' Input>",
+                    "From<&'1a Input>",
+                    "From<&'mut Input>",
+                    "From<'mut>",
+                    "From<'self>",
+                    "From<'a::b>",
+                    "From<'r#name>",
+                    "From<&'a  Input>",
+                    "From<& 'a Input>",
+                    "From<&'a mut >",
+                    "From<&'a 'b>",
+                    "From<&(Input,Input)>",
+                    "From<Wrapper<&(Input,Input)>>",
+                    "From<&[u8]>",
+                ] {
+                    assert!(TraitPath::parse(text).is_err(), "{text} must refuse");
+                }
+            }
+
+            #[test]
+            fn budgets_reference_and_explicit_lifetime_nodes() {
+                for accepted in [
+                    format!("From<{}Input>", "&".repeat(15)),
+                    format!("From<{}&'a Input>", "&".repeat(13)),
+                    format!("Convert<{}>", vec!["'a"; 16].join(",")),
+                ] {
+                    assert!(TraitPath::parse(&accepted).is_ok(), "{accepted}");
+                }
+                for excessive in [
+                    format!("From<{}Input>", "&".repeat(16)),
+                    format!("From<{}&'a Input>", "&".repeat(14)),
+                    format!("From<{}&'a Input>", "&".repeat(15)),
+                    format!("Convert<{}>", vec!["'a"; 17].join(",")),
+                ] {
+                    assert_eq!(
+                        TraitPath::parse(&excessive),
+                        Err(Error::TooLong {
+                            domain: "trait generic argument count",
+                            limit: MAX_TRAIT_ARGUMENTS,
+                            length: 17,
+                        })
+                    );
+                }
+            }
+
+            #[test]
+            fn retains_a_lifetime_argument() {
+                assert_eq!(
+                    TraitPath::parse("Borrow<'a>")
+                        .expect("a lifetime must parse")
+                        .to_string(),
+                    "Borrow<'a>"
+                );
             }
 
             #[test]
@@ -1973,9 +2196,13 @@ mod tests {
             }
 
             #[test]
-            fn rejects_a_reference_argument() {
-                TraitPath::parse("From<&u8>")
-                    .expect_err("a reference is outside the nominal argument grammar");
+            fn retains_a_reference_argument() {
+                assert_eq!(
+                    TraitPath::parse("From<&u8>")
+                        .expect("a reference must parse")
+                        .to_string(),
+                    "From<&u8>"
+                );
             }
 
             #[test]
@@ -2077,13 +2304,33 @@ mod tests {
             use crate::model::function::TraitPath;
 
             #[test]
+            fn prefixes_leading_references_and_omits_lifetimes() {
+                for (text, expected) in [
+                    ("Convert<&Input>", vec!["shared_ref", "Input"]),
+                    ("Convert<&mut Input>", vec!["mut_ref", "Input"]),
+                    (
+                        "Convert<'a,&'b mut &Input,Wrapper<&Input>>",
+                        vec!["mut_ref", "shared_ref", "Input", "Wrapper"],
+                    ),
+                    ("Convert<'a,'static,'_>", vec![]),
+                ] {
+                    let path = TraitPath::parse(text).expect("supported trait path");
+                    let observed = path
+                        .argument_carrier_segments()
+                        .map(|part| part.to_string())
+                        .collect::<Vec<_>>();
+                    assert_eq!(observed, expected);
+                }
+            }
+
+            #[test]
             fn reports_each_top_level_carrier_path_without_nested_arguments() {
                 let path = TraitPath::parse("TryFrom<Dag<NestedWorkflow<T>>,raw::RawWorkflow<T>>")
                     .expect("the nested generic trait path must parse");
 
                 let observed = path
                     .argument_carrier_segments()
-                    .map(ToString::to_string)
+                    .map(|component| component.to_string())
                     .collect::<Vec<_>>();
 
                 assert_eq!(observed, ["Dag", "raw", "RawWorkflow"]);
@@ -2093,6 +2340,17 @@ mod tests {
         /// The `TraitPath::segments` contract.
         mod segments {
             use crate::model::function::TraitPath;
+
+            #[test]
+            fn retains_lifetime_identifiers_in_recursive_order() {
+                let path = TraitPath::parse("Convert<'a,&'b mut Outer<&Input,'static>,&Other>")
+                    .expect("supported trait path");
+                let observed = path.segments().map(ToString::to_string).collect::<Vec<_>>();
+                assert_eq!(
+                    observed,
+                    ["Convert", "a", "b", "Outer", "Input", "static", "Other"]
+                );
+            }
 
             #[test]
             fn retains_base_and_recursive_argument_segments_in_identity_order() {
@@ -2155,6 +2413,19 @@ mod tests {
 
                             assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
                         }
+                        assert_eq!(path.to_string(), text);
+                    }
+
+                    #[test]
+                    fn propagates_every_reference_rendering_failure() {
+                        let text = "Convert<'a,&'static mut &Input>";
+                        let path = TraitPath::parse(text).expect("supported trait path");
+                        for accepted in 0..13 {
+                            let mut sink = RefusingWriter { accepted };
+                            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                        }
+                        let mut sink = RefusingWriter { accepted: 13 };
+                        assert_eq!(write!(sink, "{path}"), Ok(()));
                         assert_eq!(path.to_string(), text);
                     }
 
@@ -2948,7 +3219,20 @@ mod proptests {
     }
 
     fn trait_path() -> BoxedStrategy<String> {
-        nominal_path().prop_map(|(text, _carrier)| text).boxed()
+        let extended =
+            ("Input[A-Z][a-z]{0,5}", "life[a-z]{1,5}").prop_flat_map(|(input, lifetime)| {
+                prop_oneof![
+                    Just(format!("Convert<&{input}>")),
+                    Just(format!("Convert<&mut {input}>")),
+                    Just(format!("Convert<&'{lifetime} {input}>")),
+                    Just(format!("Convert<&'static mut {input}>")),
+                    Just(format!("Convert<'_,&'_ {input}>")),
+                    Just(format!(
+                        "Convert<'{lifetime},&mut &{input},Wrapper<&'{lifetime} {input}>>"
+                    )),
+                ]
+            });
+        prop_oneof![nominal_path().prop_map(|(text, _carrier)| text), extended].boxed()
     }
 
     mod type_path {
@@ -3092,6 +3376,20 @@ mod proptests {
 
             proptest! {
                 #[test]
+                fn preserves_reference_markers_and_erases_lifetime_components(
+                    input in "Input[A-Z][a-z]{0,5}", lifetime in "life[a-z]{1,5}",
+                ) {
+                    let text = format!("Convert<'{lifetime},&'{lifetime} mut &{input},&{input},Wrapper<&{input}>>");
+                    let path = TraitPath::parse(&text).expect("bounded reference carriers");
+                    let actual = path.argument_carrier_segments().map(|part| part.to_string()).collect::<Vec<_>>();
+                    prop_assert_eq!(actual, vec!["mut_ref".to_owned(), "shared_ref".to_owned(), input.clone(),
+                        "shared_ref".to_owned(), input, "Wrapper".to_owned()]);
+                    let lifetimes = TraitPath::parse(&format!("Convert<'{lifetime},'static,'_>"))
+                        .expect("lifetime-only arguments");
+                    prop_assert_eq!(lifetimes.argument_carrier_segments().count(), 0);
+                }
+
+                #[test]
                 fn preserves_every_top_level_carrier_path_in_order(
                     arguments in collection::vec(nominal_path(), 0..=4).prop_filter(
                         "the complete top-level argument forest fits the model ceiling",
@@ -3127,7 +3425,7 @@ mod proptests {
 
                     let observed = path
                         .argument_carrier_segments()
-                        .map(ToString::to_string)
+                        .map(|component| component.to_string())
                         .collect::<Vec<_>>();
 
                     prop_assert_eq!(observed, expected);
@@ -3141,6 +3439,58 @@ mod proptests {
             use proptest::prelude::*;
 
             proptest! {
+                #[test]
+                fn refuses_generated_malformed_reference_arguments(lifetime in "life[a-z]{1,5}") {
+                    let cases = [
+                        (format!("From<&'{lifetime}>"), "reference lifetime"),
+                        ("From<&mut>".to_owned(), "reference referent"),
+                        (format!("From<&'{lifetime} mut>"), "reference referent"),
+                        ("From<'mut>".to_owned(), "lifetime"),
+                        ("From<&'self Input>".to_owned(), "lifetime"),
+                        ("From<&' Input>".to_owned(), "identifier"),
+                        (format!("From<'0{lifetime}>"), "identifier"),
+                    ];
+                    for (text, expected_domain) in cases {
+                        let error = TraitPath::parse(&text).expect_err("malformed arguments refuse");
+                        prop_assert!(matches!(error,
+                            Error::Malformed { domain, .. } | Error::Empty { domain }
+                            if domain == expected_domain
+                        ), "wrong refusal domain for {}", text);
+                    }
+                }
+
+                #[test]
+                fn enforces_reference_lifetime_node_boundaries(lifetime in "life[a-z]{1,5}") {
+                    for accepted in [format!("From<{}Input>", "&".repeat(15)),
+                        format!("From<{}&'{lifetime} Input>", "&".repeat(13)),
+                        format!("Convert<{}>", vec![format!("'{lifetime}"); 16].join(","))] {
+                        let parsed = TraitPath::parse(&accepted).expect("exact node ceiling");
+                        prop_assert_eq!(parsed.to_string(), accepted);
+                    }
+                    for excessive in [format!("From<{}Input>", "&".repeat(16)),
+                        format!("From<{}&'{lifetime} Input>", "&".repeat(14)),
+                        format!("From<{}&'{lifetime} Input>", "&".repeat(15)),
+                        format!("Convert<{}>", vec![format!("'{lifetime}"); 17].join(","))] {
+                        prop_assert_eq!(TraitPath::parse(&excessive), Err(Error::TooLong {
+                            domain: "trait generic argument count", limit: MAX_TRAIT_ARGUMENTS, length: 17,
+                        }));
+                    }
+                }
+
+                #[test]
+                fn round_trips_reference_chains(depth in usize::MIN..=5, mutable in any::<bool>(), lifetime in "life[a-z]{1,6}") {
+                    for explicit in ["static", "_", lifetime.as_str()] {
+                        let text = format!("Convert<'{explicit},&'{explicit} Input>");
+                        let parsed = TraitPath::parse(&text).expect("explicit lifetime spelling");
+                        prop_assert_eq!(parsed.to_string(), text);
+                    }
+                    let prefix = if mutable { "mut " } else { "" };
+                    let text = format!("Convert<'{lifetime},{}&'{lifetime} {prefix}Input>", "&".repeat(depth));
+                    let parsed = TraitPath::parse(&text).expect("bounded references must parse");
+                    prop_assert_eq!(parsed.to_string(), text);
+                    prop_assert_eq!(TraitPath::parse(&parsed.to_string()), Ok(parsed));
+                }
+
                 #[test]
                 fn round_trips_every_generated_supported_path(text in trait_path()) {
                     let path = TraitPath::parse(&text)
@@ -3168,12 +3518,10 @@ mod proptests {
                         "Convert<Outer<Error,>>".to_owned(),
                         "Convert<Outer<0Error>>".to_owned(),
                         "From<0Error>".to_owned(),
-                        "Borrow<'a>".to_owned(),
                         "Array<3>".to_owned(),
                         "Iterator<Item=u8>".to_owned(),
                         "Fn()".to_owned(),
                         "From<<T as Trait>::Associated>".to_owned(),
-                        "From<&u8>".to_owned(),
                         "From<(u8,u8)>".to_owned(),
                         "From<Outer<T>::Inner>".to_owned(),
                         "0Trait<Error>".to_owned(),
@@ -3230,6 +3578,15 @@ mod proptests {
             use proptest::prelude::*;
 
             proptest! {
+                #[test]
+                fn preserves_reference_lifetime_identifiers_in_order(input in "Input[A-Z][a-z]{0,5}", lifetime in "life[a-z]{1,5}") {
+                    let text = format!("Convert<'{lifetime},&'{lifetime} mut Outer<&{input},'static>,&Other>");
+                    let path = TraitPath::parse(&text).expect("bounded references and lifetimes");
+                    let actual = path.segments().map(ToString::to_string).collect::<Vec<_>>();
+                    prop_assert_eq!(actual, vec!["Convert".to_owned(), lifetime.clone(), lifetime,
+                        "Outer".to_owned(), input, "static".to_owned(), "Other".to_owned()]);
+                }
+
                 #[test]
                 fn emits_only_identifier_components(text in trait_path()) {
                     let path = TraitPath::parse(&text)
@@ -3338,6 +3695,19 @@ mod proptests {
                             let rendered = path.to_string();
 
                             prop_assert_eq!(rendered, text);
+                        }
+
+                        #[test]
+                        fn propagates_every_reference_write_boundary(lifetime in "life[a-z]{1,5}") {
+                            let text = format!("Convert<'{lifetime},&'static mut &Input>");
+                            let path = TraitPath::parse(&text).expect("bounded reference arguments");
+                            for accepted in 0..13 {
+                                let mut sink = RefusingWriter { accepted };
+                                prop_assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                            }
+                            let mut sink = RefusingWriter { accepted: 13 };
+                            prop_assert_eq!(write!(sink, "{path}"), Ok(()));
+                            prop_assert_eq!(path.to_string(), text);
                         }
 
                         #[test]

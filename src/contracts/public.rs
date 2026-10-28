@@ -973,6 +973,44 @@ mod tests {
         }
 
         #[test]
+        fn projects_reference_and_lifetime_arguments_to_distinct_contract_namespaces() {
+            let cases = [
+                ("TryFrom<Input>", "input"),
+                ("TryFrom<&Input>", "shared_ref::input"),
+                ("TryFrom<&mut Input>", "mut_ref::input"),
+                ("TryFrom<&str>", "shared_ref::str"),
+                ("TryFrom<&'a Input>", "shared_ref::input"),
+                ("TryFrom<&'static mut Input>", "mut_ref::input"),
+                ("TryFrom<&&Input>", "shared_ref::shared_ref::input"),
+                ("TryFrom<&mut &Input>", "mut_ref::shared_ref::input"),
+                ("TryFrom<Wrapper<&Input>>", "wrapper"),
+                ("TryFrom<'a,&Input>", "shared_ref::input"),
+            ];
+            for (trait_path, suffix) in cases {
+                let mut key = target("beta", "try_from").key().clone();
+                key.owner = Owner::Trait {
+                    trait_path: TraitPath::parse(trait_path)
+                        .expect("the reference trait path must parse"),
+                    type_path: TypePath::parse("RoutingInput")
+                        .expect("the implementing type must parse"),
+                };
+
+                assert_eq!(
+                    prefix_of::<Unit>(&key)
+                        .expect("the unit prefix must project")
+                        .to_string(),
+                    format!("tests::routing_input::try_from::{suffix}")
+                );
+                assert_eq!(
+                    ContractPrefix::<Property>::for_function(&key)
+                        .expect("the property prefix must project")
+                        .to_string(),
+                    format!("proptests::routing_input::try_from::{suffix}")
+                );
+            }
+        }
+
+        #[test]
         fn selects_both_classes_of_one_public_function() {
             let inventory = inventory();
 
