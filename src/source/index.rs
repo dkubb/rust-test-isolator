@@ -771,7 +771,28 @@ struct NominalProjection<'syntax> {
     /// The parser-origin path whose final generic arguments were validated.
     path: &'syntax syn::Path,
     /// The validated recursive arguments in source order.
-    arguments: Vec<Self>,
+    arguments: Vec<ArgumentProjection<'syntax>>,
+}
+
+/// A validated generic argument, retaining its syntactic category.
+enum ArgumentProjection<'syntax> {
+    /// A type accepted by the bounded source grammar.
+    Type(TypeProjection<'syntax>),
+    /// An explicit parser-validated lifetime.
+    Lifetime(&'syntax syn::Lifetime),
+}
+
+/// A validated type, retaining reference structure before rendering.
+enum TypeProjection<'syntax> {
+    /// A nominal path with validated generic arguments.
+    Nominal(NominalProjection<'syntax>),
+    /// A reference with a validated referent.
+    Reference {
+        /// The parser-origin lifetime and mutability.
+        reference: &'syntax syn::TypeReference,
+        /// The validated referent.
+        referent: Box<Self>,
+    },
 }
 
 /// Validates the recursive argument domain before allocating its rendering.
@@ -821,26 +842,17 @@ fn validate_nominal_path<'syntax>(
                     return Err(TraitPathProjection::Unsupported);
                 }
                 for generic_argument in &arguments.args {
-                    let GenericArgument::Type(Type::Path(type_argument)) = generic_argument else {
-                        return Err(TraitPathProjection::Unsupported);
+                    let projection = match generic_argument {
+                        GenericArgument::Type(type_argument) => ArgumentProjection::Type(
+                            validate_type(type_argument, generics, const_names, argument_count)?,
+                        ),
+                        GenericArgument::Lifetime(lifetime) => {
+                            consume_argument_node(argument_count)?;
+                            ArgumentProjection::Lifetime(lifetime)
+                        }
+                        _ => return Err(TraitPathProjection::Unsupported),
                     };
-                    if type_argument.qself.is_some() {
-                        return Err(TraitPathProjection::Unsupported);
-                    }
-                    if has_ambiguous_const_spelling(&type_argument.path, generics, const_names) {
-                        return Err(TraitPathProjection::Unsupported);
-                    }
-                    let length = argument_count.wrapping_add(1);
-                    if length > MAX_TRAIT_ARGUMENTS {
-                        return Err(TraitPathProjection::TooManyArguments { length });
-                    }
-                    *argument_count = length;
-                    projected_arguments.push(validate_nominal_path(
-                        &type_argument.path,
-                        generics,
-                        const_names,
-                        argument_count,
-                    )?);
+                    projected_arguments.push(projection);
                 }
             }
         }
@@ -849,6 +861,52 @@ fn validate_nominal_path<'syntax>(
         path,
         arguments: projected_arguments,
     })
+}
+
+/// Consumes one retained syntax node before allocating its carrier.
+const fn consume_argument_node(argument_count: &mut usize) -> Result<(), TraitPathProjection> {
+    let length = argument_count.wrapping_add(1);
+    if length > MAX_TRAIT_ARGUMENTS {
+        return Err(TraitPathProjection::TooManyArguments { length });
+    }
+    *argument_count = length;
+    Ok(())
+}
+
+/// Validates reference structure and nominal referents under one shared budget.
+fn validate_type<'syntax>(
+    argument: &'syntax Type,
+    generics: &syn::Generics,
+    const_names: &[String],
+    argument_count: &mut usize,
+) -> Result<TypeProjection<'syntax>, TraitPathProjection> {
+    consume_argument_node(argument_count)?;
+    match argument {
+        Type::Path(type_argument) => {
+            if type_argument.qself.is_some()
+                || has_ambiguous_const_spelling(&type_argument.path, generics, const_names)
+            {
+                return Err(TraitPathProjection::Unsupported);
+            }
+            Ok(TypeProjection::Nominal(validate_nominal_path(
+                &type_argument.path,
+                generics,
+                const_names,
+                argument_count,
+            )?))
+        }
+        Type::Reference(reference) => {
+            if reference.lifetime.is_some() {
+                consume_argument_node(argument_count)?;
+            }
+            let referent = validate_type(&reference.elem, generics, const_names, argument_count)?;
+            Ok(TypeProjection::Reference {
+                reference,
+                referent: Box::new(referent),
+            })
+        }
+        _ => Err(TraitPathProjection::Unsupported),
+    }
 }
 
 /// Whether parser-only identity recognizes an ambiguous const spelling.
@@ -881,12 +939,41 @@ fn render_nominal_projection(projection: &NominalProjection<'_>, rendered: &mut 
     }
     if let Some((first, remaining)) = projection.arguments.split_first() {
         rendered.push('<');
-        render_nominal_projection(first, rendered);
+        render_argument_projection(first, rendered);
         for argument in remaining {
             rendered.push(',');
-            render_nominal_projection(argument, rendered);
+            render_argument_projection(argument, rendered);
         }
         rendered.push('>');
+    }
+}
+
+/// Renders a validated generic argument without rechecking its syntax.
+fn render_argument_projection(projection: &ArgumentProjection<'_>, rendered: &mut String) {
+    match projection {
+        ArgumentProjection::Type(argument) => render_type_projection(argument, rendered),
+        ArgumentProjection::Lifetime(lifetime) => rendered.push_str(&lifetime.to_string()),
+    }
+}
+
+/// Renders a validated type, preserving reference lifetime and mutability.
+fn render_type_projection(projection: &TypeProjection<'_>, rendered: &mut String) {
+    match projection {
+        TypeProjection::Nominal(path) => render_nominal_projection(path, rendered),
+        TypeProjection::Reference {
+            reference,
+            referent,
+        } => {
+            rendered.push('&');
+            if let Some(lifetime) = &reference.lifetime {
+                rendered.push_str(&lifetime.to_string());
+                rendered.push(' ');
+            }
+            if reference.mutability.is_some() {
+                rendered.push_str("mut ");
+            }
+            render_type_projection(referent, rendered);
+        }
     }
 }
 
@@ -899,7 +986,7 @@ fn has_extended_identifier(text: &str) -> bool {
 
 /// Whether one canonical trait path contains a raw or non-ASCII identifier.
 fn has_extended_trait_identifier(text: &str) -> bool {
-    text.split([':', '<', '>', ','])
+    text.split([':', '<', '>', ',', '&', '\'', ' '])
         .filter(|component| !component.is_empty())
         .any(|component| component.starts_with("r#") || !component.is_ascii())
 }
@@ -1273,8 +1360,28 @@ mod tests {
             }
 
             #[test]
-            fn lifetime_trait_arguments_are_non_targeting() {
-                super::super::assert_trait_path_non_targeting("Borrow<'a>");
+            fn lifetime_trait_arguments_retain_source_identity() {
+                for trait_name in [
+                    "Borrow<'a>",
+                    "Borrow<'static>",
+                    "Borrow<'_>",
+                    "Borrow<'a,Input>",
+                ] {
+                    let source = format!(
+                        "struct Target; impl {trait_name} for Target {{ fn convert() {{}} }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("lifetime arguments must index");
+                    assert_eq!(
+                        index
+                            .functions()
+                            .first()
+                            .expect("one method must index")
+                            .identity
+                            .qualified(),
+                        format!("<{trait_name} for Target>::convert")
+                    );
+                }
             }
 
             #[test]
@@ -1374,8 +1481,83 @@ mod tests {
             }
 
             #[test]
-            fn reference_trait_arguments_are_non_targeting() {
-                super::super::assert_trait_path_non_targeting("From<&u8>");
+            fn reference_trait_arguments_retain_source_identity() {
+                for trait_name in [
+                    "From<&str>",
+                    "From<&mut Input>",
+                    "From<&'a Input>",
+                    "From<&'static mut Input>",
+                    "From<&'_ Input>",
+                    "From<&&Input>",
+                    "From<&mut &Input>",
+                    "From<Wrapper<&'a Input>>",
+                ] {
+                    let source = format!(
+                        "struct Target; impl {trait_name} for Target {{ fn convert() {{}} }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("reference arguments must index");
+                    assert_eq!(
+                        index
+                            .functions()
+                            .first()
+                            .expect("one method must index")
+                            .identity
+                            .qualified(),
+                        format!("<{trait_name} for Target>::convert")
+                    );
+                }
+            }
+
+            #[test]
+            fn unsupported_reference_referents_remain_non_targeting() {
+                for trait_name in [
+                    "From<&(u8,u8)>",
+                    "From<&[u8]>",
+                    "From<&[u8;3]>",
+                    "From<Wrapper<&(u8,u8)>>",
+                ] {
+                    super::super::assert_trait_path_non_targeting(trait_name);
+                }
+                super::super::assert_trait_source_non_targeting(
+                    "struct Target; impl<const N: usize> Convert<&N> for Target { fn convert() {} }",
+                );
+            }
+
+            #[test]
+            fn references_and_explicit_lifetimes_share_the_node_budget() {
+                for (argument, supported) in [
+                    (
+                        format!("{}Input", "&".repeat(MAX_TRAIT_ARGUMENTS - 1)),
+                        true,
+                    ),
+                    (format!("{}Input", "&".repeat(MAX_TRAIT_ARGUMENTS)), false),
+                    (
+                        format!("&'a {}Input", "&".repeat(MAX_TRAIT_ARGUMENTS - 3)),
+                        true,
+                    ),
+                    (
+                        format!("&'a {}Input", "&".repeat(MAX_TRAIT_ARGUMENTS - 2)),
+                        false,
+                    ),
+                    (
+                        format!("{}Input", "'a,".repeat(MAX_TRAIT_ARGUMENTS - 1)),
+                        true,
+                    ),
+                    (format!("{}Input", "'a,".repeat(MAX_TRAIT_ARGUMENTS)), false),
+                    (format!("{}'a", "'a,".repeat(MAX_TRAIT_ARGUMENTS)), false),
+                    (
+                        format!("{}&'a Input", "&".repeat(MAX_TRAIT_ARGUMENTS - 1)),
+                        false,
+                    ),
+                ] {
+                    let source = format!(
+                        "struct Target; impl Convert<{argument}> for Target {{ fn convert() {{}} }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("budget witnesses must parse");
+                    assert_eq!(!index.functions().is_empty(), supported, "{argument}");
+                }
             }
 
             #[test]
@@ -2187,6 +2369,25 @@ mod tests {
             use super::super::super::{Identity, Owner};
 
             #[test]
+            fn references_classify_extended_referent_identifiers() {
+                for (trait_name, expected) in [
+                    ("From<&r#type>", true),
+                    ("From<&'a mut r#type>", true),
+                    ("From<&'a mut Input>", false),
+                ] {
+                    let identity = Identity {
+                        module_path: Vec::new(),
+                        owner: Owner::Trait {
+                            trait_name: trait_name.to_owned(),
+                            type_name: "Type".to_owned(),
+                        },
+                        name: "run".to_owned(),
+                    };
+                    assert_eq!(identity.has_extended_identifier(), expected);
+                }
+            }
+
+            #[test]
             fn trait_owners_classify_each_extended_identifier_position() {
                 let cases = [
                     (Vec::new(), Owner::Free, "run", false),
@@ -2391,12 +2592,11 @@ mod proptests {
 
             fn unsupported_trait_path() -> BoxedStrategy<String> {
                 prop_oneof![
-                    Just("Borrow<'a>".to_owned()),
                     Just("From<>".to_owned()),
                     (0..=u16::MAX).prop_map(|value| format!("Array<{value}>")),
                     "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("Iterator<Item={name}>")),
                     Just("From<<Type as Trait>::Associated>".to_owned()),
-                    "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("From<&{name}>")),
+                    "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("From<&({name},{name})>")),
                     Just("From<[u8;3]>".to_owned()),
                     Just("From<*const u8>".to_owned()),
                     Just("From<[u8]>".to_owned()),
@@ -2442,6 +2642,58 @@ mod proptests {
 
                     prop_assert_eq!(projected, expected);
                     prop_assert_eq!(modeled.to_string(), text);
+                }
+
+                #[test]
+                fn every_generated_reference_and_lifetime_round_trips_through_the_model(
+                    name in "[A-Z][A-Za-z0-9_]{0,7}",
+                    lifetime in prop_oneof![Just("'static".to_owned()), Just("'_".to_owned()), "'life[a-z0-9]{0,7}"],
+                    depth in usize::MIN..=5,
+                ) {
+                    for reference in [
+                        "&".to_owned(),
+                        "&mut ".to_owned(),
+                        format!("&{lifetime} "),
+                        format!("&{lifetime} mut "),
+                    ] {
+                        let argument = format!("{}{name}", reference.repeat(depth));
+                        let text = format!("Convert<{lifetime},Wrapper<{argument}>>");
+                        let projected = indexed_trait_projection(&text)
+                            .expect("the bounded reference source path must index");
+                        let modeled = TraitPath::parse(&text)
+                            .expect("the source projection must inhabit the model grammar");
+                        prop_assert_eq!(projected, format!("<{text} for Target>::convert"));
+                        prop_assert_eq!(modeled.to_string(), text);
+                    }
+                }
+
+                #[test]
+                fn reference_budget_boundaries_match_the_model(
+                    name in "[A-Z][A-Za-z0-9_]{0,7}",
+                    lifetime in "'life[a-z0-9]{0,7}",
+                ) {
+                    for marker in ["&", "&mut "] {
+                        for (argument, supported) in [
+                            (format!("{}{name}", marker.repeat(15)), true),
+                            (format!("{}{name}", marker.repeat(MAX_TRAIT_ARGUMENTS)), false),
+                            (format!("&{lifetime} {}{name}", marker.repeat(13)), true),
+                            (format!("&{lifetime} {}{name}", marker.repeat(14)), false),
+                            (format!("{}&{lifetime} {name}", marker.repeat(15)), false),
+                            (format!("{}{lifetime}", format!("{lifetime},").repeat(MAX_TRAIT_ARGUMENTS)), false),
+                        ] {
+                            let text = format!("Convert<{argument}>");
+                            let path = syn::parse_str::<syn::Path>(&text)
+                                .expect("the generated budget witness must parse");
+                            let projection = trait_path_projection(&path, &syn::Generics::default(), &[]);
+                            if supported {
+                                prop_assert!(matches!(&projection, TraitPathProjection::Supported(rendered) if rendered == &text));
+                                prop_assert_eq!(TraitPath::parse(&text).expect("the model must accept the boundary").to_string(), text);
+                            } else {
+                                prop_assert!(matches!(projection, TraitPathProjection::TooManyArguments { length } if length == MAX_TRAIT_ARGUMENTS + 1), "the first excess node must refuse");
+                                prop_assert!(TraitPath::parse(&text).is_err());
+                            }
+                        }
+                    }
                 }
 
                 #[test]
@@ -2623,10 +2875,10 @@ mod proptests {
                             Some("TryFrom<Dag<NestedWorkflow<T>>>")
                         ),
                         ("From<<Type as Trait>::Assoc>", None),
-                        ("Borrow<'a>", None),
+                        ("Borrow<'a>", Some("Borrow<'a>")),
                         ("Array<3>", None),
                         ("Iterator<Item = u8>", None),
-                        ("From<&u8>", None),
+                        ("From<&u8>", Some("From<&u8>")),
                         ("From<(u8,u8)>", None),
                         ("From<Outer<T>::Inner>", None),
                     ];

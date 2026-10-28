@@ -14006,6 +14006,92 @@ fn main() {
         }
     }
 
+    /// Owned and reference conversions with independently scoped contracts.
+    const REFERENCE_CONVERSION_LIBRARY: &str = r#"
+pub struct Input(pub u8);
+pub struct RoutingInput(pub u8);
+impl TryFrom<Input> for RoutingInput {
+    type Error = ();
+    fn try_from(input: Input) -> Result<Self, Self::Error> { Ok(Self(input.0)) }
+}
+impl TryFrom<&str> for RoutingInput {
+    type Error = ();
+    fn try_from(input: &str) -> Result<Self, Self::Error> {
+        Ok(Self(input.len() as u8))
+    }
+}
+impl TryFrom<&mut Input> for RoutingInput {
+    type Error = ();
+    fn try_from(input: &mut Input) -> Result<Self, Self::Error> {
+        Ok(Self(input.0 + 0))
+    }
+}
+#[cfg(test)]
+mod tests {
+    mod routing_input {
+        mod try_from {
+            mod input {
+                #[test]
+                fn converts() {
+                    assert_eq!(crate::RoutingInput::try_from(crate::Input(3)).unwrap().0, 3);
+                }
+            }
+            mod shared_ref {
+                mod str {
+                    #[test]
+                    fn converts() {
+                        assert_eq!(crate::RoutingInput::try_from("abc").unwrap().0, 3);
+                    }
+                }
+            }
+            mod mut_ref {
+                mod input {
+                    #[test]
+                    fn converts() {
+                        assert_eq!(crate::RoutingInput::try_from(&mut crate::Input(3)).unwrap().0, 3);
+                    }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod proptests {
+    mod routing_input {
+        mod try_from {
+            mod input {
+                #[test]
+                fn converts() {
+                    for value in 0..8 {
+                        assert_eq!(crate::RoutingInput::try_from(crate::Input(value)).unwrap().0, value);
+                    }
+                }
+            }
+            mod shared_ref {
+                mod str {
+                    #[test]
+                    fn converts() {
+                        for text in ["", "a", "abc"] {
+                            assert_eq!(crate::RoutingInput::try_from(text).unwrap().0, text.len() as u8);
+                        }
+                    }
+                }
+            }
+            mod mut_ref {
+                mod input {
+                    #[test]
+                    fn converts() {
+                        for value in 0..8 {
+                            assert_eq!(crate::RoutingInput::try_from(&mut crate::Input(value)).unwrap().0, value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
     /// The fixture package's manifest.
     const MANIFEST: &str = "[package]\n\
         name = \"witness\"\n\
@@ -15709,9 +15795,9 @@ fn main() {
             COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
             LIBRARY, MANIFEST, NORMALIZED_COLLISION_BODY, NORMALIZED_COLLISION_CHANGE,
             NORMALIZED_COLLISION_LIBRARY, ORIGINAL_BODY, PRIVATE_BODY, PRIVATE_CHANGE,
-            PRIVATE_LIBRARY, REQUIRED_FEATURE_MANIFEST, ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE,
-            STRUCT_LIBRARY, UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE,
-            ZERO_INPUT_LIBRARY,
+            PRIVATE_LIBRARY, REFERENCE_CONVERSION_LIBRARY, REQUIRED_FEATURE_MANIFEST,
+            ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
+            ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
         };
         use crate::adapters::mutation::ListingKind;
         use crate::cli::{Mode, Workflow};
@@ -18230,6 +18316,96 @@ fn main() {
             assert!(report.events.contains("\"original\":\"secret\""));
             assert!(report.events.contains("\"task_count\":1"));
             assert_eq!(task.pointer("/contracts"), Some(&contracts));
+        }
+
+        #[test]
+        fn selects_changed_reference_conversions_with_exact_contracts() {
+            let library = REFERENCE_CONVERSION_LIBRARY;
+            for (argument, suffix, before, after) in [
+                (
+                    "&str",
+                    "shared_ref::str",
+                    "input.len() as u8",
+                    "input.as_bytes().len() as u8",
+                ),
+                ("&mut Input", "mut_ref::input", "input.0 + 0", "input.0"),
+                (
+                    "&'a str",
+                    "shared_ref::str",
+                    "input.len() as u8",
+                    "input.as_bytes().len() as u8",
+                ),
+            ] {
+                let variant_library = if argument == "&'a str" {
+                    library
+                        .replace("impl TryFrom<&str>", "impl<'a> TryFrom<&'a str>")
+                        .replace("input: &str", "input: &'a str")
+                } else {
+                    library.to_owned()
+                };
+                let repo = packaged(MANIFEST, &variant_library);
+                write(&repo, &variant_library.replacen(before, after, 1));
+                repo.commit_all("Change one reference conversion")
+                    .expect("the changed conversion must commit");
+                let query = format!("<TryFrom<{argument}> for RoutingInput>::try_from");
+                for (selector, functions) in [
+                    (Some("HEAD".to_owned()), Vec::new()),
+                    (None, vec![query.clone()]),
+                    (Some("HEAD".to_owned()), vec![query.clone()]),
+                ] {
+                    let invocation = Request {
+                        selector,
+                        functions,
+                        ..request()
+                    };
+                    let report = run(&invocation, repo.path())
+                        .expect("the reference conversion invocation must complete");
+                    assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+                    let events = report
+                        .events
+                        .lines()
+                        .map(|line| {
+                            serde_json::from_str::<Value>(line).expect("the event must parse")
+                        })
+                        .collect::<Vec<_>>();
+                    let task = events.first().expect("the task event must be present");
+                    assert_eq!(
+                        task.pointer("/schema_version").and_then(Value::as_u64),
+                        Some(15)
+                    );
+                    let contracts = task
+                        .pointer("/contracts")
+                        .and_then(Value::as_array)
+                        .expect("the task must carry exact contracts");
+                    let prefixes = contracts
+                        .iter()
+                        .map(|contract| {
+                            contract
+                                .pointer("/prefix")
+                                .and_then(Value::as_str)
+                                .expect("each contract must have a prefix")
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        prefixes,
+                        [
+                            format!("tests::routing_input::try_from::{suffix}"),
+                            format!("proptests::routing_input::try_from::{suffix}"),
+                        ]
+                    );
+                    for contract in contracts {
+                        assert_eq!(
+                            contract.pointer("/test_count").and_then(Value::as_u64),
+                            Some(1)
+                        );
+                    }
+                    let summary = events.last().expect("the summary must be present");
+                    assert_eq!(
+                        summary.pointer("/task_count").and_then(Value::as_u64),
+                        Some(1)
+                    );
+                }
+            }
         }
 
         #[test]
