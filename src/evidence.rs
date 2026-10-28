@@ -5108,12 +5108,23 @@ mod tests {
         }
 
         #[test]
-        fn marks_empty_coverage_and_nonapplicable_mutation_as_passed() {
-            let coverage = Run::selected(
-                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
-                    .expect("the empty coverage phase must summarize"),
+        fn marks_only_two_empty_phases_as_empty_selection() {
+            let empty_phase = |mode| {
+                Run::selected(
+                    RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("the empty phase must summarize"),
+                )
+            };
+            let empty_coverage = empty_phase(Mode::Coverage);
+            let empty_mutation = empty_phase(Mode::Mutation);
+            let coverage = phase_with_state(
+                false,
+                TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
+                },
             );
             let mutation = phase_with_state(
                 true,
@@ -5121,22 +5132,28 @@ mod tests {
                     reason: MutationApplicability::NoGeneratedMutants,
                 },
             );
-            let document = combined_document(&coverage, Some(&mutation), None, None)
-                .expect("the mixed phase verdict must compose");
-            let summary: serde_json::Value = serde_json::from_str(
-                document
-                    .lines()
-                    .last()
-                    .expect("the workflow summary must exist"),
-            )
-            .expect("the workflow summary must parse");
-
-            assert_eq!(
-                summary
-                    .pointer("/verdict")
-                    .and_then(serde_json::Value::as_str),
-                Some("passed"),
-            );
+            for (coverage_phase, mutation_phase, expected) in [
+                (&empty_coverage, &empty_mutation, "empty_selection"),
+                (&empty_coverage, &mutation, "passed"),
+                (&coverage, &empty_mutation, "passed"),
+                (&coverage, &mutation, "passed"),
+            ] {
+                let document = combined_document(coverage_phase, Some(mutation_phase), None, None)
+                    .expect("the completed phase verdict must compose");
+                let summary: serde_json::Value = serde_json::from_str(
+                    document
+                        .lines()
+                        .last()
+                        .expect("the workflow summary must exist"),
+                )
+                .expect("the workflow summary must parse");
+                assert_eq!(
+                    summary
+                        .pointer("/verdict")
+                        .and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+            }
         }
     }
 
@@ -11886,8 +11903,9 @@ mod proptests {
             }
 
             #[test]
-            fn distinguishes_generated_empty_coverage_from_nonapplicable_mutation(
+            fn marks_exactly_two_generated_empty_phases_as_empty_selection(
                 coverage_empty in any::<bool>(),
+                mutation_empty in any::<bool>(),
             ) {
                 let coverage = if coverage_empty {
                     Run::selected(
@@ -11906,9 +11924,18 @@ mod proptests {
                         ),
                     })
                 };
-                let mutation = phase_with_state(true, TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                });
+                let mutation = if mutation_empty {
+                    Run::selected(
+                        RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(super::super::tests::snapshot('a'), Mode::Mutation, Vec::new())
+                            .expect("the generated empty mutation phase must compose"),
+                    )
+                } else {
+                    phase_with_state(true, TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    })
+                };
                 let document = combined_document(&coverage, Some(&mutation), None, None)
                     .expect("the mixed empty and non-applicable phases must compose");
                 let summary: serde_json::Value = serde_json::from_str(
@@ -11917,7 +11944,7 @@ mod proptests {
 
                 prop_assert_eq!(
                     summary.pointer("/verdict").and_then(serde_json::Value::as_str),
-                    Some("passed"),
+                    Some(if coverage_empty && mutation_empty { "empty_selection" } else { "passed" }),
                 );
             }
 
