@@ -13352,11 +13352,32 @@ mod proptests {
             reason = "the generated schema witness must construct only valid fixture states"
         )]
         mod render {
+            use crate::evidence::SchemaVersion;
             use crate::model::contract::TestClass;
             use proptest::prelude::{ProptestConfig, any, proptest};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn preserves_binary_entrypoint_documents_from_v12(
+                    number in SchemaVersion::V1.number()..=SchemaVersion::V14.number(),
+                ) {
+                    use super::super::super::tests::run::events::{binary_entrypoint_run, binary_entrypoint_selection_run};
+                    use crate::evidence::Error;
+                    let schema_version = SchemaVersion::parse(&number.to_string()).expect("schema must parse");
+                    for version in [schema_version, SchemaVersion::V12] {
+                        for fixture in [binary_entrypoint_run(), binary_entrypoint_selection_run()] {
+                            let document = fixture.with_schema_version_for_test(version).render();
+                            if version < SchemaVersion::V12 {
+                                proptest::prop_assert_eq!(document, Err(Error::LegacyBinaryEntrypoint { schema_version: version }));
+                            } else {
+                                let rendered = document.expect("binary entrypoint document must compose");
+                                proptest::prop_assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+                            }
+                        }
+                    }
+                }
 
                 #[test]
                 fn refuses_every_generated_document_with_a_legacy_owner_collision(
