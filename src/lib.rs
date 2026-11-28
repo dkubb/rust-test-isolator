@@ -41,4 +41,16 @@ vstd::prelude::verus! {
     #[verifier::external_type_specification]
     #[doc(hidden)]
     pub struct ExPropertyOutcome(PropertyOutcome);
+    /// Returns whether both suites killed the mutant.
+    ///
+    /// The caller supplies completed, independent boundary unit and property
+    /// test outcomes for the same mutant.
+    #[inline]
+    #[must_use]
+    pub const fn killed_by_both_suites(unit: UnitOutcome, property: PropertyOutcome) -> (killed: bool)
+        ensures
+            killed == (unit is Killed && property is Killed),
+    {
+        matches!(unit, UnitOutcome::Killed) && matches!(property, PropertyOutcome::Killed)
+    }
 } // verus!
