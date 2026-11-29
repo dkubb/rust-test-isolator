@@ -3,6 +3,7 @@
 pub mod artifacts;
 pub mod checkout;
 pub mod discovery;
+pub mod driver;
 pub mod equivalent;
 mod events;
 pub mod execution;

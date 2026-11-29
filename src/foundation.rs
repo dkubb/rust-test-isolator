@@ -732,6 +732,99 @@ pub(crate) fn is_verus_wrapper(wrapper: &verus_syn::ItemMacro) -> bool {
         && wrapper.mac.path.to_token_stream().to_string() == ":: vstd :: prelude :: verus"
 }
 
+/// Collect scoped nominal bindings from a Rust module and its transparent Verus wrappers.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only nominal declarations and their module owners introduce the bindings compared here"
+)]
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "read test attributes without moving the nominal item before processing it"
+)]
+fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
+    use crate::workspace::graph::configured_for_tests;
+    use verus_syn::Fields;
+    use verus_syn::ext::IdentExt as _;
+    let mut remaining = vec![(Vec::new(), root.items)];
+    let mut result = BTreeMap::new();
+    while let Some((scope, items)) = remaining.pop() {
+        for item in items {
+            let attributes = match &item {
+                Item::Struct(model) => &model.attrs,
+                Item::Enum(model) => &model.attrs,
+                Item::Mod(module) => &module.attrs,
+                Item::Macro(wrapper) => &wrapper.attrs,
+                _ => continue,
+            };
+            if attributes.iter().any(configured_for_tests) {
+                continue;
+            }
+            if let Some(wrapper) = verus_macro(&item) {
+                let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
+                    .map_err(|err| err.to_string())?;
+                remaining.push((scope.clone(), inner.items));
+            } else {
+                let (name, namespace) = match item {
+                    Item::Struct(model) if matches!(model.fields, Fields::Unit) => {
+                        (model.ident, NominalNamespace::UnitConstructor)
+                    }
+                    Item::Struct(model) if matches!(model.fields, Fields::Unnamed(_)) => {
+                        (model.ident, NominalNamespace::TupleConstructor)
+                    }
+                    Item::Struct(model) => (model.ident, NominalNamespace::Type),
+                    Item::Enum(model) => (model.ident, NominalNamespace::Type),
+                    Item::Mod(module) => {
+                        if let Some((_, children)) = module.content {
+                            let mut nested = scope.clone();
+                            nested.push(module.ident.unraw().to_string());
+                            remaining.push((nested, children));
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                result.insert((scope.clone(), name.unraw().to_string()), namespace);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Return scoped nominal names for selection and working-tree comparison.
+pub(crate) fn nominal_bindings(root: File) -> Result<BTreeSet<(Vec<String>, String)>, String> {
+    Ok(nominal_namespaces(root)?.into_keys().collect())
+}
+
+/// Return introduced names and require preserved bindings for prior declarations.
+pub(crate) fn introduced_nominal_syntax(
+    before: File,
+    after: File,
+) -> Result<BTreeSet<String>, String> {
+    use core::iter::once;
+
+    let previous = nominal_namespaces(before)?;
+    let current = nominal_namespaces(after)?;
+    for (name, namespace) in &previous {
+        if current.get(name) != Some(namespace) {
+            return Err(format!(
+                "nominal binding changed for {}",
+                name.0
+                    .iter()
+                    .chain(once(&name.1))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("::")
+            ));
+        }
+    }
+
+    Ok(current
+        .into_keys()
+        .filter(|name| !previous.contains_key(name))
+        .map(|entry| entry.1)
+        .collect())
+}
+
 /// Identify the Verus wrapper whose contents own nested declarations.
 #[expect(
     clippy::pattern_type_mismatch,
@@ -1118,73 +1211,6 @@ fn extends_private_imports(original: &File, revised: &File) -> bool {
     imports(original)
         .zip(imports(revised))
         .is_some_and(|(before, after)| before.is_subset(&after))
-}
-
-/// Return nominal bindings introduced into an existing Rust module or a transparent Verus wrapper.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "only nominal declarations and their module owners introduce the bindings compared here"
-)]
-fn introduced_nominal_syntax(before: File, after: File) -> Result<BTreeSet<String>, String> {
-    use core::iter::once;
-    use verus_syn::Fields;
-    use verus_syn::ext::IdentExt as _;
-    let collected = |root: File| -> Result<NominalBindings, String> {
-        let mut remaining = vec![(Vec::new(), root.items)];
-        let mut result = BTreeMap::new();
-        while let Some((scope, items)) = remaining.pop() {
-            for item in items {
-                if let Some(wrapper) = verus_macro(&item) {
-                    let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                        .map_err(|err| err.to_string())?;
-                    remaining.push((scope.clone(), inner.items));
-                } else {
-                    let (name, namespace) = match item {
-                        Item::Struct(model) if matches!(model.fields, Fields::Unit) => {
-                            (model.ident, NominalNamespace::UnitConstructor)
-                        }
-                        Item::Struct(model) if matches!(model.fields, Fields::Unnamed(_)) => {
-                            (model.ident, NominalNamespace::TupleConstructor)
-                        }
-                        Item::Struct(model) => (model.ident, NominalNamespace::Type),
-                        Item::Enum(model) => (model.ident, NominalNamespace::Type),
-                        Item::Mod(module) => {
-                            if let Some((_, children)) = module.content {
-                                let mut nested = scope.clone();
-                                nested.push(module.ident.unraw().to_string());
-                                remaining.push((nested, children));
-                            }
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    result.insert((scope.clone(), name.unraw().to_string()), namespace);
-                }
-            }
-        }
-        Ok(result)
-    };
-    let previous = collected(before)?;
-    let current = collected(after)?;
-    for (name, namespace) in &previous {
-        if current.get(name) != Some(namespace) {
-            return Err(format!(
-                "nominal binding changed for {}",
-                name.0
-                    .iter()
-                    .chain(once(&name.1))
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("::")
-            ));
-        }
-    }
-
-    Ok(current
-        .into_keys()
-        .filter(|name| !previous.contains_key(name))
-        .map(|entry| entry.1)
-        .collect())
 }
 
 /// A file-only caller cannot establish package-wide freshness for a new type in an existing module.
@@ -1614,7 +1640,7 @@ fn cargo(
 }
 
 /// Read the verification switch for this workspace member without silently dropping malformed metadata.
-fn verifier_enabled(package: &serde_json::Value) -> Result<bool, String> {
+pub(crate) fn verifier_enabled(package: &serde_json::Value) -> Result<bool, String> {
     let Some(metadata) = package.pointer("/metadata/verus") else {
         return Ok(false);
     };
@@ -1848,8 +1874,32 @@ fn recheck_docs(
 /// Returns the failing tool invocation and its diagnostics when project qualification cannot complete.
 #[inline]
 pub fn verify(root: &Path) -> Result<Vec<String>, String> {
+    verify_with(root, None, |command| {
+        command
+            .output()
+            .map_err(|err| format!("cannot run {command:?} in {}: {err}", root.display()))
+    })
+}
+
+/// Qualify the working source using the admitted Cargo metadata when available.
+///
+/// # Errors
+/// Returns the runner's interruption or failure immediately, including the failing Cargo diagnostics.
+#[inline]
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep subprocess types scoped to the command port"
+)]
+pub fn verify_with<Run>(
+    root: &Path,
+    admitted: Option<&serde_json::Value>,
+    mut run: Run,
+) -> Result<Vec<String>, String>
+where
+    Run: FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
+{
     use crate::artifacts::{cargo_target, validate_cached_targets};
-    use std::{env, process::Command};
+    use std::env;
 
     if let Some((key, _)) = env::vars_os().find(|entry| {
         overrides_compiler_lints(&entry.0.to_string_lossy(), &entry.1.to_string_lossy())
@@ -1860,11 +1910,18 @@ pub fn verify(root: &Path) -> Result<Vec<String>, String> {
         ));
     }
     let doc_flags = reviewed_doc_flags()?;
-    let mut run = |command: &mut Command| command.output().map_err(|error| error.to_string());
     let metadata_args = ["metadata", "--locked", "--no-deps", "--format-version", "1"];
-    let metadata = cargo(root, &metadata_args, None, &mut run)?;
-    let project: serde_json::Value = serde_json::from_slice(&metadata)
-        .map_err(|err| format!("invalid cargo metadata for {}: {err}", root.display()))?;
+    let mut checks = Vec::new();
+    let queried;
+    let project = if let Some(project) = admitted {
+        project
+    } else {
+        let bytes = cargo(root, &metadata_args, None, &mut run)?;
+        queried = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("invalid cargo metadata for {}: {err}", root.display()))?;
+        checks.push(format!("cargo {}", metadata_args.join(" ")));
+        &queried
+    };
     let configured = project
         .get("target_directory")
         .and_then(serde_json::Value::as_str)
@@ -1877,7 +1934,6 @@ pub fn verify(root: &Path) -> Result<Vec<String>, String> {
     if packages.is_empty() {
         return Err("Cargo metadata has no packages to check".to_owned());
     }
-    let mut checks = vec![format!("cargo {}", metadata_args.join(" "))];
     for args in [
         &["fmt", "--all", "--check"][..],
         &["build", "--workspace", "--locked"],
@@ -2202,6 +2258,196 @@ mod test_support {
         );
     }
 
+    /// An injected interruption stops at every boundary, including the optional Verus build.
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixtures require an accessible checkout root"
+    )]
+    pub(super) fn scoped_commands(name: &str) {
+        use core::iter::once;
+        use std::fs::write;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{ExitStatus, Output};
+        let directory = tempfile::tempdir().expect("temporary checkout");
+        let root = directory.path().canonicalize().expect("canonical checkout");
+        write(root.join("Cargo.toml"), "[workspace]\n").expect("physical fixture manifest");
+        let project = serde_json::json!({
+            "target_directory": root.join("target"), "workspace_root": root,
+            "packages": [
+                {"name":"plain","metadata":{}},
+                {"name":name,"metadata":{"verus":{"verify":true}}}
+            ]
+        });
+        let phases = [
+            String::from("cargo metadata --locked --no-deps --format-version 1"),
+            String::from("cargo fmt --all --check"),
+            String::from("cargo build --workspace --locked"),
+            String::from(
+                "cargo clippy --locked --workspace --all-targets --all-features --message-format=json-render-diagnostics -- -D warnings",
+            ),
+            String::from("cargo doc --locked --workspace --no-deps"),
+            format!("cargo verus build --locked -p {name}"),
+        ];
+        for (admitted, expected) in [(None, phases.as_slice()), (Some(&project), &phases[1..])] {
+            for stop in 0..=expected.len() {
+                let mut invoked = Vec::new();
+                let result = super::verify_with(&root, admitted, |command| {
+                    assert_eq!(command.get_current_dir(), Some(root.as_path()));
+                    let invocation = once(command.get_program())
+                        .chain(command.get_args())
+                        .map(|arg| arg.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let index = invoked.len();
+                    let effective = root.join("target");
+                    let target = (command
+                        .get_args()
+                        .next()
+                        .is_some_and(|phase| phase != "metadata"))
+                    .then_some(effective.as_os_str());
+                    for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                        let configured = command
+                            .get_envs()
+                            .find(|&(variable, _)| variable == key)
+                            .and_then(|(_, value)| value);
+                        assert_eq!(configured, target);
+                    }
+                    assert_eq!(expected.get(index), Some(&invocation));
+                    invoked.push(invocation);
+                    if index == stop {
+                        return Err(String::from("superseded: source saved during Cargo"));
+                    }
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: if command
+                            .get_args()
+                            .next()
+                            .is_some_and(|action| action == "clippy")
+                        {
+                            let artifact = serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":false});
+                            let finished =
+                                serde_json::json!({"reason":"build-finished","success":true});
+                            format!("{artifact}\n{finished}\n").into_bytes()
+                        } else {
+                            project.to_string().into_bytes()
+                        },
+                        stderr: Vec::new(),
+                    })
+                });
+                if stop == expected.len() {
+                    assert_eq!(result.expect("all phases passed"), expected);
+                } else {
+                    assert_eq!(
+                        result.expect_err("run interrupted"),
+                        "superseded: source saved during Cargo"
+                    );
+                    assert_eq!(Some(invoked.as_slice()), expected.get(..=stop));
+                }
+            }
+        }
+        for (records, required) in [
+            (String::from("invalid"), "invalid Cargo Clippy artifact record"),
+            (serde_json::json!({"reason":"build-finished"}).to_string(), "no compiled target for this checkout"),
+            (serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":true}).to_string(), "omitted the cached filenames"),
+        ] {
+            let result = super::verify_with(&root, Some(&project), |command| {
+                assert_ne!(command.get_args().next().and_then(|arg| arg.to_str()), Some("metadata"));
+                let clippy = command.get_args().next().is_some_and(|action| action == "clippy");
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: if clippy { records.as_bytes().to_vec() } else { project.to_string().into_bytes() },
+                    stderr: Vec::new(),
+                })
+            });
+            let diagnostic = result.expect_err("Clippy output failed provenance");
+            assert!(diagnostic.contains(required), "{diagnostic}");
+        }
+    }
+
+    /// Check actual Rustdoc subprocess requests through the foreground public port under a private environment.
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    pub(super) fn doc_requests(test: &str) {
+        use std::env;
+        use std::fs::write;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{Command, ExitStatus, Output};
+
+        #[derive(Clone, Copy)]
+        enum Expected {
+            Reject,
+            Revised(&'static str),
+            Unchanged,
+        }
+
+        const CASE: &str = "RTI_TEST_RUSTDOC_CASE";
+        const CASES: &[(&str, Expected)] = &[
+            ("-Awarnings", Expected::Revised("")),
+            ("   ", Expected::Unchanged),
+            ("--cfg rti_doc", Expected::Unchanged),
+            ("@missing", Expected::Reject),
+            (
+                "--cfg rti_doc -Wrustdoc::all",
+                Expected::Revised("--cfg rti_doc"),
+            ),
+        ];
+        let Some(index) = env::var_os(CASE) else {
+            for (index, &(original, _)) in CASES.iter().enumerate() {
+                let output = Command::new(env::current_exe().expect("test executable"))
+                    .args(["--exact", test, "--test-threads=1"])
+                    .env("RUSTDOCFLAGS", original)
+                    .env(CASE, index.to_string())
+                    .output()
+                    .expect("child test");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}"
+                );
+            }
+            return;
+        };
+        let directory = tempfile::tempdir().expect("temporary checkout");
+        let root = directory.path().canonicalize().expect("canonical path");
+        write(root.join("Cargo.toml"), "[workspace]\n").expect("physical fixture manifest");
+        let project = serde_json::json!({"target_directory":root.join("target"),"packages":[{"name":"p","metadata":{}}]});
+        let case_index = index.to_str().expect("UTF-8 case index");
+        let &(original, expected) = CASES
+            .get(case_index.parse::<usize>().expect("numeric case index"))
+            .expect("known Rustdoc case");
+        assert_eq!(env::var("RUSTDOCFLAGS").as_deref(), Ok(original));
+        if matches!(expected, Expected::Reject) {
+            let result = super::verify_with(&root, Some(&project), |_| {
+                Err(String::from("unexpected Cargo invocation"))
+            });
+            assert!(matches!(result, Err(message) if message.contains("response files")));
+            return;
+        }
+        let mut observed = Vec::new();
+        let result = super::verify_with(&root, Some(&project), |command| {
+            let phase = command.get_args().next().and_then(|arg| arg.to_str());
+            let stdout = if phase == Some("clippy") {
+                let artifact = serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":false});
+                let finished = serde_json::json!({"reason":"build-finished","success":true});
+                format!("{artifact}\n{finished}\n").into_bytes()
+            } else { Vec::new() };
+            if phase == Some("doc") {
+                observed.push(command.get_envs().find(|&(key, _)| key == "RUSTDOCFLAGS")
+                    .map(|(_,value)| value.map(|flags|flags.to_string_lossy().into_owned())));
+            }
+            Ok(Output { status: ExitStatus::from_raw(0),stdout,stderr:Vec::new() })
+        }).expect("both documentation builds");
+        let mut expected_calls = vec![None];
+        if let Expected::Revised(flags) = expected {
+            expected_calls.push(Some(Some(flags.to_owned())));
+        }
+        expected_calls.push(Some(None));
+        assert_eq!(observed, expected_calls);
+        assert_eq!(
+            result.last().map(String::as_str),
+            Some("cargo doc --locked --workspace --no-deps (project lint levels)")
+        );
+    }
+
     /// Keep Rustdoc path operands intact when their names resemble command-line options.
     fn doc_operands(key: &str, sep: &str) {
         assert_eq!(super::project_doc_flags(key, ""), Ok(None));
@@ -2338,7 +2584,12 @@ mod test_support {
             assert!(!super::overrides_compiler_lints(key, "--cap-lints-other"));
         }
         doc_flags();
-        for unrelated in ["UNRELATED", "CARGO_TARGET_DIR", "OTHER_RUSTFLAGS"] {
+        for unrelated in [
+            "UNRELATED",
+            "CARGO_TARGET_DIR",
+            "OTHER_RUSTFLAGS",
+            "OTHER_RUSTDOCFLAGS",
+        ] {
             assert!(!super::overrides_compiler_lints(
                 unrelated,
                 "--cap-lints allow"
@@ -2479,199 +2730,6 @@ mod test_support {
                     true
                 ),
                 "{retained}"
-            );
-        }
-    }
-
-    /// Run both declaration qualification and direct syntax resolution against real parsed items.
-    pub(super) fn macro_origin(name: &str) {
-        nested_macro_origins(name);
-        for (context, call, bound) in [
-            ("", "vstd::prelude::verus", true),
-            ("", "::vstd::prelude::verus", true),
-            ("use vstd::prelude::verus;", "verus", true),
-            ("use vstd::prelude::*;", "verus", true),
-            ("", "verus", false),
-            ("", "other::verus", false),
-            (
-                "use vstd::prelude::verus; macro_rules! verus { () => {} }",
-                "verus",
-                false,
-            ),
-            (
-                "#[macro_use] mod foreign; use vstd::prelude::verus;",
-                "verus",
-                false,
-            ),
-            ("mod vstd {}", "vstd::prelude::verus", false),
-            ("mod r#vstd {}", "vstd::prelude::verus", false),
-            ("use other::r#vstd;", "vstd::prelude::verus", false),
-            ("use other::vstd::{self};", "vstd::prelude::verus", false),
-            ("use other::r#vstd::{self};", "vstd::prelude::verus", false),
-            (
-                "use other::vstd::{nested::{self}};",
-                "vstd::prelude::verus",
-                true,
-            ),
-            (
-                "use other::vstd::{self as alternate};",
-                "vstd::prelude::verus",
-                true,
-            ),
-            ("use other::value as r#vstd;", "vstd::prelude::verus", false),
-            (
-                "extern crate other as r#vstd;",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "use vstd::prelude::verus; macro_rules! r#verus { () => {} }",
-                "verus",
-                false,
-            ),
-            (
-                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] mod foreign;",
-                "verus",
-                false,
-            ),
-            (
-                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] extern crate foreign;",
-                "verus",
-                false,
-            ),
-            ("foreign!();", "vstd::prelude::verus", false),
-            (
-                "vstd::prelude::verus! { use other::r#vstd; }",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "vstd::prelude::verus! { use other::r#verus; } use vstd::prelude::verus;",
-                "verus",
-                false,
-            ),
-            ("foreign!();", "::vstd::prelude::verus", true),
-            ("use vstd::prelude::verus;", "r#verus", true),
-            ("use other::vstd;", "vstd::prelude::verus", false),
-        ] {
-            assert_macro_origin(name, context, call, bound);
-        }
-        local_macro_origins(name);
-    }
-
-    /// Separate provably non-shadowing local `macro_rules!` helpers from shadowing expansions.
-    fn local_macro_origins(name: &str) {
-        for (context, call, bound) in [
-            (
-                "macro_rules! emit { () => { mod vstd {} } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! emit { () => { foreign!(); } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! emit { () => { verus! { mod vstd {} } } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! inner { () => { mod vstd {} } } macro_rules! emit { () => { inner!(); } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! inner { ($($t:tt)*) => {} } macro_rules! emit { ($($t:tt)*) => { inner!($($t)*); } } emit!(mod vstd {});",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! emit { () => { impl Foo {} mod vstd {} } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! emit { () => { fn f(); { mod vstd {} } } } emit!();",
-                "vstd::prelude::verus",
-                false,
-            ),
-            (
-                "macro_rules! inner { () => { impl Bar { fn g() -> u8 { vec![1]; 0 } } } } macro_rules! emit { ($t:ty) => { verus! { impl Foo for $t { fn f() -> u8 { vec![1]; 0 } } } inner!(); } } use vstd::prelude::*; emit!(u8);",
-                "verus",
-                true,
-            ),
-        ] {
-            assert_macro_origin(name, context, call, bound);
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "every generated example supplies syntactically valid Rust"
-    )]
-    fn assert_macro_origin(name: &str, context: &str, call: &str, bound: bool) {
-        use super::{bind_verus_wrappers, verus_macro};
-        let body = format!("{context} {call}!{{enum {name} {{A,B}}}}");
-        let mut parsed = verus_syn::parse_file(&body).expect("fixture syntax");
-        bind_verus_wrappers(&mut parsed.items);
-        assert_eq!(
-            parsed.items.iter().any(|item| verus_macro(item).is_some()),
-            bound,
-            "{body}"
-        );
-        let path = Path::new("src/lib.rs");
-        let classified = fixture_rust(
-            path,
-            Path::new("src"),
-            Some(context),
-            Some(&body),
-            &[],
-            false,
-        );
-        if bound {
-            assert_eq!(
-                classified,
-                Err(format!(
-                    "new nominal declarations {{\"{name}\"}} require parent name-resolution evidence"
-                )),
-                "{body}"
-            );
-        } else {
-            assert!(
-                classified.is_err_and(|error| error.contains("unsupported changed declaration")),
-                "{body}"
-            );
-        }
-    }
-
-    #[expect(clippy::expect_used, reason = "fixture syntax must parse")]
-    fn nested_macro_origins(name: &str) {
-        use super::{bind_verus_wrappers, verus_macro};
-        use verus_syn::Item;
-
-        for (context, bound) in [
-            ("", true),
-            ("macro_rules! unrelated { () => {} }", true),
-            ("use other::unrelated;", true),
-            ("mod vstd {}", false),
-            ("macro_rules! verus { () => {} }", false),
-        ] {
-            let source = format!(
-                "{context} mod child {{ vstd::prelude::verus! {{ enum {name} {{ A, B }} }} }}"
-            );
-            let mut parsed = verus_syn::parse_file(&source).expect("fixture syntax");
-            bind_verus_wrappers(&mut parsed.items);
-            let child = match parsed.items.pop() {
-                Some(Item::Mod(child)) => child.content,
-                _ => None,
-            };
-            let (_, items) = child.expect("inline child");
-            assert_eq!(
-                items.iter().any(|item| verus_macro(item).is_some()),
-                bound,
-                "{source}"
             );
         }
     }
@@ -2963,6 +3021,23 @@ mod test_support {
                     Err(format!("implicit discriminant changed for enum {name}"))
                 );
             }
+            for (old, new) in [
+                (&initial.replace("Low", "r#Low"), &swapped),
+                (&initial, &swapped.replace("Low", "r#Low")),
+            ] {
+                assert_eq!(
+                    check(old, new),
+                    Err(format!("derived ordering changed for enum {name}"))
+                );
+            }
+
+            assert_eq!(
+                check(
+                    &format!("vstd::prelude::verus!{{ {initial} }}"),
+                    &format!("vstd::prelude::verus!{{ {swapped} }}")
+                ),
+                Err(format!("derived ordering changed for enum {name}"))
+            );
             let raw_name = format!("r#{name}");
             assert_eq!(
                 check(&initial, &swapped.replace(name, &raw_name)),
@@ -2999,23 +3074,6 @@ mod test_support {
                     Err(format!("derived ordering changed for enum {name}"))
                 );
             }
-            for (old, new) in [
-                (&initial.replace("Low", "r#Low"), &swapped),
-                (&initial, &swapped.replace("Low", "r#Low")),
-            ] {
-                assert_eq!(
-                    check(old, new),
-                    Err(format!("derived ordering changed for enum {name}"))
-                );
-            }
-
-            assert_eq!(
-                check(
-                    &format!("vstd::prelude::verus!{{ {initial} }}"),
-                    &format!("vstd::prelude::verus!{{ {swapped} }}")
-                ),
-                Err(format!("derived ordering changed for enum {name}"))
-            );
         }
         let unrelated = format!("#[derive(Eq, PartialEq)] enum {name} {{ Low, High }}");
         assert_eq!(
@@ -3204,7 +3262,200 @@ mod test_support {
         }
     }
 
-    /// A file-level check can accept a new source and must request parent evidence for an existing one.
+    #[expect(clippy::expect_used, reason = "fixture syntax must parse")]
+    fn nested_macro_origins(name: &str) {
+        use super::{bind_verus_wrappers, verus_macro};
+        use verus_syn::Item;
+
+        for (context, bound) in [
+            ("", true),
+            ("macro_rules! unrelated { () => {} }", true),
+            ("use other::unrelated;", true),
+            ("mod vstd {}", false),
+            ("macro_rules! verus { () => {} }", false),
+        ] {
+            let source = format!(
+                "{context} mod child {{ vstd::prelude::verus! {{ enum {name} {{ A, B }} }} }}"
+            );
+            let mut parsed = verus_syn::parse_file(&source).expect("fixture syntax");
+            bind_verus_wrappers(&mut parsed.items);
+            let child = match parsed.items.pop() {
+                Some(Item::Mod(child)) => child.content,
+                _ => None,
+            };
+            let (_, items) = child.expect("inline child");
+            assert_eq!(
+                items.iter().any(|item| verus_macro(item).is_some()),
+                bound,
+                "{source}"
+            );
+        }
+    }
+
+    /// Run both declaration qualification and direct syntax resolution against real parsed items.
+    pub(super) fn macro_origin(name: &str) {
+        nested_macro_origins(name);
+        for (context, call, bound) in [
+            ("", "vstd::prelude::verus", true),
+            ("", "::vstd::prelude::verus", true),
+            ("use vstd::prelude::verus;", "verus", true),
+            ("use vstd::prelude::*;", "verus", true),
+            ("", "verus", false),
+            ("", "other::verus", false),
+            (
+                "use vstd::prelude::verus; macro_rules! verus { () => {} }",
+                "verus",
+                false,
+            ),
+            (
+                "#[macro_use] mod foreign; use vstd::prelude::verus;",
+                "verus",
+                false,
+            ),
+            ("mod vstd {}", "vstd::prelude::verus", false),
+            ("mod r#vstd {}", "vstd::prelude::verus", false),
+            ("use other::r#vstd;", "vstd::prelude::verus", false),
+            ("use other::vstd::{self};", "vstd::prelude::verus", false),
+            ("use other::r#vstd::{self};", "vstd::prelude::verus", false),
+            (
+                "use other::vstd::{nested::{self}};",
+                "vstd::prelude::verus",
+                true,
+            ),
+            (
+                "use other::vstd::{self as alternate};",
+                "vstd::prelude::verus",
+                true,
+            ),
+            ("use other::value as r#vstd;", "vstd::prelude::verus", false),
+            (
+                "extern crate other as r#vstd;",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; macro_rules! r#verus { () => {} }",
+                "verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] mod foreign;",
+                "verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] extern crate foreign;",
+                "verus",
+                false,
+            ),
+            ("foreign!();", "vstd::prelude::verus", false),
+            (
+                "vstd::prelude::verus! { use other::r#vstd; }",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "vstd::prelude::verus! { use other::r#verus; } use vstd::prelude::verus;",
+                "verus",
+                false,
+            ),
+            ("foreign!();", "::vstd::prelude::verus", true),
+            ("use vstd::prelude::verus;", "r#verus", true),
+            ("use other::vstd;", "vstd::prelude::verus", false),
+        ] {
+            assert_macro_origin(name, context, call, bound);
+        }
+        local_macro_origins(name);
+    }
+
+    /// Separate provably non-shadowing local `macro_rules!` helpers from shadowing expansions.
+    fn local_macro_origins(name: &str) {
+        for (context, call, bound) in [
+            (
+                "macro_rules! emit { () => { mod vstd {} } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { foreign!(); } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { verus! { mod vstd {} } } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { () => { mod vstd {} } } macro_rules! emit { () => { inner!(); } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { ($($t:tt)*) => {} } macro_rules! emit { ($($t:tt)*) => { inner!($($t)*); } } emit!(mod vstd {});",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { impl Foo {} mod vstd {} } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { fn f(); { mod vstd {} } } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { () => { impl Bar { fn g() -> u8 { vec![1]; 0 } } } } macro_rules! emit { ($t:ty) => { verus! { impl Foo for $t { fn f() -> u8 { vec![1]; 0 } } } inner!(); } } use vstd::prelude::*; emit!(u8);",
+                "verus",
+                true,
+            ),
+        ] {
+            assert_macro_origin(name, context, call, bound);
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "every generated example supplies syntactically valid Rust"
+    )]
+    fn assert_macro_origin(name: &str, context: &str, call: &str, bound: bool) {
+        use super::{bind_verus_wrappers, verus_macro};
+        let body = format!("{context} {call}!{{enum {name} {{A,B}}}}");
+        let mut parsed = verus_syn::parse_file(&body).expect("fixture syntax");
+        bind_verus_wrappers(&mut parsed.items);
+        assert_eq!(
+            parsed.items.iter().any(|item| verus_macro(item).is_some()),
+            bound,
+            "{body}"
+        );
+        let path = Path::new("src/lib.rs");
+        let classified = fixture_rust(
+            path,
+            Path::new("src"),
+            Some(context),
+            Some(&body),
+            &[],
+            false,
+        );
+        if bound {
+            assert_eq!(
+                classified,
+                Err(format!(
+                    "new nominal declarations {{\"{name}\"}} require parent name-resolution evidence"
+                )),
+                "{body}"
+            );
+        } else {
+            assert!(
+                classified.is_err_and(|error| error.contains("unsupported changed declaration")),
+                "{body}"
+            );
+        }
+    }
+
+    /// Exercise parent-evidence requirements for newly introduced nominal names.
     #[expect(clippy::expect_used, reason = "generated fixture syntax must parse")]
     pub(super) fn nominal_controls(ident: &str) {
         use core::iter::once;
@@ -3582,6 +3833,38 @@ mod test_support {
     reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
 )]
 mod tests {
+
+    mod nominal_bindings {
+        use super::super::{BTreeSet, nominal_bindings};
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "the declaration fixture is valid Rust")]
+        fn binds_root_and_nested_declarations() {
+            let input = "struct Outer; mod inner { enum Choice { One } }
+                #[cfg(test)] struct Fixture;
+                #[cfg(test)] mod tests { struct Hidden; }
+                #[cfg(all(test, feature = \"extra\"))] mod proptests { enum Probe {} }
+                #[cfg(any(test, feature = \"extra\"))] struct Conditional;";
+            let file = verus_syn::parse_str(input).expect("parse declaration fixture");
+            let bindings = nominal_bindings(file);
+            assert_eq!(
+                bindings,
+                Ok(BTreeSet::from([
+                    (Vec::new(), "Outer".into()),
+                    (Vec::new(), "Conditional".into()),
+                    (vec!["inner".into()], "Choice".into()),
+                ])),
+            );
+        }
+    }
+
+    mod introduced_nominal_syntax {
+        #[test]
+        fn rejects_binding_changes_and_reports_additions() {
+            super::super::test_support::nominal_controls("Sample");
+        }
+    }
+
     mod bind_verus_wrappers {
         #[test]
         fn binds_the_imported_macro_origin() {
@@ -3621,6 +3904,29 @@ mod tests {
             ] {
                 assert!(!eligible(header), "{header}");
             }
+        }
+    }
+
+    /// Each Cargo invocation obeys the same external command authority.
+    mod verify_with {
+        #[test]
+        fn checks_inherited_docs_with_project_lint_levels() {
+            super::super::test_support::doc_requests(
+                "foundation::tests::verify_with::checks_inherited_docs_with_project_lint_levels",
+            );
+        }
+
+        #[test]
+        fn stops_at_every_command_boundary() {
+            super::super::test_support::scoped_commands("one-package");
+        }
+    }
+
+    /// An admitted package has one known verification mode.
+    mod verifier_enabled {
+        #[test]
+        fn requires_an_explicit_valid_verus_setting() {
+            super::super::test_support::verify_metadata("fixture");
         }
     }
 
@@ -3762,6 +4068,37 @@ mod tests {
     reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
 )]
 mod proptests {
+
+    mod nominal_bindings {
+        use super::super::{BTreeSet, nominal_bindings};
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(super::super::test_support::property_config(4))]
+            #[test]
+            #[expect(clippy::expect_used, reason = "generated names always form valid Rust")]
+            fn preserves_module_and_declaration_identity(module in "module_[a-z]{1,6}", name in "Item[A-Z]{1,6}") {
+                let input = format!("mod {module} {{ struct {name}; enum Choice {{ One }} }}");
+                let file = verus_syn::parse_str(&input).expect("parse generated declaration fixture");
+                let bindings = nominal_bindings(file);
+                prop_assert_eq!(
+                    bindings,
+                    Ok(BTreeSet::from([(vec![module.clone()], name), (vec![module], "Choice".into())])),
+                );
+            }
+        }
+    }
+
+    mod introduced_nominal_syntax {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(4))]
+            #[test]
+            fn preserves_nominal_bindings_and_additions(ident in "Item[A-Z]{1,6}") {
+                super::super::test_support::nominal_controls(&ident);
+            }
+        }
+    }
+
     mod bind_verus_wrappers {
         proptest::proptest! { #![proptest_config(super::super::test_support::property_config(4))] #[test] fn binds_generated_imports(name in "Type[A-Z]{1,6}") {super::super::test_support::macro_origin(&name);} }
     }
@@ -3789,6 +4126,35 @@ mod proptests {
                     format!("#[custom] impl {name} {{}}"), format!("impl {name}<{{call()}}> {{}}")]{
                     prop_assert!(!allowed(&forbidden), "{}", forbidden);
                 }
+            }
+        }
+    }
+
+    /// Generated package names must reach the same supervised sequence.
+    mod verify_with {
+        #[test]
+        fn checks_inherited_docs_with_project_lint_levels() {
+            super::super::test_support::doc_requests(
+                "foundation::proptests::verify_with::checks_inherited_docs_with_project_lint_levels",
+            );
+        }
+
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(3))]
+            #[test]
+            fn honors_each_command_for_any_package(name in "probe[a-z]{1,9}") {
+                super::super::test_support::scoped_commands(&name);
+            }
+        }
+    }
+
+    /// The package name is diagnostic context, independent of its verification mode.
+    mod verifier_enabled {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(2))]
+            #[test]
+            fn flags_invalid_metadata_for_any_package(name in "[a-z]{1,8}") {
+                super::super::test_support::verify_metadata(&name);
             }
         }
     }

@@ -153,6 +153,12 @@ where
     Ok(selected)
 }
 
+/// Require the same scoped nominal bindings in the selected and working file.
+pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, String> {
+    use crate::{foundation::nominal_bindings, parser::parse_file};
+    Ok(nominal_bindings(parse_file(selected)?)? == nominal_bindings(parse_file(working)?)?)
+}
+
 /// Resolve one concrete edit from a policy against the actual source byte range.
 ///
 /// # Errors
@@ -339,6 +345,19 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    mod same_nominal_names {
+        use super::super::same_nominal_names;
+
+        #[test]
+        fn compares_nominal_bindings() {
+            let selected = "struct Record;";
+            assert_eq!(
+                same_nominal_names(selected, "struct Record { value: u8 }"),
+                Ok(true)
+            );
+            assert_eq!(same_nominal_names(selected, "struct Renamed;"), Ok(false));
+        }
+    }
     mod select_source {
         #[test]
         fn keeps_the_parent_child_and_working_sources_distinct() {
@@ -384,6 +403,22 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod same_nominal_names {
+        use super::super::{same_nominal_names, test_support::cases};
+        use proptest::prop_assert_eq;
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn compares_generated_bindings(suffix in "[A-Z][a-z]{1,8}") {
+                let selected = format!("struct Selected{suffix};");
+                let same = format!("struct Selected{suffix} {{ value: u8 }}");
+                let different = format!("struct Working{suffix};");
+                prop_assert_eq!(same_nominal_names(&selected, &same), Ok(true));
+                prop_assert_eq!(same_nominal_names(&selected, &different), Ok(false));
+            }
+        }
+    }
     mod select_source {
         use crate::selection::test_support::cases;
         proptest::proptest! {

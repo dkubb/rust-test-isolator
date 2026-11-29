@@ -1,0 +1,904 @@
+//! Exercise the public foreground command on an independent dirty Git checkout.
+
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow exactly one owner, challenge or observation from a slice"
+)]
+
+use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+use anyhow::{Context as _, Result, ensure};
+use core::str;
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+
+/// Run a setup command and surface its diagnostic in the test failure.
+fn command(root: &Path, program: &str, args: &[&str]) -> Result<String> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Return one selected mutation and four controls outside the selected scope.
+fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
+    let root = checkout.root();
+    let source = fs::read_to_string(root.join("src/lib.rs"))?;
+    let (start, matched) = source
+        .match_indices('>')
+        .next()
+        .context("missing comparison")?;
+    let end = start
+        .checked_add(matched.len())
+        .context("invalid comparison span")?;
+    let candidate = Candidate {
+        id: "selected".to_owned(),
+        campaign: "rust".to_owned(),
+        package: "trial".to_owned(),
+        file: "src/lib.rs".into(),
+        function: None,
+        start,
+        end,
+        original: ">".to_owned(),
+        replacement: ">=".to_owned(),
+    };
+    let outside = source.find("true").context("missing second function")?;
+    Ok(vec![
+        Candidate {
+            id: "other-function".into(),
+            original: "true".into(),
+            replacement: "false".into(),
+            start: outside,
+            end: outside
+                .checked_add("true".len())
+                .context("invalid second function span")?,
+            ..candidate.clone()
+        },
+        Candidate {
+            id: "other-package".into(),
+            package: "another".into(),
+            ..candidate.clone()
+        },
+        Candidate {
+            id: "other-generator".into(),
+            campaign: "exec".into(),
+            ..candidate.clone()
+        },
+        Candidate {
+            id: "other-file".into(),
+            file: "src/other.rs".into(),
+            ..candidate.clone()
+        },
+        candidate,
+    ])
+}
+
+/// Check what the foreground command chose and deliver the two suites' evidence.
+fn evaluate(
+    checkout: &Checkout,
+    cargo_target: &Path,
+    output: &Path,
+    selected: &[Challenge],
+    observations: &mut Vec<Observation>,
+) -> Result<()> {
+    ensure!(
+        cargo_target.is_absolute(),
+        "expected an absolute Cargo target directory"
+    );
+    let [item] = selected else {
+        anyhow::bail!("incorrect selected mutations")
+    };
+    ensure!(
+        item.candidate.id == "selected" && item.target_kind == "lib" && item.target_name == "trial"
+    );
+    let expected = fs::read_to_string(checkout.root().join("expected"))?;
+    let (name, status) = expected
+        .split_once(' ')
+        .context("missing expected test scope")?;
+    ensure!(
+        item.unit_prefixes == [format!("tests::{name}::")]
+            && item.property_prefixes == [format!("proptests::{name}::")],
+        "unexpected suites: {:?} / {:?}",
+        item.unit_prefixes,
+        item.property_prefixes
+    );
+    let property = if status == "passed" {
+        PropertyOutcome::Killed
+    } else {
+        PropertyOutcome::Survived
+    };
+    let evidence = CheckEvidence::Suites(UnitOutcome::Killed, property);
+    let result = Observation {
+        id: item.candidate.id.clone(),
+        evidence,
+        detail: json!({"unit":"boundary","property":"generated"}),
+    };
+    let journal = Journal::open(output, checkout.tree())?;
+    journal.record("restored", Some(&result.id), &Value::Null)?;
+    journal.record(
+        "mutant_verdict",
+        Some(&result.id),
+        &serde_json::to_value(&result)?,
+    )?;
+    observations.push(result);
+    Ok(())
+}
+
+/// Verify selection, source attestation and the final independent verdict through the command.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> Result<()> {
+    let tools = Verification {
+        inventory,
+        evaluate,
+        foundation: |_, _| Err("unexpected declaration verification".to_owned()),
+    };
+    check_root_errors(name, &tools)?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    let src = root.join("src/lib.rs");
+    let render = |op: &str| {
+        format!(
+            "pub fn {name}(x:u8)->bool{{x {op} {threshold}}} pub fn other()->bool{{true}}\n\
+        #[cfg(test)] mod tests;\n\
+        #[cfg(test)] mod proptests {{mod {name} {{#[test] fn generated(){{}}}}}}\n"
+        )
+    };
+    let status = if closed { "passed" } else { "survived" };
+    let suite = root.join("src/tests.rs");
+    let boundary = format!("mod {name} {{#[test] fn boundary(){{}}}}");
+    fs::write(&suite, &boundary)?;
+    fs::write(&src, render("<"))?;
+    fs::write(root.join("expected"), format!("{name} {status}"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "original")?;
+    fs::write(&src, render(">"))?;
+    check_attribution(&root, &tools)?;
+    check_malformed(&root, &tools)?;
+    fs::write(&suite, boundary.replace("boundary", "boundary_after"))?;
+    let report = run(None, Ok(root.join("src").join("..")), &tools);
+    check_suite_outcome(&report, name, closed)?;
+    let path = Path::new(report["events"].as_str().context("missing event path")?)
+        .parent()
+        .context("no events directory")?;
+    ensure!(
+        Journal::replay(path)? == Some(report.clone()),
+        "journal differs from output"
+    );
+    let tree = report["working_tree"].as_str().context("missing tree")?;
+    ensure!(command(&root, "git", &["show", &format!("{tree}:src/lib.rs")])? == render(">").trim());
+    ensure!(command(&root, "git", &["show", ":src/lib.rs"])? == render("<").trim());
+    if closed {
+        // A function and an unqualified executable declaration may change in the same file.
+        fs::write(
+            &src,
+            format!("{}\npub const EXTRA: bool = true;\n", render(">")),
+        )?;
+        let unowned = run(None, Ok(root.clone()), &tools);
+        ensure!(
+            unowned["status"] == "incomplete"
+                && unowned["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unowned executable")),
+            "{unowned}"
+        );
+        fs::write(&src, render(">"))?;
+        check_superseded(&root, &tools)?;
+        check_superseded_with_failed_journal(&root, &tools)?;
+        check_missing_result(&root, &tools)?;
+        check_unrestored(&root, &tools)?;
+        command(&root, "git", &["add", "src/lib.rs", "src/tests.rs"])?;
+        commit(&root, "accept changed source")?;
+        // The external suite is now the only modification; its production owner is unchanged.
+        fs::write(&suite, boundary.replace("boundary", "different_boundary"))?;
+        ensure!(command(&root, "git", &["diff", "--name-only"])? == "src/tests.rs");
+        check_malformed(&root, &tools)?;
+        let intact = run(None, Ok(root.clone()), &tools);
+        check_suite_outcome(&intact, name, true)?;
+        fs::write(&suite, boundary.replace("boundary", "boundary_after"))?;
+        check_declarations(&root, &tools)?;
+    }
+    Ok(())
+}
+
+/// Check the public account of which suite killed the selected mutation.
+fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
+    let status = if closed { "passed" } else { "survived" };
+    ensure!(report["status"] == status, "{report}");
+    let [owner] = report["scope"]
+        .as_array()
+        .context("missing selection")?
+        .as_slice()
+    else {
+        anyhow::bail!("wrong scope: {report}")
+    };
+    ensure!(
+        owner
+            == &json!({
+                "function":name, "name":name, "file":"src/lib.rs", "package":"trial", "target":"trial",
+                "unit_prefixes":[format!("tests::{name}::")], "property_prefixes":[format!("proptests::{name}::")]
+            }),
+        "{report}"
+    );
+    let [row] = report["mutants"]
+        .as_array()
+        .context("missing results")?
+        .as_slice()
+    else {
+        anyhow::bail!("wrong results: {report}")
+    };
+    ensure!(
+        row["id"] == "selected"
+            && row["function"] == name
+            && row["file"] == "src/lib.rs"
+            && row["closed"] == closed
+            && row["outcome"] == "suites"
+    );
+    ensure!(
+        row["unit"] == "killed" && row["property"] == if closed { "killed" } else { "survived" }
+    );
+    Ok(())
+}
+
+/// Reject a malformed inventory row even when an earlier row selects a valid mutation.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_malformed(root: &Path, tools: &Verification) -> Result<()> {
+    let malformed = Verification {
+        inventory: |checkout| {
+            let mut listed = inventory(checkout)?;
+            let mut invalid = listed
+                .last()
+                .context("missing valid inventory control")?
+                .clone();
+            invalid.id = "invalid-after-valid".into();
+            invalid.start = usize::MAX - 1;
+            invalid.end = usize::MAX;
+            listed.push(invalid);
+            Ok(listed)
+        },
+        ..*tools
+    };
+    let rejected = run(None, Ok(root.to_owned()), &malformed);
+    ensure!(
+        rejected["status"] == "incomplete"
+            && rejected["mutants"] == json!([])
+            && rejected["error"].as_str().is_some_and(|error| error
+                .contains("mutation invalid-after-valid disagrees with captured bytes")),
+        "{rejected}"
+    );
+    Ok(())
+}
+
+/// Root discovery can fail before RTI captures source or creates a journal.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_root_errors(name: &str, tools: &Verification) -> Result<()> {
+    for cause in ["superseded: source was saved", "cannot resolve Git root"] {
+        let error = run(Some(name), Err(cause.to_owned()), tools);
+        ensure!(
+            error["selection"] == name
+                && error["status"] == "incomplete"
+                && error["error"] == cause
+                && error["mutants"] == json!([])
+                && error["working_tree"].is_null()
+        );
+    }
+    Ok(())
+}
+
+/// Record the restore and oracle evidence, exactly as an honest evaluator would.
+fn attest(journal: &Journal, observation: &Observation) -> Result<()> {
+    journal.record("restored", Some(&observation.id), &Value::Null)?;
+    journal.record(
+        "mutant_verdict",
+        Some(&observation.id),
+        &serde_json::to_value(observation)?,
+    )?;
+    Ok(())
+}
+
+/// A duplicate invalidates both versions of that ID; legitimate unrelated results retain order.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
+    let mut verifier = Verification {
+        inventory: |checkout| {
+            let mut items = inventory(checkout)?;
+            let candidate = items.last().context("missing inventory fixture")?.clone();
+            for (id, replacement) in [("first", "<="), ("last", "==")] {
+                items.push(Candidate {
+                    id: id.into(),
+                    replacement: replacement.into(),
+                    ..candidate.clone()
+                });
+            }
+            Ok(items)
+        },
+        evaluate: |checkout, _, output, _, observations| {
+            let log = Journal::open(output, checkout.tree())?;
+            let flipped = fs::read_to_string(checkout.root().join("expected"))?.ends_with("passed");
+            let (prior, later) = if flipped {
+                (CheckEvidence::Open, CheckEvidence::Structure)
+            } else {
+                (CheckEvidence::Structure, CheckEvidence::Open)
+            };
+            for (id, evidence, second) in [
+                ("first", CheckEvidence::Proof, false),
+                ("selected", prior, false),
+                ("selected", later, true),
+                ("last", CheckEvidence::Proof, false),
+            ] {
+                let value = Observation {
+                    id: id.to_owned(),
+                    evidence,
+                    detail: json!("witness"),
+                };
+                if !second {
+                    attest(&log, &value)?;
+                }
+                observations.push(value);
+            }
+            if flipped {
+                observations.push(Observation {
+                    id: "selected".into(),
+                    evidence: CheckEvidence::Proof,
+                    detail: json!("third observation"),
+                });
+            }
+            Ok(())
+        },
+        ..*tools
+    };
+    let contradictory = run(None, Ok(root.to_owned()), &verifier);
+    let survivors = contradictory["mutants"]
+        .as_array()
+        .context("missing observed mutants")?;
+    ensure!(
+        contradictory["status"] == "incomplete"
+            && survivors
+                .iter()
+                .map(|row| row["id"].as_str())
+                .eq([Some("first"), Some("last")])
+            && contradictory["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("selected") && error.contains("duplicate")),
+        "{contradictory}"
+    );
+    let dir = Path::new(contradictory["events"].as_str().context("missing events")?)
+        .parent()
+        .context("missing directory")?;
+    ensure!(Journal::replay(dir)? == Some(contradictory));
+    verifier.evaluate = |checkout, _, output, _, observations| {
+        let log = Journal::open(output, checkout.tree())?;
+        let event = Observation {
+            id: "first".into(),
+            evidence: CheckEvidence::Proof,
+            detail: json!("proof without tests"),
+        };
+        attest(&log, &event)?;
+        observations.push(event);
+        anyhow::bail!("ordinary interruption")
+    };
+    let partial = run(None, Ok(root.to_owned()), &verifier);
+    ensure!(
+        partial["status"] == "incomplete"
+            && partial["mutants"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
+            && partial["mutants"][0]["id"] == "first"
+            && partial["mutants"][0]["closed"] == true
+            && partial["mutants"][0]["outcome"] == "proof"
+            && partial["error"] == "ordinary interruption",
+        "{partial}"
+    );
+    let partial_dir = Path::new(partial["events"].as_str().context("missing events")?)
+        .parent()
+        .context("missing directory")?;
+    ensure!(Journal::replay(partial_dir)? == Some(partial));
+    Ok(())
+}
+
+/// A passing declaration check cannot cover an omitted selected mutant.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_missing_result(root: &Path, tools: &Verification) -> Result<()> {
+    let document = root.join("README.md");
+    fs::write(&document, "A mixed declaration and executable change")?;
+    let incomplete = Verification {
+        inventory: tools.inventory,
+        evaluate: |_, _, _, _, _| Ok(()),
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+    };
+    let report = run(None, Ok(root.to_owned()), &incomplete);
+    ensure!(
+        report["status"] == "incomplete"
+            && report["mutants"] == json!([])
+            && report["foundation_checks"] == json!(["cargo build"])
+            && report["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("missing mutation results")
+                    && message.contains("selected")),
+        "{report}"
+    );
+    let journal = Path::new(
+        report["events"]
+            .as_str()
+            .context("missing incomplete journal")?,
+    );
+    ensure!(Journal::replay(journal.parent().context("missing run directory")?)? == Some(report));
+    let missing_receipt = Verification {
+        evaluate: |_, _, _, selected, observations| {
+            let [challenge] = selected else {
+                anyhow::bail!("expected one mutation")
+            };
+            observations.push(Observation {
+                id: challenge.candidate.id.clone(),
+                evidence: CheckEvidence::Structure,
+                detail: json!("unrecorded observation"),
+            });
+            Ok(())
+        },
+        ..incomplete
+    };
+    let unconfirmed = run(None, Ok(root.to_owned()), &missing_receipt);
+    ensure!(
+        unconfirmed["status"] == "incomplete"
+            && unconfirmed["mutants"] == json!([])
+            && unconfirmed["foundation_checks"] == json!([])
+            && unconfirmed["error"] == "missing oracle verdict",
+        "{unconfirmed}"
+    );
+    let events = Path::new(
+        unconfirmed["events"]
+            .as_str()
+            .context("missing run journal")?,
+    );
+    ensure!(Journal::replay(events.parent().context("missing run directory")?)?.is_none());
+    fs::remove_file(document)?;
+    Ok(())
+}
+
+/// Losing final restoration attestation withdraws active claims while retaining the observations.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_unrestored(root: &Path, tools: &Verification) -> Result<()> {
+    let backup = root.join("target/verus-mutants/in-place-original.json");
+    let document = root.join("README.md");
+    fs::write(&document, "A documentation and executable change")?;
+    let interrupted = Verification {
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+        evaluate: |checkout, target, dir, selected, observations| {
+            evaluate(checkout, target, dir, selected, observations)?;
+            fs::write(
+                checkout
+                    .root()
+                    .join("target/verus-mutants/in-place-original.json"),
+                "pending recovery",
+            )?;
+            Ok(())
+        },
+        ..*tools
+    };
+    let report = run(None, Ok(root.to_owned()), &interrupted);
+    ensure!(
+        report["status"] == "incomplete"
+            && report["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("incomplete restoration"))
+            && report["mutants"] == json!([])
+            && report["foundation_checks"] == json!([]),
+        "{report}"
+    );
+    let event_file = Path::new(report["events"].as_str().context("missing journal")?);
+    let events = fs::read_to_string(event_file)?;
+    ensure!(events.contains("mutant_verdict") && events.contains("foundation_passed"));
+    ensure!(
+        Journal::replay(event_file.parent().context("missing journal directory")?)? == Some(report)
+    );
+    ensure!(fs::read_to_string(&backup)? == "pending recovery");
+    fs::remove_file(backup)?;
+    fs::remove_file(document)?;
+    Ok(())
+}
+
+/// A late source save takes precedence over a child failure and invalidates active verdicts.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_superseded(root: &Path, tools: &Verification) -> Result<()> {
+    const SAVE: &str = "// editor saved while RTI was waiting\n";
+    let src = root.join("src/lib.rs");
+    let original = fs::read(&src)?;
+    let misleading = Verification {
+        evaluate: |_, _, _, _, _| anyhow::bail!("superseded: source was saved"),
+        ..*tools
+    };
+    let unchanged = run(None, Ok(root.to_owned()), &misleading);
+    ensure!(
+        unchanged["status"] == "incomplete" && unchanged["error"] == "superseded: source was saved",
+        "{unchanged}"
+    );
+    let document = root.join("README.md");
+    fs::write(&document, "Document the selected change")?;
+    let mutating = Verification {
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+        evaluate: |checkout, _, _, _, _| {
+            fs::write(checkout.root().join("src/lib.rs"), SAVE)?;
+            anyhow::bail!("child also failed")
+        },
+        ..*tools
+    };
+    let report = run(None, Ok(root.to_owned()), &mutating);
+    ensure!(
+        report["status"] == "superseded"
+            && report["mutants"] == json!([])
+            && report["foundation_checks"] == json!([]),
+        "{report}"
+    );
+    ensure!(fs::read_to_string(&src)? == SAVE);
+    let path = Path::new(
+        report["events"]
+            .as_str()
+            .context("missing superseded journal")?,
+    );
+    let receipts = fs::read_to_string(path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
+    let mut saved = receipts
+        .iter()
+        .filter(|entry| entry["kind"] == "source_superseded");
+    let event = saved.next().context("missing supersession event")?;
+    ensure!(
+        saved.next().is_none() && event["mutant"].is_null() && event["details"] == report["error"]
+    );
+    ensure!(Journal::replay(path.parent().context("missing journal directory")?)? == Some(report));
+    fs::write(src, original)?;
+    fs::remove_file(document)?;
+    Ok(())
+}
+
+/// If journal recording fails after a save, the report still identifies the superseded source.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Result<()> {
+    let source = root.join("src/lib.rs");
+    let original = fs::read(&source)?;
+    let interrupted = Verification {
+        evaluate: |checkout, _, dir, _, _| {
+            fs::write(checkout.root().join("src/lib.rs"), "// newer edit\n")?;
+            fs::write(dir.join("events.jsonl"), "invalid journal\n")?;
+            anyhow::bail!("child also failed")
+        },
+        ..*tools
+    };
+    let report = run(None, Ok(root.to_owned()), &interrupted);
+    ensure!(
+        report["status"] == "superseded" && report["mutants"] == json!([]),
+        "{report}"
+    );
+    ensure!(fs::read_to_string(&source)? == "// newer edit\n");
+    fs::write(source, original)?;
+    Ok(())
+}
+
+/// A documentation-only diff reports each completed project check.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_declarations(root: &Path, tools: &Verification) -> Result<()> {
+    fs::write(root.join("README.md"), "changed declaration evidence")?;
+    let checks = Verification {
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+        ..*tools
+    };
+    let declaration = run(None, Ok(root.to_owned()), &checks);
+    ensure!(
+        declaration["status"] == "passed"
+            && declaration["mutants"] == json!([])
+            && declaration["foundation_checks"] == json!(["cargo build"]),
+        "{declaration}"
+    );
+    Ok(())
+}
+
+/// Sign fixture commits with isolated author configuration.
+fn commit(root: &Path, message: &str) -> Result<()> {
+    command(
+        root,
+        "git",
+        &[
+            "-c",
+            "user.name=RTI",
+            "-c",
+            "user.email=rti@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            message,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Reject an uncommitted type outside the selected commit's declarations.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn nominal_drift() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    let library = root.join("src/lib.rs");
+    fs::write(&library, "")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "Create the library")?;
+    fs::write(&library, "//! Library description.\n")?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Document the library")?;
+    fs::write(
+        &library,
+        "//! Library description.\npub struct AddedRecord;\n",
+    )?;
+    let tools = Verification {
+        inventory: |_| anyhow::bail!("unexpected mutation discovery"),
+        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+    };
+    let rejects = |file: &str| -> Result<()> {
+        let report = run(Some("HEAD"), Ok(root.clone()), &tools);
+        ensure!(
+            report["status"] == "incomplete"
+                && report["error"]
+                    == format!("selected nominal type names differ in the working tree at {file}"),
+            "{report}"
+        );
+        Ok(())
+    };
+    rejects("src/lib.rs")?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Add the record")?;
+    fs::write(&library, "//! Library description.\n")?;
+    rejects("src/lib.rs")?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Remove the record")?;
+    fs::write(
+        &library,
+        "//! Library description.\npub struct AddedRecord;\n",
+    )?;
+    rejects("src/lib.rs")?;
+    fs::write(&library, "//! Library description.\n")?;
+    let new_file = root.join("src/new.rs");
+    fs::write(&new_file, "//! New module.\n")?;
+    command(&root, "git", &["add", "src/new.rs"])?;
+    commit(&root, "Add a file")?;
+    fs::write(&new_file, "//! New module.\npub struct AddedRecord;\n")?;
+    rejects("src/new.rs")?;
+    fs::remove_file(&new_file)?;
+    let report = run(Some("HEAD"), Ok(root.clone()), &tools);
+    ensure!(
+        report["status"] == "incomplete"
+            && report["error"]
+                == "selected Rust file is absent from the working tree at src/new.rs",
+        "{report}"
+    );
+    command(&root, "git", &["add", "src/new.rs"])?;
+    commit(&root, "Delete the file")?;
+    fs::write(&new_file, "//! New module.\n")?;
+    let restored = run(Some("HEAD"), Ok(root.clone()), &tools);
+    ensure!(
+        restored["status"] == "incomplete"
+            && restored["error"]
+                == "selected Rust file was restored in the working tree at src/new.rs",
+        "{restored}"
+    );
+    Ok(())
+}
+
+/// Exercise accepted and rejected presence transitions without invoking Git for every generated input.
+pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> Result<()> {
+    use super::{Change, checked_rust_source};
+
+    let path = Path::new(path_name).with_extension("rs");
+    let original = record.map_or_else(String::new, |name| format!("pub struct {name};\n"));
+    let edited = format!("//! Revised documentation.\n{original}");
+    let declaration = format!("{original}pub struct UnexpectedNominal;\n");
+    let change = |after: Option<&str>, working: Option<&str>| Change {
+        path: path.clone(),
+        before: None,
+        after: after.map(|text| text.as_bytes().to_vec()),
+        working: working.map(|text| text.as_bytes().to_vec()),
+    };
+    let matching = change(Some(&original), Some(&edited));
+    ensure!(checked_rust_source(&matching)? == Some(original.as_str()));
+    ensure!(checked_rust_source(&change(None, None))?.is_none());
+
+    for (candidate, message) in [
+        (
+            change(Some(&original), None),
+            "selected Rust file is absent from the working tree at",
+        ),
+        (
+            change(None, Some(&original)),
+            "selected Rust file was restored in the working tree at",
+        ),
+        (
+            change(Some(&original), Some(&declaration)),
+            "selected nominal type names differ in the working tree at",
+        ),
+    ] {
+        let result = checked_rust_source(&candidate);
+        ensure!(
+            matches!(&result, Err(error) if error.to_string() == format!("{message} {}", path.display())),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Distinguish package verification and source ownership through the foreground entry point.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let manifest = |package: &str, verified: bool| {
+        format!(
+            "[package]\nname='{package}'\nversion='0.1.0'\nedition='2024'\n[package.metadata.verus]\nverify={verified}\n"
+        )
+    };
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['alpha','beta']\nresolver='3'\n",
+    )?;
+    let (verified, ordinary) = if verified_first {
+        ("alpha", "beta")
+    } else {
+        ("beta", "alpha")
+    };
+    for (package, enabled) in [(verified, true), (ordinary, false)] {
+        let directory = root.join(package);
+        fs::create_dir_all(directory.join("src"))?;
+        fs::write(directory.join("Cargo.toml"), manifest(package, enabled))?;
+        fs::write(directory.join("src/lib.rs"), "")?;
+    }
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initialize two packages")?;
+    let tools = Verification {
+        inventory: |_| anyhow::bail!("reached inventory"),
+        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant execution"),
+        foundation: |_, _| Err("reached foundation".to_owned()),
+    };
+    let check = |expected: &str| -> Result<Value> {
+        let report = run(None, Ok(root.clone()), &tools);
+        ensure!(
+            report["status"] == "incomplete" && report["error"] == expected,
+            "{expected}: {report}"
+        );
+        Ok(report)
+    };
+    let owner = format!("pub fn {name}() -> bool {{ true }}");
+    check_verified_declarations(&root, verified, ordinary, name, &owner, &check)?;
+    // Keep the production edit in scope throughout both checks against its manifest.
+    let binary = root.join("alpha/src/main.rs");
+    fs::write(&binary, format!("fn main() {{}} {owner}"))?;
+    let package_manifest = root.join("alpha/Cargo.toml");
+    let original = manifest("alpha", verified_first);
+    fs::write(
+        &package_manifest,
+        format!("{original}[[bin]]\nname='alpha'\npath='src/main.rs'\n"),
+    )?;
+    let bound = check("reached foundation")?;
+    ensure!(
+        bound["scope"].as_array().is_some_and(|owners| owners
+            .iter()
+            .any(|item| item["function"] == name && item["file"] == "alpha/src/main.rs")),
+        "{bound}"
+    );
+    fs::write(&package_manifest, original)?;
+    let foreign = root.join("alpha/src/Cargo.toml");
+    fs::write(&foreign, "[[bin]]\nname='alpha'\npath='main.rs'\n")?;
+    check("unsupported changes to Cargo target routing or build configuration")?;
+    fs::remove_file(foreign)?;
+    fs::remove_file(binary)?;
+    let bytes = [invalid_byte];
+    let error = str::from_utf8(&bytes)
+        .err()
+        .context("fixture byte must be invalid UTF-8")?;
+    fs::write(root.join("README.md"), bytes)?;
+    check(&format!("README.md contains invalid UTF-8: {error}"))?;
+    Ok(())
+}
+
+/// A ghost declaration can share verification only with its selected local Verus executable.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_verified_declarations(
+    root: &Path,
+    verified: &str,
+    ordinary: &str,
+    name: &str,
+    owner: &str,
+    check: &impl Fn(&str) -> Result<Value>,
+) -> Result<()> {
+    let declaration =
+        "vstd::prelude::verus! { impl Bounds { spec fn first(self) -> usize { self.low } } }";
+    for (package, wrapped) in [(verified, true), (ordinary, true), (verified, false)] {
+        let file = Path::new(package).join("src/lib.rs");
+        let function = if wrapped {
+            format!("vstd::prelude::verus! {{ {owner} }}")
+        } else {
+            owner.to_owned()
+        };
+        fs::write(root.join(&file), format!("{declaration}\n{function}"))?;
+        if wrapped && package == verified {
+            let report = check("reached foundation")?;
+            let scope = report["scope"]
+                .as_array()
+                .context("missing verified function scope")?;
+            let [selected] = scope.as_slice() else {
+                anyhow::bail!("expected one verified function: {report}")
+            };
+            ensure!(
+                selected["function"] == name
+                    && selected["package"] == verified
+                    && selected["file"] == json!(file),
+                "{report}"
+            );
+        } else {
+            check(&format!(
+                "unsupported changed declaration or unowned executable in {}",
+                file.display()
+            ))?;
+        }
+        fs::write(root.join(file), "")?;
+    }
+    Ok(())
+}

@@ -1,0 +1,1004 @@
+//! Select the requested changes and bind their evidence to the working checkout.
+
+#![cfg_attr(
+    test,
+    expect(
+        clippy::self_named_module_files,
+        reason = "separate fixture support uses the source-named module layout"
+    )
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "present the orchestration in execution order"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "propagate each failed gate to its terminal report"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "give each run phase a named boundary"
+)]
+extern crate alloc;
+
+use crate::Journal;
+use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
+use crate::execution::Observation;
+use crate::mutation::{Candidate, Challenge};
+use crate::selection::{self, Function, Target};
+use crate::{contains_edit, foundation};
+use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, btree_map::Entry};
+use anyhow::{Context as _, Result, ensure};
+use core::str;
+use serde_json::{Value, json};
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Convert errors from source and qualification adapters at the orchestration boundary.
+fn adapter<T>(result: Result<T, String>) -> Result<T> {
+    result.map_err(anyhow::Error::msg)
+}
+
+/// Evaluate one serial campaign against a captured checkout.
+type Evaluate = fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>) -> Result<()>;
+
+/// The three external verification operations used by a foreground run.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "callers supply all three verification operations"
+)]
+pub struct Verification {
+    /// Discover the native mutations in this working tree.
+    pub inventory: fn(&Checkout) -> Result<Vec<Candidate>>,
+    /// Verify declarative changes with the project's tools.
+    pub foundation: fn(&Checkout, &Value) -> Result<Vec<String>, String>,
+    /// Run the selected campaign and return its independently recorded observations.
+    pub evaluate: Evaluate,
+}
+
+/// Check selected changes against the captured working tree and return their JSON report.
+///
+/// A complete run reports `passed` or `survived`. An `incomplete` run can retain
+/// confirmed evidence. A `superseded` run discards evidence invalidated by a source edit.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "JSON object access is checked at the boundary"
+)]
+pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+    let mut report = json!({
+        "status":"incomplete", "selection":reference.unwrap_or("HEAD versus working source"),
+        "working_tree":null, "scope":[], "mutants":[], "foundation_checks":[]
+    });
+    if let Err(error) = adapter(root)
+        .and_then(|path| foreground(&path.canonicalize()?, reference, tools, &mut report))
+    {
+        report["mutants"] = json!([]);
+        report["foundation_checks"] = json!([]);
+        let diagnostic = if let Some(cause) = report["error"].as_str() {
+            error.context(cause.to_owned())
+        } else {
+            error
+        };
+        let superseded = report["status"] == "superseded";
+        record_error(&mut report, &diagnostic, superseded);
+    }
+    report
+}
+
+/// Keep a changed checkout distinguishable from an uncompleted tool invocation.
+fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
+    if superseded {
+        report["mutants"] = json!([]);
+        report["foundation_checks"] = json!([]);
+    }
+    report["status"] = json!(if superseded {
+        "superseded"
+    } else {
+        "incomplete"
+    });
+    report["error"] = json!(format!("{error:#}"));
+}
+
+/// Read Cargo's configured targets before admitting a run.
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep subprocess types scoped to the command port"
+)]
+fn metadata(
+    root: &Path,
+    run: impl FnOnce(&mut Command) -> Result<std::process::Output>,
+) -> Result<Value> {
+    let result = run(Command::new("cargo")
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .current_dir(root))?;
+    ensure!(
+        result.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+/// Resolve the build directory from the same Cargo metadata used for source capture.
+fn cargo_target(project: &Value) -> Result<&Path> {
+    project["target_directory"]
+        .as_str()
+        .map(Path::new)
+        .context("missing Cargo target directory")
+}
+
+/// Map tracked and newly created Rust sources to their exact Proptest seed locations.
+fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
+    let mut sources = BTreeSet::new();
+    for package in project["packages"]
+        .as_array()
+        .context("missing Cargo packages")?
+    {
+        let manifest = Path::new(
+            package["manifest_path"]
+                .as_str()
+                .context("missing package manifest")?,
+        );
+        let directory = manifest
+            .strip_prefix(root)?
+            .parent()
+            .context("manifest has no parent")?;
+        sources.insert((directory.to_owned(), directory.join("src")));
+        for target in package["targets"].as_array().into_iter().flatten() {
+            if target["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"))
+            {
+                continue;
+            }
+            let entry = Path::new(
+                target["src_path"]
+                    .as_str()
+                    .context("missing Cargo target source")?,
+            );
+            let relative_entry = entry.strip_prefix(root)?;
+            ensure!(
+                relative_entry.starts_with(directory),
+                "target source lies outside its package"
+            );
+            let source = relative_entry
+                .parent()
+                .context("target source has no parent")?;
+            sources.insert((directory.to_owned(), source.to_owned()));
+        }
+    }
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = git_command(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])
+        .args(sources.iter().map(|entry| {
+            let source = &entry.1;
+            if source.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                source
+            }
+        }))
+        .output()?;
+    ensure!(
+        listed.status.success(),
+        "could not list working Rust sources"
+    );
+    let paths = str::from_utf8(&listed.stdout)?;
+    let rust_sources: BTreeSet<_> = paths
+        .split_terminator('\0')
+        .map(Path::new)
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect();
+    project_regression_paths(sources, &rust_sources)
+}
+
+/// Resolve default Proptest paths for the indexed Rust inputs.
+fn project_regression_paths(
+    sources: BTreeSet<(PathBuf, PathBuf)>,
+    rust_sources: &BTreeSet<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut seeds = BTreeSet::new();
+    for (package, source) in sources {
+        let conventional = source == package.join("src");
+        if conventional {
+            seeds.insert(package.join("proptest-regressions/lib.txt"));
+        }
+        for path in rust_sources.iter().filter(|path| path.starts_with(&source)) {
+            let nearest_root = path
+                .ancestors()
+                .skip(1)
+                .take_while(|parent| parent.starts_with(&package))
+                .find(|parent| {
+                    rust_sources.contains(parent.join("lib.rs").as_path())
+                        || rust_sources.contains(parent.join("main.rs").as_path())
+                });
+            let seed = if let Some(crate_source) = nearest_root {
+                let Some(parent) = crate_source.parent() else {
+                    // Proptest uses the sibling of this checkout for a root-level entry.
+                    continue;
+                };
+                parent
+                    .join("proptest-regressions")
+                    .join(path.strip_prefix(crate_source)?)
+                    .with_extension("txt")
+            } else if conventional {
+                package
+                    .join("proptest-regressions")
+                    .join(path.strip_prefix(&source)?)
+                    .with_extension("txt")
+            } else {
+                path.with_extension("proptest-regressions")
+            };
+            seeds.insert(seed);
+        }
+    }
+    Ok(seeds.into_iter().collect())
+}
+
+/// Bind the complete run and its final report to the captured tree.
+fn foreground(
+    root: &Path,
+    reference: Option<&str>,
+    tools: &Verification,
+    report: &mut Value,
+) -> Result<()> {
+    let project = metadata(root, |command| Ok(command.output()?))?;
+    let target = cargo_target(&project)?;
+    let seeds = regression_paths(root, &project)?;
+    let checkout = Checkout::capture_attested(root, target, &seeds).map_err(|failure| {
+        if matches!(failure, CheckoutFailure::Superseded(_)) {
+            report["status"] = json!("superseded");
+        }
+        anyhow::Error::msg(failure)
+    })?;
+    report["working_tree"] = json!(checkout.tree());
+    let runs = root.join("target/rti");
+    fs::create_dir_all(&runs)?;
+    let dir = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&runs)?
+        .keep();
+    let journal = Journal::create(&dir, checkout.tree())?;
+    report["events"] = json!(dir.join("events.jsonl"));
+    // A final source check is required even on tool failure. A superseding edit
+    // invalidates observations collected earlier in the same invocation.
+    // Compare the first Cargo metadata with the result observed under checkout supervision.
+    let observed = metadata(root, |command| adapter(checkout.run(command, &[])));
+    let targets_changed = observed.as_ref().is_ok_and(|value| value != &project);
+    let result = observed.and_then(|_| {
+        ensure!(
+            !targets_changed,
+            "superseded: Cargo targets changed while capturing working source"
+        );
+        adapter(checkout.check())?;
+        assess(
+            &checkout, &project, reference, &dir, &journal, tools, report,
+        )
+    });
+    let attested = checkout.finish_attested();
+    let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
+    let completed = attested.map_err(anyhow::Error::msg);
+    if completed.is_err() {
+        report["mutants"] = json!([]);
+        report["foundation_checks"] = json!([]);
+    }
+    let outcome = match (result, completed) {
+        (Err(work), Err(finish)) => Err(work.context(finish)),
+        (work, finish) => finish.and(work),
+    };
+    if let Err(error) = outcome {
+        record_error(report, &error, superseded);
+        if report["status"] == "superseded" {
+            journal.record("source_superseded", None, &report["error"])?;
+        }
+    }
+    journal.finish(report)?;
+    Ok(())
+}
+
+/// Pair a changed production declaration with its Cargo build target.
+struct Owner {
+    /// Cargo target that builds the working declaration.
+    target: Target,
+    /// Selected function, span and independent test scopes.
+    function: Function,
+}
+
+/// Decode one side of a requested change without silently replacing bytes.
+fn source<'source>(path: &Path, bytes: Option<&'source [u8]>) -> Result<Option<&'source str>> {
+    bytes
+        .map(str::from_utf8)
+        .transpose()
+        .with_context(|| format!("{} contains invalid UTF-8", path.display()))
+}
+
+/// Ghost declarations require both a local Verus owner and an actual package verification.
+fn verifies_functions(
+    project: &Value,
+    target: &Target,
+    path: &Path,
+    functions: &[Function],
+) -> Result<bool> {
+    if !functions
+        .iter()
+        .any(|function| function.verus && function.file == path)
+    {
+        return Ok(false);
+    }
+    let package = project["packages"]
+        .as_array()
+        .context("missing Cargo packages")?
+        .iter()
+        .find(|package| package["name"].as_str() == Some(target.package.as_str()))
+        .context("missing Verus owner package")?;
+    adapter(foundation::verifier_enabled(package))
+}
+
+/// Functions and declarations selected by the diff, with each owner's captured source.
+struct Scope {
+    /// Working production functions reached by the selected source or test changes.
+    owners: Vec<Owner>,
+    /// Changed files that also require foundation checks.
+    declarations: Vec<PathBuf>,
+    /// Working bytes, decoded once per owner file and shared by both validation stages.
+    sources: BTreeMap<PathBuf, String>,
+}
+
+/// Decode the selected Rust source and confirm its nominal bindings against the working file.
+fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
+    let selected = source(&change.path, change.after.as_deref())?;
+    if change.after == change.working {
+        return Ok(selected);
+    }
+    let original = selected.with_context(|| {
+        format!(
+            "selected Rust file was restored in the working tree at {}",
+            change.path.display()
+        )
+    })?;
+    let working = source(&change.path, change.working.as_deref())?.with_context(|| {
+        format!(
+            "selected Rust file is absent from the working tree at {}",
+            change.path.display()
+        )
+    })?;
+    ensure!(
+        adapter(selection::same_nominal_names(original, working))?,
+        "selected nominal type names differ in the working tree at {}",
+        change.path.display()
+    );
+    Ok(selected)
+}
+
+/// Resolve each executable, then qualify any remaining syntax in the diff.
+fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Scope> {
+    let changes = comparison.changes();
+    let mut by_identity = BTreeMap::new();
+    let mut declarations = Vec::new();
+    let mut unresolved = Vec::new();
+    for change in changes {
+        let path = &change.path;
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            continue;
+        }
+        let before = source(&change.path, change.before.as_deref())?;
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            let after = source(path, change.after.as_deref())?;
+            adapter(foundation::classify(path, before, after))?;
+            declarations.push(path.clone());
+            continue;
+        }
+        let after = checked_rust_source(change)?;
+        let targets = adapter(selection::source_targets_at(root, path, project, &|file| {
+            comparison.working(file)
+        }))?;
+        ensure!(
+            targets.len() == 1,
+            "{} belongs to {} build targets; target identity is ambiguous",
+            path.display(),
+            targets.len()
+        );
+        let target = targets
+            .into_iter()
+            .next()
+            .context("source has no Cargo target")?;
+        let result = adapter(selection::select_source(
+            root,
+            path,
+            &target,
+            &|file| comparison.before(file),
+            &|file| comparison.after(file),
+            &|file| comparison.working(file),
+        ))?;
+        if result.declarations_changed || result.functions.is_empty() {
+            let classify = if verifies_functions(project, &target, path, &result.functions)? {
+                foundation::classify_verified_rust
+            } else {
+                foundation::classify_rust
+            };
+            let (old, new) = if result.functions.is_empty() {
+                (before.map(str::to_owned), after.map(str::to_owned))
+            } else {
+                (
+                    before.map(|_| result.declarations_before),
+                    after.map(|_| result.declarations_after),
+                )
+            };
+            unresolved.push((
+                classify,
+                path,
+                target.module_dir().strip_prefix(root)?.to_owned(),
+                old,
+                new,
+                result.all_functions_selected,
+            ));
+        }
+        for function in result.functions {
+            add_owner(&mut by_identity, &target, function)?;
+        }
+    }
+    let owners: Vec<_> = by_identity.into_values().collect();
+    let mut sources = BTreeMap::new();
+    for owner in &owners {
+        let file = owner.function.file.as_path();
+        if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
+            let bytes = adapter(comparison.working(file))?
+                .with_context(|| format!("{} missing in working source", file.display()))?;
+            let _source = entry.insert(String::from_utf8(bytes)?);
+        }
+    }
+    let selected: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| (path.as_path(), text.as_str()))
+        .collect();
+    for (classify, path, directory, before, after, all_functions_selected) in unresolved {
+        adapter(classify(
+            path,
+            &directory,
+            before.as_deref(),
+            after.as_deref(),
+            &selected,
+            all_functions_selected,
+        ))?;
+        declarations.push(path.clone());
+    }
+    qualify_manifests(root, changes, project, &owners, &mut declarations)?;
+    Ok(Scope {
+        owners,
+        declarations,
+        sources,
+    })
+}
+
+/// Bind new manifest targets to changed functions in the package owning that manifest.
+fn qualify_manifests(
+    root: &Path,
+    changes: &[Change],
+    project: &Value,
+    owners: &[Owner],
+    declarations: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for change in changes.iter().filter(|change| {
+        change
+            .path
+            .file_name()
+            .is_some_and(|name| name == "Cargo.toml")
+    }) {
+        let parent = change.path.parent().context("manifest has no directory")?;
+        let manifest = root.join(&change.path);
+        let package = project["packages"]
+            .as_array()
+            .and_then(|packages| {
+                packages.iter().find(|entry| {
+                    entry["manifest_path"].as_str().map(Path::new) == Some(manifest.as_path())
+                })
+            })
+            .and_then(|entry| entry["name"].as_str());
+        let in_package: Vec<_> = owners
+            .iter()
+            .filter(|owner| Some(owner.target.package.as_str()) == package)
+            .filter_map(|owner| owner.function.file.strip_prefix(parent).ok())
+            .collect();
+        adapter(foundation::classify_manifest(
+            source(&change.path, change.before.as_deref())?,
+            source(&change.path, change.after.as_deref())?,
+            &in_package,
+        ))?;
+        declarations.push(change.path.clone());
+    }
+    Ok(())
+}
+
+/// One Cargo target and source-level identity from the working checkout.
+type OwnerKey = (String, String, String, PathBuf, String);
+
+/// Bind test-only and production edits to the same working declaration.
+fn add_owner(
+    owners: &mut BTreeMap<OwnerKey, Owner>,
+    target: &Target,
+    function: Function,
+) -> Result<()> {
+    let identity = (
+        target.package.clone(),
+        target.kind.clone(),
+        target.name.clone(),
+        function.file.clone(),
+        function.identity.clone(),
+    );
+    match owners.entry(identity) {
+        Entry::Occupied(entry) => {
+            ensure!(
+                entry.get().function == function,
+                "inconsistent scope for {}",
+                function.identity
+            );
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(Owner {
+                target: target.clone(),
+                function,
+            });
+        }
+    }
+    Ok(())
+}
+
+impl Owner {
+    /// Compile the suites for this candidate with the selected Cargo target.
+    fn challenge(&self, candidate: &Candidate) -> Challenge {
+        Challenge {
+            candidate: candidate.clone(),
+            target_name: self.target.name.clone(),
+            target_kind: self.target.kind.clone(),
+            unit_prefixes: self.function.unit_prefixes.clone(),
+            property_prefixes: self.function.property_prefixes.clone(),
+        }
+    }
+
+    /// Include the production owner and its independent test scopes in the run report.
+    fn describe(&self) -> Value {
+        json!({
+            "function":self.function.identity, "name":self.function.name,
+            "file":self.function.file, "package":self.target.package, "target":self.target.name,
+            "unit_prefixes":self.function.unit_prefixes,"property_prefixes":self.function.property_prefixes
+        })
+    }
+}
+
+/// Selection and required evidence for one mutation.
+struct Planned {
+    /// Mutation and the executable test scopes.
+    challenge: Challenge,
+    /// Production function that owns this mutation.
+    function: String,
+}
+
+/// Attach each native mutation to its unique changed function in the actual checkout.
+fn challenges(
+    scope: &Scope,
+    candidates: &[Candidate],
+    changes: &[Change],
+) -> Result<BTreeMap<String, Planned>> {
+    use crate::FunctionSpan;
+
+    let working_files: BTreeMap<_, _> = changes
+        .iter()
+        .map(|change| (change.path.as_path(), change.working.as_deref()))
+        .chain(
+            scope
+                .sources
+                .iter()
+                .map(|(path, source)| (path.as_path(), Some(source.as_bytes()))),
+        )
+        .collect();
+    let edits = candidates
+        .iter()
+        .map(|candidate| {
+            let span = adapter(candidate.validate())?;
+            if let Some(working) = working_files.get(candidate.file.as_path()) {
+                ensure!(
+                    working.and_then(|bytes| bytes.get(candidate.start..candidate.end))
+                        == Some(candidate.original.as_bytes()),
+                    "mutation {} disagrees with captured bytes {}..{} of {}",
+                    candidate.id,
+                    candidate.start,
+                    candidate.end,
+                    candidate.file.display()
+                );
+            }
+            Ok((candidate, span))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut plan = BTreeMap::new();
+    for owner in &scope.owners {
+        let function = &owner.function;
+        let function_span = FunctionSpan::new(function.span.start, function.span.end)
+            .with_context(|| format!("invalid function span for {}", function.identity))?;
+        let campaign = if function.verus { "exec" } else { "rust" };
+        let expected = (&owner.target.package, &function.file, campaign);
+        let mut found = false;
+        for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
+            (
+                &candidate.package,
+                &candidate.file,
+                candidate.campaign.as_str(),
+            ) == expected
+                && contains_edit(function_span, edit)
+        }) {
+            let item = Planned {
+                challenge: owner.challenge(candidate),
+                function: function.identity.clone(),
+            };
+            ensure!(
+                plan.insert(candidate.id.clone(), item).is_none(),
+                "ambiguous function ownership for {}",
+                candidate.id
+            );
+            found = true;
+        }
+        ensure!(
+            found,
+            "zero mutants for selected function {} ({})",
+            function.identity,
+            function.file.display()
+        );
+    }
+    Ok(plan)
+}
+
+vstd::prelude::verus! {
+    /// Cardinality of the observations received for one planned mutant.
+    #[derive(Clone, Copy)]
+    enum Observations {
+        /// No observation has arrived.
+        Missing,
+        /// Exactly one observation can be attributed to the mutant.
+        One,
+        /// Conflicting or repeated observations invalidate this mutant's result.
+        Multiple,
+    }
+
+    impl Observations {
+        /// Count the next observation without overflow or a second stored witness.
+        const fn observe(self) -> (next: Self)
+            ensures
+                !(next is Missing),
+                (next is One) == (self is Missing),
+        {
+            match self {
+                Self::Missing => Self::One,
+                Self::One | Self::Multiple => Self::Multiple,
+            }
+        }
+
+        /// A row can be published if and only if exactly one observation was received for its ID.
+        const fn unique(self) -> (publish: bool)
+            ensures publish == (self is One),
+        {
+            match self {
+                Self::One => true,
+                Self::Missing | Self::Multiple => false,
+            }
+        }
+    }
+}
+
+/// Publish only observations attributable to a mutation in this run.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "JSON object access is checked at the boundary"
+)]
+fn results(
+    pending: BTreeMap<String, Planned>,
+    observations: Vec<Observation>,
+    completion: Result<()>,
+    report: &mut Value,
+) -> Result<()> {
+    let mut attribution: BTreeMap<_, _> = pending
+        .into_iter()
+        .map(|(id, item)| (id, (item, Observations::Missing)))
+        .collect();
+    let mut errors = Vec::new();
+    for observation in &observations {
+        let id = &observation.id;
+        if let Some(slot) = attribution.get_mut(id) {
+            slot.1 = slot.1.observe();
+        } else {
+            errors.push(format!("unexpected mutation result {id}"));
+        }
+    }
+    let mut missing = Vec::new();
+    attribution.retain(|id, slot| {
+        match slot.1 {
+            Observations::Multiple => errors.push(format!("duplicate mutation result {id}")),
+            Observations::Missing if completion.is_ok() => missing.push(id.clone()),
+            Observations::Missing | Observations::One => {}
+        }
+        slot.1.unique()
+    });
+    if !missing.is_empty() {
+        errors.push(format!("missing mutation results for {missing:?}"));
+    }
+    let mut closed = true;
+    let rows = report["mutants"]
+        .as_array_mut()
+        .context("invalid report mutant list")?;
+    for observation in observations {
+        let id = &observation.id;
+        let Some((item, _)) = attribution.remove(id) else {
+            continue;
+        };
+        let (outcome, suites) = observation.evidence.report_labels();
+        let mut row = json!({"id":id,"file":item.challenge.candidate.file,"function":item.function,"outcome":outcome,"closed":observation.evidence.closed(),"evidence":observation.evidence,"detail":observation.detail});
+        if let Some((unit, property)) = suites {
+            row["unit"] = json!(unit);
+            row["property"] = json!(property);
+        }
+        closed &= observation.evidence.closed();
+        rows.push(row);
+    }
+    if !errors.is_empty() {
+        let reason = errors.join("; ");
+        if let Err(cause) = completion {
+            return Err(cause.context(reason));
+        }
+        anyhow::bail!(reason);
+    }
+    completion?;
+    report["status"] = json!(if closed { "passed" } else { "survived" });
+    Ok(())
+}
+
+/// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
+fn assess(
+    checkout: &Checkout,
+    project: &Value,
+    reference: Option<&str>,
+    dir: &Path,
+    journal: &Journal,
+    tools: &Verification,
+    report: &mut Value,
+) -> Result<()> {
+    let root = checkout.root();
+    let comparison = adapter(checkout.comparison(reference))?;
+    let changes = comparison.changes();
+    let scope = scope(root, &comparison, project)?;
+    report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
+    journal.record(
+        "scope_selected",
+        None,
+        &json!({"functions":report["scope"],"declarations":scope.declarations}),
+    )?;
+    if !scope.declarations.is_empty() {
+        let checks = adapter((tools.foundation)(checkout, project))?;
+        ensure!(!checks.is_empty(), "empty foundation receipt");
+        report["foundation_checks"] = json!(checks);
+        journal.record("foundation_passed", None, &report["foundation_checks"])?;
+        adapter(checkout.check())?;
+    }
+    if scope.owners.is_empty() {
+        ensure!(
+            !scope.declarations.is_empty(),
+            "no selected functions or declarations"
+        );
+        report["status"] = json!("passed");
+        return Ok(());
+    }
+    let inventory = (tools.inventory)(checkout)?;
+    let plan = challenges(&scope, &inventory, changes)?;
+    let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
+    let mut observations = Vec::new();
+    let completion = (tools.evaluate)(
+        checkout,
+        cargo_target(project)?,
+        dir,
+        &selected,
+        &mut observations,
+    );
+    results(plan, observations, completion, report)
+}
+
+#[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
+mod tests {
+    mod run {
+        use super::super::{git_command, project_regression_paths, regression_paths, test_support};
+        use anyhow::{Result, ensure};
+        use core::iter::once;
+        use serde_json::json;
+        use std::{
+            fs,
+            path::{Path, PathBuf},
+        };
+
+        #[test]
+        fn ignores_default_seed_outside_the_checkout_root() -> Result<()> {
+            let sources = once((PathBuf::new(), PathBuf::new())).collect();
+            let inputs = [Path::new("lib.rs"), Path::new("parser.rs")]
+                .into_iter()
+                .collect();
+            ensure!(project_regression_paths(sources, &inputs)?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn includes_new_rust_sources_and_ignores_generated_files() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().canonicalize()?;
+            ensure!(git_command(&root).arg("init").output()?.status.success());
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(root.join(".gitignore"), "src/generated.rs\n")?;
+            fs::write(root.join("src/new_module.rs"), "")?;
+            fs::write(root.join("src/generated.rs"), "")?;
+            fs::write(root.join("build.rs"), "")?;
+            fs::write(root.join("unrelated.rs"), "")?;
+            fs::create_dir_all(root.join("member"))?;
+            fs::write(root.join("member/lib.rs"), "")?;
+            fs::write(root.join("member/inner.rs"), "")?;
+            let project = json!({"packages": [
+                {"manifest_path": root.join("Cargo.toml"), "targets": [
+                    {"kind": ["custom-build"], "src_path": root.join("build.rs")}
+                ]},
+                {"manifest_path": root.join("member/Cargo.toml"), "targets": [
+                    {"kind": ["lib"], "src_path": root.join("member/lib.rs")}
+                ]},
+            ]});
+            ensure!(
+                regression_paths(&root, &project)?
+                    == [
+                        PathBuf::from("member/proptest-regressions/lib.txt"),
+                        PathBuf::from("proptest-regressions/inner.txt"),
+                        PathBuf::from("proptest-regressions/lib.txt"),
+                        PathBuf::from("proptest-regressions/new_module.txt"),
+                    ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn projects_custom_target_regression_paths() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().canonicalize()?;
+            ensure!(git_command(&root).arg("init").output()?.status.success());
+            fs::create_dir_all(root.join("custom/probe"))?;
+            fs::create_dir_all(root.join("other"))?;
+            for path in ["custom/lib.rs", "custom/probe/case.rs", "other/entry.rs"] {
+                fs::write(root.join(path), "")?;
+            }
+            let project = json!({"packages": [{
+                "manifest_path": root.join("Cargo.toml"),
+                "targets": [
+                    {"src_path": root.join("custom/lib.rs")},
+                    {"src_path": root.join("other/entry.rs")},
+                ],
+            }]});
+            let seeds = regression_paths(&root, &project)?;
+            for seed in [
+                "proptest-regressions/probe/case.txt",
+                "other/entry.proptest-regressions",
+            ] {
+                ensure!(seeds.contains(&PathBuf::from(seed)));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_nominal_drift_in_a_committed_selection() -> Result<()> {
+            test_support::nominal_drift()
+        }
+
+        #[test]
+        fn binds_declarations_to_the_verified_package_and_source() -> Result<()> {
+            test_support::declarations("inspect", true, u8::MAX)
+        }
+
+        #[test]
+        fn verifies_selected_source_and_reports_independent_outcomes() -> Result<()> {
+            test_support::campaign("parse", 0, false)?;
+            test_support::campaign("encode", u8::MAX, true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod run {
+        use super::super::{git_command, regression_paths, test_support};
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+        use std::{fs, path::PathBuf};
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 2, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+            #[test]
+            fn binds_declarations_for_each_generated_owner(
+                suffix in "[a-z]{1,8}", verified_first in any::<bool>(), invalid in 128..=u8::MAX
+            ) {
+                let outcome = test_support::declarations(&format!("read_{suffix}"), verified_first, invalid);
+                prop_assert!(outcome.is_ok(), "{outcome:#?}");
+            }
+
+            #[test]
+            fn projects_nested_regression_paths(directory in "[a-z]{1,8}", name in "[a-z]{1,8}") {
+                let fixture = tempfile::tempdir()?;
+                let root = fixture.path().canonicalize()?;
+                prop_assert!(git_command(&root).arg("init").output()?.status.success());
+                fs::create_dir_all(root.join(format!("src/{directory}")))?;
+                fs::write(root.join(format!("src/{directory}/{name}.rs")), "")?;
+                let project = serde_json::json!({"packages": [{"manifest_path": root.join("Cargo.toml")}]});
+                let paths = regression_paths(&root, &project)
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let mut expected = [
+                    PathBuf::from("proptest-regressions/lib.txt"),
+                    PathBuf::from(format!("proptest-regressions/{directory}/{name}.txt")),
+                ];
+                expected.sort();
+                prop_assert_eq!(paths, expected);
+                fs::create_dir_all(root.join(format!("custom/{directory}")))?;
+                fs::write(root.join("custom/lib.rs"), "")?;
+                fs::write(root.join(format!("custom/{directory}/alt_{name}.rs")), "")?;
+                fs::write(root.join("build.rs"), "")?;
+                let custom_project = serde_json::json!({"packages": [{
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [
+                        {"kind": ["lib"], "src_path": root.join("custom/lib.rs")},
+                        {"kind": ["custom-build"], "src_path": root.join("build.rs")},
+                    ],
+                }]});
+                let custom_paths = regression_paths(&root, &custom_project)
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let expected_custom =
+                    PathBuf::from(format!("proptest-regressions/{directory}/alt_{name}.txt"));
+                let unexpected_sibling = PathBuf::from(format!(
+                    "custom/{directory}/alt_{name}.proptest-regressions"
+                ));
+                prop_assert!(custom_paths.contains(&expected_custom));
+                prop_assert!(!custom_paths.contains(&PathBuf::from("build.proptest-regressions")));
+                prop_assert!(!custom_paths.contains(&unexpected_sibling));
+            }
+
+            #[test]
+            fn checks_file_presence_and_nominal_drift(input in prop_oneof![
+                4 => Just(("lib".to_owned(), None)),
+                1 => ("[a-z][a-z0-9_]{0,14}", "[A-Z][a-zA-Z0-9]{0,14}".prop_map(|suffix| Some(format!("Record{suffix}")))),
+            ]) {
+                let (path, record) = input;
+                let result = test_support::nominal_presence(&path, record.as_deref());
+                prop_assert!(result.is_ok(), "{result:#?}");
+            }
+
+        }
+
+        proptest! {
+            // Each generated case builds and runs RTI in scratch repositories.
+            #![proptest_config(ProptestConfig { cases: 2, max_shrink_iters: 0, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+
+            #[test]
+            fn evidence_is_attributed_to_the_working_function(
+                suffix in "[a-z]{1,8}", threshold in any::<u8>(),
+            ) {
+                for closed in [true, false] {
+                    let result = test_support::campaign(&format!("read_{suffix}"), threshold, closed);
+                    prop_assert!(result.is_ok(), "{result:#?}");
+                }
+            }
+        }
+    }
+}
