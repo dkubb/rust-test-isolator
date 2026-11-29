@@ -14,6 +14,7 @@ keywords = ["testing", "mutation", "verification"]
 verify = true
 
 [dependencies]
+anyhow = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit-mut"] }

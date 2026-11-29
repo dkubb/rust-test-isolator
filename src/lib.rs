@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod checkout;
+pub mod equivalent;
 mod events;
 pub mod foundation;
 pub mod mutation;
@@ -228,6 +229,20 @@ vstd::prelude::verus! {
             killed == (unit is Killed && property is Killed),
     {
         matches!(unit, UnitOutcome::Killed) && matches!(property, PropertyOutcome::Killed)
+    }
+
+    /// Match a nonempty primary diagnostic to changed bytes or to the location of a deletion.
+    #[expect(clippy::single_call_fn, reason = "the lint adapter owns primary diagnostic span matching")]
+    pub(crate) const fn diagnostic_overlaps(lo: u64, hi: u64, start: u64, end: u64) -> (matches: bool)
+        ensures
+            matches == (vstd::prelude::SpecOrd::spec_lt(lo, hi) && if start == end {
+                vstd::prelude::SpecOrd::spec_le(lo, start) && vstd::prelude::SpecOrd::spec_lt(start, hi)
+            } else {
+                vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecOrd::spec_lt(lo, end)
+                    && vstd::prelude::SpecOrd::spec_lt(start, hi)
+            }),
+    {
+        start <= end && lo < hi && start < hi && (lo < end || lo == start)
     }
 
     /// Whether a nonempty mutation span fits entirely within a function.
