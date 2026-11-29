@@ -1212,6 +1212,79 @@ pub fn classify_manifest(
     }
 }
 
+/// Clippy can add disallowed paths; losing an existing rule would weaken the original gate.
+fn retains_clippy_rules(before: Option<&str>, after: &str) -> bool {
+    use alloc::collections::BTreeSet;
+    let parse = |source: &str| source.parse::<toml::Table>().ok();
+    let Some(previous) = parse(before.unwrap_or_default()) else {
+        return false;
+    };
+    let Some(current) = parse(after) else {
+        return false;
+    };
+    let names = ["disallowed-methods", "disallowed-types"];
+    if previous
+        .keys()
+        .chain(current.keys())
+        .any(|key| !names.contains(&key.as_str()))
+    {
+        return false;
+    }
+    names.iter().all(|key| {
+        let entries = |table: &toml::Table| -> Option<BTreeSet<String>> {
+            let Some(set) = table.get(*key) else {
+                return Some(BTreeSet::new());
+            };
+            set.as_array()?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .or_else(|| value.get("path")?.as_str())
+                        .map(str::to_owned)
+                })
+                .collect()
+        };
+        entries(&previous)
+            .zip(entries(&current))
+            .is_some_and(|(prior, active)| prior.is_subset(&active))
+    })
+}
+
+/// Classify an individual changed path. Unrecognized executable syntax remains in both projections.
+///
+/// # Errors
+///
+/// Returns a diagnostic for unsupported project files or changes that require an executable owner.
+#[inline]
+pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+    let accepted = match path.to_str() {
+        Some("Cargo.toml") => return classify_manifest(before, after, &[]),
+        Some("clippy.toml") => after.is_some_and(|source| retains_clippy_rules(before, source)),
+        Some("Cargo.lock" | "rust-toolchain.toml" | "README.md") => after.is_some(),
+        Some(".gitignore") => {
+            after.is_some()
+                && before.iter().chain(after.iter()).all(|source| {
+                    source
+                        .lines()
+                        .all(|line| matches!(line.trim(), "" | "target/" | "/target/"))
+                })
+        }
+        Some(_) if path.extension().is_some_and(|ext| ext == "rs") => {
+            return classify_rust(path, path, before, after, &[]);
+        }
+        _ => false,
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err(format!(
+            "no qualification for the changed syntax or configuration in {}",
+            path.display()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod test_support {
     use proptest::test_runner::{Config, FileFailurePersistence};
@@ -1241,6 +1314,45 @@ mod test_support {
             ))),
             ..Config::default()
         }
+    }
+
+    /// Exercise the workspace file rules across file existence, extensions and ignore patterns.
+    pub(super) fn file_rules(word: &str) {
+        let classify =
+            |path: &str, before, after| super::classify(Path::new(path), before, after).is_ok();
+        for path in ["README.md", "Cargo.lock", "rust-toolchain.toml"] {
+            assert!(classify(path, None, Some(word)));
+            assert!(!classify(path, Some(word), None));
+        }
+        let ban = format!("disallowed-methods=['{word}']");
+        assert!(classify("clippy.toml", None, Some(&ban)));
+        let extended =
+            format!("disallowed-methods=[{{path='{word}',reason='explain'}}, 'another']");
+        assert!(classify("clippy.toml", Some(&ban), Some(&extended)));
+        assert!(!classify(
+            "clippy.toml",
+            Some(&ban),
+            Some("disallowed-methods=[]")
+        ));
+        assert!(!classify("clippy.toml", Some(&ban), None));
+        for invalid in [
+            "disallowed-types=false",
+            "threshold=3",
+            "disallowed-methods=[{reason='no path'}]",
+            "[broken",
+        ] {
+            assert!(!classify("clippy.toml", None, Some(invalid)));
+        }
+        assert!(classify(".gitignore", Some("target/"), Some("/target/")));
+        assert!(!classify(".gitignore", Some("src/"), Some("target/")));
+        assert!(!classify(".gitignore", None, Some(word)));
+        assert!(!classify(".gitignore", Some("target/"), None));
+        assert!(classify("Cargo.toml", None, Some("[workspace]")));
+        assert!(!classify("Cargo.toml", None, Some("[[not_terminated")));
+        assert!(classify("src/lib.rs", None, Some("struct Empty;")));
+        assert!(!classify("src/lib.rs", None, Some("fn f() {}")));
+        assert!(!classify("src/file.RS", None, Some("struct Empty;")));
+        assert!(!classify(word, None, Some("")));
     }
 
     /// Run both declaration qualification and direct syntax resolution against real parsed items.
@@ -2230,6 +2342,14 @@ mod tests {
             }
         }
     }
+    /// Recognized project inputs.
+    mod classify {
+        #[test]
+        fn file_kinds_and_deletions() {
+            super::super::test_support::file_rules("unregistered-file");
+        }
+    }
+
     /// Data-only and executable syntax.
     mod classify_rust {
         #[test]
@@ -2335,6 +2455,17 @@ mod proptests {
             }
         }
     }
+    /// Registered paths are independent of nearby file names.
+    mod classify {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(24))]
+            #[test]
+            fn file_identity(word in "other[a-z]{1,10}") {
+                super::super::test_support::file_rules(&word);
+            }
+        }
+    }
+
     /// Qualification is invariant under consistent renaming and literal substitution.
     mod classify_rust {
         proptest::proptest! {
