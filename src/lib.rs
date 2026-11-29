@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod checkout;
+pub mod discovery;
 pub mod equivalent;
 mod events;
 pub mod foundation;
