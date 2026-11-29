@@ -66,6 +66,27 @@ vstd::prelude::verus! {
     #[verifier::external_type_specification]
     #[doc(hidden)]
     pub struct ExCheckEvidence(CheckEvidence);
+
+    impl CheckEvidence {
+        /// Whether this evidence closes the mutant after confirmed restoration.
+        #[inline]
+        #[must_use]
+        pub const fn closed(self) -> (closed: bool)
+            ensures
+                closed == match self {
+                    Self::Proof | Self::Structure | Self::EquivalentByLint => true,
+                    Self::Suites(unit, property) => unit is Killed && property is Killed,
+                    Self::Open => false,
+                },
+        {
+            match self {
+                Self::Proof | Self::Structure | Self::EquivalentByLint => true,
+                Self::Suites(unit, property) => killed_by_both_suites(unit, property),
+                Self::Open => false,
+            }
+        }
+    }
+
     /// Returns whether both suites killed the mutant.
     ///
     /// The caller supplies completed, independent boundary unit and property
