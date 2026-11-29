@@ -1,5 +1,6 @@
 //! Decision rules for Rust Test Isolator.
 
+pub mod artifacts;
 mod events;
 pub mod foundation;
 mod parser;
