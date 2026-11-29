@@ -1,5 +1,14 @@
 //! Decision rules for Rust Test Isolator.
 
+mod events;
+
+/// A single run's append-only JSON Lines journal.
+#[derive(Clone)]
+pub struct Journal {
+    /// Identity validated when the journal is created or opened.
+    identity: events::Identity,
+}
+
 /// The outcome of a completed unit test run against one mutant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
