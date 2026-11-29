@@ -1,0 +1,790 @@
+//! Working-source identity and supervision for a single foreground invocation.
+#![expect(
+    clippy::pub_use,
+    reason = "the callback and its socket key expose the private mutation protocol to the CLI"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "I/O failures propagate immediately to the foreground command"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "named adapter steps describe independent Git, filesystem and process operations"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "keep lifecycle transitions and related operations in execution order"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    clippy::std_instead_of_core,
+    reason = "the native CLI adapter uses the standard library throughout"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "destructure borrowed Git and watcher values using Rust match ergonomics"
+)]
+#![expect(
+    clippy::self_named_module_files,
+    reason = "the checkout module follows the repository's named-file layout"
+)]
+mod campaign;
+mod git;
+#[cfg(test)]
+mod test_support;
+mod watch;
+
+use std::collections::BTreeSet;
+use std::fmt::{self, Display};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output};
+
+pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
+
+/// Why the captured working source could not be attested.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "source supersession requires positive evidence; other failures are inconclusive"
+)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "the driver imports the failure alongside other qualification stages"
+)]
+pub enum CheckoutFailure {
+    /// RTI observed an unapproved write, source replacement, or final source difference.
+    Superseded(String),
+    /// RTI could not complete source verification.
+    Incomplete(String),
+}
+
+impl Display for CheckoutFailure {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Superseded(detail) | Self::Incomplete(detail) => f.write_str(detail),
+        }
+    }
+}
+
+/// Build a Git command scoped to this repository without optional index refreshes.
+pub(crate) fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    // Git's repository-local environment (git rev-parse --local-env-vars)
+    // can redirect -C, the index, object storage, or revision ancestry.
+    for key in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .args(["--no-replace-objects", "-C"])
+        .arg(root)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+/// Render an I/O or tool error for the CLI.
+fn error(err: impl Display) -> String {
+    err.to_string()
+}
+
+/// A selected Git path and its contents on both sides and in the checkout.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "ports construct before, after and working-source evidence as one record"
+)]
+pub struct Change {
+    /// Repository-relative changed path.
+    pub path: PathBuf,
+    /// Contents on the left-hand side, absent for an addition.
+    pub before: Option<Vec<u8>>,
+    /// Contents on the selected right-hand side, absent for a deletion.
+    pub after: Option<Vec<u8>>,
+    /// Actual bytes captured from the executing checkout.
+    pub working: Option<Vec<u8>>,
+}
+
+/// Pinned Git endpoints and the changed paths selected from them.
+#[derive(Debug)]
+pub struct Comparison<'checkout> {
+    /// Indexed left endpoint tree.
+    before_tree: git::TreeCache<'checkout>,
+    /// Indexed right endpoint tree.
+    after_tree: git::TreeCache<'checkout>,
+    /// Indexed working tree when distinct from the right endpoint.
+    working_tree: Option<git::TreeCache<'checkout>>,
+    /// Memoized Git blob reader shared with the owning checkout.
+    blobs: &'checkout git::BlobStore,
+    /// Changed paths, including their working contents.
+    changes: Vec<Change>,
+}
+
+impl Comparison<'_> {
+    /// Paths whose selected Git contents differ, in Git diff order.
+    #[must_use]
+    #[inline]
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    /// Read a file at the left endpoint, including an owner absent from the diff.
+    ///
+    /// # Errors
+    /// Fails on invalid paths, unsupported Git entries or unreadable objects.
+    #[inline]
+    pub fn before(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        self.before_tree.blob(self.blobs, path)
+    }
+
+    /// Read a file at the selected right endpoint. Missing files yield `None`.
+    ///
+    /// # Errors
+    /// Fails on invalid paths, unsupported Git entries or unreadable objects.
+    #[inline]
+    pub fn after(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        self.after_tree.blob(self.blobs, path)
+    }
+
+    /// Read a file from the captured working tree, independent of later disk writes.
+    ///
+    /// # Errors
+    /// Fails on invalid paths, unsupported Git entries or unreadable objects.
+    #[inline]
+    pub fn working(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        self.working_tree.as_ref().map_or_else(
+            || self.after_tree.blob(self.blobs, path),
+            |tree| tree.blob(self.blobs, path),
+        )
+    }
+}
+
+/// A mutation against byte offsets in the captured working source.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the inventory supplies every field of the edit the runner must confirm"
+)]
+pub struct Edit {
+    /// Exact ID from the native mutation inventory.
+    pub id: String,
+    /// Repository-relative path named by that inventory.
+    pub path: PathBuf,
+    /// Inclusive byte offset of the original expression.
+    pub start: usize,
+    /// Exclusive byte offset of the original expression.
+    pub end: usize,
+    /// Expected expression bytes between the two offsets.
+    pub original: Vec<u8>,
+    /// Bytes to substitute at that span.
+    pub replacement: Vec<u8>,
+}
+
+/// Resolve an existing Cargo cache, including a new suffix underneath a real directory.
+fn target_directory(root: &Path, configured: &Path) -> Result<PathBuf, String> {
+    let requested = root.join(configured);
+    let mut ancestor = requested.as_path();
+    loop {
+        match ancestor.symlink_metadata() {
+            Ok(_) => break,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or("Cargo target has no existing ancestor")?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot resolve Cargo target {}: {err}",
+                    requested.display()
+                ));
+            }
+        }
+    }
+
+    let suffix = requested.strip_prefix(ancestor).map_err(error)?;
+    if suffix
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(format!(
+            "Cargo target has an unresolved parent step: {}",
+            requested.display()
+        ));
+    }
+    let physical = ancestor
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve Cargo target {}: {err}", ancestor.display()))?;
+    if !physical.is_dir() {
+        return Err(format!(
+            "Cargo target ancestor is not a directory: {}",
+            physical.display()
+        ));
+    }
+    Ok(physical.join(suffix))
+}
+
+/// Defines the input/output boundary for a single checkout.
+#[derive(Debug, Clone)]
+struct InputPaths {
+    /// Canonical Git working directory.
+    root: PathBuf,
+    /// Exact regression paths belonging to selected Cargo packages.
+    seeds: BTreeSet<PathBuf>,
+}
+
+impl InputPaths {
+    /// Recognize permitted output and Git metadata paths.
+    fn optional(&self, path: &Path) -> bool {
+        path.starts_with(".git") || path.starts_with("target") || self.seeds.contains(path)
+    }
+
+    /// Validate paths before any directory becomes exempt from supervision.
+    fn resolve(
+        checkout_root: &Path,
+        cargo_target: &Path,
+        seeds: &[PathBuf],
+    ) -> Result<Self, String> {
+        let root = git::root(checkout_root)?;
+        let target = target_directory(&root, cargo_target)?;
+        if root.starts_with(&target) {
+            return Err(String::from(
+                "Cargo target must be distinct from the checkout and its ancestors",
+            ));
+        }
+        if target
+            .strip_prefix(&root)
+            .is_ok_and(|local| !local.starts_with("target"))
+        {
+            return Err(String::from("checkout target must be under target/"));
+        }
+        for seed in seeds {
+            let direct = seed
+                .extension()
+                .is_some_and(|ext| ext == "proptest-regressions");
+            if !seed
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+                || (!direct && seed.extension().is_none_or(|ext| ext != "txt"))
+            {
+                return Err(format!(
+                    "unexpected regression seed path {}",
+                    seed.display()
+                ));
+            }
+            for parent in seed.ancestors().skip(1) {
+                match root.join(parent).symlink_metadata() {
+                    Ok(metadata) if metadata.is_dir() => (),
+                    Err(err) if err.kind() == ErrorKind::NotFound => (),
+                    Ok(_) => {
+                        return Err(format!(
+                            "regression seed parent is not a physical directory: {}",
+                            parent.display()
+                        ));
+                    }
+                    Err(err) => return Err(error(err)),
+                }
+            }
+            let location = if direct {
+                let source = root.join(seed).with_extension("rs");
+                if !source
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+                {
+                    return Err(format!(
+                        "regression seed has no physical Rust source: {}",
+                        seed.display()
+                    ));
+                }
+                seed.parent()
+            } else {
+                seed.ancestors()
+                    .skip(1)
+                    .find(|parent| {
+                        parent
+                            .file_name()
+                            .is_some_and(|name| name == "proptest-regressions")
+                    })
+                    .and_then(Path::parent)
+            }
+            .ok_or("invalid seed path")?;
+            if !root.join(location).is_dir()
+                || !location
+                    .ancestors()
+                    .any(|directory| root.join(directory).join("Cargo.toml").is_file())
+            {
+                return Err(format!(
+                    "seed path has no crate manifest: {}",
+                    seed.display()
+                ));
+            }
+        }
+        Ok(Self {
+            root,
+            seeds: seeds.iter().cloned().collect(),
+        })
+    }
+}
+
+/// Resolve the checkout owning the current working directory.
+///
+/// # Errors
+/// Fails when the working directory is outside a Git checkout or Git cannot resolve it.
+#[inline]
+pub fn root() -> Result<PathBuf, String> {
+    git::root(Path::new("."))
+}
+
+/// Holds a watching handle for the complete lifetime of the captured source.
+#[derive(Debug)]
+pub struct Checkout {
+    /// Validated scope and allowed outputs.
+    paths: InputPaths,
+    /// Git tree containing original on-disk input bytes.
+    tree: String,
+    /// Live watcher armed before capture.
+    watch: watch::Watch,
+    /// Memoized Git blob reader shared across comparisons and closed before runs.
+    blobs: git::BlobStore,
+}
+
+impl Checkout {
+    /// Arm supervision at the Git root containing the given directory and capture the working tree.
+    ///
+    /// # Errors
+    /// Fails if an input cannot be captured, an old mutation needs recovery, or supervision cannot start.
+    #[inline]
+    pub fn capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, String> {
+        Self::capture_attested(root, target, seeds).map_err(|failure| failure.to_string())
+    }
+
+    /// Preserve the observer verdict when the first source fence detects a save.
+    pub(crate) fn capture_attested(
+        root: &Path,
+        target: &Path,
+        seeds: &[PathBuf],
+    ) -> Result<Self, CheckoutFailure> {
+        let checkout =
+            Self::begin_capture(root, target, seeds).map_err(CheckoutFailure::Incomplete)?;
+        checkout
+            .watch
+            .boundary(None)
+            .map_err(|message| checkout.watch.failure(message))?;
+        Ok(checkout)
+    }
+
+    /// Read the working tree while the observer is already registered.
+    fn begin_capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, String> {
+        campaign::arm_interrupts()?;
+        let paths = InputPaths::resolve(root, target, seeds)?;
+        let mut state = paths.root.clone();
+        for directory in ["target", "verus-mutants"] {
+            state.push(directory);
+            fs::create_dir_all(&state).map_err(error)?;
+            if state.canonicalize().map_err(error)? != state {
+                return Err(String::from("mutation state directory traverses a symlink"));
+            }
+        }
+        if state
+            .join("in-place-original.json")
+            .try_exists()
+            .map_err(error)?
+        {
+            return Err(format!(
+                "previous mutation backup requires recovery at {}/in-place-original.json",
+                state.display()
+            ));
+        }
+        let watch = watch::Watch::start(&paths, &state)?;
+        let tree = git::capture(&paths, |path, meta| watch.capture_file(path, meta))?;
+        watch.bind_tree(&tree)?;
+        Ok(Self {
+            paths,
+            tree,
+            watch,
+            blobs: git::BlobStore::default(),
+        })
+    }
+
+    /// Return the canonical checkout being checked.
+    #[must_use]
+    #[inline]
+    pub fn root(&self) -> &Path {
+        &self.paths.root
+    }
+    /// Return the tree ID of the original working source.
+    #[must_use]
+    #[inline]
+    pub fn tree(&self) -> &str {
+        &self.tree
+    }
+
+    /// Resolve the requested Git comparison and return its changed paths.
+    ///
+    /// # Errors
+    /// Fails on invalid or empty comparisons and unexpected input writes.
+    #[inline]
+    pub fn compare(&self, selector: Option<&str>) -> Result<Vec<Change>, String> {
+        Ok(self.comparison(selector)?.changes)
+    }
+
+    /// Resolve the immutable endpoints once for both changed paths and later owner lookups.
+    ///
+    /// # Errors
+    /// Fails on invalid or empty comparisons and unexpected input writes.
+    #[inline]
+    pub fn comparison(&self, selector: Option<&str>) -> Result<Comparison<'_>, String> {
+        let comparison = git::compare(&self.paths, &self.tree, &self.blobs, selector)?;
+        self.check()?;
+        Ok(comparison)
+    }
+
+    /// Fail immediately on any queued unexpected source write.
+    ///
+    /// # Errors
+    /// Returns the first unexpected source write, OS notification error or interruption.
+    #[inline]
+    pub fn check(&self) -> Result<(), String> {
+        self.watch.check(None)
+    }
+
+    /// Drain pending writes and verify the final inputs and recovery marker.
+    ///
+    /// # Errors
+    /// Fails if a source write was unexpected, a seed was replaced, or a mutation backup remains.
+    #[inline]
+    pub fn finish(&self) -> Result<(), String> {
+        self.finish_attested().map_err(error)
+    }
+
+    /// Drain pending writes and distinguish observed source changes from inconclusive checks.
+    ///
+    /// # Errors
+    /// Returns the underlying attestation failure and any pending restoration record.
+    #[inline]
+    pub fn finish_attested(&self) -> Result<(), CheckoutFailure> {
+        let boundary = || {
+            self.watch
+                .boundary(None)
+                .map_err(|message| self.watch.failure(message))
+        };
+        let inputs = (|| {
+            boundary()?;
+            let actual =
+                git::capture(&self.paths, |_, _| ()).map_err(CheckoutFailure::Incomplete)?;
+            boundary()?;
+            if actual != self.tree {
+                git::validate_outputs(&self.paths, &self.tree, &actual)?;
+            }
+            Ok(())
+        })();
+        let backup = self
+            .root()
+            .join("target/verus-mutants/in-place-original.json");
+        if backup
+            .try_exists()
+            .map_err(|err| CheckoutFailure::Incomplete(error(err)))?
+        {
+            let mut reason = inputs.err().unwrap_or_else(|| {
+                CheckoutFailure::Incomplete(String::from("incomplete restoration"))
+            });
+            let detail = match &mut reason {
+                CheckoutFailure::Superseded(detail) | CheckoutFailure::Incomplete(detail) => detail,
+            };
+            *detail = format!("{detail}. Inspect {} before retrying.", backup.display());
+            return Err(reason);
+        }
+        inputs
+    }
+
+    /// Run a command while supervising its declared in-place mutations.
+    ///
+    /// # Errors
+    /// Fails if the process cannot run or any expected mutation transition cannot be confirmed.
+    #[inline]
+    pub fn run(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
+        self.blobs.close();
+        campaign::run(self, command, edits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Preserve the underlying diagnostic for both failure kinds.
+    mod checkout_failure {
+        mod display {
+            mod fmt {
+                use crate::checkout::CheckoutFailure::{Incomplete, Superseded};
+                #[test]
+                fn forwards_the_detail() {
+                    for failure in [Incomplete("source".into()), Superseded("source".into())] {
+                        assert_eq!(failure.to_string(), "source");
+                    }
+                }
+            }
+        }
+    }
+    /// Immutable endpoint readers.
+    mod comparison {
+        /// Exercise `changes` at its Git endpoints.
+        mod changes {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
+        /// Exercise `before` at its Git endpoints.
+        mod before {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
+        /// Exercise `after` at its Git endpoints.
+        mod after {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
+        /// Exercise `working` at its Git endpoints.
+        mod working {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
+    }
+    /// Evidence for `root`.
+    mod root {
+        /// Exercise the fixed boundary values.
+        #[test]
+        fn enforces_its_contract() {
+            super::super::test_support::current_directory("file with spaces");
+        }
+    }
+    /// Public owner of these scenarios.
+    mod checkout {
+        /// Exercise `comparison` at its Git endpoints.
+        mod comparison {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
+        /// Evidence for `capture`.
+        mod capture {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::capture_paths("file with spaces");
+            }
+        }
+        /// Evidence for `root`.
+        mod root {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::anchored("file with spaces");
+            }
+        }
+        /// Evidence for `tree`.
+        mod tree {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::tree("file with spaces");
+            }
+        }
+        /// Evidence for `compare`.
+        mod compare {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::compare("file with spaces");
+            }
+        }
+        /// Evidence for `check`.
+        mod check {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::foreign("file with spaces");
+            }
+        }
+        /// Evidence for `finish`.
+        mod finish {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::finish("file with spaces");
+            }
+        }
+        /// Final attestation carries the origin of its diagnostic.
+        mod finish_attested {
+            #[test]
+            fn distinguishes_the_observation() {
+                super::super::super::test_support::attested("file with spaces");
+            }
+        }
+        /// Evidence for `run`.
+        mod run {
+            /// Exercise the fixed boundary values.
+            #[test]
+            fn enforces_its_contract() {
+                super::super::super::test_support::command("file with spaces");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    /// Preserve any diagnostic content verbatim for each failure kind.
+    mod checkout_failure {
+        mod display {
+            mod fmt {
+                use crate::checkout::CheckoutFailure::{Incomplete, Superseded};
+                use crate::checkout::test_support::cases;
+                proptest::proptest! {
+                    #![proptest_config(cases(64))]
+                    #[test] fn forwards_arbitrary_detail(detail in ".{0,48}") {
+                        for failure in [Incomplete(detail.clone()), Superseded(detail.clone())] {
+                            assert_eq!(failure.to_string(), detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Immutable endpoint readers.
+    mod comparison {
+        /// Exercise `changes` at its Git endpoints.
+        mod changes {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        /// Exercise `before` at its Git endpoints.
+        mod before {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        /// Exercise `after` at its Git endpoints.
+        mod after {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        /// Exercise `working` at its Git endpoints.
+        mod working {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+    }
+    /// Evidence for `root`.
+    mod root {
+        use crate::checkout::test_support::cases;
+        proptest::proptest! {
+        #![proptest_config(cases(2))]
+        #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::current_directory(&name); }
+        }
+    }
+    /// Public owner of these scenarios.
+    mod checkout {
+        /// Exercise `comparison` at its Git endpoints.
+        mod comparison {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        /// Evidence for `capture`.
+        mod capture {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::capture_paths(&name); }
+            }
+        }
+        /// Evidence for `root`.
+        mod root {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::anchored(&name); }
+            }
+        }
+        /// Evidence for `tree`.
+        mod tree {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::tree(&name); }
+            }
+        }
+        /// Evidence for `compare`.
+        mod compare {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::compare(&name); }
+            }
+        }
+        /// Evidence for `check`.
+        mod check {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::foreign(&name); }
+            }
+        }
+        /// Evidence for `finish`.
+        mod finish {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::finish(&name); }
+            }
+        }
+        /// Preserve provenance across different source names and error text.
+        mod finish_attested {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(2))]
+                #[test] fn distinguishes_the_observation(name in "[a-k]{1,9}") { super::super::super::test_support::attested(&name); }
+            }
+        }
+        /// Evidence for `run`.
+        mod run {
+            use crate::checkout::test_support::cases;
+            proptest::proptest! {
+            #![proptest_config(cases(2))]
+            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::command(&name); }
+            }
+        }
+    }
+}

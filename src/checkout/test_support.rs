@@ -1,0 +1,635 @@
+//! Disposable checkout fixtures shared by the named boundary and property suites.
+#![expect(
+    clippy::expect_used,
+    reason = "an invalid Git or filesystem fixture must fail its test"
+)]
+
+use super::InputPaths;
+use proptest::test_runner::{Config, FileFailurePersistence};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Store generated replay inputs at the project's declared optional output.
+pub(super) fn cases(count: u32) -> Config {
+    Config {
+        cases: count,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "proptest-regressions/lib.txt",
+        ))),
+        ..Config::default()
+    }
+}
+
+/// Execute one checked fixture Git command and return its text response.
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
+    let output = super::git_command(root)
+        .args([
+            "-c",
+            "user.name=RTI fixture",
+            "-c",
+            "user.email=rti@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("run fixture Git");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("Git output")
+        .trim_end_matches('\n')
+        .to_owned()
+}
+
+/// The temporary repository remains alive for the complete scenario.
+pub(super) struct Fixture {
+    /// Own the directory until the scenario completes.
+    pub _dir: tempfile::TempDir,
+    /// Normalized root and seed paths.
+    pub paths: InputPaths,
+}
+
+impl Fixture {
+    /// Initialize a workspace whose only allowed seed is the libtest seed.
+    pub(super) fn create() -> Self {
+        let dir = tempfile::tempdir().expect("temporary checkout");
+        let root = dir.path().canonicalize().expect("canonical checkout");
+        git(&root, &["init", "--quiet"]);
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='test-case'\nversion='0.0.0'\n",
+        )
+        .expect("manifest");
+        fs::write(root.join(".gitignore"), "/target/\n").expect("ignore target");
+        let paths = InputPaths::resolve(
+            &root,
+            &root.join("target"),
+            &[PathBuf::from("proptest-regressions/lib.txt")],
+        )
+        .expect("valid checkout paths");
+        Self { _dir: dir, paths }
+    }
+    /// Add or replace one workspace file, creating its parent.
+    pub(super) fn write(&self, name: &str, bytes: &[u8]) {
+        let path = self.paths.root.join(name);
+        fs::create_dir_all(path.parent().expect("workspace parent")).expect("parent");
+        fs::write(path, bytes).expect("source bytes");
+    }
+    /// Record the staged representation as a Git commit.
+    pub(super) fn commit(&self) {
+        git(&self.paths.root, &["add", "-A"]);
+        git(&self.paths.root, &["commit", "--quiet", "-m", "fixture"]);
+    }
+}
+
+/// Resolve the executing directory through the native Git command independently.
+pub(super) fn current_directory(name: &str) {
+    use std::env;
+    if let Some(expected) = env::var_os("RTI_TEST_EXPECT_ROOT") {
+        let root = super::root().expect("current repository under inherited Git overrides");
+        assert_eq!(root, PathBuf::from(expected));
+        let snapshot =
+            super::Checkout::capture(&root, Path::new("target"), &[]).expect("current checkout");
+        assert_eq!(
+            snapshot.tree(),
+            env::var("RTI_TEST_EXPECT_TREE").expect("committed source tree")
+        );
+        return;
+    }
+    let primary = Fixture::create();
+    primary.write("tracked-input", name.as_bytes());
+    primary.write(".gitignore", b"/target/\n/tracked-input\n");
+    git(&primary.paths.root, &["add", "-f", "tracked-input"]);
+    primary.commit();
+    let expected_tree = git(&primary.paths.root, &["rev-parse", "HEAD^{tree}"]);
+    let external = Fixture::create();
+    external.write("foreign-input", b"elsewhere");
+    external.commit();
+    let other_git = external.paths.root.join(".git");
+    let child = Command::new(env::current_exe().expect("test executable"))
+        .args(["--exact", "checkout::tests::root::enforces_its_contract"])
+        .current_dir(&primary.paths.root)
+        .env("RTI_TEST_EXPECT_ROOT", &primary.paths.root)
+        .env("RTI_TEST_EXPECT_TREE", expected_tree)
+        .env("GIT_DIR", &other_git)
+        .env("GIT_COMMON_DIR", &other_git)
+        .env("GIT_WORK_TREE", &external.paths.root)
+        .env("GIT_INDEX_FILE", other_git.join("index"))
+        .env("GIT_OBJECT_DIRECTORY", other_git.join("objects"))
+        .output()
+        .expect("run under inherited Git repository redirects");
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+}
+
+/// Capture one configured checkout for a test.
+pub(super) fn checkout(fixture: &Fixture) -> super::Checkout {
+    super::Checkout::capture(
+        &fixture.paths.root,
+        Path::new("target"),
+        &[PathBuf::from("proptest-regressions/lib.txt")],
+    )
+    .expect("captured checkout")
+}
+
+/// Enforce path and restoration restrictions before beginning a campaign.
+pub(super) fn capture_paths(name: &str) {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::create();
+    let root = &fixture.paths.root;
+    fixture.write(name, b"current");
+    for target in [
+        root.clone(),
+        root.parent().expect("parent").to_owned(),
+        root.join("target/../source"),
+        root.join(name),
+    ] {
+        assert!(
+            super::Checkout::capture(root, &target, &[])
+                .expect_err("invalid target")
+                .contains("target")
+        );
+    }
+    for seed in [
+        PathBuf::from("../proptest-regressions/lib.txt"),
+        root.join("proptest-regressions/lib.txt"),
+        PathBuf::from("proptest-regressions/other.log"),
+        PathBuf::from("missing/proptest-regressions/lib.txt"),
+    ] {
+        assert!(
+            super::Checkout::capture(root, Path::new("target"), &[seed])
+                .expect_err("invalid seed")
+                .contains("seed")
+        );
+    }
+    let nested_seed = PathBuf::from("proptest-regressions/nested/module.txt");
+    super::Checkout::capture(root, Path::new("target"), &[nested_seed])
+        .expect("nested seed belongs to the root package");
+    direct_seeds(&fixture);
+    let blocked_seed = PathBuf::from(name).join("proptest-regressions/lib.txt");
+    let inaccessible_parent = root.join(name).join("proptest-regressions");
+    let original_error = inaccessible_parent
+        .symlink_metadata()
+        .expect_err("file cannot contain a seed directory")
+        .to_string();
+    assert_eq!(
+        super::Checkout::capture(root, Path::new("target"), &[blocked_seed])
+            .expect_err("seed admission must preserve the filesystem error"),
+        original_error
+    );
+    fixture.write(
+        "member/Cargo.toml",
+        b"[package]\nname='member'\nversion='0.0.0'\n",
+    );
+    let expected = checkout(&fixture);
+    let member = super::Checkout::capture(&root.join("member"), Path::new("target"), &[])
+        .expect("nested working directory");
+    assert_eq!(member.root(), root);
+    assert_eq!(member.tree(), expected.tree());
+    drop((expected, member));
+    let external = tempfile::tempdir().expect("external cache");
+    let seed_parent = root.join("proptest-regressions");
+    fixture.write(".gitignore", b"/target/\n/proptest-regressions\n");
+    symlink(external.path(), &seed_parent).expect("ignored seed directory redirect");
+    assert!(
+        super::Checkout::capture(
+            root,
+            Path::new("target"),
+            &[PathBuf::from("proptest-regressions/lib.txt")]
+        )
+        .expect_err("seed output would escape through ignored parent")
+        .contains("regression seed parent")
+    );
+    fs::remove_file(&seed_parent).expect("remove seed link");
+    external_cache(&fixture, external.path(), name);
+    fixture.write("target/verus-mutants/in-place-original.json", b"record");
+    assert!(
+        super::Checkout::capture(root, Path::new("target"), &[])
+            .expect_err("outstanding backup")
+            .contains("recovery")
+    );
+    fs::remove_dir_all(root.join("target")).expect("clear fixture outputs");
+    fixture.write("target/verus-mutants", b"regular file");
+    let failure = fs::create_dir_all(root.join("target/verus-mutants"))
+        .expect_err("cannot create directory over a file")
+        .to_string();
+    let rejected = super::Checkout::capture(root, Path::new("target"), &[])
+        .expect_err("preserve filesystem failure");
+    assert_eq!(rejected, failure);
+    fs::remove_dir_all(root.join("target")).expect("clear blocked output");
+    symlink(external.path(), root.join("target")).expect("redirect state path");
+    assert!(
+        super::Checkout::capture(root, Path::new("target"), &[])
+            .expect_err("unsafe state path")
+            .contains("symlink")
+    );
+    assert!(
+        !external.path().join("verus-mutants").exists(),
+        "rejected output escaped the checkout"
+    );
+}
+
+/// Require direct `.proptest-regressions` seeds to pair with a physical Rust source file.
+fn direct_seeds(fixture: &Fixture) {
+    let root = &fixture.paths.root;
+    fixture.write("src/direct.rs", b"pub fn direct() {}\n");
+    let direct_seed = PathBuf::from("src/direct.proptest-regressions");
+    super::Checkout::capture(root, Path::new("target"), &[direct_seed])
+        .expect("direct seed belongs to an existing Rust source file");
+    let orphan_seed = PathBuf::from("src/missing.proptest-regressions");
+    assert!(
+        super::Checkout::capture(root, Path::new("target"), &[orphan_seed])
+            .expect_err("direct seed requires a physical Rust source file")
+            .contains("no physical Rust source")
+    );
+}
+
+/// Exercise external Cargo cache resolution and forbidden redirects into source.
+fn external_cache(fixture: &Fixture, external: &Path, name: &str) {
+    use std::os::unix::fs::symlink;
+    let root = &fixture.paths.root;
+    super::Checkout::capture(root, external, &[]).expect("external target");
+    let sibling = Path::new("..").join(external.file_name().expect("external cache basename"));
+    super::Checkout::capture(root, &sibling, &[])
+        .expect("existing sibling cache addressed through parent");
+    super::Checkout::capture(root, &sibling.join("new/build"), &[])
+        .expect("pending child of a sibling cache");
+    fixture.write("src/lib.rs", b"pub fn checked() {}");
+    let metadata = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .env("CARGO_TARGET_DIR", sibling.join("target"))
+        .current_dir(root)
+        .output()
+        .expect("Cargo metadata");
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let project: serde_json::Value =
+        serde_json::from_slice(&metadata.stdout).expect("metadata JSON");
+    let actual = project
+        .get("target_directory")
+        .and_then(serde_json::Value::as_str)
+        .expect("Cargo target");
+    super::Checkout::capture(root, Path::new(actual), &[])
+        .expect("the actual target reported by Cargo");
+    let through_file = root.join(name).join("child");
+    assert!(
+        super::Checkout::capture(root, &through_file, &[])
+            .expect_err("a file cannot be a cache ancestor")
+            .contains("cannot resolve Cargo target")
+    );
+    let unresolved = Path::new("missing-component/../target");
+    assert!(
+        super::Checkout::capture(root, unresolved, &[])
+            .expect_err("unresolved parent step")
+            .contains("unresolved parent")
+    );
+    fs::create_dir_all(root.join("source")).expect("source directory");
+    symlink(root.join("source"), external.join("redirect")).expect("external link into source");
+    assert!(
+        super::Checkout::capture(root, &sibling.join("redirect/new"), &[])
+            .expect_err("would write to source")
+            .contains("under target")
+    );
+    symlink(root, external.join("ancestor")).expect("external link to checkout root");
+    assert!(
+        super::Checkout::capture(root, &sibling.join("ancestor"), &[])
+            .expect_err("root cache alias")
+            .contains("ancestors")
+    );
+    symlink(external.join("absent"), external.join("dangling")).expect("dangling cache link");
+    assert!(
+        super::Checkout::capture(root, &sibling.join("dangling/new"), &[])
+            .expect_err("dangling cache prefix")
+            .contains("Cargo target")
+    );
+}
+
+/// Return the captured repository independent of caller-relative paths.
+pub(super) fn anchored(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write(name, b"original");
+    assert_eq!(checkout(&fixture).root(), fixture.paths.root);
+}
+
+/// The working input identity equals the Git tree at capture time.
+pub(super) fn tree(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write(name, b"original");
+    fixture.commit();
+    assert_eq!(
+        checkout(&fixture).tree(),
+        git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
+    );
+    fixture.write(name, b"dirty");
+    assert_ne!(
+        checkout(&fixture).tree(),
+        git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
+    );
+}
+
+/// Exercise comparison selection through the held snapshot.
+pub(super) fn compare(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write(name, b"original");
+    fixture.commit();
+    fixture.write(name, b"dirty");
+    let snapshot = checkout(&fixture);
+    let changes = snapshot.compare(None).expect("changed checkout");
+    assert_eq!(changes.len(), 1);
+    let change = changes.first().expect("one change");
+    assert_eq!(change.path, Path::new(name));
+    assert_eq!(change.before.as_deref(), Some(b"original".as_slice()));
+    assert_eq!(change.working.as_deref(), Some(b"dirty".as_slice()));
+}
+
+/// After an unexpected event, subsequent checks retain the first failure.
+pub(super) fn foreign(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write(name, b"original");
+    let snapshot = checkout(&fixture);
+    fixture.write(name, b"changed");
+    let reason = snapshot
+        .watch
+        .boundary(None)
+        .expect_err("foreign write recognized");
+    assert!(reason.contains(name));
+    assert_eq!(snapshot.check().expect_err("latch must persist"), reason);
+}
+
+/// Final checks observe the runner backup and the permitted seed's complete history.
+pub(super) fn finish(name: &str) {
+    let fixture = Fixture::create();
+    let seed = "proptest-regressions/lib.txt";
+    fixture.write(seed, name.as_bytes());
+    let snapshot = checkout(&fixture);
+    fixture.write(seed, format!("{name}\nnew").as_bytes());
+    snapshot.finish().expect("seed append");
+    fixture.write(seed, b"");
+    assert!(
+        snapshot
+            .finish()
+            .expect_err("lost regression")
+            .contains("regression seeds")
+    );
+    fixture.write(seed, name.as_bytes());
+    let backup = "target/verus-mutants/in-place-original.json";
+    fixture.write(backup, b"pending");
+    let unfinished = snapshot.finish().expect_err("unfinished restoration");
+    assert!(unfinished.contains("incomplete restoration") && unfinished.contains(backup));
+    fixture.write("unexpected", name.as_bytes());
+    let superseded = snapshot
+        .finish()
+        .expect_err("external write during mutation");
+    assert!(superseded.starts_with("superseded:") && superseded.contains(backup));
+    assert_eq!(
+        fs::read(fixture.paths.root.join("unexpected")).expect("newer edit"),
+        name.as_bytes()
+    );
+}
+
+/// Exercise the independent source witness even when an unrelated message uses identical wording.
+pub(super) fn attested(name: &str) {
+    use super::CheckoutFailure::{Incomplete, Superseded};
+    let fixture = Fixture::create();
+    fixture.write(name, b"original");
+    let seed = "proptest-regressions/lib.txt";
+    fixture.write(seed, name.as_bytes());
+    let captured = checkout(&fixture);
+    let mut missing_tool = Command::new(fixture.paths.root.join("missing-tool"));
+    captured
+        .run(&mut missing_tool, &[])
+        .expect_err("missing executable");
+    captured
+        .finish_attested()
+        .expect("unchanged source after command failure");
+    fixture.write(seed, b"");
+    assert!(matches!(captured.finish_attested(), Err(Superseded(detail)) if detail.contains(seed)));
+    fixture.write(seed, name.as_bytes());
+    fixture.write(name, b"new bytes");
+    let supersession = captured.finish_attested().expect_err("source write");
+    assert!(matches!(&supersession, Superseded(detail) if detail.contains(name)));
+    let diagnostic = supersession.to_string();
+    let unrelated = checkout(&fixture);
+    unrelated
+        .watch
+        .remember(Err::<(), _>(diagnostic.clone()))
+        .expect_err("adapter failed");
+    assert_eq!(unrelated.finish_attested(), Err(Incomplete(diagnostic)));
+    let backup = "target/verus-mutants/in-place-original.json";
+    fixture.write(backup, b"pending");
+    assert!(
+        matches!(captured.finish_attested(), Err(Superseded(detail)) if detail.contains(backup))
+    );
+    assert!(
+        matches!(unrelated.finish_attested(), Err(Incomplete(detail)) if detail.contains(backup))
+    );
+}
+
+/// Preserve the child exit status and each output stream.
+pub(super) fn command(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write("input", b"original");
+    let snapshot = checkout(&fixture);
+    let mut invocation = Command::new("/bin/sh");
+    invocation.args([
+        "-c",
+        "printf '%s' \"$1\"; printf trouble >&2; exit 7",
+        "sh",
+        name,
+    ]);
+    let output = snapshot
+        .run(&mut invocation, &[])
+        .expect("supervised child");
+    assert_eq!(output.status.code(), Some("7".parse().expect("exit code")));
+    assert_eq!(output.stdout, name.as_bytes());
+    assert_eq!(output.stderr, b"trouble");
+    let edit = super::Edit {
+        id: name.to_owned(),
+        path: PathBuf::from("input"),
+        start: 0,
+        end: 8,
+        original: b"original".to_vec(),
+        replacement: b"mutated".to_vec(),
+    };
+    let mut runner = super::campaign::test_support::invoke("omit-restore");
+    runner
+        .current_dir(&fixture.paths.root)
+        .env("RTI_TEST_MUTANT", name);
+    let failed = snapshot
+        .run(&mut runner, &[edit])
+        .expect_err("runner omitted restoration");
+    assert!(failed.contains("restored bytes differ"));
+    assert_eq!(
+        fs::read(fixture.paths.root.join("input")).expect("remaining mutant"),
+        b"mutated"
+    );
+    assert!(failed.contains(name));
+    assert_eq!(
+        snapshot.check().expect_err("failed session stays terminal"),
+        failed
+    );
+    assert_eq!(
+        snapshot
+            .run(&mut Command::new("missing-second-command"), &[])
+            .expect_err("no further command may launch"),
+        failed
+    );
+    assert_eq!(
+        snapshot.finish().expect_err("failed session cannot attest"),
+        failed
+    );
+    foreign_write(name);
+}
+
+/// A watcher failure retains the original cause while the failing process names its recovery record.
+fn foreign_write(name: &str) {
+    let fixture = Fixture::create();
+    fixture.write("input", b"original");
+    let snapshot = checkout(&fixture);
+    let backup = "target/verus-mutants/in-place-original.json";
+    fixture.write(backup, b"recovery information");
+    let edit = super::Edit {
+        id: name.to_owned(),
+        path: PathBuf::from("input"),
+        start: 0,
+        end: 8,
+        original: b"original".to_vec(),
+        replacement: b"mutated".to_vec(),
+    };
+    let mut runner = super::campaign::test_support::invoke("foreign");
+    runner
+        .current_dir(&fixture.paths.root)
+        .env("RTI_TEST_MUTANT", name);
+    let failed = snapshot
+        .run(&mut runner, &[edit])
+        .expect_err("runner wrote an unauthorized file");
+    let cause = snapshot.check().expect_err("superseded checkout");
+    assert!(cause.starts_with("superseded:") && cause.contains("other"));
+    assert!(failed.starts_with(&cause) && failed.contains(backup));
+    assert!(
+        snapshot
+            .finish()
+            .expect_err("recovery required")
+            .contains(backup)
+    );
+}
+
+/// A dirty owner is read at the before, selected and working endpoints even when only its external test changed.
+pub(super) fn endpoints(name: &str) {
+    let fixture = Fixture::create();
+    let owner = format!("src/{name}.rs");
+    let test = "tests/external.rs";
+    fixture.write(&owner, b"committed owner");
+    fixture.write(test, b"original test");
+    fixture.commit();
+    fixture.write(test, b"selected test");
+    fixture.commit();
+    fixture.write(&owner, b"dirty owner");
+    fixture.write(test, b"working test");
+    let checkout = checkout(&fixture);
+    let comparison = checkout
+        .comparison(Some("HEAD"))
+        .expect("test-only comparison");
+    assert_eq!(comparison.changes().len(), 1);
+    assert_eq!(
+        comparison.changes().first().expect("changed test").path,
+        Path::new(test)
+    );
+    reject_directory(&comparison);
+    let owner_path = Path::new(&owner);
+    assert_eq!(
+        comparison
+            .before(owner_path)
+            .expect("parent owner")
+            .as_deref(),
+        Some(b"committed owner".as_slice())
+    );
+    assert_eq!(
+        comparison
+            .after(owner_path)
+            .expect("selected owner")
+            .as_deref(),
+        Some(b"committed owner".as_slice())
+    );
+    assert_eq!(
+        comparison
+            .working(owner_path)
+            .expect("captured owner")
+            .as_deref(),
+        Some(b"dirty owner".as_slice())
+    );
+    let path = Path::new(test);
+    assert_eq!(
+        comparison.before(path).expect("parent test").as_deref(),
+        Some(b"original test".as_slice())
+    );
+    assert_eq!(
+        comparison.after(path).expect("selected test").as_deref(),
+        Some(b"selected test".as_slice())
+    );
+    assert_eq!(
+        comparison.working(path).expect("captured test").as_deref(),
+        Some(b"working test".as_slice())
+    );
+    // Repoint HEAD and alter the checkout after selection. All three readers retain the evidence for the original request.
+    fixture.write(test, b"later");
+    fixture.commit();
+    assert_eq!(
+        comparison.before(path).expect("pinned parent").as_deref(),
+        Some(b"original test".as_slice())
+    );
+    assert_eq!(
+        comparison.after(path).expect("pinned selection").as_deref(),
+        Some(b"selected test".as_slice())
+    );
+    assert_eq!(
+        comparison
+            .working(path)
+            .expect("pinned working source")
+            .as_deref(),
+        Some(b"working test".as_slice())
+    );
+    assert_eq!(
+        comparison
+            .before(Path::new("absent"))
+            .expect("absent in parent"),
+        None
+    );
+    assert_eq!(
+        comparison
+            .after(Path::new("absent"))
+            .expect("absent in selection"),
+        None
+    );
+    assert_eq!(
+        comparison
+            .working(Path::new("absent"))
+            .expect("absent in working tree"),
+        None
+    );
+}
+
+/// Directory pathspecs never identify a regular file at any pinned endpoint.
+fn reject_directory(comparison: &super::Comparison<'_>) {
+    let directory = Path::new("src/");
+    for result in [
+        comparison.before(directory),
+        comparison.after(directory),
+        comparison.working(directory),
+    ] {
+        assert!(
+            result
+                .expect_err("directory lookup must not return its first child")
+                .contains("different path")
+        );
+    }
+}

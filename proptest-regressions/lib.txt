@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc b52b51d6f62becc819413a431680a82fd22ab5bd53e0a57b586ae7f45f6dbbf9 # shrinks to bytes = 0, ordinal = 164, text = "\t", flag = false
 cc 6a958f14bd31ccf6cd71f57401c2974749b86582ddb16c2a2c4aca19e2021897 # shrinks to ident = "Ta", number = 0
+cc 8b50bc5132925dbd2772d463e3bb34f9f068adc999ca1431dd04fb74ae8ca02e # shrinks to name = "ak"
