@@ -1007,6 +1007,170 @@ pub fn classify_rust(
     }
 }
 
+/// Parse a package manifest or the absence of one at project creation.
+fn manifest(source: Option<&str>) -> Result<toml::Table, String> {
+    source
+        .unwrap_or_default()
+        .parse::<toml::Table>()
+        .map_err(|err| err.to_string())
+}
+
+/// Leave Cargo target routing and build behavior visible when ordinary package metadata changes.
+fn manifest_residual(mut manifest: toml::Table) -> toml::Table {
+    for key in ["dependencies", "dev-dependencies", "lints"] {
+        manifest.remove(key);
+    }
+    if let Some(package) = manifest
+        .get_mut("package")
+        .and_then(toml::Value::as_table_mut)
+    {
+        for key in [
+            "name",
+            "version",
+            "edition",
+            "rust-version",
+            "description",
+            "authors",
+            "license",
+            "publish",
+            "categories",
+            "keywords",
+            "readme",
+            "repository",
+            "homepage",
+            "documentation",
+        ] {
+            package.remove(key);
+        }
+        if let Some(metadata) = package
+            .get_mut("metadata")
+            .and_then(toml::Value::as_table_mut)
+        {
+            if let Some(verus) = metadata
+                .get_mut("verus")
+                .and_then(toml::Value::as_table_mut)
+            {
+                if verus.get("verify").and_then(toml::Value::as_bool) == Some(true) {
+                    verus.remove("verify");
+                }
+                if verus.is_empty() {
+                    metadata.remove("verus");
+                }
+            }
+            if metadata.is_empty() {
+                package.remove("metadata");
+            }
+        }
+        if package.is_empty() {
+            manifest.remove("package");
+        }
+    }
+    if let Some(workspace) = manifest
+        .get_mut("workspace")
+        .and_then(toml::Value::as_table_mut)
+    {
+        workspace.remove("lints");
+        if workspace.is_empty() {
+            manifest.remove("workspace");
+        }
+    }
+    manifest
+}
+
+/// Preserve existing compiler and lint settings when qualifying dependency additions.
+fn preserves_manifest(old: &toml::Table, new: &toml::Table) -> bool {
+    let lookup = |manifest: &toml::Table, section: &str, key: &str| {
+        manifest
+            .get(section)
+            .and_then(|value| value.get(key))
+            .cloned()
+    };
+    let identity = ["name", "edition", "rust-version"]
+        .iter()
+        .all(|key| lookup(old, "package", key) == lookup(new, "package", key));
+    let lints = old.get("lints") == new.get("lints")
+        && lookup(old, "workspace", "lints") == lookup(new, "workspace", "lints");
+    let dependencies = ["dependencies", "dev-dependencies"].iter().all(|section| {
+        old.get(*section)
+            .and_then(toml::Value::as_table)
+            .is_none_or(|prior| {
+                prior.iter().all(|(key, value)| {
+                    new.get(*section).and_then(|table| table.get(key)) == Some(value)
+                        || (*section == "dev-dependencies"
+                            && new.get(*section).and_then(|table| table.get(key)).is_none()
+                            && new.get("dependencies").and_then(|table| table.get(key))
+                                == Some(value))
+                })
+            })
+    });
+    identity && lints && dependencies
+}
+
+/// Verify explicit executable targets against the files independently selected for mutation.
+///
+/// # Errors
+///
+/// Returns a diagnostic for an invalid manifest, disabled verification or unqualified build-target change.
+#[inline]
+pub fn classify_manifest(
+    before: Option<&str>,
+    after: Option<&str>,
+    selected: &[&Path],
+) -> Result<(), String> {
+    if after.is_none() {
+        return Err("changed Cargo manifest was removed".to_owned());
+    }
+    let old = manifest(before)?;
+    let mut new = manifest(after)?;
+    if before.is_some() && old.contains_key("workspace") != new.contains_key("workspace") {
+        return Err("changed Cargo manifest moves the package boundary".to_owned());
+    }
+    if before.is_some() && !preserves_manifest(&old, &new) {
+        return Err(
+            "changed compiler, lint or dependency settings require separate qualification"
+                .to_owned(),
+        );
+    }
+    let verifies = |table: &toml::Table| {
+        table
+            .get("package")
+            .and_then(|package| package.get("metadata"))
+            .and_then(|metadata| metadata.get("verus"))
+            .and_then(|verus| verus.get("verify"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+    };
+    if verifies(&old) && !verifies(&new) {
+        return Err("Cargo manifest disabled Verus verification".to_owned());
+    }
+    if let Some(binaries) = new.get_mut("bin").and_then(toml::Value::as_array_mut) {
+        let prior = old.get("bin").and_then(toml::Value::as_array);
+        binaries.retain(|bin| {
+            if prior.is_some_and(|existing| existing.contains(bin)) {
+                return true;
+            }
+            // A new explicit binary may bind only its name to its independently checked source.
+            let Some(target) = bin.as_table() else {
+                return true;
+            };
+            let simple = target.len() == 2 && target.get("name").is_some_and(toml::Value::is_str);
+            let selected_path = target
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|source| selected.contains(&Path::new(source)));
+            !(simple && selected_path)
+        });
+        if binaries.is_empty() && prior.is_none() {
+            new.remove("bin");
+        }
+    }
+    if manifest_residual(old) == manifest_residual(new) {
+        Ok(())
+    } else {
+        Err("unsupported changes to Cargo target routing or build configuration".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod test_support {
     use proptest::test_runner::{Config, FileFailurePersistence};
@@ -1762,6 +1926,86 @@ mod test_support {
         assert!(!check(Some(""), "#![unknown]", &[]));
         assert!(!check(None, "#[unknown] vstd::prelude::verus!{}", &[]));
     }
+
+    /// Check Cargo's explicit target bindings and verifier opt-in across independent source lists.
+    pub(super) fn manifest_rules(name: &str) {
+        let manifest = |tail: &str| {
+            format!("[package]\nname='example'\nedition='2024'\nrust-version='1.99'\n{tail}")
+        };
+        let old = manifest(
+            "[dependencies]\nbackend={package='original',path='original'}\n[lints.rust]\nunsafe_code='forbid'",
+        );
+        for changed in [
+            old.replace("edition='2024'", "edition='2021'"),
+            old.replace("name='example'", "name='other'"),
+            old.replace("1.99", "1.98"),
+            old.replace("original", "different"),
+            old.replace("backend={package='original',path='original'}", ""),
+            old.replace("'forbid'", "'allow'"),
+            old.replace("[lints.rust]\nunsafe_code='forbid'", ""),
+        ] {
+            assert!(super::classify_manifest(Some(&old), Some(&changed), &[]).is_err());
+        }
+        let added = format!("{old}\n[dev-dependencies]\nchecked='1'");
+        assert_eq!(
+            super::classify_manifest(Some(&old), Some(&added), &[]),
+            Ok(())
+        );
+        let selected_path = format!("src/{name}.rs");
+        let selected = [Path::new(&selected_path)];
+        let binary = format!("[[bin]]\nname='{name}'\npath='{selected_path}'");
+        let project = "[package.metadata.verus]\nverify=true";
+        let dev = manifest("[dev-dependencies]\nbackend='1'");
+        assert_eq!(
+            super::classify_manifest(
+                Some(&dev),
+                Some(&manifest("[dependencies]\nbackend='1'")),
+                &[]
+            ),
+            Ok(())
+        );
+        assert!(
+            super::classify_manifest(
+                Some(&dev),
+                Some(&manifest("[dependencies]\nbackend='2'")),
+                &[]
+            )
+            .is_err()
+        );
+        let check = |previous: Option<&str>, new: Option<&str>, paths: &[&Path]| {
+            super::classify_manifest(previous, new, paths).is_ok()
+        };
+        assert!(check(None, Some(project), &[]));
+        let plain = format!("[package]\nname='{name}'");
+        assert!(!check(Some(&plain), None, &[]));
+        assert!(!check(
+            Some(&plain),
+            Some(&format!("{plain}\n[workspace]")),
+            &[]
+        ));
+        assert!(!check(Some("[workspace]"), Some(&plain), &[]));
+        assert!(check(Some(project), Some(project), &[]));
+        assert!(!check(Some(project), None, &[]));
+        assert!(!check(
+            None,
+            Some("[package.metadata.verus]\nverify=false"),
+            &[]
+        ));
+        assert!(check(None, Some(&binary), &selected));
+        assert!(check(Some(&binary), Some(&binary), &[]));
+        assert!(!check(None, Some(&binary), &[]));
+        assert!(!check(Some(&binary), None, &selected));
+        for other in [
+            format!("{binary}\ntest=false"),
+            format!("[[bin]]\nname='{name}'"),
+            format!("[[bin]]\npath='{selected_path}'"),
+            format!("[[bin]]\nname=3\npath='{selected_path}'"),
+            format!("[lib]\npath='{selected_path}'"),
+            "[package]\nbuild='build.rs'".to_owned(),
+        ] {
+            assert!(!check(None, Some(&other), &selected), "{other}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1894,6 +2138,14 @@ mod tests {
             super::super::test_support::rust_rules("Widget", 0);
         }
     }
+
+    /// Cargo target registration.
+    mod classify_manifest {
+        #[test]
+        fn checks_the_target_source_and_verifier() {
+            super::super::test_support::manifest_rules("rti");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1991,6 +2243,17 @@ mod proptests {
             fn syntax_and_routing(ident in "T[a-z]{1,8}", number in proptest::num::u8::ANY) {
                 super::super::test_support::nominal_controls(&ident);
                 super::super::test_support::rust_rules(&ident, number);
+            }
+        }
+    }
+
+    /// Only the matching selected path may register a new Cargo binary.
+    mod classify_manifest {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(24))]
+            #[test]
+            fn target_identity(name in "tool[a-z]{1,10}") {
+                super::super::test_support::manifest_rules(&name);
             }
         }
     }
