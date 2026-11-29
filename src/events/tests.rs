@@ -51,7 +51,7 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant};
+    use super::super::test_support::{Run, mutant, report};
     use crate::Journal;
     use serde_json::{Value, json};
     use std::io;
@@ -465,6 +465,8 @@ mod journal {
                     io::ErrorKind::InvalidData
                 );
             }
+            let verified = report("source", "passed", json!([row]));
+            original.log.finish(&verified)?;
             row["detail"] = diagnostics;
             row["evidence"] = json!("proof");
             assert_eq!(
@@ -476,6 +478,8 @@ mod journal {
             );
             row["evidence"] = json!("structure");
             run.attest(&row)?;
+            let terminal = report("source", "passed", json!([row]));
+            run.log.finish(&terminal)?;
             Ok(())
         }
 
@@ -580,6 +584,507 @@ mod journal {
             }
             run.overwrite(&original, "")?;
             assert!(run.log.record("worker", None, &Value::Null).is_err());
+            Ok(())
+        }
+    }
+
+    mod finish {
+        use super::*;
+
+        #[test]
+        fn rejects_malformed_report_diagnostics() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            let oracle = mutant("M", json!("proof"), true);
+            run.attest(&oracle)?;
+            let mut result = report("tree", "passed", json!([oracle]));
+            for malformed in [Value::Null, json!(42), json!(""), json!("  ")] {
+                result["error"] = malformed;
+                let error = run.log.finish(&result).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.to_string(),
+                    "report diagnostic must be a nonblank string"
+                );
+            }
+            assert_eq!(run.rows()?.len(), 3);
+            Ok(())
+        }
+
+        #[test]
+        fn requires_a_diagnostic_to_withdraw_a_verdict_without_foundation() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            let oracle = mutant("M", json!("open"), false);
+            run.attest(&oracle)?;
+            let mut result = report("tree", "incomplete", json!([]));
+            assert!(run.log.finish(&result).is_err());
+            result["error"] = json!("restoration audit failed");
+            run.log.finish(&result)?;
+            Ok(())
+        }
+
+        #[test]
+        fn preserves_prior_receipts_when_an_incomplete_run_withdraws_all_claims() -> io::Result<()>
+        {
+            let run = Run::new("tree")?;
+            let oracle = mutant("M", json!("proof"), true);
+            run.attest(&oracle)?;
+            run.log
+                .record("foundation_passed", None, &json!(["verify", "build"]))?;
+            let mut result = report("tree", "incomplete", json!([]));
+            result["error"] = json!("final source attestation failed");
+            for checks in [
+                json!(["invented"]),
+                json!(["verify"]),
+                json!(["build", "verify"]),
+            ] {
+                result["foundation_checks"] = checks;
+                assert!(run.log.finish(&result).is_err());
+            }
+            result["foundation_checks"] = json!([]);
+            result["mutants"] = json!([oracle]);
+            assert!(run.log.finish(&result).is_err());
+            result["mutants"] = json!([]);
+            result["error"] = json!("  ");
+            assert!(run.log.finish(&result).is_err());
+            result["error"] = json!("final source attestation failed");
+            run.log.finish(&result)?;
+            assert!(
+                run.rows()?
+                    .iter()
+                    .any(|row| row["kind"] == "foundation_passed"
+                        && row["details"] == json!(["verify", "build"]))
+            );
+            assert!(
+                run.rows()?
+                    .iter()
+                    .any(|row| row["kind"] == "mutant_verdict" && row["mutant"] == "M")
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn completed_selections_can_name_unicode_git_refs_but_require_a_reference() -> io::Result<()>
+        {
+            for (status, selection, valid) in [
+                ("passed", "", false),
+                ("survived", " \t", false),
+                ("passed", "\u{2003}", true),
+                ("passed", "changed in src/with space.rs", true),
+                ("incomplete", "", true),
+            ] {
+                let run = Run::new("tree")?;
+                let evidence = if status == "survived" {
+                    json!("open")
+                } else {
+                    json!("proof")
+                };
+                let row = mutant("M", evidence, status != "survived");
+                run.attest(&row)?;
+                let mut value = report("tree", status, json!([row]));
+                value["selection"] = json!(selection);
+                assert_eq!(run.log.finish(&value).is_ok(), valid);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn corroborates_public_labels_before_publishing_or_replaying_a_pass() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            let base = mutant("M", json!({"suites":["killed","killed"]}), true);
+            run.attest(&base)?;
+            for (key, value) in [
+                ("unit", json!("survived")),
+                ("property", json!("survived")),
+                ("outcome", json!("proof")),
+                ("outcome", Value::Null),
+            ] {
+                let mut contradictory = base.clone();
+                contradictory[key] = value;
+                assert!(
+                    run.log
+                        .finish(&report("tree", "passed", json!([contradictory])))
+                        .is_err()
+                );
+            }
+            let mut row = base;
+            row["outcome"] = json!("suites");
+            row["unit"] = json!("killed");
+            row["property"] = json!("killed");
+            let expected = report("tree", "passed", json!([row]));
+            run.log.finish(&expected)?;
+            Ok(())
+        }
+
+        #[test]
+        fn publishes_the_attested_suite_roles_in_order() -> io::Result<()> {
+            for (unit, property) in [("killed", "survived"), ("survived", "killed")] {
+                let wire = json!({"suites":[unit, property]});
+                let proposed = mutant("M", wire, false);
+                let run = Run::new("tree")?;
+                let other = mutant("another", json!("proof"), true);
+                run.attest(&other)?;
+                run.attest(&proposed)?;
+                run.log
+                    .finish(&report("tree", "survived", json!([proposed, other])))?;
+                let rows = run.rows()?;
+                let projected: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row["kind"] == "mutant_result")
+                    .map(|row| &row["details"])
+                    .collect();
+                assert_eq!(projected, [&proposed, &other]);
+                let summary = rows.last().unwrap();
+                assert_eq!(summary["kind"], "run_finished");
+                assert_eq!(summary.get("mutant"), Some(&Value::Null));
+                assert_eq!(summary["details"].get("mutants"), None);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn superseded_run_preserves_historical_foundation_evidence_without_publishing_it()
+        -> io::Result<()> {
+            let run = Run::new("source")?;
+            let checks = json!(["cargo check", "cargo verus build"]);
+            let error = json!("superseded: source changed");
+            run.log.record("foundation_passed", None, &checks)?;
+            run.log.record("source_superseded", None, &error)?;
+            let mut report = report("source", "superseded", json!([]));
+            report["error"] = error;
+            let mut stale = report.clone();
+            stale["foundation_checks"] = checks.clone();
+            assert!(run.log.finish(&stale).is_err());
+            run.log.finish(&report)?;
+            assert_eq!(run.rows()?[1]["details"], checks);
+            Ok(())
+        }
+
+        #[test]
+        fn a_public_row_cannot_supply_missing_oracle_evidence() -> io::Result<()> {
+            let result = mutant("M", json!("proof"), true);
+            for field in ["evidence", "detail"] {
+                let run = Run::new("source")?;
+                let mut raw = result.clone();
+                raw.as_object_mut().unwrap().remove(field);
+                run.log.record("restored", Some("M"), &Value::Null)?;
+                run.reject_and_inject("mutant_verdict", Some("M"), &raw)?;
+                let before = run.rows()?;
+                assert!(
+                    run.log
+                        .finish(&report("source", "passed", json!([result])))
+                        .is_err()
+                );
+                assert_eq!(run.rows()?, before);
+            }
+            Ok(())
+        }
+        #[test]
+        fn requires_positive_run_scoped_foundation_evidence() -> io::Result<()> {
+            for checks in [
+                json!([null]),
+                json!([false]),
+                json!([""]),
+                json!(["  "]),
+                json!([]),
+            ] {
+                let run = Run::new("source")?;
+                let mut proposed = report("source", "passed", json!([]));
+                proposed["foundation_checks"] = checks.clone();
+                run.reject_and_inject("foundation_passed", None, &checks)?;
+                let before = run.rows()?;
+                assert!(run.log.finish(&proposed).is_err(), "accepted {checks}");
+                assert_eq!(run.rows()?, before);
+                let diagnostic = json!("superseded: updated source");
+                run.log.record("source_superseded", None, &diagnostic)?;
+                let mut aborted = report("source", "superseded", json!([]));
+                aborted["error"] = diagnostic;
+                assert!(
+                    run.log.finish(&aborted).is_err(),
+                    "invalid historical checks {checks}"
+                );
+            }
+            for duplicate in [false, true] {
+                let run = Run::new("source")?;
+                let checks = json!(["cargo check"]);
+                let mut proposed = report("source", "passed", json!([]));
+                proposed["foundation_checks"] = checks.clone();
+                let scope = if duplicate { None } else { Some("m") };
+                if duplicate {
+                    run.log.record("foundation_passed", None, &checks)?;
+                    run.log.record("foundation_passed", None, &checks)?;
+                } else {
+                    run.reject_and_inject("foundation_passed", scope, &checks)?;
+                }
+                assert!(run.log.finish(&proposed).is_err());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn confirms_the_source_change_before_supersession() -> io::Result<()> {
+            let run = Run::new("source")?;
+            let mut proposed = report("source", "superseded", json!([]));
+            proposed["error"] = json!("source changed");
+            assert!(run.log.finish(&proposed).is_err());
+            run.log
+                .record("source_superseded", None, &json!("source changed"))?;
+            let mut wrong = proposed.clone();
+            wrong["error"] = json!("other diagnostic");
+            assert!(run.log.finish(&wrong).is_err());
+            assert!(
+                run.log
+                    .finish(&report("source", "incomplete", json!([])))
+                    .is_err()
+            );
+            run.log.finish(&proposed)?;
+            Ok(())
+        }
+
+        #[test]
+        fn requires_each_oracle_field_to_match_the_public_result() -> io::Result<()> {
+            let run = Run::new("source")?;
+            let result = mutant("m", json!("proof"), true);
+            let mut observed = result.clone();
+            observed["oracle"] = json!("original witness");
+            run.attest(&observed)?;
+            let mut altered = observed.clone();
+            altered["oracle"] = json!("different witness");
+            for proposed in [&result, &altered] {
+                let terminal = report("source", "passed", json!([proposed]));
+                let error = run.log.finish(&terminal).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "oracle and final mutation evidence disagree"
+                );
+            }
+            run.log
+                .finish(&report("source", "passed", json!([observed])))?;
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_a_second_restoration_even_for_an_incomplete_report() -> io::Result<()> {
+            let result = mutant("m", json!("proof"), true);
+            let duplicate = Run::new("source")?;
+            duplicate.attest(&result)?;
+            duplicate.log.record("restored", Some("m"), &Value::Null)?;
+            assert!(
+                duplicate
+                    .log
+                    .finish(&report("source", "incomplete", json!([result])))
+                    .is_err()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn refuses_to_publish_over_earlier_results_or_damaged_framing() -> io::Result<()> {
+            use std::fs;
+            let run = Run::new("source")?;
+            let proof = mutant("m", json!("proof"), true);
+            run.attest(&proof)?;
+            run.log.record("activity", Some("m"), &proof)?;
+            run.log.record("other", None, &Value::Null)?;
+            let report = report("source", "passed", json!([proof]));
+            let rows = run.rows()?;
+            for (kind, scope, message) in [
+                (
+                    "mutant_result",
+                    json!("m"),
+                    "unexpected or mismatched projected mutant",
+                ),
+                ("mutant_result", Value::Null, "result missing mutant ID"),
+                ("run_finished", Value::Null, "unexpected terminal event"),
+            ] {
+                let mut damaged = rows.clone();
+                damaged[1]["kind"] = json!(kind);
+                damaged[1]["mutant"] = scope;
+                run.overwrite(&damaged, "\n")?;
+                let error = run.log.finish(&report).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), message);
+                assert_eq!(run.rows()?, damaged);
+            }
+
+            let file = run.dir.path().join("events.jsonl");
+            let concatenated = format!(
+                "{}{}\n{}\n{}\n{}\n",
+                rows[0], rows[1], rows[2], rows[3], rows[4]
+            );
+            fs::write(&file, &concatenated)?;
+            assert!(run.log.finish(&report).is_err());
+            assert_eq!(fs::read_to_string(&file)?, concatenated);
+            Ok(())
+        }
+        #[test]
+        fn confirms_prior_oracle_and_restoration_receipts() -> io::Result<()> {
+            let proof = mutant("m", json!("proof"), true);
+            let valid = report("tree", "passed", json!([proof]));
+            for stage in [
+                "no-restore",
+                "wrong-id",
+                "changed-detail",
+                "extra-restore",
+                "extra-verdict",
+                "wrong-foundation",
+            ] {
+                let run = Run::new("tree")?;
+                match stage {
+                    "no-restore" => run.log.record("mutant_verdict", Some("m"), &proof)?,
+                    "wrong-id" => {
+                        run.log.record("restored", Some("m"), &Value::Null)?;
+                        run.reject_and_inject(
+                            "mutant_verdict",
+                            Some("m"),
+                            &mutant("other", json!("proof"), true),
+                        )?;
+                    }
+                    "changed-detail" => {
+                        let mut observation = proof.clone();
+                        observation["detail"] = json!("other");
+                        run.attest(&observation)?;
+                    }
+                    "extra-restore" => {
+                        run.attest(&proof)?;
+                        run.log.record("restored", Some("other"), &Value::Null)?;
+                    }
+                    "extra-verdict" => {
+                        run.attest(&proof)?;
+                        run.attest(&mutant("other", json!("proof"), true))?;
+                    }
+                    _ => {
+                        run.attest(&proof)?;
+                        run.log
+                            .record("foundation_passed", None, &json!(["cargo check"]))?;
+                    }
+                }
+                assert!(run.log.finish(&valid).is_err());
+            }
+            let foreign = Run::new("tree")?;
+            foreign.log.record("activity", None, &Value::Null)?;
+            foreign.attest(&proof)?;
+            let mut mixed = foreign.rows()?;
+            mixed[1]["working_tree"] = json!("wrong tree");
+            foreign.overwrite(&mixed, "\n")?;
+            assert!(foreign.log.finish(&valid).is_err());
+
+            let sealed = Run::new("tree")?;
+            sealed
+                .log
+                .finish(&report("tree", "incomplete", json!([])))?;
+            let mut damaged = sealed.rows()?;
+            let mut extra = damaged[0].clone();
+            extra["kind"] = json!("unexpected");
+            extra["sequence"] = json!(damaged.len());
+            damaged.push(extra);
+            sealed.overwrite(&damaged, "\n")?;
+            assert!(
+                sealed
+                    .log
+                    .finish(&report("tree", "incomplete", json!([])))
+                    .is_err()
+            );
+
+            let source_only = Run::new("tree")?;
+            let mut foundation = report("tree", "passed", json!([]));
+            foundation["foundation_checks"] = json!(["cargo check"]);
+            source_only
+                .log
+                .record("foundation_passed", None, &foundation["foundation_checks"])?;
+            source_only.log.finish(&foundation)?;
+            assert_eq!(
+                source_only.rows()?.last().unwrap()["details"]["status"],
+                "passed"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_invalid_foundation_names_and_mutant_ids_before_io() -> io::Result<()> {
+            use std::fs;
+            let missing = Run::new("source")?;
+            fs::remove_file(missing.dir.path().join("events.jsonl"))?;
+            let mut terminal = report("source", "incomplete", json!([]));
+            let row = mutant("M", json!("proof"), true);
+            for invalid in [
+                json!([mutant(" ", json!("proof"), true)]),
+                json!([row, row]),
+            ] {
+                terminal["mutants"] = invalid;
+                let error = missing.log.finish(&terminal).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), "missing or duplicated mutation identity");
+            }
+            terminal["mutants"] = json!([]);
+            for name in [Value::Null, json!(1), json!(" ")] {
+                terminal["foundation_checks"] = json!([name]);
+                assert_eq!(
+                    missing.log.finish(&terminal).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            terminal["foundation_checks"] = json!(["cargo check"]);
+            assert_eq!(
+                missing.log.finish(&terminal).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn validates_report_evidence_before_publication() -> io::Result<()> {
+            let run = Run::new("a")?;
+            let empty = report("a", "incomplete", json!([]));
+            for key in [
+                "selection",
+                "mutants",
+                "foundation_checks",
+                "status",
+                "working_tree",
+            ] {
+                let mut missing = empty.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert_eq!(
+                    run.log.finish(&missing).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                let mut wrong = empty.clone();
+                wrong[key] = json!(123);
+                assert_eq!(
+                    run.log.finish(&wrong).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            let proof = mutant("m", json!("proof"), true);
+            let open = mutant("m", json!("open"), false);
+            let wrong = mutant("m", json!("proof"), false);
+            for invalid in [
+                report("a", "passed", json!([])),
+                report("b", "passed", json!([proof])),
+                report("a", "survived", json!([proof])),
+                report("a", "passed", json!([open])),
+                report("a", "passed", json!([wrong])),
+                report("a", "passed", json!([proof, proof])),
+                report("a", "passed", json!([mutant("", json!("proof"), true)])),
+            ] {
+                assert_eq!(
+                    run.log.finish(&invalid).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(run.rows()?.len(), 1);
+            }
+            let closed_run = Run::new("a")?;
+            closed_run.attest(&proof)?;
+            closed_run
+                .log
+                .finish(&report("a", "passed", json!([proof])))?;
+
+            let valid = report("a", "survived", json!([open]));
+            assert!(run.log.finish(&valid).is_err());
+            run.attest(&open)?;
+            run.log.finish(&valid)?;
+            assert!(run.log.finish(&valid).is_err());
+            assert_eq!(run.rows()?.last().unwrap()["details"]["status"], "survived");
             Ok(())
         }
     }

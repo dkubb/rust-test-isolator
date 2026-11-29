@@ -46,7 +46,7 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant};
+    use super::super::test_support::{Run, mutant, report};
     use crate::Journal;
     use proptest::prelude::*;
     use proptest::test_runner::FileFailurePersistence;
@@ -274,6 +274,8 @@ mod journal {
                 }
                 proof["closed"]=json!(true);
                 positive.attest(&proof)?;
+                let verified=report(&id,"passed",json!([proof]));
+                positive.log.finish(&verified)?;
                 prop_assert_eq!(run.log.record("restored",None,&json!({"path":&id})).unwrap_err().kind(),ErrorKind::InvalidData);
                 for detail in [Value::Null, json!("  "), json!({})] {
                     prop_assert_eq!(run.log.record("source_superseded",None,&detail).unwrap_err().kind(),ErrorKind::InvalidData);
@@ -291,6 +293,8 @@ mod journal {
                 prop_assert_eq!(run.log.record("mutant_verdict",Some(&id),&row).unwrap_err().kind(),ErrorKind::InvalidData);
                 row["evidence"]=json!("structure");
                 run.attest(&row)?;
+                let terminal=report(&id,"passed",json!([row]));
+                run.log.finish(&terminal)?;
             }
         }
         proptest! {
@@ -387,6 +391,309 @@ mod journal {
                 }
                 run.overwrite(&rows,"")?;
                 prop_assert!(run.log.record("extra",None,&Value::Null).is_err());
+            }
+        }
+    }
+
+    mod finish {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn partial_reports_publish_exact_foundation_evidence_or_withdraw_every_claim(name in "[a-z]{1,12}", diagnostic in "[A-Z]{1,12}", publish in any::<bool>()) {
+                let run = Run::new("tree")?;
+                let oracle = mutant("M", json!("proof"), true);
+                run.attest(&oracle)?;
+                let checks=json!([name]);
+                run.log.record("foundation_passed", None, &checks)?;
+                let mut result = report("tree","incomplete",json!([]));
+                result["error"] = json!(diagnostic);
+                result["foundation_checks"] = json!([format!("{name}! ")]);
+                prop_assert!(run.log.finish(&result).is_err());
+                result["foundation_checks"] = json!([]);
+                result["mutants"] = json!([oracle]);
+                prop_assert!(run.log.finish(&result).is_err());
+                if publish {
+                    result["foundation_checks"] = checks;
+                } else {
+                    result["mutants"] = json!([]);
+                }
+                run.log.finish(&result)?;
+            }
+
+            #[test]
+            fn completed_selections_preserve_git_reference_bytes(padding in "[ \t]{0,4}", legal in prop_oneof![Just(""),Just("\u{a0}"),Just("\u{2003}"),Just("ref")], killed in any::<bool>()) {
+                use std::io::ErrorKind;
+                let run=Run::new("tree")?;
+                let row=mutant("M",if killed {json!("proof")} else {json!("open")},killed);
+                run.attest(&row)?;
+                let mut value=report("tree",if killed {"passed"} else {"survived"},json!([row]));
+                let mut malformed=value.clone();
+                malformed["error"]=json!(&padding);
+                prop_assert_eq!(run.log.finish(&malformed).unwrap_err().kind(),ErrorKind::InvalidData);
+                value["selection"]=json!(format!("{padding}{legal}"));
+                let valid=!legal.is_empty();
+                prop_assert_eq!(run.log.finish(&value).is_ok(),valid);
+            }
+
+            #[test]
+            fn checks_each_optional_label_against_the_attested_evidence(unit in any::<bool>(), property in any::<bool>()) {
+                let name = |kill| if kill { "killed" } else { "survived" };
+                let status = if unit && property { "passed" } else { "survived" };
+                let base = mutant("M",json!({"suites":[name(unit),name(property)]}),unit && property);
+                for (key, actual, other) in [("unit",name(unit),name(!unit)),("property",name(property),name(!property)),("outcome","suites","structure")] {
+                    let run = Run::new("tree")?;
+                    run.attest(&base)?;
+                    let mut row=base.clone();
+                    row[key]=json!(other);
+                    prop_assert!(run.log.finish(&report("tree",status,json!([row]))).is_err());
+                    row[key]=json!(actual);
+                    let valid=report("tree",status,json!([row]));
+                    run.log.finish(&valid)?;
+                }
+            }
+
+            #[test]
+            fn publishes_the_observed_suite_results(unit_killed in any::<bool>(), property_killed in any::<bool>()) {
+                let unit = if unit_killed { "killed" } else { "survived" };
+                let property = if property_killed { "killed" } else { "survived" };
+                let expected = json!({"suites": [unit, property]});
+                let closed = unit_killed && property_killed;
+                let proposed = mutant("M", expected, closed);
+                let run = Run::new("tree")?;
+                let other = mutant("another", json!("proof"), true);
+                run.attest(&other)?;
+                run.attest(&proposed)?;
+                let terminal = report("tree", if closed { "passed" } else { "survived" }, json!([proposed, other]));
+                run.log.finish(&terminal)?;
+                let rows = run.rows()?;
+                let projected: Vec<_> = rows.iter()
+                    .filter(|row| row["kind"] == "mutant_result")
+                    .map(|row| &row["details"])
+                    .collect();
+                prop_assert_eq!(projected, [&proposed, &other]);
+                let summary = rows.last().unwrap();
+                prop_assert_eq!(&summary["kind"], "run_finished");
+                prop_assert_eq!(summary.get("mutant"), Some(&Value::Null));
+                prop_assert_eq!(summary["details"].get("mutants"), None);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn validates_foundation_names_and_mutant_ids_before_io(name in "[a-z]{1,32}", n in any::<i32>()) {
+                use std::{fs,io::ErrorKind};
+                let run=Run::new(&name)?;
+                fs::remove_file(run.dir.path().join("events.jsonl"))?;
+                let mut terminal=report(&name,"incomplete",json!([]));
+                let row=mutant(&name,json!("proof"),true);
+                for invalid in [json!([mutant(&" ".repeat(name.len()),json!("proof"),true)]),json!([row,row])] {
+                    terminal["mutants"]=invalid;
+                    let error=run.log.finish(&terminal).unwrap_err();
+                    prop_assert_eq!(error.kind(),ErrorKind::InvalidData);
+                    prop_assert_eq!(error.to_string(),"missing or duplicated mutation identity");
+                }
+                terminal["mutants"]=json!([]);
+                for invalid in [json!([&name,n]),json!([" ",&name]),json!([null])] {
+                    terminal["foundation_checks"]=invalid;
+                    prop_assert_eq!(run.log.finish(&terminal).unwrap_err().kind(),ErrorKind::InvalidData);
+                }
+                terminal["foundation_checks"]=json!([&name]);
+                prop_assert_eq!(run.log.finish(&terminal).unwrap_err().kind(),ErrorKind::NotFound);
+            }
+        }
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn binds_run_and_oracle_receipts_to_their_precise_scope(
+                id in "[a-z]{1,32}", number in any::<i64>(), flag in any::<bool>(),
+            ) {
+                let checks = json!([&id]);
+                for invalid in [json!([null]),json!([number]),json!([flag]),json!([" "]),json!([])] {
+                    let run = Run::new(&id)?;
+                    let mut proposed = report(&id,"passed",json!([]));
+                    proposed["foundation_checks"]=invalid.clone();
+                    run.reject_and_inject("foundation_passed",None,&invalid)?;
+                    let previous=run.rows()?;
+                    prop_assert!(run.log.finish(&proposed).is_err());
+                    prop_assert_eq!(run.rows()?,previous);
+                    run.log.record("source_superseded",None,&json!(&id))?;
+                    let mut aborted=report(&id,"superseded",json!([]));aborted["error"]=json!(&id);
+                    prop_assert!(run.log.finish(&aborted).is_err());
+                }
+                for duplicate in [true,false] {
+                    let run=Run::new(&id)?;
+                    let scope=if duplicate { None } else { Some(id.as_str()) };
+                    if duplicate {
+                        run.log.record("foundation_passed",None,&checks)?;
+                        run.log.record("foundation_passed",None,&checks)?;
+                    } else {
+                        run.reject_and_inject("foundation_passed",scope,&checks)?;
+                    }
+                    let mut proposed=report(&id,"passed",json!([]));
+                    proposed["foundation_checks"]=checks.clone();
+                    prop_assert!(run.log.finish(&proposed).is_err());
+                }
+                let revised=Run::new(&id)?;
+                let mut superseded=report(&id,"superseded",json!([]));
+                superseded["error"]=json!(&id);
+                prop_assert!(revised.log.finish(&superseded).is_err());
+                revised.log.record("foundation_passed",None,&checks)?;
+                revised.log.record("source_superseded",None,&json!(&id))?;
+                let mut stale=superseded.clone(); stale["foundation_checks"]=checks;
+                prop_assert!(revised.log.finish(&stale).is_err());
+                for conflicting in [json!(number), json!(format!("{id}: {number}"))] {
+                    let mut changed = superseded.clone();
+                    changed["error"] = conflicting;
+                    prop_assert!(revised.log.finish(&changed).is_err());
+                }
+                prop_assert!(revised.log.finish(&report(&id,"incomplete",json!([]))).is_err());
+                revised.log.finish(&superseded)?;
+                let observed=Run::new(&id)?;
+                let result=mutant(&id,json!("proof"),true);
+                for key in ["evidence", "detail"] {
+                    let missing=Run::new(&id)?;
+                    let mut raw=result.clone(); raw.as_object_mut().unwrap().remove(key);
+                    missing.log.record("restored",Some(&id),&Value::Null)?;
+                    missing.reject_and_inject("mutant_verdict",Some(&id),&raw)?;
+                    prop_assert!(missing.log.finish(&report(&id,"passed",json!([result]))).is_err());
+                }
+                let mut raw=result.clone();raw["extra"]=json!(number);
+                observed.attest(&raw)?;
+                prop_assert!(observed.log.finish(&report(&id,"passed",json!([result]))).is_err());
+                let twice=Run::new(&id)?;
+                twice.attest(&result)?;
+                twice.log.record("restored",Some(&id),&Value::Null)?;
+                prop_assert!(twice.log.finish(&report(&id,"incomplete",json!([result]))).is_err());
+            }
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn refuses_interior_projection_and_concatenated_records(id in "[a-z]{1,32}", detail in any::<i64>()) {
+                use std::{fs,io::ErrorKind};
+                let run = Run::new(&id)?;
+                let proof = mutant(&id, json!("proof"), true);
+                run.attest(&proof)?;
+                run.log.record("operation", Some(&id), &proof)?;
+                run.log.record("last", None, &json!(detail))?;
+                let proposal = report(&id, "passed", json!([proof]));
+                let rows = run.rows()?;
+                for (kind, scope, message) in [
+                    ("mutant_result",json!(&id),"unexpected or mismatched projected mutant"),
+                    ("mutant_result",Value::Null,"result missing mutant ID"),
+                    ("run_finished",Value::Null,"unexpected terminal event"),
+                ] {
+                    let mut projected = rows.clone();
+                    projected[1]["kind"] = json!(kind);
+                    projected[1]["mutant"] = scope;
+                    run.overwrite(&projected, "\n")?;
+                    let error = run.log.finish(&proposal).unwrap_err();
+                    prop_assert_eq!(error.kind(), ErrorKind::InvalidData);
+                    prop_assert_eq!(error.to_string(), message);
+                    prop_assert_eq!(run.rows()?, projected);
+                }
+                let combined = format!("{}{}\n{}\n{}\n{}\n",rows[0],rows[1],rows[2],rows[3],rows[4]);
+                let path = run.dir.path().join("events.jsonl");
+                fs::write(&path,&combined)?;
+                prop_assert!(run.log.finish(&proposal).is_err());
+                prop_assert_eq!(fs::read_to_string(path)?, combined);
+            }
+        }
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn checked_status_agrees_with_every_mutant(id in "[a-z]{1,12}", prefix in any::<bool>()) {
+                use std::io::ErrorKind;
+                let shape=Run::new(&id)?;
+                let mut proposal=report(&id,"incomplete",json!([]));
+                for key in ["selection","mutants","foundation_checks","status","working_tree"] {
+                    let mut damaged=proposal.clone();
+                    damaged[key]=json!(prefix);
+                    prop_assert_eq!(shape.log.finish(&damaged).unwrap_err().kind(),ErrorKind::InvalidData);
+                }
+                proposal["tool_metadata"]=json!({"context":&id,"sample":prefix});
+                shape.log.finish(&proposal)?;
+                let proof = mutant(&id,json!("proof"),true);
+                let reported = report("source","passed",json!([proof]));
+                let foreign = Run::new("source")?;
+                foreign.log.record("activity",None,&Value::Null)?;
+                foreign.attest(&proof)?;
+                let mut altered = foreign.rows()?;
+                altered[1]["run"] = json!(id);
+                foreign.overwrite(&altered,"\n")?;
+                prop_assert!(foreign.log.finish(&reported).is_err());
+
+                let sealed = Run::new("source")?;
+                let mut superseded = report("source","superseded",json!([]));
+                superseded["error"] = json!("superseded: changed source");
+                sealed.log.record("source_superseded", None, &superseded["error"])?;
+                sealed.log.finish(&superseded)?;
+                let mut rows = sealed.rows()?;
+                let mut appended = rows[0].clone();
+                appended["kind"] = json!("other");
+                appended["sequence"] = json!(rows.len());
+                rows.push(appended);
+                sealed.overwrite(&rows,"\n")?;
+                prop_assert!(sealed.log.finish(&superseded).is_err());
+
+                let foundation = Run::new("source")?;
+                let mut foundation_report = report("source","passed",json!([]));
+                foundation_report["foundation_checks"] = json!([id]);
+                prop_assert!(foundation.log.finish(&foundation_report).is_err());
+                foundation.log.record("foundation_passed",None,&json!([id]))?;
+                foundation.log.finish(&foundation_report)?;
+                for (restore, label, right_detail) in [(false,true,true),(true,false,true),(true,true,false)] {
+                    let trial = Run::new("source")?;
+                    let mut observed = proof.clone();
+                    if restore { trial.log.record("restored",Some(&id),&Value::Null)?; }
+                    if !label { observed["id"] = json!("other-id"); }
+                    if !right_detail { observed["detail"] = json!("other-detail"); }
+                    if label {
+                        trial.log.record("mutant_verdict",Some(&id),&observed)?;
+                    } else {
+                        trial.reject_and_inject("mutant_verdict",Some(&id),&observed)?;
+                    }
+                    prop_assert!(trial.log.finish(&reported).is_err());
+                }
+                for completed_verdict in [false,true] {
+                    let trial = Run::new("source")?;
+                    trial.attest(&proof)?;
+                    if completed_verdict { trial.attest(&mutant("other-id",json!("proof"),true))?; }
+                    else { trial.log.record("restored", Some("other-id"), &Value::Null)?; }
+                    prop_assert!(trial.log.finish(&reported).is_err());
+                    let mut partial = report("source","incomplete",json!([proof]));
+                    if completed_verdict {
+                        prop_assert!(trial.log.finish(&partial).is_err());
+                        partial["error"] = json!("restoration audit failed");
+                    }
+                    trial.log.finish(&partial)?;
+                    let partial_records = trial.rows()?; prop_assert_eq!(&partial_records.last().unwrap()["details"]["status"], "incomplete");
+                }
+                for (unit,property) in [(false,false),(false,true),(true,false),(true,true)] {
+                    let killed = unit && property;
+                    let label = |caught| if caught { "killed" } else { "survived" };
+                    let evidence = json!({"suites":[label(unit),label(property)]});
+                    let result = mutant(&id,evidence.clone(),killed);
+                    let run = Run::new("source")?;
+                    for invalid in [
+                        report("source",if killed {"survived"} else {"passed"},json!([result])),
+                        report("different","incomplete",json!([])),
+                        report("source","incomplete",json!([mutant(&id,evidence.clone(),!killed)])),
+                        report("source","incomplete",json!([result,result])),
+                        report("source","incomplete",json!([mutant("",evidence,killed)])),
+                        report("source","passed",json!([])),
+                    ] { prop_assert!(run.log.finish(&invalid).is_err()); }
+                    let mut entries = vec![result];
+                    if prefix { entries.insert(0,mutant("other-id",json!("structure"),true)); }
+                    for observation in &entries { run.attest(observation)?; }
+                    let accepted = report("source",if killed {"passed"} else {"survived"},json!(entries));
+                    run.log.finish(&accepted)?;
+                    let finished_records = run.rows()?; prop_assert_eq!(&finished_records.last().unwrap()["details"]["status"], &accepted["status"]);
+                }
             }
         }
     }

@@ -31,6 +31,39 @@ impl Run {
         Ok(Self { dir, log })
     }
 
+    /// Check the producer rejects this receipt, then simulate external receipt corruption.
+    pub(super) fn reject_and_inject(
+        &self,
+        kind: &str,
+        mutant: Option<&str>,
+        details: &Value,
+    ) -> io::Result<()> {
+        let mut rows = self.rows()?;
+        match self.log.record(kind, mutant, details) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "invalid receipt yielded {other:?}"
+                )));
+            }
+        }
+        if self.rows()? != rows {
+            return Err(io::Error::other(
+                "the rejected receipt modified the journal",
+            ));
+        }
+        let mut raw = rows
+            .first()
+            .cloned()
+            .ok_or_else(|| io::Error::other("missing test header"))?;
+        raw["sequence"] = json!(rows.len());
+        raw["kind"] = json!(kind);
+        raw["mutant"] = json!(mutant);
+        raw["details"] = details.clone();
+        rows.push(raw);
+        self.overwrite(&rows, "\n")
+    }
+
     /// Reads nonempty JSON records including the terminal event.
     pub(super) fn rows(&self) -> io::Result<Vec<Value>> {
         fs::read_to_string(self.dir.path().join("events.jsonl"))?
@@ -56,6 +89,14 @@ impl Run {
         self.log.record("restored", id, &Value::Null)?;
         self.log.record("mutant_verdict", id, result)
     }
+}
+
+/// A proposed report with an explicit source and per-mutant proof/test evidence.
+pub(super) fn report(tree: &str, status: &str, mutants: Value) -> Value {
+    let mut value =
+        json!({"working_tree":tree, "selection":"HEAD", "status":status, "foundation_checks":[]});
+    value["mutants"] = mutants;
+    value
 }
 
 /// One completed mutant in the report.

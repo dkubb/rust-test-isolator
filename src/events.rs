@@ -76,6 +76,103 @@ struct Entry {
     details: Value,
 }
 
+/// Public run status accepted at the journal boundary.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    /// Every obligation closed.
+    Passed,
+    /// At least one mutant remains open.
+    Survived,
+    /// Execution stopped without complete evidence.
+    Incomplete,
+    /// The watched source changed during execution.
+    Superseded,
+}
+
+vstd::prelude::verus! {
+    /// Makes the external wire enum available to the proof.
+    #[expect(dead_code, reason = "the proxy exists only for Verus")]
+    #[verifier::external_type_specification]
+    struct ExStatus(Status);
+
+    /// The three realizable conclusions across checked obligations.
+    #[derive(Clone, Copy)]
+    enum EvidenceSummary {
+        /// No mutant or foundation check contributed evidence.
+        Empty,
+        /// At least one obligation was checked and every mutant closed.
+        Closed,
+        /// At least one mutant remains open.
+        Open,
+    }
+
+    /// Record a first receipt and retain that original witness on every duplicate.
+    fn record_once<T>(slot: &mut Option<T>, receipt: T) -> (stored: bool)
+        ensures
+            stored == ((*vstd::prelude::old(slot)) is None),
+            *final(slot) == if stored { Some(receipt) } else { *vstd::prelude::old(slot) },
+    {
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(receipt);
+            true
+        }
+    }
+
+    impl Status {
+        /// A pass has positive evidence and no survivors; a survivor report has an open mutant.
+        const fn permits(&self, summary: EvidenceSummary) -> (permitted: bool)
+            ensures
+                permitted == match *self {
+                    Self::Passed => summary is Closed,
+                    Self::Survived => summary is Open,
+                    Self::Incomplete => true,
+                    Self::Superseded => summary is Empty,
+                },
+        {
+            match *self {
+                Self::Passed => matches!(summary, EvidenceSummary::Closed),
+                Self::Survived => matches!(summary, EvidenceSummary::Open),
+                Self::Incomplete => true,
+                Self::Superseded => matches!(summary, EvidenceSummary::Empty),
+            }
+        }
+
+        /// A diagnosed unsuccessful run may withdraw the complete set of active claims.
+        const fn withdraws(&self, empty: bool, diagnosed: bool) -> (withdrawn: bool)
+            ensures
+                withdrawn == (empty && diagnosed && (self is Incomplete || self is Superseded)),
+        {
+            empty && diagnosed && matches!(self, Self::Incomplete | Self::Superseded)
+        }
+    }
+}
+
+/// A checked terminal report, retaining the original wire values for exact projection.
+struct Report<'run> {
+    /// Declared conclusion checked against the evidence.
+    status: Status,
+    /// Public fields to preserve, including optional diagnostics and tool metadata.
+    fields: &'run serde_json::Map<String, Value>,
+    /// Unique mutant IDs paired with their complete public rows in execution order.
+    mutants: Vec<(&'run str, &'run Value)>,
+    /// Checks that must match the earlier foundation receipt.
+    foundation_checks: &'run [Value],
+}
+
+/// A mutation verdict recorded by the runtime.
+#[derive(serde::Deserialize)]
+struct Observation<'run> {
+    /// Runner-assigned identity in this working tree.
+    id: &'run str,
+    /// Proof, test or lint evidence supporting this conclusion.
+    evidence: crate::CheckEvidence,
+    /// Public result cross-checked against the verified decision rule.
+    closed: bool,
+}
+
 /// Decode exactly one complete JSON Lines record while preserving underlying read errors.
 fn decode_entry(line: &str) -> io::Result<Entry> {
     if !line.ends_with('\n') {
@@ -87,6 +184,222 @@ fn decode_entry(line: &str) -> io::Result<Entry> {
         return Err(invalid("missing field `mutant`"));
     }
     serde_json::from_str(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Evidence accumulated before RTI projects the public report.
+#[derive(Default)]
+struct Receipts {
+    /// A restored mutation is awaiting its oracle until its value becomes present.
+    #[expect(
+        clippy::absolute_paths,
+        reason = "the map is private to the receipt fold"
+    )]
+    mutants: alloc::collections::BTreeMap<String, Option<Value>>,
+    /// Independent checks on declaration-only changes.
+    foundation: Option<Value>,
+    /// Diagnostic from an observed source change that superseded this run.
+    source_change: Option<Value>,
+}
+
+impl Receipts {
+    /// Advance a mutation from restored to observed, preserving unique identities.
+    fn observe(&mut self, entry: Entry) -> io::Result<()> {
+        if entry.kind != START {
+            check_activity(&entry.kind, entry.mutant.as_deref(), &entry.details)?;
+        }
+        match entry.kind.as_str() {
+            "restored" => {
+                let id = entry
+                    .mutant
+                    .ok_or_else(|| invalid("restoration missing mutant ID"))?;
+                if self.mutants.insert(id, None).is_some() {
+                    return Err(invalid("duplicate restoration"));
+                }
+            }
+            "mutant_verdict" => {
+                let id = entry
+                    .mutant
+                    .ok_or_else(|| invalid("verdict missing mutant ID"))?;
+                let state = self
+                    .mutants
+                    .get_mut(&id)
+                    .ok_or_else(|| invalid("verdict missing prior restoration"))?;
+                if !record_once(state, entry.details) {
+                    return Err(invalid("duplicate oracle verdict"));
+                }
+            }
+            "foundation_passed" | "source_superseded" => {
+                let receipt = if entry.kind == "source_superseded" {
+                    &mut self.source_change
+                } else {
+                    &mut self.foundation
+                };
+                if !record_once(receipt, entry.details) {
+                    return Err(invalid("duplicate run receipt"));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Corroborate every published raw observation; RTI may add production metadata.
+    fn confirm(mut self, report: &Report<'_>) -> io::Result<()> {
+        let superseded = matches!(report.status, Status::Superseded);
+        let empty = report.mutants.is_empty() && report.foundation_checks.is_empty();
+        let diagnosed = report
+            .fields
+            .get("error")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.trim().is_empty());
+        let active_checks = if report.status.withdraws(empty, diagnosed) {
+            None
+        } else {
+            self.foundation
+        };
+        if report.foundation_checks
+            != active_checks
+                .as_ref()
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice)
+        {
+            return Err(invalid("foundation receipt disagrees with report"));
+        }
+        match (superseded, self.source_change) {
+            (true, Some(diagnostic)) if report.fields.get("error") == Some(&diagnostic) => {}
+            (false, None) => {}
+            _ => return Err(invalid("report disagrees with source supersession receipt")),
+        }
+        for &(id, row) in &report.mutants {
+            let observed = self
+                .mutants
+                .remove(id)
+                .flatten()
+                .ok_or_else(|| invalid("missing oracle verdict"))?;
+            let fields = observed
+                .as_object()
+                .ok_or_else(|| invalid("malformed oracle verdict"))?;
+            if fields
+                .iter()
+                .any(|(key, value)| row.get(key) != Some(value))
+            {
+                return Err(invalid("oracle and final mutation evidence disagree"));
+            }
+        }
+        if matches!(report.status, Status::Passed | Status::Survived) && !self.mutants.is_empty() {
+            return Err(invalid("completed report omitted a restoration or verdict"));
+        }
+        if !diagnosed && self.mutants.values().any(Option::is_some) {
+            return Err(invalid("report omitted a verdict without a diagnostic"));
+        }
+        Ok(())
+    }
+}
+
+/// Check any published outcome or suite labels against the original typed evidence.
+fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
+    use serde::Deserialize as _;
+
+    let (outcome, suites) = evidence.report_labels();
+    if row
+        .get("outcome")
+        .is_some_and(|tag| tag.as_str() != Some(outcome))
+    {
+        return Err(invalid("outcome label disagrees with oracle evidence"));
+    }
+    if row
+        .get("unit")
+        .map(crate::UnitOutcome::deserialize)
+        .transpose()?
+        .is_some_and(|unit| Some(unit) != suites.map(|(expected, _)| expected))
+    {
+        return Err(invalid("unit label disagrees with oracle evidence"));
+    }
+    if row
+        .get("property")
+        .map(crate::PropertyOutcome::deserialize)
+        .transpose()?
+        .is_some_and(|property| Some(property) != suites.map(|(_, expected)| expected))
+    {
+        return Err(invalid("property label disagrees with oracle evidence"));
+    }
+    Ok(())
+}
+
+/// Validate each recognized receipt before publishing it or admitting it during replay.
+/// Other nonblank activity names carry telemetry and confer no evidence.
+fn check_activity(kind: &str, mutant: Option<&str>, details: &Value) -> io::Result<()> {
+    use serde::Deserialize as _;
+
+    if kind.trim().is_empty() || matches!(kind, START | "mutant_result" | "run_finished") {
+        return Err(invalid("invalid activity name"));
+    }
+    if mutant.is_some_and(|id| id.trim().is_empty()) {
+        return Err(invalid("empty mutation identity"));
+    }
+    match kind {
+        "restored" | "mutant_verdict" if mutant.is_none() => Err(invalid("missing mutant ID")),
+        "mutant_verdict" => {
+            if details.get("id").and_then(Value::as_str) != mutant {
+                return Err(invalid("mismatched oracle verdict"));
+            }
+            let supplied = details
+                .get("evidence")
+                .ok_or_else(|| invalid("missing oracle evidence"))?;
+            let evidence = crate::CheckEvidence::deserialize(supplied)?;
+            check_labels(details, evidence)?;
+            if details
+                .get("closed")
+                .is_some_and(|claim| claim.as_bool() != Some(evidence.closed()))
+            {
+                return Err(invalid("oracle closure disagrees with its evidence"));
+            }
+            match details.get("detail") {
+                Some(witness) if witness.as_str().is_some_and(|text| !text.trim().is_empty()) => {
+                    Ok(())
+                }
+                Some(witness) if witness.as_object().is_some_and(|fields| !fields.is_empty()) => {
+                    Ok(())
+                }
+                Some(witness)
+                    if matches!(evidence, crate::CheckEvidence::Structure)
+                        && witness.as_array().is_some_and(|diagnostics| {
+                            !diagnostics.is_empty()
+                                && diagnostics.iter().all(|entry| {
+                                    entry.as_object().is_some_and(|record| !record.is_empty())
+                                })
+                        }) =>
+                {
+                    Ok(())
+                }
+                _ => Err(invalid("missing oracle witness")),
+            }
+        }
+        "source_superseded" | "foundation_passed" if mutant.is_some() => {
+            Err(invalid("mutant-scoped run receipt"))
+        }
+        "source_superseded" if details.as_str().is_none_or(|text| text.trim().is_empty()) => {
+            Err(invalid("missing supersession diagnostic"))
+        }
+        "foundation_passed" if foundation_checks(details)?.is_empty() => {
+            Err(invalid("empty foundation receipt"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate the source-independent check names shared by receipts and terminal reports.
+fn foundation_checks(value: &Value) -> io::Result<&[Value]> {
+    let checks = value
+        .as_array()
+        .ok_or_else(|| invalid("invalid foundation check list"))?;
+    if checks
+        .iter()
+        .any(|check| check.as_str().is_none_or(|name| name.trim().is_empty()))
+    {
+        return Err(invalid("invalid foundation check name"));
+    }
+    Ok(checks)
 }
 
 /// Marks an inconsistent event stream or a malformed report.
@@ -176,101 +489,37 @@ impl Journal {
     /// # Errors
     /// Returns an error for reserved event names, completed runs or persistence failures.
     pub fn record(&self, kind: &str, mutant: Option<&str>, details: &Value) -> io::Result<()> {
-        use serde::Deserialize as _;
-
-        if kind.trim().is_empty() || matches!(kind, START | "mutant_result" | "run_finished") {
-            return Err(invalid("invalid activity name"));
-        }
-        if mutant.is_some_and(|id| id.trim().is_empty()) {
-            return Err(invalid("empty mutation identity"));
-        }
-        match kind {
-            "restored" | "mutant_verdict" if mutant.is_none() => Err(invalid("missing mutant ID")),
-            "mutant_verdict" => {
-                if details.get("id").and_then(Value::as_str) != mutant {
-                    return Err(invalid("mismatched oracle verdict"));
-                }
-                let supplied = details
-                    .get("evidence")
-                    .ok_or_else(|| invalid("missing oracle evidence"))?;
-                let evidence = crate::CheckEvidence::deserialize(supplied)?;
-                let (outcome, suites) = evidence.report_labels();
-                if details
-                    .get("outcome")
-                    .is_some_and(|tag| tag.as_str() != Some(outcome))
-                {
-                    return Err(invalid("outcome label disagrees with oracle evidence"));
-                }
-                if details
-                    .get("unit")
-                    .map(crate::UnitOutcome::deserialize)
-                    .transpose()?
-                    .is_some_and(|unit| Some(unit) != suites.map(|(expected, _)| expected))
-                {
-                    return Err(invalid("unit label disagrees with oracle evidence"));
-                }
-                if details
-                    .get("property")
-                    .map(crate::PropertyOutcome::deserialize)
-                    .transpose()?
-                    .is_some_and(|property| Some(property) != suites.map(|(_, expected)| expected))
-                {
-                    return Err(invalid("property label disagrees with oracle evidence"));
-                }
-                if details
-                    .get("closed")
-                    .is_some_and(|claim| claim.as_bool() != Some(evidence.closed()))
-                {
-                    return Err(invalid("oracle closure disagrees with its evidence"));
-                }
-                match details.get("detail") {
-                    Some(witness)
-                        if witness.as_str().is_some_and(|text| !text.trim().is_empty()) =>
-                    {
-                        Ok(())
-                    }
-                    Some(witness)
-                        if witness.as_object().is_some_and(|fields| !fields.is_empty()) =>
-                    {
-                        Ok(())
-                    }
-                    Some(witness)
-                        if matches!(evidence, crate::CheckEvidence::Structure)
-                            && witness.as_array().is_some_and(|diagnostics| {
-                                !diagnostics.is_empty()
-                                    && diagnostics.iter().all(|entry| {
-                                        entry.as_object().is_some_and(|record| !record.is_empty())
-                                    })
-                            }) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(invalid("missing oracle witness")),
-                }
-            }
-            "source_superseded" | "foundation_passed" if mutant.is_some() => {
-                Err(invalid("mutant-scoped run receipt"))
-            }
-            "source_superseded" if details.as_str().is_none_or(|text| text.trim().is_empty()) => {
-                Err(invalid("missing supersession diagnostic"))
-            }
-            "foundation_passed" => {
-                let checks = details
-                    .as_array()
-                    .filter(|checks| !checks.is_empty())
-                    .ok_or_else(|| invalid("empty foundation receipt"))?;
-                if checks
-                    .iter()
-                    .any(|check| check.as_str().is_none_or(|name| name.trim().is_empty()))
-                {
-                    return Err(invalid("invalid foundation check name"));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }?;
+        check_activity(kind, mutant, details)?;
         let (mut file, sequence) = self.writer()?;
         self.append(&mut file, sequence, kind, mutant, details)
+    }
+
+    /// Commits the final report. Each mutant gets an individual evidence record.
+    /// Completion checks the order and uniqueness of every receipt, including for an
+    /// incomplete report. A contradictory history cannot attest a result.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid report, a finished run or an I/O failure.
+    pub fn finish(&self, report: &Value) -> io::Result<()> {
+        let checked = self.check_report(report)?;
+        let (mut file, mut sequence) = self.writer()?;
+        self.check_receipts(&mut file, &checked)?;
+        let mut projection = Vec::new();
+        for &(id, mutant) in &checked.mutants {
+            self.append(&mut projection, sequence, "mutant_result", Some(id), mutant)?;
+            sequence = next(sequence)?;
+        }
+        let mut summary = checked.fields.clone();
+        summary.remove("mutants");
+        self.append(
+            &mut projection,
+            sequence,
+            "run_finished",
+            None,
+            &Value::Object(summary),
+        )?;
+        file.write_all(&projection)?;
+        file.sync_data()
     }
 
     /// Binds an entry to this run, source and physical header position.
@@ -295,6 +544,116 @@ impl Journal {
         } else {
             Err(invalid("inconsistent journal sequence or identity"))
         }
+    }
+
+    /// Check the locked run's complete input stream before publishing its first result.
+    fn check_receipts(&self, file: &mut File, report: &Report<'_>) -> io::Result<()> {
+        use std::io::{BufRead as _, BufReader, Seek as _};
+
+        file.rewind()?;
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut expected = 0;
+        let mut receipts = Receipts::default();
+        while reader.read_line(&mut line)? != 0 {
+            let entry = decode_entry(&line)?;
+            if entry.sequence != expected {
+                return Err(invalid("noncontiguous journal sequence"));
+            }
+            self.check_entry(&entry, expected == 0)?;
+            match entry.kind.as_str() {
+                "mutant_result" => {
+                    let message = if entry.mutant.is_some() {
+                        "unexpected or mismatched projected mutant"
+                    } else {
+                        "result missing mutant ID"
+                    };
+                    return Err(invalid(message));
+                }
+                "run_finished" => return Err(invalid("unexpected terminal event")),
+                _ => receipts.observe(entry)?,
+            }
+            expected = next(expected)?;
+            line.clear();
+        }
+        if expected == 0 {
+            return Err(invalid("missing journal header"));
+        }
+        receipts.confirm(report)
+    }
+    /// Checks the reported verdict against the independently recorded mutant evidence.
+    fn check_report<'run>(&self, value: &'run Value) -> io::Result<Report<'run>> {
+        use alloc::collections::BTreeSet;
+        use serde::Deserialize as _;
+
+        let fields = value
+            .as_object()
+            .ok_or_else(|| invalid("report must be an object"))?;
+        if fields.get("working_tree").and_then(Value::as_str) != Some(&self.identity.working_tree) {
+            return Err(invalid("report source differs from the journal"));
+        }
+        let selection = fields
+            .get("selection")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("missing report selection"))?;
+        let status = Status::deserialize(
+            fields
+                .get("status")
+                .ok_or_else(|| invalid("missing report status"))?,
+        )?;
+        if fields.get("error").is_some_and(|error| {
+            error
+                .as_str()
+                .is_none_or(|message| message.trim().is_empty())
+        }) {
+            return Err(invalid("report diagnostic must be a nonblank string"));
+        }
+        // Git accepts refs composed of non-ASCII whitespace. A rejected ref must still be journaled.
+        if matches!(status, Status::Passed | Status::Survived) && selection.trim_ascii().is_empty()
+        {
+            return Err(invalid("completed report has an empty selection"));
+        }
+        let rows = fields
+            .get("mutants")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("report requires a mutants array"))?;
+        let checks = foundation_checks(
+            fields
+                .get("foundation_checks")
+                .ok_or_else(|| invalid("missing foundation checks"))?,
+        )?;
+        let mut summary = if rows.is_empty() && checks.is_empty() {
+            EvidenceSummary::Empty
+        } else {
+            EvidenceSummary::Closed
+        };
+        let mut seen = BTreeSet::new();
+        let mut mutants = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mutant = Observation::deserialize(row)?;
+            if mutant.id.trim().is_empty() || !seen.insert(mutant.id) {
+                return Err(invalid("missing or duplicated mutation identity"));
+            }
+            if mutant.closed != mutant.evidence.closed() {
+                return Err(invalid("mutation closure disagrees with its evidence"));
+            }
+            check_labels(row, mutant.evidence)?;
+            if !mutant.closed {
+                summary = EvidenceSummary::Open;
+            }
+            mutants.push((mutant.id, row));
+        }
+        if !status.permits(summary) {
+            return Err(invalid(
+                "reported status disagrees with the recorded evidence",
+            ));
+        }
+        Ok(Report {
+            status,
+            fields,
+            mutants,
+            foundation_checks: checks,
+        })
     }
 
     /// Acquires the exclusive lock and reads the previous event under that lock.
@@ -336,7 +695,7 @@ impl Journal {
     /// Writes a single newline-terminated JSON record before releasing the caller’s lock.
     fn append(
         &self,
-        file: &mut File,
+        file: &mut impl io::Write,
         sequence: u64,
         kind: &str,
         mutant: Option<&str>,
