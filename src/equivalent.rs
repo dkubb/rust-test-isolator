@@ -512,6 +512,155 @@ pub fn check(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> Resu
     ))
 }
 
+/// A mutation that must be reassessed because its policy was added, updated or removed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PolicyCase {
+    /// Exact substitution from the working inventory.
+    pub candidate: super::mutation::Candidate,
+    /// An added or updated claim must actually produce evidence from its named lint.
+    pub expects_lint: bool,
+}
+
+/// Join every changed or removed claim to a uniquely identified live substitution.
+///
+/// # Errors
+/// Returns an error if the requested policy differs from working source or a claim cannot be matched.
+#[inline]
+pub fn changed(
+    root: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    working: Option<&str>,
+    inventory: &[super::mutation::Candidate],
+) -> Result<Vec<PolicyCase>> {
+    replay(before, after, working, inventory, |candidate, expected| {
+        matches_original(root, candidate, expected)
+    })
+}
+
+/// Reassess policy claims against the exact unfiltered source captured for the foreground run.
+///
+/// # Errors
+/// Fails if a reviewed substitution or its source no longer matches the captured checkout.
+#[inline]
+pub fn changed_at(
+    checkout: &super::checkout::Checkout,
+    before: Option<&str>,
+    after: Option<&str>,
+    inventory: &[super::mutation::Candidate],
+) -> Result<Vec<PolicyCase>> {
+    let policy = checkout
+        .working_file(Path::new(CONFIG))
+        .map_err(anyhow::Error::msg)?;
+    let working = policy.as_deref().map(str::from_utf8).transpose()?;
+    replay(before, after, working, inventory, |candidate, expected| {
+        let source = checkout
+            .working_blob(&candidate.file)
+            .map_err(anyhow::Error::msg)?;
+        Ok(source.is_some_and(|(id, bytes)| {
+            id == expected
+                && bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
+        }))
+    })
+}
+
+/// Join both ends of every changed claim using the caller's source of Git identities.
+fn replay(
+    before: Option<&str>,
+    after: Option<&str>,
+    working: Option<&str>,
+    inventory: &[super::mutation::Candidate],
+    matches_source: impl Fn(&super::mutation::Candidate, &str) -> Result<bool>,
+) -> Result<Vec<PolicyCase>> {
+    extern crate alloc;
+    use super::mutation::Candidate;
+    use alloc::collections::BTreeMap;
+
+    /// Reject duplicate identifiers before comparing the two sets of reviewed claims.
+    fn entries(text: Option<&str>) -> Result<BTreeMap<String, Rule>> {
+        let mut rules = BTreeMap::new();
+        if let Some(document) = text {
+            for rule in toml::from_str::<Policies>(document)?.equivalent {
+                let id = rule.id.clone();
+                ensure!(
+                    rules.insert(id, rule).is_none(),
+                    "duplicate equivalence policy ID"
+                );
+            }
+        }
+        Ok(rules)
+    }
+
+    /// A stale or reused ID must never silently retarget an old review decision.
+    fn bind(
+        rule: &Rule,
+        inventory: &[Candidate],
+        matches_source: &impl Fn(&Candidate, &str) -> Result<bool>,
+    ) -> Result<Candidate> {
+        let mut matches = inventory.iter().filter(|entry| entry.id == rule.id);
+        let entry = matches.next().with_context(|| {
+            format!(
+                "reviewed mutant {} is absent from the working inventory",
+                rule.id
+            )
+        })?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous reviewed mutant {}",
+            rule.id
+        );
+        entry.validate().map_err(anyhow::Error::msg)?;
+        ensure!(
+            entry.file == rule.file
+                && entry.start == rule.start
+                && entry.original == rule.original
+                && entry.replacement == rule.replacement,
+            "reviewed substitution no longer matches {}",
+            rule.id
+        );
+        ensure!(
+            matches_source(entry, &rule.source_blob)?,
+            "stale source blob for reviewed mutant {}",
+            rule.id
+        );
+        ensure!(
+            !rule.justification.trim().is_empty(),
+            "missing equivalence justification for {}",
+            rule.id
+        );
+        Ok(entry.clone())
+    }
+
+    ensure!(
+        after == working,
+        "working equivalence policy differs from the requested change"
+    );
+    let mut old = entries(before)?;
+    let mut cases = Vec::new();
+    for (id, rule) in entries(after)? {
+        if let Some(prior) = old.remove(&id) {
+            if prior == rule {
+                continue;
+            }
+            // A changed rationale/tool must still address the exact substitution reviewed previously.
+            bind(&prior, inventory, &matches_source)?;
+        }
+        cases.push(PolicyCase {
+            candidate: bind(&rule, inventory, &matches_source)?,
+            expects_lint: true,
+        });
+    }
+    for rule in old.into_values() {
+        cases.push(PolicyCase {
+            candidate: bind(&rule, inventory, &matches_source)?,
+            expects_lint: false,
+        });
+    }
+    ensure!(!cases.is_empty(), "no changed equivalence claims to replay");
+    Ok(cases)
+}
+
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]

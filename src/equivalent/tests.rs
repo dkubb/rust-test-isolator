@@ -232,3 +232,120 @@ mod check {
         Ok(())
     }
 }
+
+mod changed {
+    use super::super::changed;
+    use crate::equivalent::test_support::Trial;
+    use anyhow::{Result, ensure};
+    use core::slice::from_ref;
+    use std::fs;
+
+    #[test]
+    fn replays_the_exact_claim_on_addition_replacement_and_removal() -> Result<()> {
+        let trial = Trial::new()?;
+        let document = fs::read_to_string(trial.root().join(".rti-equivalents.toml"))?;
+        let revised = document.replace("approved fixture substitution", "revised argument");
+        let candidate = trial.candidate();
+        let live = from_ref(candidate);
+        for (before, after, expects) in [
+            (None, Some(document.as_str()), true),
+            (Some(document.as_str()), Some(revised.as_str()), true),
+            (Some(document.as_str()), None, false),
+        ] {
+            let cases = changed(trial.root(), before, after, after, live)?;
+            let [case] = <[_; 1]>::try_from(cases).map_err(|unexpected| {
+                anyhow::anyhow!("expected one replay, found {}", unexpected.len())
+            })?;
+            ensure!(case.candidate.id == candidate.id && case.expects_lint == expects);
+        }
+        ensure!(
+            changed(
+                trial.root(),
+                Some(&document),
+                Some(&document),
+                Some(&document),
+                live
+            )
+            .is_err()
+        );
+        ensure!(changed(trial.root(), None, Some(&document), None, live).is_err());
+        ensure!(changed(trial.root(), None, Some(&document), Some(&document), &[]).is_err());
+        let mut invalid = candidate.clone();
+        "bad".clone_into(&mut invalid.campaign);
+        ensure!(
+            changed(
+                trial.root(),
+                None,
+                Some(&document),
+                Some(&document),
+                from_ref(&invalid)
+            )
+            .is_err()
+        );
+        "rust".clone_into(&mut invalid.campaign);
+        "def".clone_into(&mut invalid.original);
+        let forged = document.replace("abc", "def");
+        ensure!(
+            changed(
+                trial.root(),
+                None,
+                Some(&forged),
+                Some(&forged),
+                from_ref(&invalid)
+            )
+            .is_err()
+        );
+        let stale = document.replace("start=7", "start=8");
+        ensure!(
+            changed(
+                trial.root(),
+                Some(&stale),
+                Some(&document),
+                Some(&document),
+                live
+            )
+            .is_err()
+        );
+        let duplicate = format!("{document}\n{document}");
+        ensure!(changed(trial.root(), None, Some(&duplicate), Some(&duplicate), live).is_err());
+        Ok(())
+    }
+}
+
+mod changed_at {
+    use super::super::changed_at;
+    use crate::{checkout::Checkout, equivalent::test_support::Trial};
+    use anyhow::{Result, ensure};
+    use core::slice::from_ref;
+    use std::fs;
+
+    #[test]
+    fn uses_the_original_blob_after_the_checkout_is_edited() -> Result<()> {
+        let trial = Trial::new()?;
+        let root = trial.root();
+        let checkout =
+            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        let document = fs::read_to_string(root.join(".rti-equivalents.toml"))?;
+        let live = from_ref(trial.candidate());
+        fs::write(root.join("src/lib.rs"), "later edit")?;
+        let cases = changed_at(&checkout, None, Some(&document), live)?;
+        ensure!(matches!(cases.as_slice(), [case] if case.expects_lint));
+        ensure!(changed_at(&checkout, Some(&document), None, live).is_err());
+        let revised = document.replace("approved fixture substitution", "another justification");
+        ensure!(changed_at(&checkout, None, Some(&revised), live).is_err());
+        let wrong_hash = document.replace("source_blob='", "source_blob='0");
+        fs::write(root.join(".rti-equivalents.toml"), &wrong_hash)?;
+        fs::write(root.join("src/lib.rs"), "prefix abc suffix")?;
+        let wrong_checkout =
+            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        ensure!(changed_at(&wrong_checkout, None, Some(&wrong_hash), live).is_err());
+        let mut invalid = trial.candidate().clone();
+        invalid.original = "xyz".to_owned();
+        let forged = document.replace("abc", "xyz");
+        fs::write(root.join(".rti-equivalents.toml"), &forged)?;
+        let forged_checkout =
+            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        ensure!(changed_at(&forged_checkout, None, Some(&forged), from_ref(&invalid)).is_err());
+        Ok(())
+    }
+}

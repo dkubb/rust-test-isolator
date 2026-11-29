@@ -1,7 +1,7 @@
 //! Drive public policy checks against controlled Cargo JSON in a real temporary checkout.
 
 use super::{baseline, check};
-use crate::mutation::Challenge;
+use crate::mutation::{Candidate, Challenge};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
@@ -109,6 +109,9 @@ impl Trial {
             command,
             challenge,
         })
+    }
+    pub(super) const fn candidate(&self) -> &Candidate {
+        &self.challenge.candidate
     }
     pub(super) fn root(&self) -> &Path {
         self.root.path()

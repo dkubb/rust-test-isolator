@@ -199,6 +199,54 @@ impl<'checkout> TreeCache<'checkout> {
     }
 }
 
+/// Lifetime-free tree index owned by a live `Checkout` for repeated working-tree lookups.
+#[derive(Debug, Default)]
+pub(super) struct WorkingCache {
+    /// Complete map of literal paths in the captured working tree.
+    entries: OnceCell<HashMap<PathBuf, TreeEntry>>,
+}
+
+impl WorkingCache {
+    /// Look up one validated repository-relative regular file's blob ID and bytes.
+    pub(super) fn identified_blob(
+        &self,
+        root: &Path,
+        oid: &str,
+        store: &BlobStore,
+        path: &Path,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        validate_relative_path(path)?;
+        let entries = if let Some(cached) = self.entries.get() {
+            cached
+        } else {
+            let listing = output(git(root).args(["ls-tree", "-r", "-t", "-z", oid]))?;
+            let mut map = HashMap::new();
+            for record in listing.split(|byte| *byte == 0) {
+                if record.is_empty() {
+                    continue;
+                }
+                let (entry_path, parsed) = parse_tree_record(record)?;
+                map.insert(entry_path, parsed);
+            }
+            drop(self.entries.set(map));
+            self.entries
+                .get()
+                .ok_or_else(|| String::from("working cache initialization failed"))?
+        };
+        let hash = match entries.get(path) {
+            None => return Ok(None),
+            Some(TreeEntry::Regular(_, hash)) => hash,
+            Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => {
+                return Err(format!(
+                    "unsupported Git object {} in {oid}",
+                    path.display()
+                ));
+            }
+        };
+        Ok(Some((hash.clone(), store.read(root, hash)?)))
+    }
+}
+
 /// Validate a repository-relative path with no parent, root, prefix, or trailing slash.
 fn validate_relative_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty()
@@ -526,11 +574,21 @@ fn entry(root: &Path, oid: &str, path: &Path) -> Result<Option<TreeEntry>, Strin
 
 /// Read the exact source bytes of a regular file recorded in a Git tree.
 pub(super) fn blob(root: &Path, oid: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    Ok(identified_blob(root, oid, path)?.map(|(_, bytes)| bytes))
+}
+
+/// Read a source's exact Git identity and its unfiltered contents together.
+pub(super) fn identified_blob(
+    root: &Path,
+    oid: &str,
+    path: &Path,
+) -> Result<Option<(String, Vec<u8>)>, String> {
     validate_relative_path(path)?;
     match entry(root, oid, path)? {
         None => Ok(None),
         Some(TreeEntry::Regular(_, hash)) => {
-            Ok(Some(output(git(root).args(["cat-file", "blob", &hash]))?))
+            let bytes = output(git(root).args(["cat-file", "blob", &hash]))?;
+            Ok(Some((hash, bytes)))
         }
         Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => Err(format!(
             "unsupported Git object {} in {}",
@@ -1126,6 +1184,13 @@ mod tests {
             super::super::test_support::lookup("item [one]", b"\0raw\r\n");
         }
     }
+    mod identified_blob {
+        #[test]
+        fn retains_captured_identity_and_bytes() {
+            use crate::checkout::test_support::captured_blob;
+            captured_blob("model", b"captured\0bytes");
+        }
+    }
     /// Exercise `same_input` through its Git and filesystem boundary.
     mod same_input {
         /// Fixed witness for `same_input`.
@@ -1183,6 +1248,17 @@ mod proptests {
             #![proptest_config(cases(3))]
             #[test] fn preserves_literal_regular_file_bytes(name in "item_[a-z ]{0,8}", bytes in vec(ANY,0..12)) {
                 super::super::test_support::lookup(&name,&bytes);
+            }
+        }
+    }
+    mod identified_blob {
+        use crate::checkout::test_support::{captured_blob, cases};
+        use proptest::{collection::vec, num::u8::ANY};
+        proptest::proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn retains_captured_identity_and_bytes(name in "source_[a-z]{1,6}", source in vec(ANY, 0..24)) {
+                captured_blob(&name, &source);
             }
         }
     }

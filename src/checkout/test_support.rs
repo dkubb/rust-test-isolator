@@ -138,6 +138,57 @@ pub(super) fn checkout(fixture: &Fixture) -> super::Checkout {
     .expect("captured checkout")
 }
 
+/// Confirm reads remain anchored in the captured tree, including uncommitted source bytes.
+pub(super) fn captured_file(name: &str, source: &[u8]) {
+    let fixture = Fixture::create();
+    fixture.write(name, b"committed source");
+    fixture.commit();
+    fixture.write(name, source);
+    let image = checkout(&fixture);
+    fixture.write(name, b"later save");
+    assert_eq!(
+        image.working_file(Path::new(name)),
+        Ok(Some(source.to_vec()))
+    );
+    assert_eq!(image.working_file(Path::new("absent.rs")), Ok(None));
+    let _rejected = image
+        .working_file(Path::new("../outside.rs"))
+        .expect_err("outside the captured tree");
+}
+
+/// Check identity and bytes from the same captured tree.
+pub(super) fn captured_blob(name: &str, source: &[u8]) {
+    let fixture = Fixture::create();
+    fixture.write(name, source);
+    let image = checkout(&fixture);
+    let hash = git(
+        image.root(),
+        &["rev-parse", &format!("{}:{name}", image.tree())],
+    );
+    fixture.write(name, b"later save");
+    let fetch = |path: &Path| {
+        [
+            super::git::identified_blob(image.root(), image.tree(), path),
+            image.working_blob(path),
+        ]
+    };
+    for result in fetch(Path::new(name)) {
+        assert_eq!(result, Ok(Some((hash.clone(), source.to_vec()))));
+    }
+    for result in fetch(Path::new("absent.rs")) {
+        assert_eq!(result, Ok(None));
+    }
+    for invalid in [Path::new(""), Path::new("../outside.rs")] {
+        for result in fetch(invalid) {
+            assert!(
+                result
+                    .expect_err("invalid path")
+                    .contains("repository-relative")
+            );
+        }
+    }
+}
+
 /// Enforce path and restoration restrictions before beginning a campaign.
 pub(super) fn capture_paths(name: &str) {
     use std::os::unix::fs::symlink;

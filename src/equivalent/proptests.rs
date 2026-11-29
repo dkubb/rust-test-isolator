@@ -255,3 +255,129 @@ mod check {
         Ok(())
     }
 }
+
+mod changed {
+    use super::super::changed;
+    use crate::equivalent::test_support::Trial;
+    use anyhow::{Result, ensure};
+    use core::slice::from_ref;
+    use std::fs;
+
+    #[test]
+    fn exact_membership_and_identity_determine_each_replay() -> Result<()> {
+        let trial = Trial::new()?;
+        let document = fs::read_to_string(trial.root().join(".rti-equivalents.toml"))?;
+        let candidate = trial.candidate();
+        let alternative = document.replace("approved fixture substitution", "new argument");
+        let values = [None, Some(document.as_str()), Some(alternative.as_str())];
+        for before in values {
+            for after in values {
+                let cases = changed(trial.root(), before, after, after, from_ref(candidate));
+                if before == after {
+                    ensure!(cases.is_err());
+                } else {
+                    let results = cases?;
+                    let [case] = <[_; 1]>::try_from(results).map_err(|unexpected| {
+                        anyhow::anyhow!("expected one reassessment, found {}", unexpected.len())
+                    })?;
+                    ensure!(
+                        case.candidate.id == candidate.id && case.expects_lint == after.is_some()
+                    );
+                }
+            }
+        }
+        for campaign in ["", "unknown"] {
+            let mut invalid = candidate.clone();
+            campaign.clone_into(&mut invalid.campaign);
+            ensure!(
+                changed(
+                    trial.root(),
+                    Some(&document),
+                    None,
+                    None,
+                    from_ref(&invalid)
+                )
+                .is_err()
+            );
+        }
+        for original in ["aaa", "xyz"] {
+            let mut invalid = candidate.clone();
+            original.clone_into(&mut invalid.original);
+            let forged = document.replace("abc", original);
+            ensure!(changed(trial.root(), Some(&forged), None, None, from_ref(&invalid)).is_err());
+        }
+        for wrong in [
+            document.replace("id='M1'", "id='M2'"),
+            document.replace("abc", "aaa"),
+            document.replace("aXc", "aaa"),
+            document.replace("src/lib.rs", "src/main.rs"),
+            document.replace("start=7", "start=8"),
+        ] {
+            ensure!(changed(trial.root(), Some(&wrong), None, None, from_ref(candidate)).is_err());
+        }
+        Ok(())
+    }
+}
+
+mod changed_at {
+    use super::super::changed_at;
+    use crate::{checkout::Checkout, equivalent::test_support::Trial};
+    use anyhow::{Result, ensure};
+    use core::slice::from_ref;
+    use std::fs;
+
+    #[test]
+    fn binds_additions_and_removals_to_the_same_captured_byte_range() -> Result<()> {
+        let trial = Trial::new()?;
+        let root = trial.root();
+        let document = fs::read_to_string(root.join(".rti-equivalents.toml"))?;
+        let config = root.join(".rti-equivalents.toml");
+        let source = root.join("src/lib.rs");
+        let original = fs::read(&source)?;
+        for offset in 6..=8 {
+            let mut candidate = trial.candidate().clone();
+            candidate.start = offset;
+            candidate.end = offset
+                .checked_add(3)
+                .ok_or_else(|| anyhow::anyhow!("bounded offset"))?;
+            let text = document.replace("start=7", &format!("start={offset}"));
+            for (before, after) in [(None, Some(text.as_str())), (Some(text.as_str()), None)] {
+                fs::write(&source, &original)?;
+                if let Some(policy) = after {
+                    fs::write(&config, policy)?;
+                } else {
+                    fs::remove_file(&config)?;
+                }
+                let checkout = Checkout::capture(root, &root.join("target"), &[])
+                    .map_err(anyhow::Error::msg)?;
+                fs::remove_file(&source)?;
+                let cases = changed_at(&checkout, before, after, from_ref(&candidate));
+                ensure!(cases.is_ok_and(|found|matches!(found.as_slice(), [case] if case.expects_lint == after.is_some())) == (offset==7));
+            }
+        }
+        fs::write(&source, &original)?;
+        fs::write(&config, &document)?;
+        let original_checkout =
+            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        for rationale in ["new", "another", "approved fixture substitution"] {
+            let proposed = document.replace("approved fixture substitution", rationale);
+            let cases = changed_at(
+                &original_checkout,
+                None,
+                Some(&proposed),
+                from_ref(trial.candidate()),
+            );
+            ensure!(cases.is_ok() == (proposed == document));
+        }
+        for prefix in ["0", "ff"] {
+            let stale = document.replace("source_blob='", &format!("source_blob='{prefix}"));
+            fs::write(&config, &stale)?;
+            let checkout =
+                Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+            ensure!(
+                changed_at(&checkout, None, Some(&stale), from_ref(trial.candidate())).is_err()
+            );
+        }
+        Ok(())
+    }
+}

@@ -361,8 +361,10 @@ pub struct Checkout {
     tree: String,
     /// Live watcher armed before capture.
     watch: watch::Watch,
-    /// Memoized Git blob reader shared across comparisons and closed before runs.
+    /// Memoized Git blob reader shared across comparisons and working lookups.
     blobs: git::BlobStore,
+    /// Memoized working-tree index for repeated file lookups.
+    cache: git::WorkingCache,
 }
 
 impl Checkout {
@@ -420,6 +422,7 @@ impl Checkout {
             tree,
             watch,
             blobs: git::BlobStore::default(),
+            cache: git::WorkingCache::default(),
         })
     }
 
@@ -434,6 +437,17 @@ impl Checkout {
     #[inline]
     pub fn tree(&self) -> &str {
         &self.tree
+    }
+
+    /// Read a repository-relative file from the immutable source captured for this run.
+    pub(crate) fn working_file(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.working_blob(path)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Return the stored blob ID and bytes pinned at capture.
+    pub(crate) fn working_blob(&self, path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+        self.cache
+            .identified_blob(self.root(), self.tree(), &self.blobs, path)
     }
 
     /// Resolve the requested Git comparison and return its changed paths.
@@ -664,6 +678,19 @@ mod tests {
                 endpoints("owner");
             }
         }
+        mod working_file {
+            #[test]
+            fn retains_original_uncommitted_bytes() {
+                super::super::super::test_support::captured_file("model", b"captured\0bytes");
+            }
+        }
+        mod working_blob {
+            #[test]
+            fn retains_captured_identity_and_bytes() {
+                use crate::checkout::test_support::captured_blob;
+                captured_blob("model", b"captured\0bytes");
+            }
+        }
         /// Evidence for `capture`.
         mod capture {
             /// Exercise the fixed boundary values.
@@ -795,6 +822,28 @@ mod proptests {
         mod comparison {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        mod working_file {
+            use crate::checkout::test_support::{captured_file, cases};
+            use proptest::{collection::vec, num::u8::ANY};
+            proptest::proptest! {
+                #![proptest_config(cases(3))]
+                #[test]
+                fn reads_captured_bytes(name in "source_[a-z]{1,6}", source in vec(ANY, 0..24)) {
+                    captured_file(&name, &source);
+                }
+            }
+        }
+        mod working_blob {
+            use crate::checkout::test_support::{captured_blob, cases};
+            use proptest::{collection::vec, num::u8::ANY};
+            proptest::proptest! {
+                #![proptest_config(cases(3))]
+                #[test]
+                fn retains_captured_identity_and_bytes(name in "source_[a-z]{1,6}", source in vec(ANY, 0..24)) {
+                    captured_blob(&name, &source);
+                }
+            }
         }
         /// Evidence for `capture`.
         mod capture {
