@@ -29,6 +29,25 @@ pub struct Candidate {
     pub start: usize,
 }
 
+/// A selected candidate and its independently attributable test scopes.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "callers assemble the selected candidate, target and two suite scopes"
+)]
+pub struct Challenge {
+    /// The exact substitution selected for execution.
+    pub candidate: Candidate,
+    /// Fully qualified property test module prefixes.
+    pub property_prefixes: Vec<String>,
+    /// Cargo target kind supplied by selection.
+    pub target_kind: String,
+    /// Compiled Cargo target owning the changed code.
+    pub target_name: String,
+    /// Fully qualified unit test module prefixes.
+    pub unit_prefixes: Vec<String>,
+}
+
 impl Candidate {
     /// Confirm that this substitution can be passed to the in-place runner.
     ///
