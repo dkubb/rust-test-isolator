@@ -1,0 +1,235 @@
+//! Parse ordinary Rust and Verus source with one syntax representation.
+
+use quote::ToTokens as _;
+use syn::visit_mut::VisitMut;
+use verus_syn::visit_mut::VisitMut as VerusVisitMut;
+
+/// Ordinary source may legally bind identifiers which Verus treats as contextual keywords.
+struct EscapeKeywords;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the visitor only overrides ordinary identifier handling"
+)]
+impl VisitMut for EscapeKeywords {
+    #[expect(
+        clippy::renamed_function_params,
+        reason = "use the descriptive identifier name instead of the trait parameter i"
+    )]
+    fn visit_ident_mut(&mut self, ident: &mut proc_macro2::Ident) {
+        let name = ident.to_string();
+        if matches!(
+            name.as_str(),
+            "spec"
+                | "proof"
+                | "axiom"
+                | "exec"
+                | "open"
+                | "closed"
+                | "uninterp"
+                | "ghost"
+                | "tracked"
+                | "requires"
+                | "recommends"
+                | "ensures"
+                | "default_ensures"
+                | "returns"
+                | "decreases"
+                | "with"
+                | "opens_invariants"
+                | "invariant_except_break"
+                | "no_unwind"
+                | "invariant"
+                | "invariant_ensures"
+                | "assert"
+                | "assume"
+                | "reveal"
+                | "reveal_with_fuel"
+                | "hide"
+                | "implies"
+                | "by"
+                | "forall"
+                | "exists"
+                | "choose"
+                | "is"
+                | "isnt"
+                | "FnSpec"
+                | "spec_fn"
+                | "proof_fn"
+                | "via"
+                | "when"
+                | "any"
+                | "none"
+                | "has"
+                | "hasnt"
+                | "global"
+                | "size_of"
+                | "layout"
+                | "matches"
+                | "broadcast"
+                | "group"
+                | "assume_specification"
+                | "atomically"
+                | "outer_mask"
+                | "inner_mask"
+                | "no_abort"
+        ) {
+            *ident = proc_macro2::Ident::new_raw(&name, ident.span());
+        }
+    }
+}
+
+/// Undo parser-only escapes without changing identifiers explicitly written in raw form.
+struct RestoreKeywords;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the visitor restores only synthetic identifier spelling"
+)]
+impl VerusVisitMut for RestoreKeywords {
+    #[expect(
+        clippy::renamed_function_params,
+        reason = "use the descriptive identifier name instead of the trait parameter i"
+    )]
+    fn visit_ident_mut(&mut self, ident: &mut proc_macro2::Ident) {
+        let spelling = ident.to_string();
+        let span = ident.span();
+        if let Some(name) = spelling
+            .strip_prefix("r#")
+            .filter(|name| span.source_text().as_deref() == Some(*name))
+        {
+            *ident = proc_macro2::Ident::new(name, span);
+        }
+    }
+}
+
+/// The ordinary parser preserves the original spans and leaves macro bodies opaque.
+#[expect(
+    clippy::question_mark_used,
+    reason = "preserve diagnostics from either source parser"
+)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the parser is shared within this crate only"
+)]
+pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, String> {
+    let source_error = match verus_syn::parse_file(source) {
+        Ok(file) => return Ok(file),
+        Err(error) => error,
+    };
+    let mut plain = syn::parse_file(source).map_err(|ordinary_error| {
+        format!(
+            "source parse failed at {}:{}: {source_error}; ordinary Rust: {ordinary_error}",
+            source_error.span().start().line,
+            source_error.span().start().column
+        )
+    })?;
+    EscapeKeywords.visit_file_mut(&mut plain);
+    let mut parsed: verus_syn::File = verus_syn::parse2(plain.to_token_stream())
+        .map_err(|error| format!("ordinary Rust conversion failed: {error}"))?;
+    parsed.shebang = plain.shebang;
+    VerusVisitMut::visit_file_mut(&mut RestoreKeywords, &mut parsed);
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod test_support {
+    use proptest::test_runner::{Config, FileFailurePersistence};
+    use quote::ToTokens as _;
+
+    /// Keep replay seeds under the checkout's declared regression output.
+    pub(super) fn cases() -> Config {
+        Config {
+            cases: 16,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                "proptest-regressions/lib.txt",
+            ))),
+            ..Config::default()
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "a malformed fixture must fail its test")]
+    pub(super) fn preserves_spelling(name: &str) {
+        let source =
+            format!("pub fn {name}() {{ let tracked = 1; let _ = tracked; }} mod r#type {{}}");
+        let parsed = super::parse_file(&source).expect("parse ordinary Rust contextual identifier");
+        let rendered = parsed.to_token_stream().to_string();
+        assert!(rendered.contains(&format!("fn {name}")));
+        assert!(rendered.contains("let tracked"));
+        assert!(!rendered.contains("r#tracked"));
+        assert!(rendered.contains("mod r#type"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod escape_keywords {
+        mod visit_mut {
+            mod visit_ident_mut {
+                #[test]
+                fn escapes_the_contextual_binding_for_conversion() {
+                    super::super::super::super::test_support::preserves_spelling("read");
+                }
+            }
+        }
+    }
+
+    mod restore_keywords {
+        mod verus_visit_mut {
+            mod visit_ident_mut {
+                #[test]
+                fn restores_only_synthetic_escapes() {
+                    super::super::super::super::test_support::preserves_spelling("read");
+                }
+            }
+        }
+    }
+
+    mod parse_file {
+        #[test]
+        fn preserves_ordinary_and_explicit_raw_spelling() {
+            super::super::test_support::preserves_spelling("read");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod escape_keywords {
+        mod visit_mut {
+            mod visit_ident_mut {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::cases())]
+                    #[test]
+                    fn escapes_a_binding_inside_each_generated_owner(name in "read_[a-z]{1,8}") {
+                        super::super::super::super::test_support::preserves_spelling(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    mod restore_keywords {
+        mod verus_visit_mut {
+            mod visit_ident_mut {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::cases())]
+                    #[test]
+                    fn restores_spelling_inside_each_generated_owner(name in "read_[a-z]{1,8}") {
+                        super::super::super::super::test_support::preserves_spelling(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    mod parse_file {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::cases())]
+            #[test]
+            fn preserves_spelling_inside_each_generated_owner(name in "read_[a-z]{1,8}") {
+                super::super::test_support::preserves_spelling(&name);
+            }
+        }
+    }
+}

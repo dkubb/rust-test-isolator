@@ -1,0 +1,766 @@
+//! Identify declaration-only changes and run the actual Cargo project checks.
+
+#![expect(
+    clippy::question_mark_used,
+    reason = "propagate failed checks to the incomplete verdict"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "the CLI calls these phase boundaries directly"
+)]
+
+extern crate alloc;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use quote::ToTokens as _;
+use std::path::Path;
+use verus_syn::{
+    Attribute, Expr, File, Item, Lit, Meta, Token, punctuated::Punctuated, visit::Visit,
+};
+
+/// A nominal type may also occupy the value namespace through its constructor.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NominalNamespace {
+    /// A tuple struct adds a function in the value namespace.
+    TupleConstructor,
+    /// A declaration with a type name only.
+    Type,
+    /// A unit struct adds a value of its own type.
+    UnitConstructor,
+}
+
+/// Namespaces indexed by module path and nominal name.
+type NominalBindings = BTreeMap<(Vec<String>, String), NominalNamespace>;
+
+/// Retain syntax that needs an executable owner or explicit support.
+/// A declaration is eligible only if its fields contain no executable expression or macro.
+#[derive(Default)]
+struct Declaration {
+    /// Whether the declaration contains syntax requiring a separate owner.
+    unsupported: bool,
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default visitor traverses every other syntax node"
+)]
+impl<'ast> Visit<'ast> for Declaration {
+    fn visit_attribute(&mut self, i: &'ast Attribute) {
+        self.unsupported |= !declaration_attribute(i);
+    }
+
+    fn visit_expr(&mut self, _: &'ast Expr) {
+        self.unsupported = true;
+    }
+
+    fn visit_macro(&mut self, _: &'ast verus_syn::Macro) {
+        self.unsupported = true;
+    }
+
+    fn visit_type_array(&mut self, i: &'ast verus_syn::TypeArray) {
+        self.unsupported |= !matches!(&i.len, Expr::Lit(length) if length.attrs.is_empty() && matches!(&length.lit, Lit::Int(_)));
+        self.visit_type(&i.elem);
+    }
+}
+
+/// Restrict declaration expectations to naming, layout and unused-item diagnostics.
+fn declaration_lint(path: &verus_syn::Path) -> bool {
+    matches!(
+        path.to_token_stream().to_string().as_str(),
+        "dead_code"
+            | "unused"
+            | "missing_copy_implementations"
+            | "missing_debug_implementations"
+            | "clippy :: absolute_paths"
+            | "clippy :: arbitrary_source_item_ordering"
+            | "clippy :: exhaustive_enums"
+            | "clippy :: exhaustive_structs"
+            | "clippy :: field_scoped_visibility_modifiers"
+            | "clippy :: missing_inline_in_public_items"
+            | "clippy :: missing_trait_methods"
+            | "clippy :: module_name_repetitions"
+            | "clippy :: partial_pub_fields"
+            | "clippy :: pattern_type_mismatch"
+            | "clippy :: pub_use"
+            | "clippy :: question_mark_used"
+            | "clippy :: redundant_pub_crate"
+            | "clippy :: self_named_module_files"
+            | "clippy :: single_call_fn"
+            | "clippy :: std_instead_of_alloc"
+            | "clippy :: std_instead_of_core"
+    )
+}
+
+/// Recognize syntax-only attributes and the built-in derives used on data declarations.
+fn declaration_attribute(attr: &Attribute) -> bool {
+    let path = attr.path();
+    if path.is_ident("doc") {
+        return matches!(&attr.meta, Meta::NameValue(value)
+            if matches!(&value.value, Expr::Lit(lit) if matches!(&lit.lit, Lit::Str(_))));
+    }
+    if path.is_ident("derive") {
+        return attr
+            .parse_args_with(Punctuated::<verus_syn::Path, Token![,]>::parse_terminated)
+            .is_ok_and(|derives| {
+                derives.iter().all(|name| {
+                    matches!(
+                        name.to_token_stream().to_string().as_str(),
+                        "Clone"
+                            | "Copy"
+                            | "Debug"
+                            | "Default"
+                            | "Eq"
+                            | "Hash"
+                            | "PartialEq"
+                            | "Serialize"
+                            | "Deserialize"
+                            | "serde :: Serialize"
+                            | "serde :: Deserialize"
+                    )
+                })
+            });
+    }
+    if path.is_ident("serde") {
+        return attr
+            .parse_nested_meta(|meta| {
+                if meta.path.is_ident("rename_all") || meta.path.is_ident("rename") {
+                    drop(meta.value()?.parse::<verus_syn::LitStr>()?);
+                    Ok(())
+                } else if meta.path.is_ident("deny_unknown_fields") {
+                    Ok(())
+                } else {
+                    Err(meta.error("unsupported Serde behavior"))
+                }
+            })
+            .is_ok();
+    }
+    if path.is_ident("expect") {
+        let Ok(arguments) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        else {
+            return false;
+        };
+        let mut entries = arguments.into_iter();
+        if !matches!(entries.next(), Some(Meta::Path(lint)) if declaration_lint(&lint)) {
+            return false;
+        }
+        let last_valid = match entries.next_back() {
+            None => true,
+            Some(Meta::Path(lint)) => declaration_lint(&lint),
+            Some(Meta::NameValue(arg)) => {
+                arg.path.is_ident("reason")
+                    && matches!(&arg.value, Expr::Lit(lit) if lit.attrs.is_empty() && matches!(lit.lit, Lit::Str(_)))
+            }
+            _ => false,
+        };
+        return last_valid
+            && entries
+                .all(|argument| matches!(argument, Meta::Path(lint) if declaration_lint(&lint)));
+    }
+    if path.is_ident("must_use") {
+        return matches!(&attr.meta, Meta::Path(_))
+            || matches!(&attr.meta, Meta::NameValue(value)
+            if matches!(&value.value, Expr::Lit(lit) if lit.attrs.is_empty() && matches!(lit.lit, Lit::Str(_))));
+    }
+    path.is_ident("non_exhaustive") && matches!(&attr.meta, Meta::Path(_))
+}
+
+/// Collect explicit Serde names with the declaration member that owns each directive.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    clippy::pattern_type_mismatch,
+    reason = "only borrowed struct and enum declarations have wire members"
+)]
+fn serde_names(item: &Item) -> Option<(String, Vec<(String, String)>)> {
+    use verus_syn::ext::IdentExt as _;
+    let mut names = Vec::new();
+    let mut record = |owner: &str, attrs: &[Attribute]| {
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+            if let Ok(rules) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            {
+                for rule in rules {
+                    if rule.path().is_ident("rename")
+                        || rule.path().is_ident("rename_all")
+                        || rule.path().is_ident("deny_unknown_fields")
+                    {
+                        names.push((owner.to_owned(), rule.to_token_stream().to_string()));
+                    }
+                }
+            }
+        }
+    };
+    let (ident, attrs, fields) = match item {
+        Item::Struct(model) => (
+            &model.ident,
+            &model.attrs,
+            vec![(String::new(), &model.fields)],
+        ),
+        Item::Enum(model) => {
+            let members: Vec<_> = model
+                .variants
+                .iter()
+                .map(|variant| {
+                    let name = variant.ident.unraw().to_string();
+                    record(&name, &variant.attrs);
+                    (name, &variant.fields)
+                })
+                .collect();
+            (&model.ident, &model.attrs, members)
+        }
+        _ => return None,
+    };
+    record("", attrs);
+    for (variant, members) in fields {
+        for (ordinal, field) in members.iter().enumerate() {
+            let name = field
+                .ident
+                .as_ref()
+                .map_or_else(|| ordinal.to_string(), |id| id.unraw().to_string());
+            record(&format!("{variant}.{name}"), &field.attrs);
+        }
+    }
+    names.sort_unstable();
+    Some((ident.unraw().to_string(), names))
+}
+
+/// Index castable variants whose discriminant is derived from source position.
+fn implicit_ordinals(item: &verus_syn::ItemEnum) -> Option<BTreeMap<String, usize>> {
+    use verus_syn::ext::IdentExt as _;
+
+    let mut declaration = Declaration::default();
+    declaration.visit_item_enum(item);
+    if declaration.unsupported {
+        return None;
+    }
+
+    item.variants
+        .iter()
+        .all(|variant| variant.fields.is_empty())
+        .then(|| {
+            item.variants
+                .iter()
+                .enumerate()
+                .map(|(position, variant)| (variant.ident.unraw().to_string(), position))
+                .collect()
+        })
+}
+
+/// Pair each fieldless enum name with its implicit discriminants.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "inspect the borrowed enum variant"
+)]
+fn ordinal_entry(item: &Item) -> Option<(String, BTreeMap<String, usize>)> {
+    use verus_syn::ext::IdentExt as _;
+
+    let Item::Enum(declared) = item else {
+        return None;
+    };
+    implicit_ordinals(declared).map(|positions| (declared.ident.unraw().to_string(), positions))
+}
+
+/// Retain executable or unsupported items in declaration order, pairing old items within their own wrapper.
+fn residual(file: &File, previous: Option<&File>) -> Result<Vec<String>, String> {
+    use alloc::collections::BTreeMap;
+
+    let old_items = previous.into_iter().flat_map(|scope| &scope.items);
+    let ordinals: BTreeMap<_, _> = old_items.clone().filter_map(ordinal_entry).collect();
+    let names: BTreeMap<_, _> = old_items.filter_map(serde_names).collect();
+    let mut retained: Vec<String> = file.shebang.iter().cloned().collect();
+    retained.extend(
+        file.attrs
+            .iter()
+            .filter(|attr| !(attr.path().is_ident("doc") && declaration_attribute(attr)))
+            .map(|attr| attr.to_token_stream().to_string()),
+    );
+    for item in &file.items {
+        if let Some((name, _)) = serde_names(item).filter(|rules| {
+            names
+                .get(&rules.0)
+                .is_some_and(|prior_rules| prior_rules != &rules.1)
+        }) {
+            return Err(format!("Serde naming rules changed for {name}"));
+        }
+        let shifted = ordinal_entry(item).and_then(|(name, positions)| {
+            ordinals
+                .get(&name)
+                .is_some_and(|prior| {
+                    positions.iter().any(|(variant, position)| {
+                        prior.get(variant).is_some_and(|old| old != position)
+                    })
+                })
+                .then_some(name)
+        });
+        if let Some(name) = shifted {
+            return Err(format!("implicit discriminant changed for enum {name}"));
+        }
+        let tokens = item.to_token_stream().to_string();
+        if matches!(item, Item::Enum(_) | Item::Struct(_)) {
+            let mut declaration = Declaration::default();
+            declaration.visit_item(item);
+            if !declaration.unsupported {
+                continue;
+            }
+        }
+        retained.push(tokens);
+    }
+    Ok(retained)
+}
+
+/// Return nominal bindings introduced into an existing Rust module.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only nominal declarations and their module owners introduce the bindings compared here"
+)]
+fn introduced_nominal_syntax(before: File, after: File) -> Result<BTreeSet<String>, String> {
+    use core::iter::once;
+    use verus_syn::Fields;
+    use verus_syn::ext::IdentExt as _;
+    let collected = |root: File| -> Result<NominalBindings, String> {
+        let mut remaining = vec![(Vec::new(), root.items)];
+        let mut result = BTreeMap::new();
+        while let Some((scope, items)) = remaining.pop() {
+            for item in items {
+                {
+                    let (name, namespace) = match item {
+                        Item::Struct(model) if matches!(model.fields, Fields::Unit) => {
+                            (model.ident, NominalNamespace::UnitConstructor)
+                        }
+                        Item::Struct(model) if matches!(model.fields, Fields::Unnamed(_)) => {
+                            (model.ident, NominalNamespace::TupleConstructor)
+                        }
+                        Item::Struct(model) => (model.ident, NominalNamespace::Type),
+                        Item::Enum(model) => (model.ident, NominalNamespace::Type),
+                        Item::Mod(module) => {
+                            if let Some((_, children)) = module.content {
+                                let mut nested = scope.clone();
+                                nested.push(module.ident.unraw().to_string());
+                                remaining.push((nested, children));
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    result.insert((scope.clone(), name.unraw().to_string()), namespace);
+                }
+            }
+        }
+        Ok(result)
+    };
+    let previous = collected(before)?;
+    let current = collected(after)?;
+    for (name, namespace) in &previous {
+        if current.get(name) != Some(namespace) {
+            return Err(format!(
+                "nominal binding changed for {}",
+                name.0
+                    .iter()
+                    .chain(once(&name.1))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("::")
+            ));
+        }
+    }
+
+    Ok(current
+        .into_keys()
+        .filter(|name| !previous.contains_key(name))
+        .map(|entry| entry.1)
+        .collect())
+}
+
+/// A file-only caller cannot establish package-wide freshness for a new type in an existing module.
+fn require_parent_names(before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+    if let (Some(left), Some(right)) = (before, after) {
+        use crate::parser::parse_file;
+        let names = introduced_nominal_syntax(parse_file(left)?, parse_file(right)?)?;
+        if !names.is_empty() {
+            return Err(format!(
+                "new nominal declarations {names:?} require parent name-resolution evidence"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Classify Rust declarations left after the selector has accounted for every changed function.
+///
+/// # Errors
+///
+/// Returns a diagnostic if either declaration projection cannot be parsed or the change lacks a qualified owner.
+#[inline]
+pub fn classify_rust(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+    use crate::parser::parse_file;
+    let old = parse_file(before.unwrap_or_default())?;
+    let new = parse_file(after.unwrap_or_default())?;
+    let original = residual(&old, None)?;
+    let current = residual(&new, Some(&old))?;
+    if original == current {
+        require_parent_names(before, after)
+    } else {
+        Err(format!(
+            "unsupported changed declaration or unowned executable in {}",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use proptest::test_runner::{Config, FileFailurePersistence};
+    use std::path::Path;
+
+    /// Persist failing property cases under RTI's single optional source-tree output.
+    pub(super) fn property_config(cases: u32) -> Config {
+        Config {
+            cases,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                "proptest-regressions/lib.txt",
+            ))),
+            ..Config::default()
+        }
+    }
+
+    /// Explicit Serde naming rules retain their declaration identity.
+    fn serde_naming_rules(path: &Path, name: &str) {
+        let check = |old: &str, new: &str| super::classify_rust(path, Some(old), Some(new));
+        let model = format!(
+            r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] enum {name} {{ First, Second }}"#
+        );
+        let no_rule = model.replace(r#"#[serde(rename_all = "snake_case")] "#, "");
+        let renamed = model.replace("snake_case", "kebab-case");
+        let field = format!(
+            r#"#[derive(serde::Serialize)] struct {name} {{ #[serde(rename = "key")] first: u8, last: u8 }}"#
+        );
+        let moved = format!(
+            r#"#[derive(serde::Serialize)] struct {name} {{ first: u8, #[serde(rename = "key")] last: u8 }}"#
+        );
+        let variant = format!(
+            r#"#[derive(serde::Serialize)] enum {name} {{ #[serde(rename = "key")] A, B }}"#
+        );
+        for (old, new) in [
+            (&model, &no_rule),
+            (&no_rule, &model),
+            (&model, &renamed),
+            (&field, &moved),
+            (&variant, &variant.replace(r#""key""#, r#""other""#)),
+        ] {
+            assert_eq!(
+                check(old, new),
+                Err(format!("Serde naming rules changed for {name}"))
+            );
+        }
+        assert_eq!(
+            check(&model, &format!("/// Domain outcomes\n{model}")),
+            Ok(())
+        );
+        let unrelated = format!("#[derive(Eq, PartialEq)] enum {name} {{ Low, High }}");
+        assert_eq!(
+            check(&unrelated, &unrelated.replace("Low, High", "High, Low")),
+            Err(format!("implicit discriminant changed for enum {name}"))
+        );
+    }
+
+    /// Only the admitted declaration grammar can be erased from a selected source.
+    fn attribute_controls(path: &Path) {
+        for allowed in [
+            r#"#[must_use = "used by the caller"] struct S;"#,
+            "#[expect(dead_code)] struct S;",
+            "#[expect(dead_code, unused)] struct S;",
+            r#"#[expect(dead_code, unused, reason = "fixture")] struct S;"#,
+        ] {
+            assert!(
+                super::classify_rust(path, None, Some(allowed)).is_ok(),
+                "{allowed}"
+            );
+        }
+        for forbidden in [
+            r#"#[expect(reason = "no lint")] struct S;"#,
+            r#"#[expect(dead_code, wrong = "fixture")] struct S;"#,
+            r#"#[expect(dead_code, reason = "middle", unused)] struct S;"#,
+            "#[expect(dead_code, any(lint))] struct S;",
+            r#"#[expect(dead_code, reason = #[custom] "text")] struct S;"#,
+            r#"#[must_use = #[custom] "text"] struct S;"#,
+            "pub extern crate alloc;",
+            "extern crate alloc as std;",
+            "const A:u8 = #[arbitrary] 1;",
+            "const B:[u8;1]=[#[custom] 1, 2];",
+            "struct S([u8; #[custom] 4]);",
+            "#[must_use = make!()] struct S;",
+            "#[non_exhaustive(any)] struct S;",
+            "#[expect(dead_code, reason = make!())] struct S;",
+            "#[expect(reason = \"bad\", dead_code)] struct S;",
+            "#[expect()] struct S;",
+            "#[expect(unsafe_code)] struct S;",
+            "#[expect(dead_code, clippy::arithmetic_side_effects)] struct S;",
+            r#"#[expect(dead_code, unsafe_code, unused, reason = "fixture")] struct S;"#,
+            "vstd::prelude::verus!{#[verifier::external_type_specification] struct Wrap(Target) where [u8; call()]: Sized;}",
+            "vstd::prelude::verus!{#[derive(Debug)] #[verifier::external_type_specification] struct Wrap(Target);}",
+        ] {
+            assert!(
+                super::classify_rust(path, None, Some(forbidden)).is_err(),
+                "{forbidden}"
+            );
+        }
+    }
+
+    /// A file-level check can accept a new source and must request parent evidence for an existing one.
+    #[expect(clippy::expect_used, reason = "generated fixture syntax must parse")]
+    pub(super) fn nominal_controls(ident: &str) {
+        use core::iter::once;
+        let check =
+            |before, after| super::classify_rust(Path::new("src/lib.rs"), before, Some(after));
+        let prior = format!("pub fn observed() -> usize {{ core::mem::size_of::<{ident}>() }}");
+        let declaration = format!("pub struct {ident};");
+        let current = format!("{prior} {declaration}");
+        assert_eq!(
+            check(Some(&prior), &current),
+            Err(format!(
+                "new nominal declarations {{\"{ident}\"}} require parent name-resolution evidence"
+            ))
+        );
+        let nested = format!("mod scope {{ pub enum {ident} {{ A }} }}");
+        let before = verus_syn::parse_file("mod scope {}").expect("valid parent");
+        let after = verus_syn::parse_file(&nested).expect("valid child");
+        assert_eq!(
+            super::introduced_nominal_syntax(before, after),
+            Ok(once(ident.to_owned()).collect())
+        );
+        let declarations = [
+            format!("pub struct {ident};"),
+            format!("pub struct {ident}(u8);"),
+            format!("pub struct {ident} {{ value: u8 }}"),
+        ];
+        for (index, original) in declarations.iter().enumerate() {
+            for (other, revised) in declarations.iter().enumerate() {
+                let result = super::introduced_nominal_syntax(
+                    verus_syn::parse_file(original).expect("valid original constructor"),
+                    verus_syn::parse_file(revised).expect("valid revised constructor"),
+                );
+                if index == other {
+                    assert!(result.is_ok_and(|bindings| bindings.is_empty()));
+                } else {
+                    assert_eq!(result, Err(format!("nominal binding changed for {ident}")));
+                }
+            }
+        }
+        assert_eq!(check(Some(&current), &current), Ok(()));
+        assert_eq!(check(None, &declaration), Ok(()));
+        let contextual = "pub fn read() -> u8 { let tracked = 2; tracked }";
+        assert_eq!(
+            check(Some(contextual), &format!("{contextual} {declaration}")),
+            Err(format!(
+                "new nominal declarations {{\"{ident}\"}} require parent name-resolution evidence"
+            ))
+        );
+    }
+
+    /// Reject changes to file lint policy and Serde admission on existing declarations.
+    fn retained_attributes(path: &Path, ident: &str, check: impl Fn(Option<&str>, &str) -> bool) {
+        attribute_controls(path);
+        let prior = "fn work() {}";
+        let suppressed = "#![expect(dead_code, reason = \"fixture\")]\nfn work() {}";
+        assert!(!check(Some(prior), suppressed));
+        let permissive = format!("struct {ident} {{ value: u8 }}");
+        let strict = format!("#[serde(deny_unknown_fields)] {permissive}");
+        assert!(!check(Some(&strict), &permissive));
+        assert!(!check(Some(&permissive), &strict));
+    }
+
+    /// Exercise ordinary Rust, Verus contents and checked module routing with generated identifiers.
+    pub(super) fn rust_rules(ident: &str, number: u8) {
+        let file = Path::new("src/main.rs");
+        let check =
+            |old: Option<&str>, text: &str| super::classify_rust(file, old, Some(text)).is_ok();
+        serde_naming_rules(file, ident);
+        retained_attributes(file, ident, check);
+        let data = format!("enum {ident} {{ A, B }}");
+        let executable = format!("fn {ident}()->u8 {{ {number} }}");
+        for text in [
+            data.clone(),
+            format!("#[derive(Clone, Copy)] #[must_use] #[non_exhaustive] {data}"),
+            format!(r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] {data}"#),
+            format!(r#"#[serde(rename = "{ident}")] {data}"#),
+        ] {
+            assert!(check(None, &text), "{text}");
+        }
+        for text in [
+            executable.clone(),
+            format!("#![cfg_attr(test, cfg(any()))] {data}"),
+            format!("#![cfg_attr(test, expect(dead_code), cfg(any()))] {data}"),
+            format!("#![cfg_attr(not(test), expect(dead_code))] {data}"),
+            format!("vstd::prelude::verus!{{{executable}}}"),
+            format!("enum {ident} {{ A = call() }}"),
+            format!("struct {ident}(make!());"),
+            format!("struct {ident}([u8; {number}+1]);"),
+            format!("#[unknown] {data}"),
+            format!("#[serde(with = \"custom\")] {data}"),
+            format!("other::verus!{{{data}}}"),
+            format!("#[verifier::external_type_specification] struct Proxy({ident});"),
+            "vstd::prelude::verus!{ #[verifier::external_type_specification] struct Proxy([u8; compute()]); }".to_owned(),
+        ] {
+            assert!(!check(None, &text), "{text}");
+        }
+        assert!(!check(Some(&executable), &data));
+        assert!(!check(None, "type Backend = First;"));
+        assert!(!check(
+            Some("type Backend = First;"),
+            "type Backend = Second;"
+        ));
+        assert!(!check(None, "#![unknown]"));
+        assert!(check(Some(&executable), &executable));
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::absolute_paths,
+    reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
+)]
+mod tests {
+
+    /// Trait callbacks identify executable syntax inside a nominal data declaration.
+    mod declaration {
+        /// Syntax traversal callbacks checked through the public owner classifier.
+        mod visit {
+            /// Rejection is observable through the owner classifier.
+            mod visit_macro {
+                #[test]
+                fn rejects_unowned_syntax() {
+                    let text = "struct DATA(make!());";
+                    assert!(
+                        super::super::super::super::classify_rust(
+                            std::path::Path::new("src/lib.rs"),
+                            None,
+                            Some(text),
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_expr {
+                #[test]
+                fn rejects_unowned_syntax() {
+                    let text = "enum DATA { A = call() }";
+                    assert!(
+                        super::super::super::super::classify_rust(
+                            std::path::Path::new("src/lib.rs"),
+                            None,
+                            Some(text),
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_attribute {
+                #[test]
+                fn rejects_unowned_syntax() {
+                    let text = "#[custom] struct DATA;";
+                    assert!(
+                        super::super::super::super::classify_rust(
+                            std::path::Path::new("src/lib.rs"),
+                            None,
+                            Some(text),
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_type_array {
+                #[test]
+                fn rejects_unowned_syntax() {
+                    let text = "struct DATA([u8; call()]);";
+                    assert!(
+                        super::super::super::super::classify_rust(
+                            std::path::Path::new("src/lib.rs"),
+                            None,
+                            Some(text),
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+    }
+    /// Data-only and executable syntax.
+    mod classify_rust {
+        #[test]
+        fn separates_shapes_from_expressions_and_module_redirects() {
+            super::super::test_support::nominal_controls("Widget");
+            super::super::test_support::rust_rules("Widget", 0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::absolute_paths,
+    reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
+)]
+mod proptests {
+
+    /// Trait callbacks identify executable syntax inside a nominal data declaration.
+    mod declaration {
+        /// Syntax traversal callbacks checked through the public owner classifier.
+        mod visit {
+            /// Rejection is observable through the owner classifier.
+            mod visit_macro {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::property_config(24))]
+                    #[test]
+                    fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
+                        let text = "struct DATA(make!());".replace("DATA", &name);
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), None, Some(&text),).is_err());
+                    }
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_expr {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::property_config(24))]
+                    #[test]
+                    fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
+                        let text = "enum DATA { A = call() }".replace("DATA", &name);
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), None, Some(&text),).is_err());
+                    }
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_attribute {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::property_config(24))]
+                    #[test]
+                    fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
+                        let text = "#[custom] struct DATA;".replace("DATA", &name);
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), None, Some(&text),).is_err());
+                    }
+                }
+            }
+            /// Rejection is observable through the owner classifier.
+            mod visit_type_array {
+                proptest::proptest! {
+                    #![proptest_config(super::super::super::super::test_support::property_config(24))]
+                    #[test]
+                    fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
+                        let text = "struct DATA([u8; call()]);".replace("DATA", &name);
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), None, Some(&text),).is_err());
+                    }
+                }
+            }
+        }
+    }
+    /// Qualification is invariant under consistent renaming and literal substitution.
+    mod classify_rust {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(24))]
+            #[test]
+            fn syntax_and_routing(ident in "T[a-z]{1,8}", number in proptest::num::u8::ANY) {
+                super::super::test_support::nominal_controls(&ident);
+                super::super::test_support::rust_rules(&ident, number);
+            }
+        }
+    }
+}

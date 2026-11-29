@@ -1,6 +1,8 @@
 //! Decision rules for Rust Test Isolator.
 
 mod events;
+pub mod foundation;
+mod parser;
 
 /// A single run's append-only JSON Lines journal.
 #[derive(Clone)]
