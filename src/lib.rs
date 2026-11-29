@@ -51,6 +51,78 @@ pub enum CheckEvidence {
 vstd::prelude::verus! {
 
 
+    /// Half-open byte range replaced by a mutation in its source file.
+    #[derive(Clone, Copy, Debug)]
+    pub struct EditSpan {
+        /// First byte after the mutation.
+        end: usize,
+        /// First byte replaced by the mutation.
+        start: usize,
+    }
+
+    /// Half-open byte range of a selected function in its source file.
+    #[derive(Clone, Copy, Debug)]
+    pub struct FunctionSpan {
+        /// First byte after the function.
+        end: usize,
+        /// First byte of the function.
+        start: usize,
+    }
+
+    impl EditSpan {
+        /// Byte offsets of the range, in inclusive-start, exclusive-end order.
+        pub closed spec fn bounds(self) -> (usize, usize) {
+            (self.start, self.end)
+        }
+
+        /// Construct the range only when it names at least one source byte.
+        #[inline]
+        #[must_use]
+        pub const fn new(start: usize, end: usize) -> (result: Option<Self>)
+            ensures
+                match result {
+                    Some(span) => span.bounds() == (start, end)
+                        && vstd::prelude::SpecOrd::spec_lt(start, end),
+                    None => !vstd::prelude::SpecOrd::spec_lt(start, end),
+                },
+        {
+            if start < end { Some(Self { end, start }) } else { None }
+        }
+
+        /// Empty and inverted ranges cannot denote source that RTI may mutate.
+        #[verifier::type_invariant]
+        spec fn nonempty(self) -> bool {
+            vstd::prelude::SpecOrd::spec_lt(self.start, self.end)
+        }
+    }
+
+    impl FunctionSpan {
+        /// Byte offsets of the range, in inclusive-start, exclusive-end order.
+        pub closed spec fn bounds(self) -> (usize, usize) {
+            (self.start, self.end)
+        }
+
+        /// Construct the range only when it names at least one source byte.
+        #[inline]
+        #[must_use]
+        pub const fn new(start: usize, end: usize) -> (result: Option<Self>)
+            ensures
+                match result {
+                    Some(span) => span.bounds() == (start, end)
+                        && vstd::prelude::SpecOrd::spec_lt(start, end),
+                    None => !vstd::prelude::SpecOrd::spec_lt(start, end),
+                },
+        {
+            if start < end { Some(Self { end, start }) } else { None }
+        }
+
+        /// Empty and inverted ranges cannot denote source that RTI may mutate.
+        #[verifier::type_invariant]
+        spec fn nonempty(self) -> bool {
+            vstd::prelude::SpecOrd::spec_lt(self.start, self.end)
+        }
+    }
+
     /// Exposes the runtime `UnitOutcome` variants to the proof.
     #[expect(dead_code, missing_copy_implementations, missing_debug_implementations, reason = "Verus requires a public proxy and disallows runtime trait implementations on it")]
     #[verifier::external_type_specification]
@@ -98,5 +170,21 @@ vstd::prelude::verus! {
             killed == (unit is Killed && property is Killed),
     {
         matches!(unit, UnitOutcome::Killed) && matches!(property, PropertyOutcome::Killed)
+    }
+
+    /// Whether a nonempty mutation span fits entirely within a function.
+    ///
+    /// All offsets are measured in bytes from the start of the same source file.
+    #[inline]
+    #[must_use]
+    pub const fn contains_edit(
+        function: FunctionSpan,
+        edit: EditSpan,
+    ) -> (inside: bool)
+        ensures
+            inside == (vstd::prelude::SpecOrd::spec_le(function.bounds().0, edit.bounds().0)
+                && vstd::prelude::SpecOrd::spec_le(edit.bounds().1, function.bounds().1)),
+    {
+        function.start <= edit.start && edit.end <= function.end
     }
 } // verus!
