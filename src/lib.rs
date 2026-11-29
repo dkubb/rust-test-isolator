@@ -166,6 +166,26 @@ vstd::prelude::verus! {
                 Self::Open => false,
             }
         }
+
+        /// The public outcome name and suite results are projections of the same oracle observation.
+        const fn report_labels(self) -> (labels: (&'static str, Option<(UnitOutcome, PropertyOutcome)>))
+            ensures
+                match self {
+                    Self::EquivalentByLint => labels == ("equivalent_by_lint", None),
+                    Self::Open => labels == ("open", None),
+                    Self::Proof => labels == ("proof", None),
+                    Self::Structure => labels == ("structure", None),
+                    Self::Suites(unit, property) => labels == ("suites", Some((unit, property))),
+                },
+        {
+            match self {
+                Self::EquivalentByLint => ("equivalent_by_lint", None),
+                Self::Open => ("open", None),
+                Self::Proof => ("proof", None),
+                Self::Structure => ("structure", None),
+                Self::Suites(unit, property) => ("suites", Some((unit, property))),
+            }
+        }
     }
 
     /// Returns whether both suites killed the mutant.
