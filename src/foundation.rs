@@ -292,6 +292,69 @@ fn declaration_attribute(attr: &Attribute) -> bool {
     path.is_ident("non_exhaustive") && matches!(&attr.meta, Meta::Path(_))
 }
 
+/// Permit only style expectations on a new file whose executable owners will run.
+#[expect(
+    clippy::pattern_type_mismatch,
+    clippy::wildcard_enum_match_arm,
+    reason = "inspect only lint paths after checking the expectation syntax"
+)]
+fn new_file_style_lint(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("expect") || !declaration_attribute(attr) {
+        return false;
+    }
+    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .is_ok_and(|arguments| {
+            arguments.iter().all(|argument| match argument {
+                Meta::Path(path) => matches!(
+                    path.to_token_stream().to_string().as_str(),
+                    "clippy :: arbitrary_source_item_ordering"
+                        | "clippy :: pattern_type_mismatch"
+                        | "clippy :: pub_use"
+                        | "clippy :: question_mark_used"
+                        | "clippy :: self_named_module_files"
+                        | "clippy :: single_call_fn"
+                        | "clippy :: std_instead_of_alloc"
+                        | "clippy :: std_instead_of_core"
+                ),
+                _ => true,
+            })
+        })
+}
+
+/// Recognize the file-layout lint on a newly mounted test module.
+fn test_module_lint(attr: &Attribute) -> bool {
+    if !attr.path().is_ident("cfg_attr") {
+        return false;
+    }
+    let parse = Punctuated::<Meta, Token![,]>::parse_terminated;
+    let Ok(components) = attr.parse_args_with(parse) else {
+        return false;
+    };
+    let mut parts = components.into_iter();
+    let (Some(Meta::Path(test)), Some(Meta::List(expect)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !test.is_ident("test") || !expect.path.is_ident("expect") {
+        return false;
+    }
+    let Ok(arguments) = expect.parse_args_with(parse) else {
+        return false;
+    };
+    let mut args = arguments.into_iter();
+    let layout = matches!(args.next(), Some(Meta::Path(path)) if path.to_token_stream().to_string() == "clippy :: self_named_module_files");
+    let reason = match args.next() {
+        None => true,
+        Some(Meta::NameValue(arg)) => {
+            arg.path.is_ident("reason")
+                && matches!(&arg.value, Expr::Lit(lit) if lit.attrs.is_empty() && matches!(&lit.lit, Lit::Str(_)))
+        }
+        Some(_) => false,
+    };
+    layout && reason && args.next().is_none()
+}
+
 /// Collect explicit Serde names with the declaration member that owns each directive.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -804,7 +867,12 @@ fn residual(
     retained.extend(
         file.attrs
             .iter()
-            .filter(|attr| !(attr.path().is_ident("doc") && declaration_attribute(attr)))
+            .filter(|attr| {
+                !((attr.path().is_ident("doc") && declaration_attribute(attr))
+                    || (!verus
+                        && routing.is_some_and(|scope| scope.new_executables)
+                        && (test_module_lint(attr) || new_file_style_lint(attr))))
+            })
             .map(|attr| attr.to_token_stream().to_string()),
     );
     for item in &file.items {
@@ -2169,6 +2237,7 @@ mod test_support {
 
     /// Check the complete-owner condition and the precise names a new import can introduce.
     fn import_rules(file: &Path, ident: &str) {
+        public_exports(file);
         let old_import = format!("use std::io::{ident};");
         let extension = format!("use std::io::{{Write, {ident}}};");
         let all = |old: &str, new: &str, files: &[&Path], exhaustive| {
@@ -2532,6 +2601,48 @@ mod test_support {
                 )
                 .is_ok(),
                 allowed
+            );
+        }
+    }
+
+    /// Exercise the exact owned file-layout exception and its rejected neighbors.
+    fn test_lint_rules(file: &Path, data: &str, selected: &[&Path]) {
+        let check = |old: Option<&str>, current: &str, inputs: &[&Path]| {
+            fixture_rust(file, Path::new("src"), old, Some(current), inputs, false).is_ok()
+        };
+        let style = "#![expect(clippy::question_mark_used, clippy::single_call_fn)]";
+        assert!(check(None, &format!("{style} {data}"), selected));
+        assert!(!check(None, &format!("{style} {data}"), &[]));
+        assert!(!check(Some(data), &format!("{style} {data}"), selected));
+        let layout = "#![cfg_attr(test, expect(clippy::self_named_module_files, reason=\"fixture module\"))]";
+        assert!(check(None, &format!("{layout} {data}"), selected));
+        assert!(check(
+            None,
+            &format!("#![cfg_attr(test, expect(clippy::self_named_module_files))] {data}"),
+            selected
+        ));
+        assert!(!check(None, &format!("{layout} {data}"), &[]));
+        assert!(!check(Some(data), &format!("{layout} {data}"), selected));
+        for invalid in [
+            "#[cfg_attr(test, expect(clippy::self_named_module_files))]",
+            "#![other(test, expect(clippy::self_named_module_files))]",
+            "#![cfg_attr(test, expect(clippy::disallowed_methods))]",
+            "#![expect(clippy::question_mark_used, clippy::disallowed_methods)]",
+            "#![expect(clippy::question_mark_used, dead_code)]",
+            "#![expect(clippy::question_mark_used, reason=3)]",
+            "#![cfg_attr(test, expect(arbitrary + tokens))]",
+            "#![cfg_attr(test, expect(clippy::self_named_module_files, unexpected=\"x\"))]",
+            "#![cfg_attr(test, expect(clippy::self_named_module_files, reason=3))]",
+            r#"#![cfg_attr(test, expect(clippy::self_named_module_files, reason=#[custom] "fixture"))]"#,
+            "#![cfg_attr(test, expect(clippy::self_named_module_files, reason=\"x\", dead_code))]",
+            "#![cfg_attr(test, expect(clippy::self_named_module_files, dead_code))]",
+            "#![cfg_attr(test, expect(clippy::self_named_module_files), cfg(test))]",
+            "#![cfg_attr(unix, expect(clippy::self_named_module_files))]",
+            "#![cfg_attr(test, allow(clippy::self_named_module_files))]",
+        ] {
+            assert!(
+                !check(None, &format!("{invalid} {data}"), selected),
+                "{invalid}"
             );
         }
     }
@@ -2967,7 +3078,6 @@ mod test_support {
         let check = |old: Option<&str>, text: &str, inputs: &[&Path]| {
             fixture_rust(file, Path::new("src"), old, Some(text), inputs, false).is_ok()
         };
-        public_exports(file);
         ordered_variants(file, ident);
         retained_attributes(file, ident, |old, text| check(old, text, &[]));
         import_rules(file, ident);
@@ -2976,6 +3086,7 @@ mod test_support {
         let proxy = format!(
             "vstd::prelude::verus!{{ #[verifier::external_type_specification] struct Proxy({ident}); }}"
         );
+        test_lint_rules(file, &data, &selected);
         for text in [
             data.clone(),
             format!("vstd::prelude::verus!{{{data}}}"),
