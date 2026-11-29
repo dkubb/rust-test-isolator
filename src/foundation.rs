@@ -183,12 +183,26 @@ impl Routing<'_> {
                     && constant.expr.as_deref().is_some_and(literal)
                     && constant.block.is_none()
             }
+            Item::Trait(contract) => self.new_executables && required_signatures(contract),
             Item::Impl(block) => {
                 self.file_selected && block.trait_.is_none() && covered_impl_header(block)
             }
             _ => false,
         }
     }
+}
+
+/// A newly selected source may declare a required interface without introducing default behavior.
+fn required_signatures(contract: &verus_syn::ItemTrait) -> bool {
+    let mut declaration = Declaration::default();
+    declaration.visit_item_trait(contract);
+    !declaration.unsupported && contract.unsafety.is_none() && contract.auto_token.is_none()
+        && contract.constness.is_none() && contract.restriction.is_none() && contract.supertraits.is_empty()
+        && contract.generics.params.is_empty() && contract.generics.where_clause.is_none()
+        && !contract.items.is_empty()
+        && contract.items.iter().all(|member| matches!(member, verus_syn::TraitItem::Fn(required)
+            if required.default.is_none() && required.semi_token.is_some() && required.sig.unsafety.is_none()
+                && required.sig.abi.is_none() && matches!(required.sig.mode, verus_syn::FnMode::Default)))
 }
 
 /// Restrict declaration expectations to naming, layout and unused-item diagnostics.
@@ -3102,6 +3116,35 @@ mod test_support {
         );
     }
 
+    /// A required method signature can describe a selected implementation, unlike a default body.
+    fn required_contract_controls(path: &Path, name: &str) {
+        public_exports(path);
+        ordered_variants(path, name);
+        let check = |decl: &str, selected: &[&Path]| {
+            fixture_rust(path, Path::new("src"), None, Some(decl), selected, false)
+        };
+        let positive = format!(
+            "pub trait {name} {{ fn root(&self) -> &Path; fn run(&self, cmd:&mut Command) -> Result<Output,String>; }}"
+        );
+        assert_eq!(check(&positive, &[path]), Ok(()));
+        assert!(check(&positive, &[]).is_err());
+        for declaration in [
+            "trait T {}",
+            "unsafe trait T { fn root(&self); }",
+            "trait T { unsafe fn root(&self); }",
+            "trait T { fn root(&self) {} }",
+            "trait T { const INITIAL:u8; }",
+            "trait T { type Name; }",
+            "trait T { bind!(); }",
+            "trait T<X> { fn root(&self); }",
+            "trait T: Other { fn root(&self); }",
+            "trait T { #[cfg(any())] fn root(&self); }",
+            "trait T { fn root(&self) -> [u8; constant()]; }",
+        ] {
+            assert!(check(declaration, &[path]).is_err(), "{declaration}");
+        }
+    }
+
     /// Only the admitted declaration grammar can be erased from a selected source.
     fn attribute_controls(path: &Path) {
         for allowed in [
@@ -3298,7 +3341,7 @@ mod test_support {
         let check = |old: Option<&str>, text: &str, inputs: &[&Path]| {
             fixture_rust(file, Path::new("src"), old, Some(text), inputs, false).is_ok()
         };
-        ordered_variants(file, ident);
+        required_contract_controls(file, ident);
         retained_attributes(file, ident, |old, text| check(old, text, &[]));
         import_rules(file, ident);
         let data = format!("enum {ident} {{ A, B }}");
