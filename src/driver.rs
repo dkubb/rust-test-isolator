@@ -60,23 +60,56 @@ pub struct Verification {
     pub evaluate: Evaluate,
 }
 
+/// The request that selects which functions to challenge in the captured working tree.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "each scope has a distinct source of evidence and a defined CLI form"
+)]
+pub enum Request<'request> {
+    /// Git comparison. With no reference, compare HEAD to the working tree.
+    Diff(Option<&'request str>),
+    /// An exact production identity in a workspace-relative file.
+    Function {
+        /// Path relative to the workspace root.
+        file: &'request str,
+        /// Qualified identity reported by RTI, including its module and type where applicable.
+        identity: &'request str,
+    },
+}
+
 /// Check selected changes against the captured working tree and return their JSON report.
 ///
 /// A complete run reports `passed` or `survived`. An `incomplete` run can retain
 /// confirmed evidence. A `superseded` run discards evidence invalidated by a source edit.
 #[inline]
 #[must_use]
+pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+    verify(Request::Diff(reference), root, tools)
+}
+
+/// Verify a Git comparison or an explicitly named function on the actual captured checkout.
+#[inline]
+#[must_use]
 #[expect(
     clippy::indexing_slicing,
-    reason = "JSON object access is checked at the boundary"
+    reason = "access named keys on a report object created by this run"
 )]
-pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
     let mut report = json!({
-        "status":"incomplete", "selection":reference.unwrap_or("HEAD versus working source"),
-        "working_tree":null, "scope":[], "mutants":[], "foundation_checks":[]
+        "status":"incomplete", "working_tree":null, "scope":[], "mutants":[], "foundation_checks":[]
     });
+    match request {
+        Request::Diff(reference) => {
+            report["selection"] = json!(reference.unwrap_or("HEAD versus working source"));
+        }
+        Request::Function { file, identity } => {
+            report["selection"] = json!(format!("{identity} in {file}"));
+            report["scope_request"] = json!({"kind":"function","file":file,"function":identity});
+        }
+    }
     if let Err(error) = adapter(root)
-        .and_then(|path| foreground(&path.canonicalize()?, reference, tools, &mut report))
+        .and_then(|path| foreground(&path.canonicalize()?, request, tools, &mut report))
     {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
@@ -253,7 +286,7 @@ fn project_regression_paths(
 /// Bind the complete run and its final report to the captured tree.
 fn foreground(
     root: &Path,
-    reference: Option<&str>,
+    request: Request<'_>,
     tools: &Verification,
     report: &mut Value,
 ) -> Result<()> {
@@ -286,9 +319,7 @@ fn foreground(
             "superseded: Cargo targets changed while capturing working source"
         );
         adapter(checkout.check())?;
-        assess(
-            &checkout, &project, reference, &dir, &journal, tools, report,
-        )
+        assess(&checkout, &project, request, &dir, &journal, tools, report)
     });
     let attested = checkout.finish_attested();
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
@@ -383,6 +414,57 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
         change.path.display()
     );
     Ok(selected)
+}
+
+/// Resolve one explicit function and keep its attested bytes for candidate validation.
+fn named_scope(
+    checkout: &Checkout,
+    project: &Value,
+    requested: &str,
+    identity: &str,
+) -> Result<Scope> {
+    ensure!(
+        !matches!(requested.rsplit('/').next(), Some("" | "." | "..")),
+        "expected a workspace-relative source file: {requested}"
+    );
+    let requested_file = Path::new(requested);
+    let normalized = requested_file
+        .strip_prefix(".")
+        .unwrap_or(requested_file)
+        .components()
+        .collect::<PathBuf>();
+    let file = normalized.as_path();
+    let source = adapter(checkout.working_file(file))?.with_context(|| {
+        format!(
+            "{} is missing from the captured working tree",
+            file.display()
+        )
+    })?;
+    let targets = adapter(selection::source_targets_at(
+        checkout.root(),
+        file,
+        project,
+        &|path| checkout.working_file(path),
+    ))?;
+    let [target]: [Target; 1] = targets.try_into().map_err(|found: Vec<Target>| {
+        anyhow::anyhow!(
+            "{} belongs to {} build targets; expected one",
+            file.display(),
+            found.len()
+        )
+    })?;
+    let function = adapter(selection::named_function(
+        checkout.root(),
+        file,
+        &target,
+        identity,
+        &|path| checkout.working_file(path),
+    ))?;
+    Ok(Scope {
+        owners: vec![Owner { target, function }],
+        declarations: Vec::new(),
+        sources: BTreeMap::from([(file.to_owned(), String::from_utf8(source)?)]),
+    })
 }
 
 /// Resolve each executable, then qualify any remaining syntax in the diff.
@@ -894,25 +976,37 @@ fn results(
 }
 
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "access named keys on a report object created by this run"
+)]
 fn assess(
     checkout: &Checkout,
     project: &Value,
-    reference: Option<&str>,
+    request: Request<'_>,
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
     report: &mut Value,
 ) -> Result<()> {
     let root = checkout.root();
-    let comparison = adapter(checkout.comparison(reference))?;
-    let changes = comparison.changes();
-    let scope = scope(root, &comparison, project)?;
+    let comparison;
+    let (scope, changes) = match request {
+        Request::Diff(reference) => {
+            comparison = adapter(checkout.comparison(reference))?;
+            (scope(root, &comparison, project)?, comparison.changes())
+        }
+        Request::Function { file, identity } => (
+            named_scope(checkout, project, file, identity)?,
+            [].as_slice(),
+        ),
+    };
     report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
-    journal.record(
-        "scope_selected",
-        None,
-        &json!({"functions":report["scope"],"declarations":scope.declarations}),
-    )?;
+    let mut selected_scope = json!({"functions":report["scope"],"declarations":scope.declarations});
+    if let Some(explicit) = report.get("scope_request") {
+        selected_scope["request"] = explicit.clone();
+    }
+    journal.record("scope_selected", None, &selected_scope)?;
     if !scope.declarations.is_empty() {
         let checks = adapter((tools.foundation)(checkout, project))?;
         ensure!(!checks.is_empty(), "empty foundation receipt");
@@ -961,6 +1055,13 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
+    mod verify {
+        use anyhow::Result;
+        #[test]
+        fn preserves_a_completed_explicit_survivor() -> Result<()> {
+            super::super::test_support::named_request("parser", false)
+        }
+    }
     mod run {
         use super::super::{git_command, project_regression_paths, regression_paths, test_support};
         use anyhow::{Result, ensure};
@@ -1062,6 +1163,20 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod verify {
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 2, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+            #[test]
+            fn retains_the_exact_source_and_verdict(name in "item_[a-z]{1,6}") {
+                for closed in [true,false] {
+                    let checked=super::super::test_support::named_request(&name,closed);
+                    prop_assert!(checked.is_ok(),"{checked:#?}");
+                }
+            }
+        }
+    }
     mod run {
         use super::super::{git_command, regression_paths, test_support};
         use proptest::prelude::*;

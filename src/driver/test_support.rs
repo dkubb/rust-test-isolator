@@ -134,6 +134,109 @@ fn evaluate(
     Ok(())
 }
 
+/// Observe a completed explicit campaign on a clean tree, and clear diagnostics for unknown names.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn named_request(name: &str, closed: bool) -> Result<()> {
+    use super::{Request, verify};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    let file = "src/lib.rs";
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join(file),
+        format!("pub fn {name}(x:u8)->bool{{x > 3}} pub fn other()->bool{{true}}\n"),
+    )?;
+    fs::write(
+        root.join("expected"),
+        format!("{name} {}", if closed { "passed" } else { "survived" }),
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "original")?;
+    let tools = Verification {
+        inventory,
+        evaluate,
+        foundation: |_, _| Err("unexpected declaration verification".into()),
+    };
+    let requested_path = "./src//lib.rs";
+    let report = verify(
+        Request::Function {
+            file: requested_path,
+            identity: name,
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    check_suite_outcome(&report, name, closed)?;
+    ensure!(
+        report["scope_request"] == json!({"file":requested_path,"function":name,"kind":"function"})
+    );
+    ensure!(report["selection"] == format!("{name} in {requested_path}"));
+    ensure!(report["working_tree"] == command(&root, "git", &["rev-parse", "HEAD^{tree}"])?);
+    let journal = Path::new(report["events"].as_str().context("missing event path")?)
+        .parent()
+        .context("missing journal root")?;
+    ensure!(Journal::replay(journal)? == Some(report));
+    for directory in [".", "./", "src/lib.rs/", "src/lib.rs/."] {
+        let invalid = verify(
+            Request::Function {
+                file: directory,
+                identity: name,
+            },
+            Ok(root.clone()),
+            &tools,
+        );
+        ensure!(invalid["status"] == "incomplete" && invalid["mutants"] == json!([]));
+        ensure!(
+            invalid["error"] == format!("expected a workspace-relative source file: {directory}")
+        );
+    }
+    let missing = verify(
+        Request::Function {
+            file,
+            identity: "nowhere",
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        missing["status"] == "incomplete"
+            && missing["mutants"] == json!([])
+            && missing["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("no production function nowhere"))
+    );
+    let failed = verify(
+        Request::Function {
+            file,
+            identity: name,
+        },
+        Err(String::from("missing checkout")),
+        &tools,
+    );
+    ensure!(
+        failed["status"] == "incomplete" && failed["error"] == "missing checkout",
+        "{failed}"
+    );
+    let diff = run(None, Ok(root), &tools);
+    ensure!(
+        diff["status"] == "incomplete"
+            && diff["error"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("empty diff"))
+    );
+    Ok(())
+}
+
 /// Verify selection, source attestation and the final independent verdict through the command.
 #[expect(
     clippy::indexing_slicing,

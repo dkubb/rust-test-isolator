@@ -159,6 +159,29 @@ pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, 
     Ok(nominal_bindings(parse_file(selected)?)? == nominal_bindings(parse_file(working)?)?)
 }
 
+/// Resolve an exact production identity using only the captured working source.
+pub(crate) fn named_function(
+    root: &Path,
+    path: &Path,
+    target: &Target,
+    identity: &str,
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Function, String> {
+    let (canonical, relative) = captured_relative_path(root, path)?;
+    if target.owner().is_some() || target.source().file() != canonical.join(&relative) {
+        return Err(format!(
+            "expected a production source file: {}",
+            path.display()
+        ));
+    }
+    let index = external::parse(target.source(), &canonical, &relative, working)?;
+    let function = index
+        .functions
+        .get(identity)
+        .ok_or_else(|| format!("no production function {identity} in {}", path.display()))?;
+    resolve(&relative, identity, function, &index)
+}
+
 /// Resolve one concrete edit from a policy against the actual source byte range.
 ///
 /// # Errors
@@ -345,6 +368,12 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    mod named_function {
+        #[test]
+        fn resolves_exact_public_and_private_owners() {
+            super::super::test_support::named("first");
+        }
+    }
     mod same_nominal_names {
         use super::super::same_nominal_names;
 
@@ -403,6 +432,14 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod named_function {
+        use crate::selection::test_support::{cases, named};
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn scopes_each_qualified_name(name in "owner_[a-z]{1,6}") { named(&name); }
+        }
+    }
     mod same_nominal_names {
         use super::super::{same_nominal_names, test_support::cases};
         use proptest::prop_assert_eq;
@@ -476,6 +513,96 @@ mod test_support {
             ))),
             ..Config::default()
         }
+    }
+
+    /// Resolve a production identity from a snapshot that differs from the live editor.
+    pub(super) fn named(name: &str) {
+        use super::named_function;
+        use crate::selection::source_targets;
+        use serde_json::json;
+        use std::fs;
+        let temp = tempfile::tempdir().expect("fixture workspace");
+        let root = temp.path().canonicalize().expect("physical package");
+        let file = Path::new("lib.rs");
+        let tests = Path::new("tests.rs");
+        let source = format!("pub fn {name}(){{}} fn helper(){{}} #[cfg(test)] mod tests;");
+        fs::write(root.join(file), "pub fn old(){} #[cfg(test)] mod tests;").expect("live source");
+        fs::write(root.join(tests), "fn internal(){}").expect("external tests");
+        let metadata = json!({"workspace_members":["p"],"packages":[{"id":"p","name":"p","manifest_path":root.join("Cargo.toml"),"targets":[{"name":"p","kind":["lib"],"src_path":root.join(file)}]}]});
+        let targets = source_targets(&root, file, &metadata).expect("source");
+        let target = targets.first().expect("production target");
+        let read = |path: &Path| {
+            Ok(if path == file {
+                Some(source.as_bytes().to_vec())
+            } else if path == tests {
+                Some(b"fn internal(){}".to_vec())
+            } else {
+                None
+            })
+        };
+        let lookup = |identity| named_function(&root, file, target, identity, &read);
+        assert_eq!(
+            named_function(&root, Path::new("./lib.rs"), target, name, &read)
+                .expect("normalized relative path")
+                .file,
+            file
+        );
+        for identity in [name, "helper"] {
+            let selected = lookup(identity).expect("captured function");
+            assert_eq!(selected.identity, identity);
+            assert_eq!(selected.unit_prefixes, [format!("tests::{name}::")]);
+            assert_eq!(selected.property_prefixes, [format!("proptests::{name}::")]);
+            assert!(
+                source
+                    .get(selected.span)
+                    .expect("captured span")
+                    .contains(identity)
+            );
+        }
+        assert!(lookup("old").is_err());
+        let private_suite = |path: &Path| {
+            if path == tests {
+                Ok(Some(b"mod helper { #[test] fn boundary() {} }".to_vec()))
+            } else {
+                read(path)
+            }
+        };
+        let direct = named_function(&root, file, target, "helper", &private_suite)
+            .expect_err("private helpers belong to the public suite");
+        assert_eq!(
+            direct,
+            "private function helper has a directly named test module"
+        );
+        assert!(named_function(&root, tests, target, name, &read).is_err());
+        let test_targets = source_targets(&root, tests, &metadata).expect("external module");
+        let test_target = test_targets.first().expect("test target");
+        let rejected = named_function(&root, tests, test_target, "internal", &read)
+            .expect_err("test fixture owner");
+        assert_eq!(rejected, "expected a production source file: tests.rs");
+
+        // Use the physical child file and the same qualified method spelling as the CLI.
+        let child = Path::new("parser.rs");
+        fs::write(root.join(file), "pub mod parser;").expect("module declaration");
+        let method = format!("pub struct Parser; impl Parser {{pub fn {name}(){{}}}}");
+        fs::write(root.join(child), &method).expect("external production module");
+        let children = source_targets(&root, child, &metadata).expect("child target");
+        let parser = children.first().expect("one child module");
+        let identity = format!("parser::Parser::{name}");
+        let method_source = |path: &Path| Ok((path == child).then(|| method.as_bytes().to_vec()));
+        let selected = named_function(&root, child, parser, &identity, &method_source)
+            .expect("qualified method in child");
+        assert_eq!(selected.identity, identity);
+        assert_eq!(
+            selected.unit_prefixes,
+            [format!("parser::tests::parser::{name}::")]
+        );
+        fs::remove_file(root.join(child)).expect("remove live child to test snapshot-only lookup");
+        assert_eq!(
+            named_function(&root, child, parser, &identity, &method_source)
+                .expect("snapshot-only named function on existing root")
+                .identity,
+            identity
+        );
     }
 
     /// Exercise real policy-owner boundaries and historical suite changes against the same target.
