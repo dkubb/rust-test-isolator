@@ -889,6 +889,87 @@ fn residual(
     Ok(retained)
 }
 
+/// Collect named standard-library imports while retaining the full path of each binding.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    clippy::pattern_type_mismatch,
+    reason = "admit only named imports and groups in the borrowed syntax tree"
+)]
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep the compiler and collection types with their owner"
+)]
+fn import_paths(
+    tree: &verus_syn::UseTree,
+    prefix: &str,
+    paths: &mut alloc::collections::BTreeSet<String>,
+) -> Option<()> {
+    use verus_syn::UseTree;
+    match tree {
+        UseTree::Path(segment) => {
+            let name = segment.ident.to_string();
+            if prefix.is_empty() && !matches!(name.as_str(), "std" | "core" | "alloc") {
+                return None;
+            }
+            import_paths(&segment.tree, &format!("{prefix}{name}::"), paths)
+        }
+        UseTree::Name(name) if !prefix.is_empty() && name.ident != "self" => {
+            paths.insert(format!("{prefix}{}", name.ident));
+            Some(())
+        }
+        UseTree::Group(group) if !prefix.is_empty() => {
+            for member in &group.items {
+                if matches!(member, UseTree::Name(name) if name.ident == "self") {
+                    paths.insert(prefix.trim_end_matches("::").to_owned());
+                } else {
+                    import_paths(member, prefix, paths)?;
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Import additions can only affect the selected functions when nothing else can see those bindings.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow the import declaration without cloning its syntax tree"
+)]
+fn extends_private_imports(original: &File, revised: &File) -> bool {
+    use alloc::collections::BTreeSet;
+    let imports = |file: &File| {
+        if file.shebang.is_some()
+            || !file
+                .attrs
+                .iter()
+                .all(|attr| attr.path().is_ident("doc") && declaration_attribute(attr))
+        {
+            return None;
+        }
+        let mut paths = BTreeSet::new();
+        for item in &file.items {
+            let Item::Use(import) = item else {
+                return None;
+            };
+            if !matches!(import.vis, verus_syn::Visibility::Inherited) || !import.attrs.is_empty() {
+                return None;
+            }
+            let mut names = BTreeSet::new();
+            import_paths(&import.tree, "", &mut names)?;
+            paths.extend(
+                names
+                    .into_iter()
+                    .map(|name| (import.leading_colon.is_some(), name)),
+            );
+        }
+        Some(paths)
+    };
+    imports(original)
+        .zip(imports(revised))
+        .is_some_and(|(before, after)| before.is_subset(&after))
+}
+
 /// Return nominal bindings introduced into an existing Rust module or a transparent Verus wrapper.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -982,11 +1063,25 @@ pub fn classify_rust(
     before: Option<&str>,
     after: Option<&str>,
     selected: &[(&Path, &str)],
+    all_functions_selected: bool,
 ) -> Result<(), String> {
     use crate::parser::parse_file;
     let old = parse_file(before.unwrap_or_default())?;
     let new = parse_file(after.unwrap_or_default())?;
+    let attributes = |file: &File| {
+        file.attrs
+            .iter()
+            .map(|attr| attr.to_token_stream().to_string())
+            .collect::<Vec<_>>()
+    };
     let file_selected = selected.iter().any(|entry| entry.0 == path);
+    if all_functions_selected
+        && file_selected
+        && attributes(&old) == attributes(&new)
+        && extends_private_imports(&old, &new)
+    {
+        return require_parent_names(before, after);
+    }
     let routing = Routing {
         file_selected,
         directory: module_directory,
@@ -1271,7 +1366,7 @@ pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Resul
                 })
         }
         Some(_) if path.extension().is_some_and(|ext| ext == "rs") => {
-            return classify_rust(path, path, before, after, &[]);
+            return classify_rust(path, path, before, after, &[], false);
         }
         _ => false,
     };
@@ -1747,12 +1842,13 @@ mod test_support {
         old: Option<&str>,
         new: Option<&str>,
         files: &[&Path],
+        all: bool,
     ) -> Result<(), String> {
         let paired: Vec<_> = files
             .iter()
             .map(|file| (*file, "pub struct Value; pub struct Product;"))
             .collect();
-        super::classify_rust(path, directory, old, new, &paired)
+        super::classify_rust(path, directory, old, new, &paired, all)
     }
 
     /// Persist failing property cases under RTI's single optional source-tree output.
@@ -2071,6 +2167,106 @@ mod test_support {
         );
     }
 
+    /// Check the complete-owner condition and the precise names a new import can introduce.
+    fn import_rules(file: &Path, ident: &str) {
+        let old_import = format!("use std::io::{ident};");
+        let extension = format!("use std::io::{{Write, {ident}}};");
+        let all = |old: &str, new: &str, files: &[&Path], exhaustive| {
+            fixture_rust(
+                file,
+                Path::new("src"),
+                Some(old),
+                Some(new),
+                files,
+                exhaustive,
+            )
+            .is_ok()
+        };
+        assert!(all(&old_import, &extension, &[file], true));
+        assert!(!all(&old_import, &extension, &[file], false));
+        assert!(!all(&old_import, &extension, &[], true));
+        for denied in [
+            "use std::io::Write;",
+            "use std::io::*;",
+            "pub use std::io::Write;",
+            "use external::io::Write;",
+            "use std::io::Write as _;",
+            "#[cfg(test)] use std::io::Write;",
+            "use std::io::self;",
+            "use {std::io::Write};",
+        ] {
+            assert!(!all(&old_import, denied, &[file], true), "{denied}");
+        }
+        for extra in [
+            "use std::io::*;",
+            "use std::io::Write as Writer;",
+            "use external::io::Write;",
+            "use value;",
+            "use std::io::self;",
+            "use {std::io::Write};",
+            "pub use std::io::Write;",
+            "#[cfg(test)] use std::io::Write;",
+        ] {
+            assert!(
+                !all(&old_import, &format!("{extension} {extra}"), &[file], true),
+                "{extra}"
+            );
+        }
+        assert!(all(
+            "use std::io;",
+            "use std::io::{self, Write};",
+            &[file],
+            true
+        ));
+        let absolute = format!("use ::std::io::{{Write, {ident}}};");
+        assert!(!all(&old_import, &absolute, &[file], true));
+        assert!(all(
+            &format!("use ::std::io::{ident};"),
+            &absolute,
+            &[file],
+            true
+        ));
+        let docs = "#![doc = \"A module with a doctest.\"]";
+        assert!(all(
+            &format!("{docs}\n{old_import}"),
+            &format!("{docs}\n{extension}"),
+            &[file],
+            true
+        ));
+        assert!(!all(
+            &old_import,
+            &format!("{docs}\n{extension}"),
+            &[file],
+            true
+        ));
+        for header in [
+            "#!/bin/script",
+            "#![must_use]",
+            "#![doc = include_str!(\"x\")]",
+        ] {
+            let old = format!("{header}\n{old_import}");
+            let new = format!("{header}\n{extension}");
+            assert!(!all(&old, &new, &[file], true), "{header}");
+        }
+        for retained in [
+            "mod child;",
+            "const N: u8 = 1;",
+            "type Data = usize;",
+            "foreign!();",
+            "fn unchecked() {}",
+        ] {
+            assert!(
+                !all(
+                    &format!("{old_import} {retained}"),
+                    &format!("{extension} {retained}"),
+                    &[file],
+                    true
+                ),
+                "{retained}"
+            );
+        }
+    }
+
     /// Run both declaration qualification and direct syntax resolution against real parsed items.
     pub(super) fn macro_origin(name: &str) {
         nested_macro_origins(name);
@@ -2210,7 +2406,14 @@ mod test_support {
             "{body}"
         );
         let path = Path::new("src/lib.rs");
-        let classified = fixture_rust(path, Path::new("src"), Some(context), Some(&body), &[]);
+        let classified = fixture_rust(
+            path,
+            Path::new("src"),
+            Some(context),
+            Some(&body),
+            &[],
+            false,
+        );
         if bound {
             assert_eq!(
                 classified,
@@ -2264,16 +2467,39 @@ mod test_support {
         let twice = format!("{shell} {shell}");
         for (targets, allowed) in [([path], true), ([Path::new("src/unrelated.rs")], false)] {
             assert_eq!(
-                fixture_rust(path, Path::new("src"), Some(""), Some(&shell), &targets).is_ok(),
+                fixture_rust(
+                    path,
+                    Path::new("src"),
+                    Some(""),
+                    Some(&shell),
+                    &targets,
+                    false
+                )
+                .is_ok(),
                 allowed
             );
         }
         assert_eq!(
-            fixture_rust(path, Path::new("src"), Some(&shell), Some(&twice), selected),
+            fixture_rust(
+                path,
+                Path::new("src"),
+                Some(&shell),
+                Some(&twice),
+                selected,
+                false
+            ),
             Ok(())
         );
         assert!(
-            fixture_rust(path, Path::new("src"), Some(&twice), Some(&shell), selected).is_err()
+            fixture_rust(
+                path,
+                Path::new("src"),
+                Some(&twice),
+                Some(&shell),
+                selected,
+                false
+            )
+            .is_err()
         );
         assert_eq!(
             fixture_rust(
@@ -2281,7 +2507,8 @@ mod test_support {
                 Path::new("src"),
                 Some(&inside),
                 Some(&format!("{inside} {inside}")),
-                selected
+                selected,
+                false
             ),
             Ok(())
         );
@@ -2295,7 +2522,15 @@ mod test_support {
             (format!("mod {ident}; impl {ident} {{}}"), false),
         ] {
             assert_eq!(
-                fixture_rust(path, Path::new("src"), Some(&inside), Some(&new), selected).is_ok(),
+                fixture_rust(
+                    path,
+                    Path::new("src"),
+                    Some(&inside),
+                    Some(&new),
+                    selected,
+                    true
+                )
+                .is_ok(),
                 allowed
             );
         }
@@ -2314,16 +2549,15 @@ mod test_support {
                 Some(""),
                 Some(&declaration),
                 &[child],
+                false,
             )
         };
         assert_eq!(check(&joined), Ok(()));
         assert!(check(&sibling).is_err());
     }
 
-    /// Keep explicit Serde rules with the declarations and members they describe.
-    fn serde_rule_controls(path: &Path, name: &str) {
-        let check =
-            |old: &str, new: &str| fixture_rust(path, Path::new("src"), Some(old), Some(new), &[]);
+    /// Compare explicit wire names separately from derived ordering.
+    fn serde_naming_rules(check: impl Fn(&str, &str) -> Result<(), String>, name: &str) {
         let model = format!(
             r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] enum {name} {{ First, Second }}"#
         );
@@ -2360,9 +2594,10 @@ mod test_support {
 
     /// Mutations in the relative order of shared variants change an existing generated contract.
     fn ordered_variants(path: &Path, name: &str) {
-        let check =
-            |old: &str, new: &str| fixture_rust(path, Path::new("src"), Some(old), Some(new), &[]);
-        serde_rule_controls(path, name);
+        let check = |old: &str, new: &str| {
+            fixture_rust(path, Path::new("src"), Some(old), Some(new), &[], false)
+        };
+        serde_naming_rules(check, name);
         for derive in ["Ord", "PartialOrd"] {
             let initial = format!("#[derive({derive})] enum {name} {{ Low, Middle, High }}");
             let swapped = initial.replace("Low, Middle, High", "High, Low, Middle");
@@ -2459,10 +2694,19 @@ mod test_support {
             "#[path=\"elsewhere.rs\"] mod worker;",
         ] {
             let added = format!("{prior} pub use worker::helper;");
-            assert!(
-                super::classify_rust(path, Path::new("src"), Some(prior), Some(&added), &owned)
+            for complete in [false, true] {
+                assert!(
+                    super::classify_rust(
+                        path,
+                        Path::new("src"),
+                        Some(prior),
+                        Some(&added),
+                        &owned,
+                        complete
+                    )
                     .is_err()
-            );
+                );
+            }
         }
         assert_eq!(
             super::classify_rust(
@@ -2470,7 +2714,8 @@ mod test_support {
                 Path::new("src"),
                 None,
                 Some("mod worker; pub use worker::helper;"),
-                &owned
+                &owned,
+                true
             ),
             Ok(())
         );
@@ -2480,18 +2725,26 @@ mod test_support {
                 Path::new("src"),
                 None,
                 Some("pub use worker::helper;"),
-                &owned[1..]
+                &owned[1..],
+                false
             )
             .is_err()
         );
         let old = "type Backend = First; fn unchanged()->u8 { Backend::value() }";
         let redirected = old.replace("= First", "= Second");
         assert!(
-            super::classify_rust(path, Path::new("src"), Some(old), Some(&redirected), &[])
-                .is_err()
+            super::classify_rust(
+                path,
+                Path::new("src"),
+                Some(old),
+                Some(&redirected),
+                &[],
+                false
+            )
+            .is_err()
         );
         assert_eq!(
-            super::classify_rust(path, Path::new("src"), Some(old), Some(old), &[]),
+            super::classify_rust(path, Path::new("src"), Some(old), Some(old), &[], false),
             Ok(())
         );
         assert!(
@@ -2500,7 +2753,8 @@ mod test_support {
                 Path::new("src"),
                 None,
                 Some("type Backend = First;"),
-                &[]
+                &[],
+                false
             )
             .is_err()
         );
@@ -2510,7 +2764,8 @@ mod test_support {
                 Path::new("src"),
                 None,
                 Some("type Backend = First;"),
-                &[(path, "")]
+                &[(path, "")],
+                true
             ),
             Ok(())
         );
@@ -2528,7 +2783,8 @@ mod test_support {
             "vstd::prelude::verus!{#[expect(dead_code)] #[verifier::external_type_specification] struct Proxy(Target);}",
         ] {
             assert!(
-                super::classify_rust(path, Path::new("src"), None, Some(allowed), &[]).is_ok(),
+                super::classify_rust(path, Path::new("src"), None, Some(allowed), &[], false)
+                    .is_ok(),
                 "{allowed}"
             );
         }
@@ -2560,7 +2816,15 @@ mod test_support {
             "vstd::prelude::verus!{#[doc(r#hidden)] #[verifier::external_type_specification] struct Wrap(Target);}",
         ] {
             assert!(
-                fixture_rust(path, Path::new("src"), None, Some(forbidden), &[path]).is_err(),
+                fixture_rust(
+                    path,
+                    Path::new("src"),
+                    None,
+                    Some(forbidden),
+                    &[path],
+                    false
+                )
+                .is_err(),
                 "{forbidden}"
             );
         }
@@ -2577,6 +2841,7 @@ mod test_support {
                 before,
                 Some(after),
                 &[],
+                false,
             )
         };
         let prior = format!("pub fn observed() -> usize {{ core::mem::size_of::<{ident}>() }}");
@@ -2700,11 +2965,12 @@ mod test_support {
         let nested = format!("src/{ident}/mod.rs");
         let selected = [file, Path::new(&worker)];
         let check = |old: Option<&str>, text: &str, inputs: &[&Path]| {
-            fixture_rust(file, Path::new("src"), old, Some(text), inputs).is_ok()
+            fixture_rust(file, Path::new("src"), old, Some(text), inputs, false).is_ok()
         };
         public_exports(file);
         ordered_variants(file, ident);
         retained_attributes(file, ident, |old, text| check(old, text, &[]));
+        import_rules(file, ident);
         let data = format!("enum {ident} {{ A, B }}");
         let executable = format!("fn {ident}()->u8 {{ {number} }}");
         let proxy = format!(
@@ -3020,6 +3286,7 @@ mod tests {
                             None,
                             Some(text),
                             &[],
+                            false,
                         )
                         .is_err()
                     );
@@ -3037,6 +3304,7 @@ mod tests {
                             None,
                             Some(text),
                             &[],
+                            false,
                         )
                         .is_err()
                     );
@@ -3054,6 +3322,7 @@ mod tests {
                             None,
                             Some(text),
                             &[],
+                            false,
                         )
                         .is_err()
                     );
@@ -3071,6 +3340,7 @@ mod tests {
                             None,
                             Some(text),
                             &[],
+                            false,
                         )
                         .is_err()
                     );
@@ -3179,7 +3449,7 @@ mod proptests {
                     #[test]
                     fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
                         let text = "struct DATA(make!());".replace("DATA", &name);
-                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"), None, Some(&text), &[],).is_err());
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"),None,Some(&text),&[],false).is_err());
                     }
                 }
             }
@@ -3190,7 +3460,7 @@ mod proptests {
                     #[test]
                     fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
                         let text = "enum DATA { A = call() }".replace("DATA", &name);
-                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"), None, Some(&text), &[],).is_err());
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"),None,Some(&text),&[],false).is_err());
                     }
                 }
             }
@@ -3201,7 +3471,7 @@ mod proptests {
                     #[test]
                     fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
                         let text = "#[custom] struct DATA;".replace("DATA", &name);
-                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"), None, Some(&text), &[],).is_err());
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"),None,Some(&text),&[],false).is_err());
                     }
                 }
             }
@@ -3212,7 +3482,7 @@ mod proptests {
                     #[test]
                     fn rejects_unowned_syntax(name in "Type[A-Z]{0,8}") {
                         let text = "struct DATA([u8; call()]);".replace("DATA", &name);
-                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"), None, Some(&text), &[],).is_err());
+                        assert!(super::super::super::super::classify_rust(std::path::Path::new("src/lib.rs"), std::path::Path::new("src"),None,Some(&text),&[],false).is_err());
                     }
                 }
             }
