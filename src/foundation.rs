@@ -111,7 +111,9 @@ fn declaration_attribute(attr: &Attribute) -> bool {
                             | "Default"
                             | "Eq"
                             | "Hash"
+                            | "Ord"
                             | "PartialEq"
+                            | "PartialOrd"
                             | "Serialize"
                             | "Deserialize"
                             | "serde :: Serialize"
@@ -222,6 +224,36 @@ fn serde_names(item: &Item) -> Option<(String, Vec<(String, String)>)> {
     Some((ident.unraw().to_string(), names))
 }
 
+/// Reordering the variants of a previously ordered enum changes its derived comparison.
+fn derives_order(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && attr
+                .parse_args_with(Punctuated::<verus_syn::Path, Token![,]>::parse_terminated)
+                .is_ok_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| path.is_ident("Ord") || path.is_ident("PartialOrd"))
+                })
+    })
+}
+
+/// Check the relative order of names shared by both declarations.
+fn preserves_names<'name>(
+    original: impl Iterator<Item = &'name verus_syn::Ident>,
+    current: impl Iterator<Item = &'name verus_syn::Ident>,
+) -> bool {
+    use alloc::collections::BTreeMap;
+    use verus_syn::ext::IdentExt as _;
+    let positions: BTreeMap<_, _> = original
+        .enumerate()
+        .map(|(position, name)| (name.unraw(), position))
+        .collect();
+    current
+        .filter_map(|name| positions.get(&name.unraw()))
+        .is_sorted()
+}
+
 /// Index castable variants whose discriminant is derived from source position.
 fn implicit_ordinals(item: &verus_syn::ItemEnum) -> Option<BTreeMap<String, usize>> {
     use verus_syn::ext::IdentExt as _;
@@ -244,6 +276,62 @@ fn implicit_ordinals(item: &verus_syn::ItemEnum) -> Option<BTreeMap<String, usiz
         })
 }
 
+/// Check field shape, retained field types, and comparison order.
+fn preserves_fields(original: &verus_syn::Fields, current: &verus_syn::Fields) -> bool {
+    use core::mem::discriminant;
+
+    use verus_syn::ext::IdentExt as _;
+
+    if discriminant(original) != discriminant(current) {
+        return false;
+    }
+    if !matches!(original, &verus_syn::Fields::Named(_)) && original.len() != current.len() {
+        return false;
+    }
+
+    let comparison_field = |field: &verus_syn::Field| {
+        (
+            field.ident.as_ref().map(verus_syn::Ident::unraw),
+            field.ty.to_token_stream().to_string(),
+        )
+    };
+    original
+        .iter()
+        .map(comparison_field)
+        .eq(current.iter().take(original.len()).map(comparison_field))
+}
+
+/// Check that generic arguments still bind to the same parameters.
+fn preserves_parameters(original: &verus_syn::Generics, current: &verus_syn::Generics) -> bool {
+    let parameter = |param: &verus_syn::GenericParam| param.to_token_stream().to_string();
+    original
+        .params
+        .iter()
+        .map(parameter)
+        .eq(current.params.iter().map(parameter))
+}
+
+/// Compare both variant order and the fields of each retained variant.
+fn preserves_order(original: &verus_syn::ItemEnum, current: &verus_syn::ItemEnum) -> bool {
+    use alloc::collections::BTreeMap;
+    use verus_syn::ext::IdentExt as _;
+    let variants: BTreeMap<_, _> = original
+        .variants
+        .iter()
+        .map(|variant| (variant.ident.unraw(), &variant.fields))
+        .collect();
+    preserves_parameters(&original.generics, &current.generics)
+        && preserves_names(
+            original.variants.iter().map(|variant| &variant.ident),
+            current.variants.iter().map(|variant| &variant.ident),
+        )
+        && current.variants.iter().all(|variant| {
+            variants
+                .get(&variant.ident.unraw())
+                .is_none_or(|fields| preserves_fields(fields, &variant.fields))
+        })
+}
+
 /// Pair each fieldless enum name with its implicit discriminants.
 #[expect(
     clippy::pattern_type_mismatch,
@@ -259,12 +347,29 @@ fn ordinal_entry(item: &Item) -> Option<(String, BTreeMap<String, usize>)> {
 }
 
 /// Retain executable or unsupported items in declaration order, pairing old items within their own wrapper.
+#[expect(
+    clippy::pattern_type_mismatch,
+    clippy::wildcard_enum_match_arm,
+    reason = "only borrowed enum declarations have derived variant ordering"
+)]
 fn residual(file: &File, previous: Option<&File>) -> Result<Vec<String>, String> {
     use alloc::collections::BTreeMap;
 
+    use verus_syn::ext::IdentExt as _;
     let old_items = previous.into_iter().flat_map(|scope| &scope.items);
     let ordinals: BTreeMap<_, _> = old_items.clone().filter_map(ordinal_entry).collect();
-    let names: BTreeMap<_, _> = old_items.filter_map(serde_names).collect();
+    let names: BTreeMap<_, _> = old_items.clone().filter_map(serde_names).collect();
+    let ordered: BTreeMap<_, _> = old_items
+        .filter_map(|item| match item {
+            Item::Enum(declared) if derives_order(&declared.attrs) => {
+                Some((declared.ident.unraw(), item))
+            }
+            Item::Struct(declared) if derives_order(&declared.attrs) => {
+                Some((declared.ident.unraw(), item))
+            }
+            _ => None,
+        })
+        .collect();
     let mut retained: Vec<String> = file.shebang.iter().cloned().collect();
     retained.extend(
         file.attrs
@@ -273,12 +378,35 @@ fn residual(file: &File, previous: Option<&File>) -> Result<Vec<String>, String>
             .map(|attr| attr.to_token_stream().to_string()),
     );
     for item in &file.items {
-        if let Some((name, _)) = serde_names(item).filter(|rules| {
+        if let Some((name, _)) = serde_names(item).filter(|(name, current)| {
             names
-                .get(&rules.0)
-                .is_some_and(|prior_rules| prior_rules != &rules.1)
+                .get(name)
+                .is_some_and(|prior_rules| prior_rules != current)
         }) {
             return Err(format!("Serde naming rules changed for {name}"));
+        }
+        let changed_order = match item {
+            Item::Enum(current) => match ordered.get(&current.ident.unraw()) {
+                Some(Item::Enum(original)) if !preserves_order(original, current) => {
+                    Some(("enum", &current.ident))
+                }
+                Some(Item::Struct(_)) => Some(("enum", &current.ident)),
+                _ => None,
+            },
+            Item::Struct(current) => match ordered.get(&current.ident.unraw()) {
+                Some(Item::Struct(original))
+                    if !preserves_parameters(&original.generics, &current.generics)
+                        || !preserves_fields(&original.fields, &current.fields) =>
+                {
+                    Some(("struct", &current.ident))
+                }
+                Some(Item::Enum(_)) => Some(("struct", &current.ident)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((kind, name)) = changed_order {
+            return Err(format!("derived ordering changed for {kind} {name}"));
         }
         let shifted = ordinal_entry(item).and_then(|(name, positions)| {
             ordinals
@@ -421,8 +549,8 @@ mod test_support {
         }
     }
 
-    /// Explicit Serde naming rules retain their declaration identity.
-    fn serde_naming_rules(path: &Path, name: &str) {
+    /// Mutations in the relative order of shared variants change an existing generated contract.
+    fn ordered_variants(path: &Path, name: &str) {
         let check = |old: &str, new: &str| super::classify_rust(path, Some(old), Some(new));
         let model = format!(
             r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] enum {name} {{ First, Second }}"#
@@ -454,6 +582,42 @@ mod test_support {
             check(&model, &format!("/// Domain outcomes\n{model}")),
             Ok(())
         );
+        for derive in ["Ord", "PartialOrd"] {
+            let initial = format!("#[derive({derive})] enum {name} {{ Low, Middle, High }}");
+            let swapped = initial.replace("Low, Middle, High", "High, Low, Middle");
+            assert_eq!(
+                check(&initial, &swapped),
+                Err(format!("derived ordering changed for enum {name}"))
+            );
+            assert_eq!(
+                check(&initial, &initial.replace("High", "High, Added")),
+                Ok(())
+            );
+            for shifted in [
+                initial.replace("Middle", "Added, Middle"),
+                initial.replace("Middle, ", ""),
+            ] {
+                assert_eq!(
+                    check(&initial, &shifted),
+                    Err(format!("implicit discriminant changed for enum {name}"))
+                );
+            }
+            let raw_name = format!("r#{name}");
+            assert_eq!(
+                check(&initial, &swapped.replace(name, &raw_name)),
+                Err(format!("derived ordering changed for enum {raw_name}"))
+            );
+
+            for (old, new) in [
+                (&initial.replace("Low", "r#Low"), &swapped),
+                (&initial, &swapped.replace("Low", "r#Low")),
+            ] {
+                assert_eq!(
+                    check(old, new),
+                    Err(format!("derived ordering changed for enum {name}"))
+                );
+            }
+        }
         let unrelated = format!("#[derive(Eq, PartialEq)] enum {name} {{ Low, High }}");
         assert_eq!(
             check(&unrelated, &unrelated.replace("Low, High", "High, Low")),
@@ -555,8 +719,65 @@ mod test_support {
         );
     }
 
+    /// Reordering named fields changes derived comparison for structs and enum variants.
+    fn ordered_named_fields(ident: &str, check: impl Fn(Option<&str>, &str) -> bool) {
+        for declaration in [
+            format!("struct {ident} {{ a: u8, b: u8 }}"),
+            format!("enum {ident} {{ V {{ a: u8, b: u8 }} }}"),
+        ] {
+            let reordered = declaration.replace("a: u8, b: u8", "b: u8, a: u8");
+            assert!(check(Some(&declaration), &reordered), "{reordered}");
+            let derive = "#[derive(Ord, PartialOrd, Eq, PartialEq)]";
+            let original = format!("{derive} {declaration}");
+            let ordered_replacement = format!("{derive} {reordered}");
+            assert!(check(Some(&original), &original), "{original}");
+            let prepended = original.replace("a: u8, b: u8", "z: u8, a: u8, b: u8");
+            let shortened = original.replace("a: u8, b: u8", "b: u8");
+            let appended = original.replace("a: u8, b: u8", "a: u8, b: u8, z: u8");
+            assert!(!check(Some(&original), &prepended));
+            assert!(!check(Some(&original), &shortened));
+            assert!(check(Some(&original), &appended));
+            assert!(
+                !check(Some(&original), &ordered_replacement),
+                "{ordered_replacement}"
+            );
+        }
+    }
+
+    /// Tuple members have positional identity in a derived comparison.
+    fn ordered_tuple_fields(ident: &str, check: impl Fn(Option<&str>, &str) -> bool) {
+        for tuple in [
+            format!("struct {ident}(u8, u16);"),
+            format!("enum {ident} {{ V(u8, u16) }}"),
+        ] {
+            let prior = format!("#[derive(Ord, PartialOrd, Eq, PartialEq)] {tuple}");
+            let reordered = prior.replace("u8, u16", "u16, u8");
+            assert!(check(Some(&prior), &prior));
+            assert!(!check(Some(&prior), &reordered));
+            let unit = prior.replace("(u8, u16)", "");
+            assert!(!check(Some(&prior), &unit));
+            assert!(!check(Some(&unit), &prior));
+        }
+        for generic in [
+            format!("pub struct {ident}<A, B>(A, B);"),
+            format!("pub enum {ident}<A, B> {{ Entry(A, B) }}"),
+        ] {
+            let prior = format!("#[derive(Ord, PartialOrd, Eq, PartialEq)] {generic}");
+            let reordered = prior.replace("<A, B>", "<B, A>");
+            assert!(check(Some(&prior), &prior));
+            assert!(!check(Some(&prior), &reordered));
+        }
+    }
+
     /// Reject changes to file lint policy and Serde admission on existing declarations.
     fn retained_attributes(path: &Path, ident: &str, check: impl Fn(Option<&str>, &str) -> bool) {
+        ordered_tuple_fields(ident, &check);
+        let derive = "#[derive(Ord, PartialOrd, Eq, PartialEq)]";
+        let structure = format!("{derive} struct {ident} {{ field: u8 }}");
+        let variants = format!("{derive} enum {ident} {{ A, B }}");
+        assert!(!check(Some(&structure), &variants));
+        assert!(!check(Some(&variants), &structure));
+        ordered_named_fields(ident, &check);
         attribute_controls(path);
         let prior = "fn work() {}";
         let suppressed = "#![expect(dead_code, reason = \"fixture\")]\nfn work() {}";
@@ -572,7 +793,7 @@ mod test_support {
         let file = Path::new("src/main.rs");
         let check =
             |old: Option<&str>, text: &str| super::classify_rust(file, old, Some(text)).is_ok();
-        serde_naming_rules(file, ident);
+        ordered_variants(file, ident);
         retained_attributes(file, ident, check);
         let data = format!("enum {ident} {{ A, B }}");
         let executable = format!("fn {ident}()->u8 {{ {number} }}");
