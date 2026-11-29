@@ -67,6 +67,8 @@ struct Routing<'source> {
     new_executables: bool,
     /// Independently selected source paths and their captured contents.
     selected: &'source [(&'source Path, &'source str)],
+    /// Whether the selected source belongs to the package that will actually run Verus.
+    verified: bool,
 }
 
 #[expect(
@@ -939,7 +941,12 @@ fn residual(
             .items
             .get_mut(&(verus, tokens.clone()))
             .and_then(Vec::pop);
-        if prior.is_none() && routing.is_some_and(|scope| scope.covered(item, verus)) {
+        if prior.is_none()
+            && routing.is_some_and(|scope| {
+                scope.covered(item, verus)
+                    || (verus && scope.verified && scope.file_selected && checked_spec_impl(item))
+            })
+        {
             continue;
         }
         // Aliases can redirect calls from unchanged functions and have no runtime body of their own.
@@ -955,6 +962,67 @@ fn residual(
         retained.push(tokens);
     }
     Ok(retained)
+}
+
+/// A ghost view may read fields from its receiver without introducing a hidden computation.
+fn receiver_field(expr: &Expr) -> bool {
+    matches!(expr, Expr::Field(field) if field.attrs.is_empty() &&
+        matches!(field.base.as_ref(), Expr::Path(value) if value.attrs.is_empty() && value.qself.is_none() && value.path.is_ident("self")))
+}
+
+/// Permit a field view or a standard comparison over those fields in a verified pure specification.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    clippy::pattern_type_mismatch,
+    reason = "every other borrowed expression requires its own qualification"
+)]
+fn checked_spec_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Tuple(tuple) => {
+            tuple.attrs.is_empty()
+                && !tuple.elems.is_empty()
+                && tuple.elems.iter().all(receiver_field)
+        }
+        Expr::Call(call) => {
+            call.attrs.is_empty()
+                && call.args.len() == 2
+                && call.args.iter().all(receiver_field)
+                && matches!(call.func.as_ref(), Expr::Path(name) if name.attrs.is_empty() && name.qself.is_none() &&
+                 matches!(name.path.to_token_stream().to_string().as_str(), "vstd :: prelude :: SpecOrd :: spec_lt" | "vstd :: prelude :: SpecOrd :: spec_le"))
+        }
+        _ => receiver_field(expr),
+    }
+}
+
+/// Only new inherent, pure specification bodies are eligible alongside a selected verified owner.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "inspect borrowed impl members and expressions"
+)]
+fn checked_spec_impl(item: &Item) -> bool {
+    let Item::Impl(block) = item else {
+        return false;
+    };
+    if block.trait_.is_some() {
+        return false;
+    }
+    let mut header = block.clone();
+    header.items.clear();
+    if !covered_impl_header(&header) {
+        return false;
+    }
+    block.items.iter().all(|member| {
+        let verus_syn::ImplItem::Fn(method) = member else { return false; };
+        let signature = &method.sig;
+        let mut syntax = Declaration::default();
+        syntax.visit_signature(signature);
+        !syntax.unsupported
+            && matches!(signature.mode, verus_syn::FnMode::Spec(_))
+            && matches!(signature.publish, verus_syn::Publish::Closed(_) | verus_syn::Publish::Default)
+            && method.attrs.iter().all(|attr| (attr.path().is_ident("doc") && declaration_attribute(attr))
+                || matches!(&attr.meta, Meta::Path(qualified) if qualified.to_token_stream().to_string() == "verifier :: type_invariant"))
+            && matches!(method.block.stmts.as_slice(), [verus_syn::Stmt::Expr(expr, None)] if checked_spec_value(expr))
+    })
 }
 
 /// Collect named standard-library imports while retaining the full path of each binding.
@@ -1133,6 +1201,54 @@ pub fn classify_rust(
     selected: &[(&Path, &str)],
     all_functions_selected: bool,
 ) -> Result<(), String> {
+    classify_source(
+        path,
+        module_directory,
+        before,
+        after,
+        selected,
+        all_functions_selected,
+        false,
+    )?;
+    require_parent_names(before, after)
+}
+
+/// Classify a source whose selected executable owners and package will be verified by Verus.
+///
+/// # Errors
+///
+/// Returns a diagnostic when syntax falls outside the verified declaration rules.
+#[inline]
+pub fn classify_verified_rust(
+    path: &Path,
+    module_directory: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    selected: &[(&Path, &str)],
+    all_functions_selected: bool,
+) -> Result<(), String> {
+    classify_source(
+        path,
+        module_directory,
+        before,
+        after,
+        selected,
+        all_functions_selected,
+        true,
+    )?;
+    require_parent_names(before, after)
+}
+
+/// Compare declarations under the verification mode promised by the owning project.
+fn classify_source(
+    path: &Path,
+    module_directory: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    selected: &[(&Path, &str)],
+    all_functions_selected: bool,
+    verified: bool,
+) -> Result<(), String> {
     use crate::parser::parse_file;
     let old = parse_file(before.unwrap_or_default())?;
     let new = parse_file(after.unwrap_or_default())?;
@@ -1148,9 +1264,10 @@ pub fn classify_rust(
         && attributes(&old) == attributes(&new)
         && extends_private_imports(&old, &new)
     {
-        return require_parent_names(before, after);
+        return Ok(());
     }
     let routing = Routing {
+        verified,
         file_selected,
         directory: module_directory,
         selected,
@@ -1161,7 +1278,7 @@ pub fn classify_rust(
     previous.collect(old.items, false)?;
     let current = residual(&new, &mut previous, Some(&routing), false)?;
     if original == current {
-        require_parent_names(before, after)
+        Ok(())
     } else {
         Err(format!(
             "unsupported changed declaration or unowned executable in {}",
@@ -1919,6 +2036,22 @@ mod test_support {
         super::classify_rust(path, directory, old, new, &paired, all)
     }
 
+    /// Run the paired child-source fixture under the Verus-aware boundary.
+    fn fixture_verified(
+        path: &Path,
+        directory: &Path,
+        old: Option<&str>,
+        new: Option<&str>,
+        files: &[&Path],
+        all: bool,
+    ) -> Result<(), String> {
+        let paired: Vec<_> = files
+            .iter()
+            .map(|file| (*file, "pub struct Value;"))
+            .collect();
+        super::classify_verified_rust(path, directory, old, new, &paired, all)
+    }
+
     /// Persist failing property cases under RTI's single optional source-tree output.
     pub(super) fn property_config(cases: u32) -> Config {
         Config {
@@ -2644,6 +2777,93 @@ mod test_support {
                 !check(None, &format!("{invalid} {data}"), selected),
                 "{invalid}"
             );
+        }
+    }
+
+    /// Challenge executable, ordinary and trusted alternatives to the two pure specification forms.
+    pub(super) fn verified_rules(name: &str) {
+        let file = Path::new("src/owned.rs");
+        let inside =
+            |method: &str| format!("vstd::prelude::verus!{{ impl {name} {{ {method} }} }}");
+        let check = |method: &str| {
+            fixture_verified(
+                file,
+                Path::new("src"),
+                Some(""),
+                Some(&inside(method)),
+                &[file],
+                false,
+            )
+            .is_ok()
+        };
+        let trait_association = format!(
+            "vstd::prelude::verus!{{ impl Trait for {name} {{ spec fn first(self) -> usize {{ self.low }} }} }}"
+        );
+        assert!(
+            fixture_verified(
+                file,
+                Path::new("src"),
+                Some(""),
+                Some(&trait_association),
+                &[file],
+                false
+            )
+            .is_err()
+        );
+        for method in [
+            "pub closed spec fn view(self) -> (usize,usize) { (self.low,self.high) }",
+            "spec fn first(self) -> usize { self.low }",
+            "#[verifier::type_invariant] spec fn valid(self) -> bool { vstd::prelude::SpecOrd::spec_lt(self.low,self.high) }",
+        ] {
+            assert!(check(method), "{method}");
+            assert!(
+                fixture_rust(
+                    file,
+                    Path::new("src"),
+                    Some(""),
+                    Some(&inside(method)),
+                    &[file],
+                    false
+                )
+                .is_err()
+            );
+            assert!(
+                fixture_verified(
+                    file,
+                    Path::new("src"),
+                    Some(""),
+                    Some(&inside(method)),
+                    &[],
+                    false
+                )
+                .is_err()
+            );
+            assert!(
+                fixture_verified(
+                    file,
+                    Path::new("src"),
+                    Some(""),
+                    Some(&format!("impl {name} {{ {method} }}")),
+                    &[file],
+                    false
+                )
+                .is_err()
+            );
+        }
+        for method in [
+            "fn first(self) -> usize { self.low }",
+            "proof fn first(self) { self.low }",
+            "#[must_use] spec fn first(self) -> usize { self.low }",
+            "#[doc = make!()] spec fn first(self) -> usize { self.low }",
+            "#[verifier::external_body] spec fn first(self) -> usize { self.low }",
+            "spec fn first(self) -> usize { other.low }",
+            "spec fn first(self) -> usize { make!() }",
+            "spec fn view(self) -> (usize,usize) { (self.low,42) }",
+            "spec fn ok(self) -> bool { forged::spec_lt(self.low,self.high) }",
+            "spec fn ok(self) -> bool { vstd::prelude::SpecOrd::spec_lt(self.low,42) }",
+            "const N: usize = 1;",
+        ] {
+            assert!(!check(method), "{method}");
         }
     }
 
@@ -3476,6 +3696,14 @@ mod tests {
         }
     }
 
+    /// Ownership of the verification-only specification path.
+    mod classify_verified_rust {
+        #[test]
+        fn checks_both_ghost_shapes() {
+            super::super::test_support::verified_rules("Range");
+        }
+    }
+
     /// Cargo target registration.
     mod classify_manifest {
         #[test]
@@ -3618,6 +3846,17 @@ mod proptests {
             fn syntax_and_routing(ident in "T[a-z]{1,8}", number in proptest::num::u8::ANY) {
                 super::super::test_support::nominal_controls(&ident);
                 super::super::test_support::rust_rules(&ident, number);
+            }
+        }
+    }
+
+    /// Renamed verified owners obey the same specification scope.
+    mod classify_verified_rust {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(16))]
+            #[test]
+            fn preserves_the_owner(name in "Owner[a-z]{0,8}") {
+                super::super::test_support::verified_rules(&name);
             }
         }
     }
