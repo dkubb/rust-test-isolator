@@ -159,6 +159,12 @@ pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, 
     Ok(nominal_bindings(parse_file(selected)?)? == nominal_bindings(parse_file(working)?)?)
 }
 
+/// Compare nominal declarations using the same Rust/Verus parser as executable selection.
+pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<String>, String> {
+    use crate::{foundation::introduced_nominal_syntax, parser::parse_file};
+    introduced_nominal_syntax(parse_file(before)?, parse_file(after)?)
+}
+
 /// Resolve an exact production identity using only the captured working source.
 pub(crate) fn named_function(
     root: &Path,
@@ -368,6 +374,25 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    mod introduced_nominals {
+        use super::super::{BTreeSet, introduced_nominals};
+
+        #[test]
+        fn reports_only_new_nominal_names() {
+            assert_eq!(
+                introduced_nominals("struct Existing;", "struct Existing;"),
+                Ok(BTreeSet::new())
+            );
+            assert_eq!(
+                introduced_nominals("struct Existing;", "struct Existing; struct Added;"),
+                Ok(BTreeSet::from([String::from("Added")]))
+            );
+            assert!(
+                introduced_nominals("struct Existing;", "struct Renamed;")
+                    .is_err_and(|err| err.contains("Existing"))
+            );
+        }
+    }
     mod named_function {
         #[test]
         fn resolves_exact_public_and_private_owners() {
@@ -432,6 +457,24 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod introduced_nominals {
+        use super::super::{BTreeSet, introduced_nominals, test_support::cases};
+        use proptest::{prop_assert, prop_assert_eq};
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn reports_generated_new_nominal_names(suffix in "[A-Z][a-z]{1,8}") {
+                let added = format!("Added{suffix}");
+                let before = "struct Existing;";
+                let after = format!("{before} struct {added};");
+                let renamed = format!("struct Renamed{suffix};");
+                prop_assert_eq!(introduced_nominals(before, before), Ok(BTreeSet::new()));
+                prop_assert_eq!(introduced_nominals(before, &after), Ok(BTreeSet::from([added])));
+                prop_assert!(introduced_nominals(before, &renamed).is_err());
+            }
+        }
+    }
     mod named_function {
         use crate::selection::test_support::{cases, named};
         proptest::proptest! {

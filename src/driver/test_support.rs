@@ -1062,6 +1062,111 @@ pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> Result<
     Ok(())
 }
 
+/// Compare committed and effective declarations, including a type added only in the working tree.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn nominal_changes(name: &str) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    let file = root.join("src/lib.rs");
+    let old = format!("pub mod previous {{ pub struct {name}; }}\n");
+    fs::write(&file, &old)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "Original namespace")?;
+    let tools = Verification {
+        inventory: |_| anyhow::bail!("unexpected mutation discovery"),
+        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+    };
+    let check = || run(Some("HEAD"), Ok(root.clone()), &tools);
+    let drift = |report: Value| -> Result<()> {
+        ensure!(
+            report["status"] == "incomplete"
+                && report["error"]
+                    == "selected nominal type names differ in the working tree at src/lib.rs",
+            "{report}"
+        );
+        Ok(())
+    };
+    let documented = format!("//! Library description.\n{old}");
+    fs::write(&file, &documented)?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Document library")?;
+    let clean = check();
+    ensure!(
+        clean["status"] == "passed" && clean["foundation_checks"] == json!(["cargo build"]),
+        "{clean}"
+    );
+    let empty = Verification {
+        foundation: |_, _| Ok(Vec::new()),
+        ..tools
+    };
+    let missing = run(Some("HEAD"), Ok(root.clone()), &empty);
+    ensure!(
+        missing["status"] == "incomplete"
+            && missing["error"] == "empty foundation receipt"
+            && missing["foundation_checks"] == json!([]),
+        "{missing}"
+    );
+    let added = format!("{documented}pub struct {name} {{ pub word: u64 }}\n");
+    fs::write(&file, &added)?;
+    drift(check())?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Add homonymous binding")?;
+    let check_prior = |receipt: &Value| -> Result<()> {
+        ensure!(
+            receipt["status"] == "incomplete"
+                && receipt["error"].as_str().is_some_and(
+                    |error| error.contains(&format!("contains introduced name {name}"))
+                ),
+            "{receipt}"
+        );
+        ensure!(receipt["foundation_checks"] == json!([]));
+        let events = Path::new(receipt["events"].as_str().context("missing journal")?);
+        let contents = fs::read_to_string(events)?;
+        let rows: Vec<Value> = contents
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let requested = rows
+            .iter()
+            .find(|row| row["kind"] == "nominal_parent_requested")
+            .context("missing parent inquiry")?;
+        ensure!(requested["details"]["names"] == json!([name]));
+        ensure!(
+            requested["details"]["left_endpoint"]
+                == command(&root, "git", &["rev-parse", "HEAD^"])?
+        );
+        ensure!(
+            Journal::replay(events.parent().context("missing run")?)?.as_ref() == Some(receipt)
+        );
+        Ok(())
+    };
+    check_prior(&check())?;
+    fs::write(&file, format!("{added}\n// Local commentary.\n"))?;
+    check_prior(&check())?;
+    let original_body = format!("{added}pub fn counter() -> u8 {{ 1 }}\n");
+    fs::write(&file, &original_body)?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Add counter")?;
+    let edited_body = original_body.replace("{ 1 }", "{ 2 }");
+    fs::write(&file, &edited_body)?;
+    command(&root, "git", &["add", "src/lib.rs"])?;
+    commit(&root, "Change counter")?;
+    fs::write(&file, format!("{edited_body}pub struct Added{name};\n"))?;
+    drift(check())
+}
+
 /// Distinguish package verification and source ownership through the foreground entry point.
 #[expect(
     clippy::indexing_slicing,
@@ -1186,5 +1291,122 @@ fn check_verified_declarations(
         }
         fs::write(root.join(file), "")?;
     }
+    Ok(())
+}
+
+/// Qualify newly added multi-hop module routers while rejecting data-only or pre-existing mounts.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn nested_module_routers(name: &str) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let write = |rel: &str, body: &str| -> Result<()> {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(fs::write(path, body)?)
+    };
+    write(".gitignore", "/target/\n")?;
+    write(
+        "Cargo.toml",
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    write("src/lib.rs", "//! Root.\n")?;
+    write("src/preexisting.rs", "pub fn hidden() -> u8 { 1 }\n")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "Initial")?;
+    let tools = Verification {
+        inventory: |_| anyhow::bail!("reached discovery"),
+        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
+    };
+
+    write("src/lib.rs", "//! Root.\npub mod outer;\n")?;
+    write(
+        "src/outer/mod.rs",
+        &format!("//! Outer.\npub mod {name};\n"),
+    )?;
+    write(
+        &format!("src/outer/{name}.rs"),
+        "//! Inner.\npub mod leaf;\n",
+    )?;
+    write(
+        &format!("src/outer/{name}/leaf.rs"),
+        "//! Leaf.\npub fn check() -> u8 { 1 }\n",
+    )?;
+    let routed = run(None, Ok(root.clone()), &tools);
+    ensure!(
+        routed["status"] == "incomplete"
+            && routed["error"] == "reached discovery"
+            && routed["foundation_checks"] == json!(["cargo build"]),
+        "{routed}"
+    );
+    let scope = routed["scope"].as_array().context("missing routed scope")?;
+    let [selected] = scope.as_slice() else {
+        anyhow::bail!("expected one routed function: {routed}");
+    };
+    ensure!(
+        selected["function"] == format!("outer::{name}::leaf::check")
+            && selected["file"] == format!("src/outer/{name}/leaf.rs"),
+        "{routed}"
+    );
+    let events = Path::new(routed["events"].as_str().context("missing journal")?);
+    let rows: Vec<Value> = fs::read_to_string(events)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let scope_event = rows
+        .iter()
+        .find(|row| row["kind"] == "scope_selected")
+        .context("missing scope_selected event")?;
+    let mut expected = vec![
+        "src/lib.rs".to_owned(),
+        "src/outer/mod.rs".to_owned(),
+        format!("src/outer/{name}.rs"),
+        format!("src/outer/{name}/leaf.rs"),
+    ];
+    expected.sort();
+    ensure!(
+        scope_event["details"]["declarations"] == json!(expected),
+        "{scope_event}"
+    );
+
+    write(
+        "src/outer/mod.rs",
+        &format!("//! Outer.\npub mod {name};\nconst LIMIT: u8 = 1;\n"),
+    )?;
+    rejects_declaration("src/outer/mod.rs", &run(None, Ok(root.clone()), &tools))?;
+
+    fs::remove_dir_all(root.join("src/outer"))?;
+    write("src/lib.rs", "//! Root.\npub mod empty;\n")?;
+    write("src/empty.rs", "//! Data only.\npub struct Empty;\n")?;
+    rejects_declaration("src/lib.rs", &run(None, Ok(root.clone()), &tools))?;
+
+    fs::remove_file(root.join("src/empty.rs"))?;
+    write("src/lib.rs", "//! Root.\npub mod preexisting;\n")?;
+    write(
+        "src/preexisting.rs",
+        "pub mod leaf;\npub fn hidden() -> u8 { 1 }\n",
+    )?;
+    write(
+        "src/preexisting/leaf.rs",
+        "//! Leaf.\npub fn check() -> u8 { 1 }\n",
+    )?;
+    rejects_declaration("src/lib.rs", &run(None, Ok(root), &tools))
+}
+
+/// Assert an incomplete declaration diagnostic names the exact failing source file.
+fn rejects_declaration(file: &str, report: &Value) -> Result<()> {
+    ensure!(
+        report["status"] == "incomplete"
+            && report["error"]
+                == format!("unsupported changed declaration or unowned executable in {file}"),
+        "{report}"
+    );
     Ok(())
 }

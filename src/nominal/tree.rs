@@ -32,7 +32,7 @@ impl<'de> Deserialize<'de> for GitTreeId {
 }
 
 /// Validate the full lowercase hex spelling shared by SHA-1 and SHA-256 Git objects.
-fn valid_object_id(identity: &str) -> bool {
+pub(super) fn valid_object_id(identity: &str) -> bool {
     matches!(identity.len(), 40 | 64)
         && identity
             .bytes()
@@ -108,6 +108,17 @@ mod tests {
             }
         }
     }
+    mod valid_object_id {
+        use super::super::valid_object_id;
+        #[test]
+        fn accepts_only_canonical_sha1_and_sha256_ids() {
+            assert!(valid_object_id(&"0".repeat(40)));
+            assert!(valid_object_id(&"f".repeat(64)));
+            assert!(!valid_object_id(&"A".repeat(40)));
+            assert!(!valid_object_id(&"g".repeat(64)));
+            assert!(!valid_object_id(&"0".repeat(39)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +163,25 @@ mod proptests {
                     check_tree_id(&sha1);
                     check_tree_id(&sha256);
                 }
+            }
+        }
+    }
+    mod valid_object_id {
+        use super::super::valid_object_id;
+        use crate::nominal::test_support::cases;
+        use proptest::prelude::*;
+        proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn accepts_only_generated_canonical_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
+                let oversized = format!("{sha1}0");
+                let upper = format!("A{}", sha1.get(1..).unwrap_or(""));
+                let non_hex = format!("g{}", sha256.get(1..).unwrap_or(""));
+                prop_assert!(valid_object_id(&sha1));
+                prop_assert!(valid_object_id(&sha256));
+                prop_assert!(!valid_object_id(&oversized));
+                prop_assert!(!valid_object_id(&upper));
+                prop_assert!(!valid_object_id(&non_hex));
             }
         }
     }

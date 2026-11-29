@@ -82,6 +82,15 @@ fn store(root: &Path, contents: &[u8]) -> Result<String> {
     Ok(str::from_utf8(&raw)?.trim_end().to_owned())
 }
 
+/// Read a referenced blob by full hexadecimal object identity.
+fn object(root: &Path, identity: &str) -> Result<Vec<u8>> {
+    ensure!(
+        tree::valid_object_id(identity),
+        "invalid parent evidence object ID"
+    );
+    git(root, &["cat-file", "blob", identity])
+}
+
 /// Compute a single local fingerprint of all inherited compiler inputs without writing their values to disk.
 fn ambient_inputs(root: &Path) -> Result<Vec<u8>> {
     use std::process::Stdio;
@@ -145,6 +154,82 @@ fn identifiers(source: &str) -> Result<BTreeSet<String>> {
         }
     }
     Ok(names)
+}
+
+/// A previous source spelling prevents accepting that name as fresh.
+fn check_names(names: &BTreeSet<String>, source: &str) -> Result<()> {
+    let previous = identifiers(source)?;
+    if let Some(name) = names.intersection(&previous).next() {
+        anyhow::bail!("existing source or macro expansion contains introduced name {name}");
+    }
+    Ok(())
+}
+
+/// Enumerate the entire captured tree, including unchanged modules and test code.
+fn source_inventory(root: &Path, tree: &str, names: &BTreeSet<String>) -> Result<bool> {
+    let records = git(root, &["ls-tree", "-r", "-z", tree])?;
+    let mut simple = true;
+    let mut root_manifest = false;
+    let mut library = false;
+    for row in records
+        .split(|&byte| byte == 0)
+        .filter(|item| !item.is_empty())
+    {
+        let (info, path) = str::from_utf8(row)?
+            .split_once('\t')
+            .context("malformed Git inventory record")?;
+        let folded = path.to_ascii_lowercase();
+        let spelling = folded.as_str();
+        simple &= path.is_ascii();
+        let fields: Vec<_> = info.split_whitespace().collect();
+        let ["100644" | "100755", "blob", identity] = *fields.as_slice() else {
+            anyhow::bail!("unsupported Git input in prior source: {path}");
+        };
+        if spelling == "cargo.toml" || spelling.ends_with("/cargo.toml") {
+            root_manifest |= path == "Cargo.toml";
+            let bytes = object(root, identity)?;
+            let cargo: toml::Table = toml::from_str(str::from_utf8(&bytes)?)?;
+            simple &= path == "Cargo.toml"
+                && cargo
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "package" | "lints"))
+                && cargo
+                    .get("package")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|package| {
+                        package.keys().all(|key| {
+                            matches!(
+                                key.as_str(),
+                                "name"
+                                    | "version"
+                                    | "edition"
+                                    | "publish"
+                                    | "description"
+                                    | "license"
+                                    | "authors"
+                                    | "rust-version"
+                            )
+                        })
+                    });
+        }
+        simple &= !spelling.starts_with(".cargo/")
+            && !spelling.starts_with("src/bin/")
+            && !spelling.starts_with("tests/")
+            && !spelling.starts_with("examples/")
+            && !spelling.starts_with("benches/")
+            && !matches!(spelling, "src/main.rs" | "build.rs");
+        if Path::new(spelling)
+            .extension()
+            .is_some_and(|ext| ext == "rs")
+        {
+            library |= path == "src/lib.rs";
+            let bytes = object(root, identity)?;
+            let text = str::from_utf8(&bytes)?;
+            check_names(names, text)?;
+            simple &= !text.contains(['#', '!']);
+        }
+    }
+    Ok(simple && root_manifest && library)
 }
 
 /// Identify the source tree referenced by a Git tree or commit object.
@@ -595,14 +680,7 @@ pub fn capture(directory: &Path) -> Result<String> {
         "resolve parent Cargo project",
     )?;
     let project: Value = serde_json::from_slice(&raw)?;
-    let workspace = project
-        .get("workspace_root")
-        .and_then(Value::as_str)
-        .context("missing Cargo workspace root")?;
-    ensure!(
-        Path::new(workspace).canonicalize()? == root,
-        "parent Cargo workspace is outside the captured checkout"
-    );
+    check_workspace(&root, &project)?;
     let package = library_package(&project)?;
     let name = package
         .get("name")
@@ -658,6 +736,105 @@ pub fn capture(directory: &Path) -> Result<String> {
     stored.write_all(&ambient_inputs(&root)?)?;
     stored.persist(binding)?;
     Ok(id)
+}
+
+/// Require a Cargo workspace rooted at the checkout that identifies its inputs.
+fn check_workspace(root: &Path, project: &Value) -> Result<()> {
+    let workspace = project
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .context("missing Cargo workspace root")?;
+    ensure!(
+        Path::new(workspace).canonicalize()? == root,
+        "Cargo workspace is outside the checkout root"
+    );
+    Ok(())
+}
+
+/// Qualify new names against a closed previous input graph or the caller's explicit parent evidence.
+pub(crate) fn qualify(
+    checkout: &Checkout,
+    before_treeish: &str,
+    names: &BTreeSet<String>,
+    project: &Value,
+) -> Result<Option<String>> {
+    check_workspace(checkout.root(), project)?;
+    let evidence = env::var_os("RTI_PARENT_EVIDENCE")
+        .map(|value| {
+            value.into_string().map_err(|_invalid_value| {
+                anyhow::anyhow!("RTI_PARENT_EVIDENCE must be valid Unicode")
+            })
+        })
+        .transpose()?;
+    enforced(checkout, before_treeish, names, evidence.as_deref())
+}
+
+/// Bind the explicitly selected receipt to the source tree and observed compiler inputs.
+fn enforced(
+    checkout: &Checkout,
+    before_treeish: &str,
+    names: &BTreeSet<String>,
+    evidence: Option<&str>,
+) -> Result<Option<String>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        names.iter().all(|name| name.is_ascii()),
+        "Unicode name resolution needs normalized parent evidence"
+    );
+    let root = checkout.root();
+    let before = tree_id(root, before_treeish)?;
+    if evidence.is_none()
+        && source_inventory(root, &before, names)?
+        && configuration(checkout, false)?
+            .keys()
+            .all(|key| !key.starts_with("config ") && key != "custom compilation environment")
+    {
+        return Ok(Some(format!(
+            "qualified fresh names {names:?} in closed Rust sources at {before}"
+        )));
+    }
+    let id = evidence.with_context(|| {
+        format!(
+            "new names {names:?} require explicit parent compiler evidence; run rti --capture-parent at {before_treeish} and pass RTI_PARENT_EVIDENCE"
+        )
+    })?;
+    let receipt: Receipt = serde_json::from_slice(&object(root, id)?)?;
+    ensure!(
+        receipt.tree.as_ref() == before,
+        "parent evidence refers to a different source tree"
+    );
+    let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
+    let package = library_package(&metadata)?;
+    let verified = verifier_enabled(package).map_err(anyhow::Error::msg)?;
+    let mut expected = BTreeSet::from(["library", "tests"]);
+    if verified {
+        expected.insert("verus");
+    }
+    ensure!(
+        expected == receipt.expansions.keys().map(String::as_str).collect(),
+        "incomplete parent compiler evidence"
+    );
+    ensure!(
+        configuration(checkout, verified)? == receipt.configuration,
+        "parent evidence compiler or configuration changed"
+    );
+    let expected_inputs = fs::read(local_binding(root, id)?)
+        .context("missing local environment binding for this parent capture")?;
+    ensure!(
+        expected_inputs == ambient_inputs(root)?,
+        "parent compiler environment changed; repeat capture and verification under the same environment"
+    );
+    for (phase, identity) in receipt.expansions {
+        let bytes = object(root, &identity)?;
+        ensure!(!bytes.is_empty(), "missing parent {phase} expansion");
+        check_names(names, str::from_utf8(&bytes)?)
+            .with_context(|| format!("checking {names:?} against the parent {phase} expansion"))?;
+    }
+    Ok(Some(format!(
+        "qualified fresh names {names:?} against parent compiler receipt {id}"
+    )))
 }
 
 #[cfg(test)]

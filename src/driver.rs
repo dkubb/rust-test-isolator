@@ -510,11 +510,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             &|file| comparison.working(file),
         ))?;
         if result.declarations_changed || result.functions.is_empty() {
-            let classify = if verifies_functions(project, &target, path, &result.functions)? {
-                foundation::classify_verified_rust
-            } else {
-                foundation::classify_rust
-            };
+            let verified = verifies_functions(project, &target, path, &result.functions)?;
             let (old, new) = if result.functions.is_empty() {
                 (before.map(str::to_owned), after.map(str::to_owned))
             } else {
@@ -523,14 +519,14 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
                     after.map(|_| result.declarations_after),
                 )
             };
-            unresolved.push((
-                classify,
+            unresolved.push(PendingDeclaration {
+                verified,
                 path,
-                target.module_dir().strip_prefix(root)?.to_owned(),
-                old,
-                new,
-                result.all_functions_selected,
-            ));
+                directory: target.module_dir().strip_prefix(root)?.to_owned(),
+                before: old,
+                after: new,
+                all_functions_selected: result.all_functions_selected,
+            });
         }
         for function in result.functions {
             add_owner(&mut by_identity, &target, function)?;
@@ -546,27 +542,88 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
     }
-    let selected: Vec<_> = sources
-        .iter()
-        .map(|(path, text)| (path.as_path(), text.as_str()))
-        .collect();
-    for (classify, path, directory, before, after, all_functions_selected) in unresolved {
-        adapter(classify(
-            path,
-            &directory,
-            before.as_deref(),
-            after.as_deref(),
-            &selected,
-            all_functions_selected,
-        ))?;
-        declarations.push(path.clone());
-    }
+    qualify_declarations(unresolved, &sources, &mut declarations)?;
     qualify_manifests(root, changes, project, &owners, &mut declarations)?;
     Ok(Scope {
         owners,
         declarations,
         sources,
     })
+}
+
+/// One changed Rust source file awaiting declaration qualification.
+struct PendingDeclaration<'source> {
+    /// Whether the selected package verifies this file with Verus.
+    verified: bool,
+    /// Workspace-relative path of the changed Rust source file.
+    path: &'source PathBuf,
+    /// Cargo-resolved directory in which external child modules live.
+    directory: PathBuf,
+    /// Declaration projection before the change, absent for newly added files.
+    before: Option<String>,
+    /// Declaration projection after the change.
+    after: Option<String>,
+    /// Whether every executable function in the file was selected.
+    all_functions_selected: bool,
+}
+
+/// Qualify changed declarations bottom-up so new multi-hop module routers reach selected owners.
+fn qualify_declarations(
+    unresolved: Vec<PendingDeclaration<'_>>,
+    sources: &BTreeMap<PathBuf, String>,
+    declarations: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let selected: Vec<_> = sources
+        .iter()
+        .map(|(path, text)| (path.as_path(), text.as_str()))
+        .collect();
+    let unresolved_paths: Vec<PathBuf> =
+        unresolved.iter().map(|entry| entry.path.clone()).collect();
+    let mut routed: Vec<&Path> = sources.keys().map(PathBuf::as_path).collect();
+    let passes = unresolved.len();
+    let mut pending = unresolved;
+    let mut last_errors = Vec::new();
+    for _ in 0..passes {
+        let mut remaining = Vec::new();
+        let mut errors = Vec::new();
+        for entry in pending {
+            match foundation::classify_source(
+                entry.path,
+                &entry.directory,
+                entry.before.as_deref(),
+                entry.after.as_deref(),
+                &selected,
+                &routed,
+                entry.all_functions_selected,
+                entry.verified,
+            ) {
+                Ok(mounted) => {
+                    if entry.before.is_none() && mounted {
+                        routed.push(entry.path.as_path());
+                    }
+                }
+                Err(reason) => {
+                    errors.push((entry.path.as_path(), entry.directory.clone(), reason));
+                    remaining.push(entry);
+                }
+            }
+        }
+        pending = remaining;
+        last_errors = errors;
+    }
+    if let Some(failure) = last_errors
+        .iter()
+        .find(|candidate| {
+            !last_errors
+                .iter()
+                .any(|other| other.0 != candidate.0 && other.0.starts_with(&candidate.1))
+        })
+        .or_else(|| last_errors.first())
+    {
+        adapter(Err(failure.2.clone()))?;
+    }
+    declarations.extend(unresolved_paths);
+    Ok(())
 }
 
 /// Bind new manifest targets to changed functions in the package owning that manifest.
@@ -975,6 +1032,43 @@ fn results(
     Ok(())
 }
 
+/// Bind introduced names in already-existing Rust sources to the selected Git parent.
+fn nominal_check(
+    checkout: &Checkout,
+    comparison: &Comparison<'_>,
+    declarations: &[PathBuf],
+    journal: &Journal,
+    project: &Value,
+) -> Result<Option<String>> {
+    use crate::nominal;
+    use alloc::collections::BTreeSet;
+
+    let mut names = BTreeSet::new();
+    for change in comparison.changes() {
+        if change.path.extension().is_none_or(|ext| ext != "rs")
+            || !declarations.contains(&change.path)
+        {
+            continue;
+        }
+        let (Some(before), Some(after)) = (
+            source(&change.path, change.before.as_deref())?,
+            source(&change.path, change.after.as_deref())?,
+        ) else {
+            continue;
+        };
+        names.extend(adapter(selection::introduced_nominals(before, after))?);
+    }
+    if names.is_empty() {
+        return Ok(None);
+    }
+    journal.record(
+        "nominal_parent_requested",
+        None,
+        &json!({"left_endpoint":comparison.left_endpoint(),"names":names}),
+    )?;
+    nominal::qualify(checkout, comparison.left_endpoint(), &names, project)
+}
+
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::indexing_slicing,
@@ -991,14 +1085,19 @@ fn assess(
 ) -> Result<()> {
     let root = checkout.root();
     let comparison;
-    let (scope, changes) = match request {
+    let (scope, changes, parent) = match request {
         Request::Diff(reference) => {
             comparison = adapter(checkout.comparison(reference))?;
-            (scope(root, &comparison, project)?, comparison.changes())
+            (
+                scope(root, &comparison, project)?,
+                comparison.changes(),
+                Some(&comparison),
+            )
         }
         Request::Function { file, identity } => (
             named_scope(checkout, project, file, identity)?,
             [].as_slice(),
+            None,
         ),
     };
     report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
@@ -1006,10 +1105,18 @@ fn assess(
     if let Some(explicit) = report.get("scope_request") {
         selected_scope["request"] = explicit.clone();
     }
+    let nominal = parent
+        .map(|prior| nominal_check(checkout, prior, &scope.declarations, journal, project))
+        .transpose()?
+        .flatten();
+    if let Some(description) = nominal.as_deref() {
+        selected_scope["nominal_check"] = json!(description);
+    }
     journal.record("scope_selected", None, &selected_scope)?;
     if !scope.declarations.is_empty() {
-        let checks = adapter((tools.foundation)(checkout, project))?;
+        let mut checks = adapter((tools.foundation)(checkout, project))?;
         ensure!(!checks.is_empty(), "empty foundation receipt");
+        checks.extend(nominal);
         report["foundation_checks"] = json!(checks);
         journal.record("foundation_passed", None, &report["foundation_checks"])?;
         adapter(checkout.check())?;
@@ -1149,8 +1256,18 @@ mod tests {
         }
 
         #[test]
+        fn checks_committed_and_dirty_type_bindings() -> Result<()> {
+            test_support::nominal_changes("Record")
+        }
+
+        #[test]
         fn binds_declarations_to_the_verified_package_and_source() -> Result<()> {
             test_support::declarations("inspect", true, u8::MAX)
+        }
+
+        #[test]
+        fn qualifies_multi_hop_module_routers() -> Result<()> {
+            test_support::nested_module_routers("zeta")
         }
 
         #[test]
@@ -1186,10 +1303,22 @@ mod proptests {
         proptest! {
             #![proptest_config(ProptestConfig { cases: 2, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
             #[test]
+            fn checks_the_effective_binding_for_each_type(name in "Local[A-Z][a-z]{1,5}") {
+                let checked = test_support::nominal_changes(&name);
+                prop_assert!(checked.is_ok(), "{checked:#?}");
+            }
+
+            #[test]
             fn binds_declarations_for_each_generated_owner(
                 suffix in "[a-z]{1,8}", verified_first in any::<bool>(), invalid in 128..=u8::MAX
             ) {
                 let outcome = test_support::declarations(&format!("read_{suffix}"), verified_first, invalid);
+                prop_assert!(outcome.is_ok(), "{outcome:#?}");
+            }
+
+            #[test]
+            fn qualifies_multi_hop_module_routers_for_each_name(name in "hop_[a-z]{1,6}") {
+                let outcome = test_support::nested_module_routers(&name);
                 prop_assert!(outcome.is_ok(), "{outcome:#?}");
             }
 

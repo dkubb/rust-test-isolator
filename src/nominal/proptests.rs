@@ -71,3 +71,12 @@ mod expand_verus {
         }
     }
 }
+mod qualify {
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn enforces_closed_inventory_and_environment_gates(suffix in "[A-Z][a-z]{1,6}") {
+            super::super::test_support::qualify_contract(&format!("Fresh{suffix}"));
+        }
+    }
+}

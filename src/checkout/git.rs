@@ -143,6 +143,11 @@ impl<'checkout> TreeCache<'checkout> {
         }
     }
 
+    /// Return the immutable Git commit or tree object ID backing this snapshot.
+    pub(super) fn oid(&self) -> &str {
+        &self.oid
+    }
+
     /// Index the tree once and return all entries.
     fn entries(&self) -> Result<&HashMap<PathBuf, TreeEntry>, String> {
         if let Some(cached) = self.entries.get() {

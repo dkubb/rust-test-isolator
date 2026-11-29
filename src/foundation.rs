@@ -65,8 +65,8 @@ struct Routing<'source> {
     file_selected: bool,
     /// Whether the complete file was newly introduced with checked functions.
     new_executables: bool,
-    /// Independently selected source paths and their captured contents.
-    selected: &'source [(&'source Path, &'source str)],
+    /// Selected executable source paths and newly qualified router modules reaching them.
+    routed: &'source [&'source Path],
     /// Whether the selected source belongs to the package that will actually run Verus.
     verified: bool,
 }
@@ -140,13 +140,13 @@ impl PreviousDeclarations {
     reason = "present module lookup before its coverage check"
 )]
 impl Routing<'_> {
-    /// Resolve a standard module mount to an independently selected source file.
+    /// Resolve a standard module mount to a selected source file or qualified router module.
     fn module_selected(&self, name: &str) -> bool {
         let plain = self.directory.join(format!("{name}.rs"));
         let nested = self.directory.join(name).join("mod.rs");
-        self.selected
+        self.routed
             .iter()
-            .any(|entry| entry.0 == plain || entry.0 == nested)
+            .any(|entry| *entry == plain || *entry == nested)
     }
 
     /// Recognize inert declarations whose owners are covered by the same comparison.
@@ -970,6 +970,7 @@ fn residual(
     previous: &mut PreviousDeclarations,
     routing: Option<&Routing<'_>>,
     verus: bool,
+    mounted: &mut bool,
 ) -> Result<Vec<String>, String> {
     use verus_syn::ext::IdentExt as _;
     let mut retained: Vec<String> = file.shebang.iter().cloned().collect();
@@ -988,7 +989,7 @@ fn residual(
         if let Some(wrapper) = verus_macro(item) {
             let inner =
                 verus_syn::parse2::<File>(wrapper.tokens.clone()).map_err(|err| err.to_string())?;
-            let nested = residual(&inner, previous, routing, true)?;
+            let nested = residual(&inner, previous, routing, true, mounted)?;
             if !nested.is_empty() {
                 retained.push(format!("verus!{nested:?}"));
             }
@@ -1054,6 +1055,9 @@ fn residual(
                     || (verus && scope.verified && scope.file_selected && checked_spec_impl(item))
             })
         {
+            if matches!(item, Item::Mod(_)) {
+                *mounted = true;
+            }
             continue;
         }
         // Aliases can redirect calls from unchanged functions and have no runtime body of their own.
@@ -1241,12 +1245,14 @@ pub fn classify_rust(
     selected: &[(&Path, &str)],
     all_functions_selected: bool,
 ) -> Result<(), String> {
+    let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
         module_directory,
         before,
         after,
         selected,
+        &routed,
         all_functions_selected,
         false,
     )?;
@@ -1267,12 +1273,14 @@ pub fn classify_verified_rust(
     selected: &[(&Path, &str)],
     all_functions_selected: bool,
 ) -> Result<(), String> {
+    let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
         module_directory,
         before,
         after,
         selected,
+        &routed,
         all_functions_selected,
         true,
     )?;
@@ -1280,15 +1288,21 @@ pub fn classify_verified_rust(
 }
 
 /// Compare declarations under the verification mode promised by the owning project.
-fn classify_source(
+/// Returns whether the revised source added a covered external module mount.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the single-file classification boundary explicit between selected owners and routed children"
+)]
+pub(crate) fn classify_source(
     path: &Path,
     module_directory: &Path,
     before: Option<&str>,
     after: Option<&str>,
     selected: &[(&Path, &str)],
+    routed: &[&Path],
     all_functions_selected: bool,
     verified: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use crate::parser::parse_file;
     let old = parse_file(before.unwrap_or_default())?;
     let new = parse_file(after.unwrap_or_default())?;
@@ -1304,21 +1318,23 @@ fn classify_source(
         && attributes(&old) == attributes(&new)
         && extends_private_imports(&old, &new)
     {
-        return Ok(());
+        return Ok(false);
     }
     let routing = Routing {
         verified,
         file_selected,
         directory: module_directory,
-        selected,
+        routed,
         new_executables: before.is_none() && file_selected,
     };
     let mut previous = PreviousDeclarations::default();
-    let original = residual(&old, &mut previous, None, false)?;
+    let mut discarded = false;
+    let original = residual(&old, &mut previous, None, false, &mut discarded)?;
     previous.collect(old.items, false)?;
-    let current = residual(&new, &mut previous, Some(&routing), false)?;
+    let mut mounted = false;
+    let current = residual(&new, &mut previous, Some(&routing), false, &mut mounted)?;
     if original == current {
-        Ok(())
+        Ok(mounted)
     } else {
         Err(format!(
             "unsupported changed declaration or unowned executable in {}",
@@ -3825,6 +3841,89 @@ mod test_support {
             assert!(!check(None, Some(&other), &selected), "{other}");
         }
     }
+
+    /// Routed children qualify module mounts without granting executable-file privileges.
+    pub(super) fn routed_module_rules(ident: &str) {
+        let router = Path::new("src/outer.rs");
+        let directory = Path::new("src/outer");
+        let plain = directory.join(format!("{ident}.rs"));
+        let nested = directory.join(ident).join("mod.rs");
+        let declaration = format!("pub mod {ident};");
+        for child in [plain.as_path(), nested.as_path()] {
+            assert_eq!(
+                super::classify_source(
+                    router,
+                    directory,
+                    None,
+                    Some(&declaration),
+                    &[],
+                    &[child],
+                    false,
+                    false
+                ),
+                Ok(true)
+            );
+        }
+        let expected_err = Err(format!(
+            "unsupported changed declaration or unowned executable in {}",
+            router.display()
+        ));
+        assert_eq!(
+            super::classify_source(
+                router,
+                directory,
+                None,
+                Some(&declaration),
+                &[],
+                &[],
+                false,
+                false
+            ),
+            expected_err
+        );
+        assert_eq!(
+            super::classify_source(
+                router,
+                directory,
+                None,
+                Some(&format!("pub struct {ident};")),
+                &[],
+                &[plain.as_path()],
+                false,
+                false
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            super::classify_source(
+                router,
+                directory,
+                Some("use core::fmt;"),
+                Some("use core::fmt; use core::cmp;"),
+                &[(router, "")],
+                &[router],
+                true,
+                false
+            ),
+            Ok(false)
+        );
+        for executable_only in ["use other::x;", "const LIMIT: u8 = 1;", "impl Marker {}"] {
+            assert_eq!(
+                super::classify_source(
+                    router,
+                    directory,
+                    None,
+                    Some(executable_only),
+                    &[],
+                    &[router, plain.as_path()],
+                    false,
+                    false
+                ),
+                expected_err,
+                "{executable_only}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4045,6 +4144,17 @@ mod tests {
         }
     }
 
+    /// Ownership of the shared verified/ordinary declaration classifier.
+    mod classify_source {
+        #[test]
+        fn enforces_ordinary_and_verified_declaration_rules() {
+            super::super::test_support::nominal_controls("Widget");
+            super::super::test_support::rust_rules("Widget", 0);
+            super::super::test_support::verified_rules("Range");
+            super::super::test_support::routed_module_rules("worker");
+        }
+    }
+
     /// Ownership of the verification-only specification path.
     mod classify_verified_rust {
         #[test]
@@ -4255,6 +4365,20 @@ mod proptests {
             fn syntax_and_routing(ident in "T[a-z]{1,8}", number in proptest::num::u8::ANY) {
                 super::super::test_support::nominal_controls(&ident);
                 super::super::test_support::rust_rules(&ident, number);
+            }
+        }
+    }
+
+    /// Shared declaration classification preserves both ordinary and verified rules.
+    mod classify_source {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(16))]
+            #[test]
+            fn preserves_ordinary_and_verified_rules(ident in "T[a-z]{1,8}", number in proptest::num::u8::ANY) {
+                super::super::test_support::nominal_controls(&ident);
+                super::super::test_support::rust_rules(&ident, number);
+                super::super::test_support::verified_rules(&ident);
+                super::super::test_support::routed_module_rules(&ident);
             }
         }
     }

@@ -590,6 +590,10 @@ pub(super) fn endpoints(name: &str) {
     let comparison = checkout
         .comparison(Some("HEAD"))
         .expect("test-only comparison");
+    assert_eq!(
+        comparison.left_endpoint(),
+        git(&fixture.paths.root, &["rev-parse", "HEAD^"])
+    );
     assert_eq!(comparison.changes().len(), 1);
     assert_eq!(
         comparison.changes().first().expect("changed test").path,

@@ -1,7 +1,8 @@
 //! Exercise parent evidence against a real disposable Git checkout and Cargo library.
 #![expect(clippy::expect_used, reason = "a malformed fixture must fail its test")]
 
-use super::{Checkout, Receipt, capture, expand_verus, git};
+use super::BTreeSet;
+use super::{Checkout, GitTreeId, Receipt, capture, enforced, expand_verus, git, object, store};
 use core::iter;
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::ffi::OsString;
@@ -129,12 +130,13 @@ fn contents(root: &Path, receipt: &Receipt) {
 
 /// Create the exact previous candidate tree without depending on system Git author settings.
 pub(super) fn receipt(name: &str, word: &str) {
+    use core::mem::replace;
     let temp = tempfile::tempdir().expect("fixture");
     let root = temp.path().canonicalize().expect("physical root");
     let source = previous(&root, name, word);
     let id = capture(&root).expect("capture actual parent");
-    let value = git(&root, &["cat-file", "blob", &id]).expect("receipt object");
-    let receipt: Receipt = serde_json::from_slice(&value).expect("receipt");
+    let value = object(&root, &id).expect("receipt object");
+    let mut receipt: Receipt = serde_json::from_slice(&value).expect("receipt");
     let checkout = Checkout::capture(&root, &root.join("target"), &[]).expect("checkout");
     assert_eq!(receipt.tree.as_ref(), checkout.tree());
     contents(&root, &receipt);
@@ -146,12 +148,83 @@ pub(super) fn receipt(name: &str, word: &str) {
             .collect::<Vec<_>>(),
         ["library", "tests"]
     );
-    for identity in receipt.expansions.values() {
-        let expansion = git(&root, &["cat-file", "blob", identity]).expect("stored expansion");
-        let expanded = String::from_utf8(expansion).expect("expanded Rust");
-        assert!(expanded.contains("width"));
-        assert!(expanded.contains(word));
-    }
+    let names = BTreeSet::from([String::from("NovelCandidate")]);
+    let outside = serde_json::json!({"workspace_root": root.parent().expect("ancestor")});
+    let outside_error = super::qualify(&checkout, "HEAD", &names, &outside)
+        .expect_err("an external workspace cannot qualify the checkout");
+    assert_eq!(
+        outside_error.to_string(),
+        "Cargo workspace is outside the checkout root"
+    );
+    let supplied = |evidence| enforced(&checkout, "HEAD", &names, evidence);
+    assert!(
+        supplied(Some(&id))
+            .expect("fresh name")
+            .expect("supplied check")
+            .contains(&id)
+    );
+    assert!(
+        supplied(None)
+            .expect_err("opaque source needs its parent compiler")
+            .to_string()
+            .contains("capture-parent")
+    );
+    assert!(
+        enforced(
+            &checkout,
+            "HEAD",
+            &BTreeSet::from([word.to_owned()]),
+            Some(&id)
+        )
+        .expect_err("already present name")
+        .to_string()
+        .contains(word)
+    );
+    assert_eq!(
+        enforced(&checkout, "HEAD", &BTreeSet::new(), None).expect("no new names"),
+        None
+    );
+    let binding = super::local_binding(&root, &id).expect("private environment marker");
+    let fingerprint = fs::read(&binding).expect("capture stored one opaque binding");
+    fs::write(&binding, b"other environment").expect("replace input fingerprint");
+    assert!(
+        supplied(Some(&id))
+            .expect_err("changed compiler environment")
+            .to_string()
+            .contains("compiler environment changed")
+    );
+    fs::write(&binding, fingerprint).expect("restore local binding");
+    assert!(
+        enforced(
+            &checkout,
+            "HEAD",
+            &BTreeSet::from([String::from("\u{212a}")]),
+            Some(&id)
+        )
+        .expect_err("Rust normalizes the Kelvin sign to the ASCII identifier K")
+        .to_string()
+        .contains("normalized")
+    );
+    let wrong = GitTreeId::parse("0".repeat(checkout.tree().len())).expect("valid tree spelling");
+    let initial = replace(&mut receipt.tree, wrong);
+    let invalid =
+        store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");
+    assert!(
+        supplied(Some(&invalid))
+            .expect_err("incorrect tree")
+            .to_string()
+            .contains("different source tree")
+    );
+    receipt.tree = initial;
+    receipt.expansions.remove("tests");
+    let missing =
+        store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("incomplete receipt");
+    assert!(
+        supplied(Some(&missing))
+            .expect_err("incomplete targets")
+            .to_string()
+            .contains("incomplete parent compiler")
+    );
     checkout.finish().expect("complete");
     fs::write(root.join("src/lib.rs"), format!("{source}\n")).expect("unsaved parent commit");
     let error = capture(&root).expect_err("dirty capture").to_string();
@@ -505,4 +578,236 @@ pub(super) fn proxy(word: &str) {
     )
     .expect_err("missing prelude");
     assert!(missing.to_string().contains("did not select vstd"));
+}
+
+/// Build a single committed tree from relative path/content pairs and return its Git tree ID.
+fn tree_snapshot(root: &Path, files: &[(&str, &str)]) -> String {
+    if root.exists() {
+        fs::remove_dir_all(root).expect("reset tree snapshot");
+    }
+    fs::create_dir_all(root).expect("create snapshot root");
+    git(root, &["init", "-q"]).expect("init snapshot repo");
+    for &(rel, body) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("snapshot parent")).expect("create parent");
+        fs::write(&path, body).expect("write snapshot file");
+    }
+    git(root, &["add", "-A"]).expect("stage snapshot files");
+    str::from_utf8(&git(root, &["write-tree"]).expect("write snapshot tree"))
+        .expect("tree ID UTF-8")
+        .trim_end()
+        .to_owned()
+}
+
+/// Exercise every simple-tree boundary condition in `source_inventory`.
+fn inventory_controls(base: &Path, name: &str) {
+    let manifest = "[package]\nname = \"simple\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let plain_lib = "pub fn existing() -> u8 { 1 }\n";
+    let names = BTreeSet::from([name.to_owned()]);
+    let check = |label: &str, files: &[(&str, &str)], expected: bool| {
+        let dir = base.join(label);
+        let tree = tree_snapshot(&dir, files);
+        assert_eq!(
+            super::source_inventory(&dir, &tree, &names).expect(label),
+            expected,
+            "source_inventory mismatch for {label}"
+        );
+    };
+    check(
+        "simple",
+        &[("Cargo.toml", manifest), ("src/lib.rs", plain_lib)],
+        true,
+    );
+    check(
+        "non_ascii",
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", plain_lib),
+            ("src/caf\u{e9}.rs", "pub fn accent() {}\n"),
+        ],
+        false,
+    );
+    check(
+        "nested_manifest",
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", plain_lib),
+            ("sub/Cargo.toml", manifest),
+        ],
+        false,
+    );
+    check(
+        "manifest_deps",
+        &[
+            ("Cargo.toml", &format!("{manifest}[dependencies]\n")),
+            ("src/lib.rs", plain_lib),
+        ],
+        false,
+    );
+    check(
+        "manifest_build_key",
+        &[
+            ("Cargo.toml", &format!("{manifest}build = \"custom.rs\"\n")),
+            ("src/lib.rs", plain_lib),
+        ],
+        false,
+    );
+    for (label, extra_path, extra_body) in [
+        ("dot_cargo", ".cargo/config.toml", "[net]\noffline = true\n"),
+        ("src_bin", "src/bin/tool.rs", "fn main() {}\n"),
+        ("tests_dir", "tests/it.rs", "fn case() {}\n"),
+        ("examples_dir", "examples/ex.rs", "fn main() {}\n"),
+        ("benches_dir", "benches/b.rs", "fn main() {}\n"),
+        ("build_rs", "build.rs", "fn main() {}\n"),
+    ] {
+        check(
+            label,
+            &[
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", plain_lib),
+                (extra_path, extra_body),
+            ],
+            false,
+        );
+    }
+    check(
+        "attr_in_lib",
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", "#[allow(dead_code)]\npub fn existing() {}\n"),
+        ],
+        false,
+    );
+    check("missing_manifest", &[("src/lib.rs", plain_lib)], false);
+    check(
+        "missing_lib",
+        &[("Cargo.toml", manifest), ("src/other.rs", plain_lib)],
+        false,
+    );
+}
+
+/// Run the isolated child checks for `nominal::qualify` and `enforced`.
+fn qualify_child(root: &Path, name: &str, mode: &str) {
+    let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("qualify checkout");
+    let project = serde_json::json!({
+        "workspace_root": root,
+        "packages": [{"manifest_path": root.join("Cargo.toml")}]
+    });
+    let names = BTreeSet::from([name.to_owned()]);
+    if mode == "clean" {
+        assert_eq!(
+            super::qualify(&checkout, "HEAD", &BTreeSet::new(), &project)
+                .expect("empty names need no parent evidence"),
+            None
+        );
+        let note = super::qualify(&checkout, "HEAD", &names, &project)
+            .expect("closed simple library qualifies without receipt")
+            .expect("closed simple library emits qualification note");
+        assert!(note.contains("qualified fresh names"), "{note}");
+    } else {
+        let err = super::qualify(&checkout, "HEAD", &names, &project)
+            .expect_err("configured cargo or env must require explicit parent evidence");
+        assert!(
+            err.to_string()
+                .contains("require explicit parent compiler evidence"),
+            "{err:#}"
+        );
+    }
+    checkout.finish().expect("source intact");
+}
+
+/// Exercise `nominal::qualify`, `source_inventory`, and environment gates in `enforced`.
+pub(super) fn qualify_contract(name: &str) {
+    use std::env;
+    let control = "RTI_TEST_QUALIFY_ROOT";
+    if let Some(root) = env::var_os(control) {
+        let mode = env::var("RTI_TEST_QUALIFY_MODE").expect("qualify mode");
+        let target_name = env::var("RTI_TEST_QUALIFY_NAME").expect("qualify name");
+        qualify_child(Path::new(&root), &target_name, &mode);
+        return;
+    }
+    let temp = tempfile::tempdir().expect("qualify scratch");
+    let base = temp.path().canonicalize().expect("physical base");
+    inventory_controls(&base, name);
+    let root = base.join("closed-lib");
+    fs::create_dir_all(root.join("src")).expect("closed lib src");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"closed\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("closed manifest");
+    fs::write(root.join(".gitignore"), "/target/\n").expect("gitignore");
+    fs::write(root.join("src/lib.rs"), "pub fn existing() -> u8 { 1 }\n").expect("closed lib");
+    git(&root, &["init", "-q"]).expect("init closed lib");
+    git(&root, &["add", "."]).expect("stage closed lib");
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=RTI",
+            "-c",
+            "user.email=rti@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial closed library",
+        ],
+    )
+    .expect("commit closed lib");
+    let clean_home = base.join("clean-home");
+    fs::create_dir_all(&clean_home).expect("clean home");
+    let config_home = base.join("config-home");
+    fs::create_dir_all(config_home.join(".cargo")).expect("config home");
+    fs::write(
+        config_home.join(".cargo/config.toml"),
+        "[net]\noffline = true\n",
+    )
+    .expect("config home cargo config");
+    for (mode, home, rustflags) in [
+        ("clean", &clean_home, None),
+        ("config", &config_home, None),
+        ("custom-env", &clean_home, Some("-C opt-level=1")),
+    ] {
+        let mut cmd = Command::new(env::current_exe().expect("test program"));
+        cmd.args([
+            "--exact",
+            "nominal::tests::qualify::enforces_closed_inventory_and_environment_gates",
+            "--nocapture",
+        ])
+        .env(control, &root)
+        .env("RTI_TEST_QUALIFY_MODE", mode)
+        .env("RTI_TEST_QUALIFY_NAME", name)
+        .env("HOME", home)
+        .env("CARGO_HOME", "")
+        .env_remove("RTI_PARENT_EVIDENCE")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        for (key, _) in env::vars_os() {
+            if let Some(text) = key.to_str()
+                && (text.starts_with("RUSTC")
+                    || text.starts_with("CARGO_PROFILE_")
+                    || text.starts_with("CARGO_UNSTABLE_")
+                    || text.starts_with("CARGO_PATCH_")
+                    || text.starts_with("CARGO_TARGET_")
+                    || (text.starts_with("CARGO_BUILD_")
+                        && text != "CARGO_BUILD_BUILD_DIR"
+                        && text != "CARGO_BUILD_JOBS"))
+            {
+                cmd.env_remove(&key);
+            }
+        }
+        if let Some(flags) = rustflags {
+            cmd.env("RUSTFLAGS", flags);
+        }
+        let out = cmd.output().expect("run qualify child");
+        assert!(
+            out.status.success(),
+            "qualify mode {mode} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

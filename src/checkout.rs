@@ -139,6 +139,12 @@ pub struct Comparison<'checkout> {
 }
 
 impl Comparison<'_> {
+    /// The immutable left commit or empty tree selected by Git.
+    #[inline]
+    pub(crate) fn left_endpoint(&self) -> &str {
+        self.before_tree.oid()
+    }
+
     /// Paths whose selected Git contents differ, in Git diff order.
     #[must_use]
     #[inline]
@@ -672,6 +678,15 @@ mod tests {
                 endpoints("owner");
             }
         }
+        /// Exercise `left_endpoint` at its Git endpoints.
+        mod left_endpoint {
+            use crate::checkout::test_support::endpoints;
+            /// Read the committed and dirty owner independently.
+            #[test]
+            fn reads_the_pinned_source() {
+                endpoints("owner");
+            }
+        }
     }
     /// Evidence for `root`.
     mod root {
@@ -827,6 +842,11 @@ mod proptests {
         }
         /// Exercise `working` at its Git endpoints.
         mod working {
+            use crate::checkout::test_support::{cases, endpoints};
+            proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
+        }
+        /// Exercise `left_endpoint` at its Git endpoints.
+        mod left_endpoint {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }

@@ -57,3 +57,9 @@ mod expand_verus {
         super::super::test_support::proxy("plain");
     }
 }
+mod qualify {
+    #[test]
+    fn enforces_closed_inventory_and_environment_gates() {
+        super::super::test_support::qualify_contract("FreshType");
+    }
+}
