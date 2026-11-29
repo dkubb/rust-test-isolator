@@ -61,13 +61,6 @@ impl Supervision for Checkout {
 }
 
 /// Prepare an invocation against this checkout and configuration.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "keep mutation runner command construction separate from execution"
-    )
-)]
 pub(crate) fn runner(
     root: &Path,
     action: &str,
@@ -96,10 +89,6 @@ pub(crate) fn runner(
 }
 
 /// Install RTI evidence callbacks while preserving project mutation operators.
-#[expect(
-    clippy::single_call_fn,
-    reason = "keep runner configuration separate from mutation inventory"
-)]
 pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
     let project = root.join(".verus-mutants.toml");
     let mut config = if project.try_exists()? {

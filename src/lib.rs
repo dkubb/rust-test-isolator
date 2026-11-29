@@ -5,6 +5,7 @@ pub mod checkout;
 pub mod discovery;
 pub mod equivalent;
 mod events;
+pub mod execution;
 pub mod foundation;
 pub mod mutation;
 mod parser;
@@ -233,7 +234,6 @@ vstd::prelude::verus! {
     }
 
     /// Match a nonempty primary diagnostic to changed bytes or to the location of a deletion.
-    #[expect(clippy::single_call_fn, reason = "the lint adapter owns primary diagnostic span matching")]
     pub(crate) const fn diagnostic_overlaps(lo: u64, hi: u64, start: u64, end: u64) -> (matches: bool)
         ensures
             matches == (vstd::prelude::SpecOrd::spec_lt(lo, hi) && if start == end {

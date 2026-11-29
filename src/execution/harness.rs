@@ -1,0 +1,1111 @@
+//! Build each selected Cargo test target and execute exact libtest names.
+
+use super::compiler::type_rejection;
+use super::{Campaign, Challenge, diagnostic, receipt};
+use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
+use crate::{artifacts, checkout, equivalent};
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
+
+/// Conventional exit status for a libtest assertion failure.
+const FAILED_TEST: i32 = 101;
+/// Platform environment variable controlling dynamic library lookup for test executables.
+#[cfg(target_os = "macos")]
+const DYNAMIC_LIBRARY_PATH: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+/// Platform environment variable controlling dynamic library lookup for test executables.
+#[cfg(not(target_os = "macos"))]
+const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+
+/// Exact test names captured from the selected Cargo executable.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+struct Names {
+    /// Boundary unit tests belonging to the selected owners.
+    unit: BTreeSet<String>,
+    /// Property tests belonging to the selected owners.
+    property: BTreeSet<String>,
+}
+
+/// Observed results of executing one suite until its first kill.
+#[derive(Debug, Serialize)]
+struct Suite {
+    /// Exact names that actually executed.
+    tests_run: Vec<String>,
+    /// First attributable failing test, when present.
+    failure: Option<String>,
+}
+
+/// Outcomes of building one selected test artifact.
+/// Fully qualified test executable and the owning package's runtime directory.
+struct Binary {
+    /// Cargo's exact selected artifact path.
+    path: PathBuf,
+    /// Working directory Cargo uses when running this target's tests.
+    package: PathBuf,
+    /// Dynamic-library search path matching Cargo's test runtime environment.
+    library_path: OsString,
+}
+
+impl Binary {
+    /// Resolve Cargo's dynamic-library search path for a freshly built test executable.
+    fn new(root: &Path, path: PathBuf, package: PathBuf) -> Result<Self> {
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let library_path = dynamic_library_path(
+            root,
+            &path,
+            &rustc,
+            env::var_os(DYNAMIC_LIBRARY_PATH).as_deref(),
+        )?;
+        Ok(Self {
+            path,
+            package,
+            library_path,
+        })
+    }
+
+    /// Create a child process with Cargo's package-relative working directory and library path.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.path);
+        command
+            .current_dir(&self.package)
+            .env(DYNAMIC_LIBRARY_PATH, &self.library_path);
+        command
+    }
+}
+
+/// Build the Cargo-equivalent dynamic library search path for a compiled test binary.
+fn dynamic_library_path(
+    root: &Path,
+    binary: &Path,
+    rustc: &OsStr,
+    existing: Option<&OsStr>,
+) -> Result<OsString> {
+    let output = Command::new(rustc)
+        .current_dir(root)
+        .args(["--print", "target-libdir", "--print", "sysroot"])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "rustc could not report library directories: {}",
+        diagnostic(&output)
+    );
+    let text = str::from_utf8(&output.stdout)?;
+    let mut lines = text.lines();
+    let target_libdir = lines
+        .next()
+        .filter(|line| !line.is_empty())
+        .context("rustc returned an empty target-libdir")?;
+    let sysroot = lines
+        .next()
+        .filter(|line| !line.is_empty())
+        .context("rustc returned an empty sysroot")?;
+    let mut paths = Vec::new();
+    if let Some(deps) = binary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        paths.push(deps.to_path_buf());
+    }
+    paths.push(PathBuf::from(target_libdir));
+    paths.push(Path::new(sysroot).join("lib"));
+    if let Some(inherited) = existing {
+        paths.extend(env::split_paths(inherited));
+    }
+    Ok(env::join_paths(paths)?)
+}
+
+/// Build result carrying either the test artifact or compiler evidence.
+enum Build {
+    /// Path to the freshly resolved test executable.
+    Ready(Binary),
+    /// Located type errors introduced by this mutation.
+    Rejected(Value),
+}
+
+/// Build policies for the clean original and the attribution runs.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Compile the original with the project's full lint policy.
+    StrictOriginal,
+    /// Compile the original with the same lint cap used to attribute test outcomes.
+    TestOriginal,
+    /// Compile an applied mutant while allowing only located type rejections.
+    TestMutant,
+}
+
+/// Ask Cargo which opaque package identity it selected for this exact package specification.
+pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<String> {
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["pkgid", "--locked", "-p", package])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Cargo could not resolve package {package}: {}",
+        diagnostic(&output)
+    );
+    let id = str::from_utf8(&output.stdout)?.trim_end();
+    ensure!(!id.is_empty(), "Cargo returned an empty package ID");
+    Ok(id.to_owned())
+}
+
+/// Record a Cargo invocation and read its structured diagnostics and build artifacts.
+fn run_build(
+    command: &mut Command,
+    journal: &Journal,
+    id: Option<&str>,
+) -> Result<(Output, Vec<Value>)> {
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>();
+    journal.record(
+        "test_build_started",
+        id,
+        &json!({"executable":"cargo","arguments":args}),
+    )?;
+    let output = command.output()?;
+    let records: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    Ok((output, records))
+}
+
+/// Build the selected Cargo target and attribute supported type errors.
+fn build(
+    root: &Path,
+    cargo: &Path,
+    item: &Challenge,
+    mode: Mode,
+    journal: &Journal,
+) -> Result<Build> {
+    const SUCCESS_STATUS: i32 = 0;
+    let mut command = Command::new(cargo);
+    command.current_dir(root);
+    match mode {
+        Mode::StrictOriginal => command.args(["test", "--no-run"]),
+        Mode::TestOriginal | Mode::TestMutant => command.args(["rustc", "--profile", "test"]),
+    };
+    command.args([
+        "--locked",
+        "--all-features",
+        "-p",
+        &item.candidate.package,
+        "--message-format=json",
+    ]);
+    match item.target_kind.as_str() {
+        "lib" | "proc-macro" | "rlib" | "staticlib" | "cdylib" | "dylib" => {
+            command.arg("--lib");
+        }
+        "bin" => {
+            command.args(["--bin", &item.target_name]);
+        }
+        kind => bail!("unsupported Cargo target kind {kind}"),
+    }
+    if !matches!(mode, Mode::StrictOriginal) {
+        command.args(["--", "--cap-lints", "allow"]);
+    }
+    let id = matches!(mode, Mode::TestMutant).then_some(item.candidate.id.as_str());
+    let (output, records) = run_build(&mut command, journal, id)?;
+    if !output.status.success() {
+        let failure = || {
+            anyhow::anyhow!(
+                "building {} tests failed: {}",
+                item.target_name,
+                diagnostic(&output)
+            )
+        };
+        let (Mode::TestMutant, Some(_)) = (mode, output.status.code()) else {
+            return Err(failure());
+        };
+        let selected_package = || package_id(root, cargo, &item.candidate.package);
+        if type_rejection(root, item, &records, selected_package)?.is_some() {
+            // Remapped diagnostic names can alias a different workspace file. Require
+            // the same edit to fail under the compiler's physical diagnostic paths.
+            command.arg("--remap-path-scope=macro,coverage,debuginfo,object");
+            let (physical, diagnostics) = run_build(&mut command, journal, id)?;
+            let confirmed = match physical.status.code() {
+                None | Some(SUCCESS_STATUS) => None,
+                Some(_) => type_rejection(root, item, &diagnostics, selected_package)?,
+            };
+            return confirmed.map(Build::Rejected).context(
+                "could not confirm the type error at the mutation's physical source path",
+            );
+        }
+        return Err(failure());
+    }
+    if !matches!(mode, Mode::TestMutant) {
+        artifacts::validate_cached_targets(root, &records).map_err(anyhow::Error::msg)?;
+    }
+    let mut artifacts = records
+        .iter()
+        .filter(|record| {
+            record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
+                && record.pointer("/target/name").and_then(Value::as_str)
+                    == Some(item.target_name.as_str())
+                && record
+                    .pointer("/target/kind")
+                    .and_then(Value::as_array)
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == &item.target_kind))
+        })
+        .filter(|record| record.get("executable").and_then(Value::as_str).is_some());
+    let artifact = artifacts
+        .next()
+        .context("Cargo did not identify a selected test executable")?;
+    ensure!(
+        artifacts.next().is_none(),
+        "ambiguous Cargo test artifact for {}",
+        item.target_name
+    );
+    let path = PathBuf::from(
+        artifact
+            .get("executable")
+            .and_then(Value::as_str)
+            .context("invalid Cargo executable")?,
+    );
+    let package = Path::new(
+        artifact
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .context("missing artifact manifest")?,
+    )
+    .parent()
+    .context("manifest has no parent")?
+    .to_owned();
+    Ok(Build::Ready(Binary::new(root, path, package)?))
+}
+
+/// List an artifact once, even if many selected functions share the same target.
+fn listing(binary: &Binary) -> Result<BTreeSet<String>> {
+    let list = binary
+        .command()
+        .args(["--list", "--format", "terse"])
+        .output()?;
+    ensure!(
+        list.status.success(),
+        "test listing failed: {}",
+        diagnostic(&list)
+    );
+    let text = String::from_utf8(list.stdout)?;
+    let mut tests = BTreeSet::new();
+    for row in text.lines() {
+        let (name, kind) = row
+            .rsplit_once(": ")
+            .context("unrecognized libtest listing")?;
+        ensure!(!name.is_empty(), "empty libtest name");
+        match kind {
+            "test" => ensure!(
+                tests.insert(name.to_owned()),
+                "duplicate libtest name {name}"
+            ),
+            "benchmark" => {}
+            _ => bail!("unexpected libtest listing kind {kind}"),
+        }
+    }
+    Ok(tests)
+}
+
+/// Select exact named test leaves from the Cargo target inventory.
+fn names(list: &BTreeSet<String>, item: &Challenge) -> Result<Names> {
+    let matching = |prefixes: &[String]| {
+        list.iter()
+            .filter(|name| {
+                prefixes.iter().any(|prefix| {
+                    name.strip_prefix(prefix.trim_end_matches("::"))
+                        .and_then(|span| span.strip_prefix("::"))
+                        .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
+                })
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let unit = matching(&item.unit_prefixes);
+    let property = matching(&item.property_prefixes);
+    ensure!(
+        unit.is_disjoint(&property),
+        "unit and property scopes overlapped"
+    );
+    Ok(Names { unit, property })
+}
+
+/// Separate libtest's final count summary from its output, which may include sample transcripts.
+fn result_body<'output>(text: &'output str, expected: &str) -> Option<&'output str> {
+    let (body, summary) = text.trim_end().rsplit_once('\n')?;
+    summary.starts_with(expected).then_some(body)
+}
+
+/// Read the concluding list of names, or the result rows when there is no list.
+fn has_result(body: &str, name: &str, status: &str) -> bool {
+    let footer = body
+        .trim_end()
+        .rsplit_once("\n\n")
+        .map_or(body, |(_, tail)| tail);
+    let mut lines = footer.lines();
+    if let Some(heading @ ("successes:" | "failures:")) = lines.next() {
+        let expected = if status == "ok" {
+            "successes:"
+        } else {
+            "failures:"
+        };
+        return heading == expected && lines.any(|line| line.strip_prefix("    ") == Some(name));
+    }
+    let normal = format!("test {name} ... {status}");
+    let should_panic = format!("test {name} - should panic ... {status}");
+    body.lines()
+        .take_while(|line| !matches!(*line, "successes:" | "failures:"))
+        .any(|line| line == normal || line == should_panic)
+}
+
+/// Require every selected test to pass on the original.
+fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let output = binary
+        .command()
+        .args([
+            "--exact",
+            "--format",
+            "pretty",
+            "--test-threads",
+            "1",
+            "--show-output",
+        ])
+        .args(names)
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success()
+            && result_body(
+                &text,
+                &format!(
+                    "test result: ok. {} passed; 0 failed; 0 ignored;",
+                    names.len()
+                )
+            )
+            .is_some_and(|body| names.iter().all(|name| has_result(body, name, "ok"))),
+        "original tests did not all pass: {text} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// Execute exact tests serially within one suite, recording the first failure.
+fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite> {
+    use std::io::Write as _;
+    let mut log = fs::File::create_new(path)?;
+    let mut suite = Suite {
+        tests_run: Vec::new(),
+        failure: None,
+    };
+    for name in names {
+        let output = binary
+            .command()
+            .args([
+                "--exact",
+                name,
+                "--format",
+                "pretty",
+                "--test-threads",
+                "1",
+                "--show-output",
+            ])
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        log.write_all(&output.stdout)?;
+        log.write_all(&output.stderr)?;
+        suite.tests_run.push(name.clone());
+        let exact = |status: &str, summary: &str| {
+            result_body(&text, summary).is_some_and(|body| has_result(body, name, status))
+        };
+        if output.status.success() && exact("ok", "test result: ok. 1 passed; 0 failed; 0 ignored;")
+        {
+            continue;
+        }
+        if output.status.code() == Some(FAILED_TEST)
+            && exact(
+                "FAILED",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored;",
+            )
+        {
+            suite.failure = Some(name.clone());
+            break;
+        }
+        bail!(
+            "{} returned {} without an attributable libtest result; see {}",
+            name,
+            output.status,
+            path.display()
+        );
+    }
+    Ok(suite)
+}
+
+/// Run original checks or both independent suites against one applied mutant.
+pub(super) fn check(
+    cargo: &Path,
+    campaign: &Campaign,
+    selected: &[&Challenge],
+    mutant: Option<&Challenge>,
+    journal: &Journal,
+) -> Result<()> {
+    if let Some(item) = mutant {
+        let id = &item.candidate.id;
+        let result = build(&campaign.root, cargo, item, Mode::TestMutant, journal)?;
+        let binary = match result {
+            Build::Ready(binary) => binary,
+            Build::Rejected(reason) => {
+                return receipt(campaign, item, CheckEvidence::Structure, reason);
+            }
+        };
+        let scope = names(&listing(&binary)?, item)?;
+        let baseline: Names =
+            serde_json::from_slice(&fs::read(campaign.output.join(format!("{id}.scope.json")))?)?;
+        ensure!(scope == baseline, "mutant changed test inventory for {id}");
+        journal.record(
+            "mutant_tests_built",
+            Some(id),
+            &json!({"artifact":binary.path,"scope":scope}),
+        )?;
+        let observed_suite = |label: &str, names: &BTreeSet<String>| {
+            let log = campaign.output.join(format!("{id}.{label}.log"));
+            journal.record(
+                "suite_started",
+                Some(id),
+                &json!({"suite":label,"tests":names,"log":log}),
+            )?;
+            let suite_outcome = suite(&binary, names, &log);
+            let detail = match suite_outcome.as_ref() {
+                Ok(completed) => json!({"suite":label,"result":completed}),
+                Err(error) => json!({"suite":label,"error":error.to_string()}),
+            };
+            journal.record("suite_finished", Some(id), &detail)?;
+            suite_outcome
+        };
+        let (unit_thread, property_thread) = thread::scope(|threads| {
+            let unit = threads.spawn(|| observed_suite("unit", &scope.unit));
+            let property = threads.spawn(|| observed_suite("property", &scope.property));
+            (unit.join(), property.join())
+        });
+        let unit = unit_thread
+            .map_err(|panic| anyhow::anyhow!("unit suite worker panicked: {panic:?}"))??;
+        let property = property_thread
+            .map_err(|panic| anyhow::anyhow!("property suite worker panicked: {panic:?}"))??;
+        let equivalent_rule = if unit
+            .failure
+            .as_ref()
+            .or(property.failure.as_ref())
+            .is_none()
+        {
+            equivalent::check(&campaign.root, cargo, &campaign.output, item)?
+        } else {
+            None
+        };
+        if let Some(policy) = equivalent_rule {
+            return receipt(
+                campaign,
+                item,
+                CheckEvidence::EquivalentByLint,
+                json!({"unit":unit,"property":property,"policy":policy}),
+            );
+        }
+        let evidence = if scope.unit.is_empty() || scope.property.is_empty() {
+            CheckEvidence::Open
+        } else {
+            CheckEvidence::Suites(
+                if unit.failure.is_some() {
+                    UnitOutcome::Killed
+                } else {
+                    UnitOutcome::Survived
+                },
+                if property.failure.is_some() {
+                    PropertyOutcome::Killed
+                } else {
+                    PropertyOutcome::Survived
+                },
+            )
+        };
+        return receipt(
+            campaign,
+            item,
+            evidence,
+            json!({"unit":unit,"property":property ,"artifact":binary.path}),
+        );
+    }
+    baseline(cargo, campaign, selected, journal)
+}
+
+/// Run the union of selected original tests per Cargo target and persist each scope.
+fn baseline(
+    cargo: &Path,
+    campaign: &Campaign,
+    selected: &[&Challenge],
+    journal: &Journal,
+) -> Result<()> {
+    let mut targets: BTreeMap<_, Vec<&Challenge>> = BTreeMap::new();
+    for item in selected {
+        targets
+            .entry((&item.target_kind, &item.target_name))
+            .or_default()
+            .push(item);
+    }
+    for items in targets.into_values() {
+        let first = items
+            .first()
+            .copied()
+            .context("empty selected Cargo target")?;
+        let Build::Ready(strict_binary) =
+            build(&campaign.root, cargo, first, Mode::StrictOriginal, journal)?
+        else {
+            bail!("strict original build rejected");
+        };
+        let Build::Ready(binary) =
+            build(&campaign.root, cargo, first, Mode::TestOriginal, journal)?
+        else {
+            bail!("original build rejected")
+        };
+        for original in [&strict_binary, &binary] {
+            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let strict_names = listing(&strict_binary)?;
+        let capped_names = listing(&binary)?;
+        let mut all = BTreeSet::new();
+        let mut scopes = Vec::new();
+        for item in items {
+            equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
+            let scope = names(&capped_names, item)?;
+            ensure!(
+                scope == names(&strict_names, item)?,
+                "root lint cap changed the original test inventory"
+            );
+            all.extend(scope.unit.iter().chain(&scope.property).cloned());
+            scopes.push((&item.candidate.id, scope));
+        }
+        baseline_tests(&binary, &all)?;
+        journal.record(
+            "baseline_tests_passed",
+            None,
+            &json!({"package":first.candidate.package ,"artifact":binary.path,"tests":all}),
+        )?;
+        for (id, scope) in scopes {
+            fs::write(
+                campaign.output.join(format!("{id}.scope.json")),
+                serde_json::to_vec(&scope)?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_support {
+    #![expect(
+        clippy::expect_used,
+        reason = "failed fixture setup or execution must fail this test"
+    )]
+    //! Isolate Cargo and libtest with executable adapters; keep the real journal and Git input tree.
+    use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
+    use crate::execution::{Candidate, Observation};
+    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+
+    /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
+    const LIBTEST: &str = r#"#!/bin/sh
+set -eu
+if test "$1" = --list; then cat names; exit; fi
+mode=$(cat mode)
+case "$mode:$*" in noisy*:*--show-output*) ;; noisy*) exit 83 ;; esac
+count=0
+for arg in "$@"; do
+  case "$arg" in
+    tests::*|proptests::*)
+      count=$((count+1))
+      case "$arg-$mode" in
+        *-noisy-pass) echo "test $arg ... tool outputok"; continue ;;
+        *-noisy-fail|*-noisy-other|*-noisy-heading|*-noisy-count)
+          echo "test $arg ... tool outputFAILED"
+          if [ "$mode" != noisy-fail ]; then echo "test $arg ... FAILED"; fi
+          if [ "$mode" = noisy-count ]; then
+            echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"
+            echo; echo "failures:"; echo "    $arg"; echo
+            echo "test result: FAILED. 0 passed; 0 failed; 1 ignored;"; exit 101
+          fi
+          case "$mode" in
+            noisy-other) echo; echo "failures:"; echo "    another::test" ;;
+            noisy-heading) echo; echo "successes:"; echo "    $arg" ;;
+            *) echo; echo "failures:"; echo "    $arg" ;;
+          esac
+          echo; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"; exit 101 ;;
+        *-should-panic-pass) echo "test $arg - should panic ... ok"; continue ;;
+        *-should-panic-fail) echo "test $arg - should panic ... FAILED"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"; exit 101 ;;
+        tests::*-unit|tests::*-both|proptests::*-property|proptests::*-both)
+          echo "test $arg ... FAILED"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"; exit 101 ;;
+        *-row) echo "test $arg ... FAILED"; exit 101 ;;
+        *-wrong) echo "test a_different_test ... FAILED"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"; exit 101 ;;
+        *-exit) echo "test $arg ... ok"; echo "test result: ok. 1 passed; 0 failed; 0 ignored;"; exit 101 ;;
+        *-fake) echo "test $arg ... FAILED"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored;"; exit 0 ;;
+      esac
+      echo "test $arg ... ok";;
+  esac
+done
+if [ "$mode" = noisy-ignored ]; then
+  echo "test result: ok. $count passed; 0 failed; 0 ignored;"
+  echo; echo "successes:"
+  for arg in "$@"; do case "$arg" in tests::*|proptests::*) echo "    $arg";; esac; done
+  echo; echo "test result: ok. 1 passed; 0 failed; 1 ignored;"; exit 0
+fi
+if [ "$mode" = noisy-pass ]; then
+  echo; echo "successes:"
+  for arg in "$@"; do case "$arg" in tests::*|proptests::*) echo "    $arg";; esac; done
+  echo
+fi
+echo "test result: ok. $count passed; 0 failed; 0 ignored;"
+"#;
+
+    /// Run a helper command in the fixture and return its actual response.
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 output")
+            .trim_end()
+            .into()
+    }
+
+    /// Make a disposable executable used by the subprocess adapters.
+    fn executable(path: &Path, body: &str) {
+        fs::write(path, body).expect("write executable");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("mark executable");
+    }
+
+    /// Exercise independent kills and failure attribution across a generated test-module name.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the target, subprocesses and baseline/mutant expectations together"
+    )]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "the fixture creates each object and its primary diagnostic span before editing"
+    )]
+    pub(super) fn scenario(owner: &str) {
+        dynamic_library_path_contract(owner);
+        let dir = tempfile::tempdir().expect("fixture");
+        let root = dir.path().canonicalize().expect("absolute fixture");
+        let package = root.join("pkg");
+        fs::create_dir_all(&package).expect("member directory");
+        fs::write(package.join("Cargo.toml"), "[workspace]\n").expect("member manifest");
+        fs::write(package.join("lib.rs"), "pub fn check(){}").expect("fixture input");
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "pkg/lib.rs"]);
+        let tree = git(&root, &["write-tree"]);
+        let item = Challenge {
+            candidate: Candidate {
+                id: "one".into(),
+                campaign: "rust".into(),
+                package: "member".into(),
+                file: "pkg/lib.rs".into(),
+                function: Some(owner.into()),
+                start: 0,
+                end: 1,
+                original: "a".into(),
+                replacement: "b".into(),
+            },
+            target_name: "chosen".into(),
+            target_kind: "cdylib".into(),
+            unit_prefixes: vec![format!("tests::{owner}::")],
+            property_prefixes: vec![format!("proptests::{owner}::")],
+        };
+        let program = root.join("cargo");
+        let binary = package.join("libtest");
+        let artifact = json!({"reason":"compiler-artifact","fresh":false,"target":{"name":"chosen","kind":["cdylib"]},"profile":{"test":true},
+            "manifest_path":package.join("Cargo.toml"),"executable":binary});
+        let other_binary = package.join("other-target");
+        executable(&other_binary, "#!/bin/sh\nexit 84\n");
+        let mut other_kind = artifact.clone();
+        other_kind["executable"] = json!(other_binary);
+        let mut other_name = other_kind.clone();
+        other_name["target"]["name"] = json!("another");
+        other_kind["target"]["kind"] = json!(["bin"]);
+        let compiler_error = json!({"reason":"compiler-message", "package_id":"member-id", "manifest_path":package.join("Cargo.toml"),
+            "target":artifact["target"], "message":{"level":"error","message":"type mismatch","code":{"code":"E0308"},
+            "spans":[{"expansion":null,"is_primary":true,"file_name":"lib.rs","byte_start":item.candidate.start,"byte_end":item.candidate.end}]}});
+        fs::write(root.join("compiler-error"), compiler_error.to_string())
+            .expect("compiler message");
+        let mut elsewhere = compiler_error.clone();
+        elsewhere["message"]["spans"][0]["file_name"] = json!("src/other.rs");
+        fs::write(root.join("other-error"), elsewhere.to_string()).expect("another source path");
+        let mut foreign_error = compiler_error;
+        foreign_error["package_id"] = json!("outer-id");
+        fs::write(root.join("foreign-error"), foreign_error.to_string())
+            .expect("foreign package diagnostic");
+        let dependencies = root.join("target/debug/deps");
+        fs::create_dir_all(&dependencies).expect("Cargo dependency directory");
+        let library = dependencies.join("libdep123-abc.rlib");
+        let depinfo = dependencies.join("dep123-abc.d");
+        let dependency = json!({"reason":"compiler-artifact", "fresh":true, "target":{"name":"dep123","kind":["lib"]}, "profile":{"test":false}, "manifest_path":package.join("Cargo.toml"), "filenames":[library]});
+        let script_dir = root.join("build-script");
+        fs::create_dir_all(&script_dir).expect("build script directory");
+        let script_depinfo = script_dir.join("build_script_build-123.d");
+        fs::write(
+            &script_depinfo,
+            format!("{}: build.rs\n", script_depinfo.display()),
+        )
+        .expect("write script dep-info");
+        let script = script_dir.join("build-script-build");
+        fs::write(&script, "").expect("build script executable");
+        let build_script = json!({"reason":"compiler-artifact","fresh":true,"profile":{"test":false},
+            "manifest_path":package.join("Cargo.toml"),"filenames":[script]});
+        let external_package = tempfile::tempdir().expect("external package");
+        let external_manifest = external_package.path().join("Cargo.toml");
+        fs::write(&external_manifest, "[workspace]\n").expect("external manifest");
+        let external = json!({"reason":"compiler-artifact","fresh":true,"profile":{"test":false},
+            "manifest_path":external_manifest});
+        let rebuilt = json!({"reason":"compiler-artifact","manifest_path":package.join("Cargo.toml"),"fresh":false,"profile":{"test":false}});
+        let message = json!({"reason":"compiler-message","fresh":true,"profile":{"test":false}});
+        fs::write(
+            root.join("artifacts"),
+            format!("{dependency}\n{build_script}\n{external}\n{rebuilt}\n{message}\n{other_name}\n{other_kind}\n{artifact}\n"),
+        )
+        .expect("write Cargo inventory");
+        executable(
+            &program,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = pkgid ]; then
+  [ "$*" = "pkgid --locked -p member" ] || exit 18
+  case "$(cat pkg/mode)" in
+    missing-id) exit 42 ;;
+    blank-id) echo ;;
+    *) echo member-id ;;
+  esac
+  exit 0
+fi
+case "$*" in *--all-features*) ;; *) exit 18 ;; esac
+case "$*" in *--lib*) ;; *) exit 18 ;; esac
+case "$1:$*" in
+  test:*--cap-lints*) exit 19 ;;
+  test:*) ;;
+  rustc:*"--cap-lints allow"*) ;;
+  *) exit 19 ;;
+esac
+case "$*" in
+  *--remap-path-scope=macro,coverage,debuginfo,object)
+    case "$(cat pkg/mode)" in
+      remapped) cat other-error; exit 101 ;;
+      retry-succeeded) cat compiler-error; exit 0 ;;
+      scope-conflict) echo "Option 'remap-path-scope' given more than once" >&2; exit 101 ;;
+    esac ;;
+esac
+case "$(cat pkg/mode)" in
+  type-mismatch|remapped|retry-succeeded|scope-conflict|missing-id|blank-id) cat compiler-error; exit 101 ;;
+  foreign-package) cat foreign-error; exit 101 ;;
+esac
+cat artifacts
+"#,
+        );
+        executable(&binary, LIBTEST);
+        fs::write(
+            binary.with_added_extension("d"),
+            format!("{}: pkg/lib.rs\n\npkg/lib.rs:\n", binary.display()),
+        )
+        .expect("write dep-info");
+        let unit = format!("tests::{owner}::boundary");
+        let property = format!("proptests::{owner}::model");
+        let inventory = format!(
+            "{unit}: test\n{property}: test\ntests::{owner}::nested::unrelated: test\ntests::{owner}::only_bench: benchmark\nunrelated: test\n"
+        );
+        for mode in [
+            "both",
+            "unit",
+            "property",
+            "miss",
+            "row",
+            "wrong",
+            "exit",
+            "fake",
+            "bad-base",
+            "foreign-dependency",
+            "should-panic-pass",
+            "should-panic-fail",
+            "noisy-pass",
+            "noisy-fail",
+            "noisy-other",
+            "noisy-heading",
+            "noisy-count",
+            "noisy-ignored",
+            "type-mismatch",
+            "remapped",
+            "retry-succeeded",
+            "scope-conflict",
+            "foreign-package",
+            "missing-id",
+            "blank-id",
+            "malformed-list",
+            "duplicate-list",
+            "unknown-kind",
+            "empty-name",
+            "unit-only",
+            "property-only",
+        ] {
+            let origin = if mode == "foreign-dependency" {
+                package.join("wrong.d")
+            } else {
+                depinfo.clone()
+            };
+            fs::write(&depinfo, format!("{}: pkg/lib.rs\n", origin.display()))
+                .expect("local library dep-info");
+            let list = match mode {
+                "unit-only" => format!("{unit}: test"),
+                "property-only" => format!("{property}: test"),
+                "malformed-list" => "custom test output".into(),
+                "duplicate-list" => format!("{unit}: test\n{unit}: test"),
+                "unknown-kind" => format!("{unit}: case"),
+                "empty-name" => ": test".into(),
+                _ => inventory.clone(),
+            };
+            fs::write(package.join("names"), list).expect("list exact names");
+            let output = root.join(mode);
+            fs::create_dir_all(&output).expect("create evidence");
+            let journal = Journal::create(&output, &tree).expect("create journal");
+            let campaign = Campaign {
+                tree: tree.clone(),
+                root: root.clone(),
+                output: output.clone(),
+                selected: vec![item.clone()],
+            };
+            if matches!(
+                mode,
+                "bad-base"
+                    | "noisy-ignored"
+                    | "foreign-dependency"
+                    | "malformed-list"
+                    | "duplicate-list"
+                    | "unknown-kind"
+                    | "empty-name"
+            ) {
+                let outcome = match mode {
+                    "bad-base" => "both",
+                    "noisy-ignored" => mode,
+                    _ => "miss",
+                };
+                fs::write(package.join("mode"), outcome).expect("configure original test outcome");
+                check(&program, &campaign, &[&item], None, &journal)
+                    .expect_err("failing original stops the run");
+                continue;
+            }
+            let original = if mode.starts_with("should-panic") {
+                "should-panic-pass"
+            } else if mode.starts_with("noisy") {
+                "noisy-pass"
+            } else {
+                "miss"
+            };
+            fs::write(package.join("mode"), original).expect("healthy original");
+            check(&program, &campaign, &[&item], None, &journal).expect("original accepted");
+            fs::write(package.join("mode"), mode).expect("set mutant behavior");
+            let outcome = check(&program, &campaign, &[&item], Some(&item), &journal);
+            if matches!(
+                mode,
+                "row"
+                    | "wrong"
+                    | "exit"
+                    | "fake"
+                    | "foreign-package"
+                    | "blank-id"
+                    | "missing-id"
+                    | "remapped"
+                    | "retry-succeeded"
+                    | "scope-conflict"
+                    | "noisy-other"
+                    | "noisy-heading"
+                    | "noisy-count"
+            ) {
+                assert!(outcome.is_err());
+                assert!(!output.join("one.json").exists());
+                continue;
+            }
+            outcome.expect("completed both suites");
+            let observation: Observation =
+                serde_json::from_slice(&fs::read(output.join("one.json")).expect("read receipt"))
+                    .expect("valid receipt");
+            if mode == "type-mismatch" {
+                assert_eq!(observation.evidence, CheckEvidence::Structure);
+                continue;
+            }
+            if matches!(mode, "unit-only" | "property-only") {
+                assert_eq!(observation.evidence, CheckEvidence::Open);
+                continue;
+            }
+            assert_eq!(
+                observation.evidence,
+                CheckEvidence::Suites(
+                    if matches!(mode, "unit" | "both" | "noisy-fail" | "should-panic-fail") {
+                        crate::UnitOutcome::Killed
+                    } else {
+                        crate::UnitOutcome::Survived
+                    },
+                    if matches!(
+                        mode,
+                        "property" | "both" | "noisy-fail" | "should-panic-fail"
+                    ) {
+                        crate::PropertyOutcome::Killed
+                    } else {
+                        crate::PropertyOutcome::Survived
+                    }
+                )
+            );
+            assert_eq!(observation.detail["unit"]["tests_run"], json!([unit]));
+            assert_eq!(
+                observation.detail["property"]["tests_run"],
+                json!([property])
+            );
+        }
+    }
+
+    /// Exercise `package_id` success, argument forwarding, empty output, and nonzero exit.
+    pub(super) fn package_id_contract(package: &str) {
+        let dir = tempfile::tempdir().expect("pkgid fixture");
+        let cargo = dir.path().join("fake-cargo");
+        let expected = format!("path+file:///workspace/{package}#{package}@0.1.0");
+        executable(
+            &cargo,
+            &format!(
+                "#!/bin/sh\nset -eu\ntest \"$1\" = pkgid\ntest \"$2\" = --locked\ntest \"$3\" = -p\ntest \"$4\" = '{package}'\nprintf '%s\\n' '{expected}'\n"
+            ),
+        );
+        assert_eq!(
+            super::package_id(dir.path(), &cargo, package).expect("resolved package id"),
+            expected
+        );
+        executable(&cargo, "#!/bin/sh\nset -eu\nprintf '\\n'\n");
+        let empty =
+            super::package_id(dir.path(), &cargo, package).expect_err("empty package id must fail");
+        assert!(empty.to_string().contains("empty package ID"));
+        executable(&cargo, "#!/bin/sh\necho bad >&2\nexit 1\n");
+        let failed = super::package_id(dir.path(), &cargo, package)
+            .expect_err("nonzero pkgid exit must fail");
+        assert!(failed.to_string().contains("could not resolve package"));
+    }
+
+    /// Exercise `dynamic_library_path` ordering, parent filtering, inherited paths, and rustc failures.
+    fn dynamic_library_path_contract(stem: &str) {
+        use std::env::split_paths;
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().expect("libdir fixture");
+        let rustc = dir.path().join("fake-rustc");
+        let target_libdir = dir.path().join(format!("{stem}-target-lib"));
+        let sysroot = dir.path().join(format!("{stem}-sysroot"));
+        let inherited = dir.path().join(format!("{stem}-existing"));
+        executable(
+            &rustc,
+            &format!(
+                "#!/bin/sh\nset -eu\ntest \"$*\" = \"--print target-libdir --print sysroot\"\nprintf '%s\\n%s\\n' '{}' '{}'\n",
+                target_libdir.display(),
+                sysroot.display()
+            ),
+        );
+        let binary = dir.path().join("deps").join(stem);
+        let joined = super::dynamic_library_path(
+            dir.path(),
+            &binary,
+            rustc.as_os_str(),
+            Some(inherited.as_os_str()),
+        )
+        .expect("dynamic library path");
+        assert_eq!(
+            split_paths(&joined).collect::<Vec<_>>(),
+            vec![
+                dir.path().join("deps"),
+                target_libdir.clone(),
+                sysroot.join("lib"),
+                inherited
+            ]
+        );
+        let configured = super::Binary {
+            path: binary.clone(),
+            package: dir.path().to_path_buf(),
+            library_path: joined.clone(),
+        };
+        let command = configured.command();
+        assert_eq!(command.get_current_dir(), Some(dir.path()));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == OsStr::new(super::DYNAMIC_LIBRARY_PATH) && value == Some(joined.as_os_str())
+        }));
+        let resolved = super::Binary::new(dir.path(), binary.clone(), dir.path().to_path_buf())
+            .expect("binary with host rustc library paths");
+        assert!(split_paths(&resolved.library_path).any(|entry| entry == dir.path().join("deps")));
+        let bare =
+            super::dynamic_library_path(dir.path(), Path::new(stem), rustc.as_os_str(), None)
+                .expect("bare binary path");
+        assert_eq!(
+            split_paths(&bare).collect::<Vec<_>>(),
+            vec![target_libdir, sysroot.join("lib")]
+        );
+        executable(&rustc, "#!/bin/sh\nset -eu\nprintf '\\n/sysroot\\n'\n");
+        let empty_libdir =
+            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), None)
+                .expect_err("empty target-libdir must fail");
+        assert!(empty_libdir.to_string().contains("empty target-libdir"));
+        executable(&rustc, "#!/bin/sh\nset -eu\nprintf '/target-lib\\n\\n'\n");
+        let empty_sysroot =
+            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), None)
+                .expect_err("empty sysroot must fail");
+        assert!(empty_sysroot.to_string().contains("empty sysroot"));
+        executable(&rustc, "#!/bin/sh\necho bad >&2\nexit 1\n");
+        let failed = super::dynamic_library_path(dir.path(), &binary, OsStr::new(&rustc), None)
+            .expect_err("nonzero rustc exit must fail");
+        assert!(
+            failed
+                .to_string()
+                .contains("rustc could not report library directories")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Deterministic libtest protocol scenarios.
+    mod check {
+        //! The same applied mutant supplies both independent process verdicts.
+        #[test]
+        fn independent_results() {
+            super::super::test_support::scenario("positive");
+        }
+    }
+    mod package_id {
+        //! Resolve a single non-empty package identity via Cargo.
+        #[test]
+        fn resolves_and_validates_package_id() {
+            super::super::test_support::package_id_contract("member");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    //! Protocol properties independent of the selected function's name.
+    mod check {
+        //! Scope matching remains exact for varying function names.
+        proptest::proptest! {
+            #![proptest_config(super::super::super::test_support::cases(3))]
+            #[test] fn owner_names(owner in "[a-z][a-z0-9_]{0,8}"){super::super::test_support::scenario(&owner);}
+        }
+    }
+    mod package_id {
+        //! Package identity resolution preserves arbitrary valid package names.
+        proptest::proptest! {
+            #![proptest_config(super::super::super::test_support::cases(3))]
+            #[test] fn forwards_selected_package_identity(package in "[a-z][a-z0-9_-]{0,8}"){super::super::test_support::package_id_contract(&package);}
+        }
+    }
+}
