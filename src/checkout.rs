@@ -545,10 +545,24 @@ impl Checkout {
 /// Fails if the executable has missing or ambiguous dep-info or references a source outside the captured input tree.
 #[inline]
 pub fn validate_test_inputs(root: &Path, tree: &str, executable: &Path) -> Result<(), String> {
-    // rustc uses the output path literally on the left, even when it contains spaces.
-    let artifact = executable.to_str().ok_or("non-UTF8 test artifact path")?;
-    let depfile = executable.with_added_extension("d");
-    let data = fs::read_to_string(&depfile)
+    validate_rustc_inputs(
+        root,
+        tree,
+        &executable.with_added_extension("d"),
+        executable,
+    )
+}
+
+/// Require a compiler-reported output rule whose source files all belong to the captured Git tree.
+pub(crate) fn validate_rustc_inputs(
+    root: &Path,
+    tree: &str,
+    depfile: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    // rustc uses the physical output path literally on the left, even when it contains spaces.
+    let artifact = output.to_str().ok_or("non-UTF8 test artifact path")?;
+    let data = fs::read_to_string(depfile)
         .map_err(|err| format!("reading dep-info {}: {err}", depfile.display()))?;
     let mut rules = data
         .lines()
@@ -756,6 +770,15 @@ mod tests {
         }
     }
 
+    /// Compiler-reported expansion inputs use the same physical source and byte checks.
+    mod validate_rustc_inputs {
+        /// Use an escaped path so a naïve split into words cannot identify the file.
+        #[test]
+        fn checks_the_exact_files_used_by_the_binary() {
+            super::super::test_support::check_artifact("tracked input", b"");
+        }
+    }
+
     /// One zero-length file and a later uncaptured input exercise both boundaries.
     mod validate_test_inputs {
         /// Use an escaped path so a naïve split into words cannot identify the file.
@@ -907,6 +930,19 @@ mod proptests {
             proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::command(&name); }
+            }
+        }
+    }
+
+    /// Check the explicit rustc output rule across path and content combinations.
+    mod validate_rustc_inputs {
+        use crate::checkout::test_support::cases;
+        use proptest::{collection::vec, num::u8::ANY};
+        proptest::proptest! {
+            #![proptest_config(cases(16))]
+            #[test]
+            fn accepts_only_the_captured_files_and_bytes(name in "source_[a-z ]{0,12}", bytes in vec(ANY,0..32)) {
+                super::super::test_support::check_artifact(&name,&bytes);
             }
         }
     }

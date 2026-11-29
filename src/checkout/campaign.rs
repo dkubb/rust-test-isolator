@@ -688,6 +688,7 @@ pub(super) fn run(
     command: &mut Command,
     edits: &[Edit],
 ) -> Result<Output, String> {
+    command.env_remove("RTI_PARENT_EVIDENCE");
     checkout.watch.boundary(None)?;
     let journal = command
         .get_envs()

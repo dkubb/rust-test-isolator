@@ -1,0 +1,73 @@
+//! Generated names and compiler arguments exercise the same public boundaries.
+#![expect(
+    clippy::inline_modules,
+    reason = "suite namespaces correspond to the public operations under test"
+)]
+mod capture {
+    use super::super::Receipt;
+    use serde_json::{from_value, json, to_value};
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn accepts_only_full_lowercase_tree_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
+            let read = |tree: &str| {
+                from_value::<Receipt>(json!({
+                    "tree": tree,
+                    "configuration": {},
+                    "project": "",
+                    "expansions": {},
+                }))
+            };
+            for valid in [&sha1, &sha256] {
+                let parsed = read(valid);
+                proptest::prop_assert!(
+                    parsed
+                        .and_then(to_value)
+                        .is_ok_and(|encoded| encoded.get("tree") == Some(&json!(valid)))
+                );
+            }
+            let oversized = format!("{sha1}0");
+            let upper = format!("A{}", sha1.get(1..).unwrap_or(""));
+            let non_hex = format!("g{}", sha256.get(1..).unwrap_or(""));
+            for invalid in [oversized, upper, non_hex, "a".repeat(39)] {
+                proptest::prop_assert!(read(&invalid).is_err());
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn hashes_each_generated_verifier_input(word in "[a-z]{1,6}") {
+            super::super::test_support::verifier_identity(&word);
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn refuses_unbound_sources_in_generated_packages(name in "probe[a-z]{1,5}") {
+            super::super::test_support::outside_input(&name);
+            super::super::test_support::unsupported_identifier(&name);
+        }
+    }
+
+    use proptest::sample::select;
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn binds_each_generated_project(name in "p[a-z]{1,5}", word in select(vec!["u8","u16","u64","i32"])) {
+            super::super::test_support::receipt(&name,word);
+        }
+    }
+}
+mod expand_verus {
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn preserves_generated_compiler_arguments(word in "[a-z]{1,9}") {
+            super::super::test_support::proxy(&word);
+        }
+    }
+}

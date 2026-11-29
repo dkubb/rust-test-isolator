@@ -9,6 +9,7 @@ mod events;
 pub mod execution;
 pub mod foundation;
 pub mod mutation;
+pub mod nominal;
 mod parser;
 
 /// Source and named test selection.
