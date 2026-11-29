@@ -1285,10 +1285,460 @@ pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Resul
     }
 }
 
+/// Capture Cargo diagnostics alongside the exact failed invocation.
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep subprocess types scoped to the command port"
+)]
+fn cargo(
+    root: &Path,
+    args: &[&str],
+    target: Option<&Path>,
+    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
+) -> Result<Vec<u8>, String> {
+    use std::process::Command;
+
+    let mut command = Command::new("cargo");
+    command.current_dir(root).args(args);
+    if let Some(path) = target {
+        command
+            .env("CARGO_TARGET_DIR", path)
+            .env("CARGO_BUILD_BUILD_DIR", path);
+    }
+    let output = run(&mut command)?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!(
+            "cargo {} failed ({})\n{}\n{}",
+            args.join(" "),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// Read the verification switch for this workspace member without silently dropping malformed metadata.
+fn verifier_enabled(package: &serde_json::Value) -> Result<bool, String> {
+    let Some(metadata) = package.pointer("/metadata/verus") else {
+        return Ok(false);
+    };
+    let name = package
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("<unnamed>");
+    let invalid = || {
+        format!("invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify")
+    };
+    if let Some(value) = metadata.get("verify") {
+        return value.as_bool().ok_or_else(invalid);
+    }
+    let compiler_marker = metadata.as_object().is_some_and(|fields| {
+        !fields.is_empty()
+            && fields.iter().all(|(key, value)| {
+                matches!(
+                    key.as_str(),
+                    "is-builtin" | "is-builtin-macros" | "fmt-as-rust"
+                ) && value.is_boolean()
+            })
+    });
+    if compiler_marker {
+        Ok(false)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// External lint overrides can suppress Cargo's requested diagnostics.
+fn overrides_compiler_lints(name: &str, flags: &str) -> bool {
+    let rust_flags = name == "RUSTFLAGS"
+        || name == "CARGO_ENCODED_RUSTFLAGS"
+        || name == "CARGO_BUILD_RUSTFLAGS"
+        || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"));
+    rust_flags
+        && flags
+            .split(|ch: char| ch.is_ascii_whitespace() || ch == '\u{1f}')
+            .any(|arg| {
+                matches!(arg, "--cap-lints" | "--allow" | "--warn" | "--force-warn")
+                    || [
+                        "--cap-lints=",
+                        "--allow=",
+                        "--warn=",
+                        "--force-warn=",
+                        "-A",
+                        "-W",
+                        "@",
+                    ]
+                    .iter()
+                    .any(|prefix| arg.starts_with(prefix))
+            })
+}
+
+/// Cargo accepts documentation flags from the generic, encoded, build and target settings.
+fn doc_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "CARGO_ENCODED_RUSTDOCFLAGS" | "RUSTDOCFLAGS" | "CARGO_BUILD_RUSTDOCFLAGS"
+    ) || name
+        .strip_prefix("CARGO_TARGET_")
+        .and_then(|rest| rest.strip_suffix("_RUSTDOCFLAGS"))
+        .is_some_and(|triple| !triple.is_empty())
+}
+
+/// Recheck external Rustdoc lint overrides at the project's own levels, keeping the other arguments.
+fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> {
+    let encoded = name == "CARGO_ENCODED_RUSTDOCFLAGS";
+    let separator = if encoded { "\u{1f}" } else { " " };
+    let mut arguments = flags
+        .split(|ch: char| {
+            if encoded {
+                ch == '\u{1f}'
+            } else {
+                ch.is_ascii_whitespace()
+            }
+        })
+        .filter(|arg| encoded || !arg.is_empty())
+        .peekable();
+    if arguments.clone().any(|arg| arg.starts_with('@')) {
+        return Err(format!(
+            "cannot establish project lint levels for Rustdoc response files in {name}"
+        ));
+    }
+    let mut revised = false;
+    let mut preserved = Vec::new();
+    while let Some(argument) = arguments.next() {
+        let lint = |arg: &str| {
+            matches!(
+                arg,
+                "-A" | "-W" | "--allow" | "--warn" | "--force-warn" | "--cap-lints"
+            ) || arg.starts_with("-A")
+                || arg.starts_with("-W")
+                || ["--allow=", "--warn=", "--force-warn=", "--cap-lints="]
+                    .iter()
+                    .any(|prefix| arg.starts_with(prefix))
+        };
+        if lint(argument) {
+            if matches!(
+                argument,
+                "-A" | "-W" | "--allow" | "--warn" | "--force-warn" | "--cap-lints"
+            ) {
+                arguments
+                    .next()
+                    .ok_or_else(|| format!("missing Rustdoc lint operand in {name}"))?;
+            }
+            revised = true;
+            continue;
+        }
+        if argument
+            .strip_prefix("-v")
+            .is_some_and(|rest| rest.trim_start_matches('v').starts_with(['A', 'W']))
+        {
+            return Err(format!(
+                "cannot establish project lint levels for grouped Rustdoc switches in {name}"
+            ));
+        }
+        preserved.push(argument);
+        if argument.starts_with('-')
+            && !argument.contains('=')
+            && arguments.peek().is_some_and(|next| lint(next))
+        {
+            match argument {
+                // These Rustdoc options accept a separate value, including filenames beginning with a dash.
+                "--html-in-header"
+                | "--html-before-content"
+                | "--html-after-content"
+                | "--markdown-before-content"
+                | "--markdown-after-content"
+                | "--markdown-css"
+                | "--crate-version"
+                | "--resource-suffix"
+                | "--extend-css"
+                | "-e"
+                | "--theme"
+                | "--check-theme"
+                | "--test-args"
+                | "--test-runtool-arg"
+                | "--doctest-build-arg" => preserved.extend(arguments.next()),
+                // These forms unambiguously leave the following token as another option.
+                "--document-private-items"
+                | "--document-hidden-items"
+                | "--html-no-source"
+                | "--check"
+                | "--verbose"
+                | "-v" => {}
+                arg if arg.len() > 2 && !arg.starts_with("--") => {}
+                _ => {
+                    return Err(format!(
+                        "cannot disambiguate {argument} before a Rustdoc lint option in {name}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(revised.then(|| preserved.join(separator)))
+}
+
+/// Validate external settings before starting Cargo and keep the flags for both project checks.
+fn reviewed_doc_flags() -> Result<Vec<(String, Option<String>)>, String> {
+    use std::env;
+
+    let mut flags = Vec::new();
+    for (key, setting) in env::vars_os() {
+        if let Some(name) = key.to_str().filter(|name| doc_setting(name)) {
+            let value = setting
+                .to_str()
+                .ok_or_else(|| format!("non-UTF-8 Rustdoc setting {name}"))?;
+            flags.push((name.to_owned(), project_doc_flags(name, value)?));
+        }
+    }
+    Ok(flags)
+}
+
+/// Exercise the active flags with lint overrides removed and Cargo's repository configuration.
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep the command port local to the baseline"
+)]
+fn recheck_docs(
+    root: &Path,
+    target: &Path,
+    args: &[&str],
+    external: &[(String, Option<String>)],
+    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
+    checks: &mut Vec<String>,
+) -> Result<(), String> {
+    if external.is_empty() {
+        return Ok(());
+    }
+    // Cargo uses encoded flags before plain flags, and either shadows repository flags.
+    let override_flags = ["CARGO_ENCODED_RUSTDOCFLAGS", "RUSTDOCFLAGS"]
+        .iter()
+        .find_map(|name| external.iter().find(|entry| entry.0 == *name));
+    let active = override_flags.map_or(external, core::slice::from_ref);
+    if active.iter().any(|entry| entry.1.is_some()) {
+        cargo(root, args, Some(target), &mut |command| {
+            for entry in active {
+                if let Some(flags) = entry.1.as_deref() {
+                    // An empty target value falls through to build flags. The maximum lint cap
+                    // keeps the target override active without lowering any project lint level.
+                    let retained = if flags.is_empty() && entry.0.starts_with("CARGO_TARGET_") {
+                        "--cap-lints=forbid"
+                    } else {
+                        flags
+                    };
+                    command.env(&entry.0, retained);
+                }
+            }
+            run(command)
+        })?;
+        checks.push(format!(
+            "cargo {} (external lint overrides removed)",
+            args.join(" ")
+        ));
+    }
+    cargo(root, args, Some(target), &mut |command| {
+        for entry in external {
+            command.env_remove(&entry.0);
+        }
+        run(command)
+    })?;
+    checks.push(format!("cargo {} (project lint levels)", args.join(" ")));
+    Ok(())
+}
+
+/// Run positive checks on the actual checkout, including verification for opted-in workspace packages.
+///
+/// # Errors
+///
+/// Returns the failing tool invocation and its diagnostics when project qualification cannot complete.
+#[inline]
+pub fn verify(root: &Path) -> Result<Vec<String>, String> {
+    use crate::artifacts::{cargo_target, validate_cached_targets};
+    use std::{env, process::Command};
+
+    if let Some((key, _)) = env::vars_os().find(|entry| {
+        overrides_compiler_lints(&entry.0.to_string_lossy(), &entry.1.to_string_lossy())
+    }) {
+        return Err(format!(
+            "{} can override compiler lints during project qualification",
+            key.to_string_lossy()
+        ));
+    }
+    let doc_flags = reviewed_doc_flags()?;
+    let mut run = |command: &mut Command| command.output().map_err(|error| error.to_string());
+    let metadata_args = ["metadata", "--locked", "--no-deps", "--format-version", "1"];
+    let metadata = cargo(root, &metadata_args, None, &mut run)?;
+    let project: serde_json::Value = serde_json::from_slice(&metadata)
+        .map_err(|err| format!("invalid cargo metadata for {}: {err}", root.display()))?;
+    let configured = project
+        .get("target_directory")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Cargo metadata omitted target directory")?;
+    let (_, target) = cargo_target(root, Path::new(configured))?;
+    let packages = project
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("Cargo metadata omitted packages")?;
+    if packages.is_empty() {
+        return Err("Cargo metadata has no packages to check".to_owned());
+    }
+    let mut checks = vec![format!("cargo {}", metadata_args.join(" "))];
+    for args in [
+        &["fmt", "--all", "--check"][..],
+        &["build", "--workspace", "--locked"],
+        &[
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--message-format=json-render-diagnostics",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &["doc", "--locked", "--workspace", "--no-deps"],
+    ] {
+        let output = cargo(root, args, Some(&target), &mut run)?;
+        if args.first() == Some(&"clippy") {
+            let records = serde_json::Deserializer::from_slice(&output)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("invalid Cargo Clippy artifact record: {err}"))?;
+            validate_cached_targets(root, &records)?;
+        }
+        checks.push(format!("cargo {}", args.join(" ")));
+        if args.first() == Some(&"doc") {
+            recheck_docs(root, &target, args, &doc_flags, &mut run, &mut checks)?;
+        }
+    }
+    for package in packages {
+        if !verifier_enabled(package)? {
+            continue;
+        }
+        let name = package
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("Cargo metadata omitted package name")?;
+        cargo(
+            root,
+            &["verus", "build", "--locked", "-p", name],
+            Some(&target),
+            &mut run,
+        )?;
+        checks.push(format!("cargo verus build --locked -p {name}"));
+    }
+    Ok(checks)
+}
+
 #[cfg(test)]
 mod test_support {
     use proptest::test_runner::{Config, FileFailurePersistence};
-    use std::path::Path;
+    use std::{fs, path::Path};
+
+    /// Check the exact Rustdoc flags and phases sent through the Cargo command port.
+    pub(super) fn rustdoc_precedence(remaining: &str) {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{ExitStatus, Output};
+
+        let encoded = "CARGO_ENCODED_RUSTDOCFLAGS";
+        let plain = "RUSTDOCFLAGS";
+        let target = "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTDOCFLAGS";
+        let build = "CARGO_BUILD_RUSTDOCFLAGS";
+        let root = Path::new(".");
+        let mut checks = Vec::new();
+        let mut commands = Vec::new();
+        let plain_flags = remaining.replace('\u{1f}', " ");
+        let target_flags = if plain_flags.is_empty() {
+            "--cap-lints=forbid"
+        } else {
+            &plain_flags
+        };
+        let edited = |flag: &str, value: &str| (flag.to_owned(), Some(value.to_owned()));
+        let removed = |flag: &str| (flag.to_owned(), None);
+        for (external, expected) in [
+            (vec![], vec![]),
+            (
+                vec![edited(target, &plain_flags)],
+                vec![vec![edited(target, target_flags)], vec![removed(target)]],
+            ),
+            (
+                vec![edited(build, "")],
+                vec![vec![edited(build, "")], vec![removed(build)]],
+            ),
+            (
+                vec![removed(encoded), edited(plain, &plain_flags)],
+                vec![vec![removed(encoded), removed(plain)]],
+            ),
+            (
+                vec![edited(plain, &plain_flags), edited(encoded, remaining)],
+                vec![
+                    vec![edited(encoded, remaining)],
+                    vec![removed(encoded), removed(plain)],
+                ],
+            ),
+            (vec![removed(plain)], vec![vec![removed(plain)]]),
+            (
+                vec![edited(plain, &plain_flags), edited(build, "--cfg build")],
+                vec![
+                    vec![edited(plain, &plain_flags)],
+                    vec![removed(build), removed(plain)],
+                ],
+            ),
+            (
+                vec![edited(target, ""), removed(build)],
+                vec![
+                    vec![edited(target, "--cap-lints=forbid")],
+                    vec![removed(build), removed(target)],
+                ],
+            ),
+        ] {
+            checks.clear();
+            commands.clear();
+            assert_eq!(
+                super::recheck_docs(
+                    root,
+                    root,
+                    &["doc"],
+                    &external,
+                    &mut |command| {
+                        commands.push(
+                            command
+                                .get_envs()
+                                .filter(|&(name, _)| super::doc_setting(&name.to_string_lossy()))
+                                .map(|(name, value)| {
+                                    (
+                                        name.to_string_lossy().into_owned(),
+                                        value.map(|flags| flags.to_string_lossy().into_owned()),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        Ok(Output {
+                            status: ExitStatus::from_raw(0),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    },
+                    &mut checks
+                ),
+                Ok(())
+            );
+            assert_eq!(commands, expected, "{external:?}");
+            let expected_checks = if expected.is_empty() {
+                &[][..]
+            } else if expected.len() == 1 {
+                &["cargo doc (project lint levels)"][..]
+            } else {
+                &[
+                    "cargo doc (external lint overrides removed)",
+                    "cargo doc (project lint levels)",
+                ][..]
+            };
+            assert_eq!(checks, expected_checks, "{external:?}");
+        }
+    }
 
     /// Supply a captured child source to the independent declaration checks.
     fn fixture_rust(
@@ -1353,6 +1803,272 @@ mod test_support {
         assert!(!classify("src/lib.rs", None, Some("fn f() {}")));
         assert!(!classify("src/file.RS", None, Some("struct Empty;")));
         assert!(!classify(word, None, Some("")));
+    }
+
+    /// A retained configuration flag exposes a link error only after removing the caller's lint suppression.
+    #[expect(
+        clippy::expect_used,
+        reason = "setup failures must identify the native verification fixture"
+    )]
+    pub(super) fn hidden_doc_link(name: &str) {
+        use std::{env, process::Command, thread};
+        if let Some(path) = env::var_os("RTI_TEST_HIDDEN_DOC_LINK") {
+            let error = super::verify(Path::new(&path))
+                .expect_err("project lint must reject the active conditional link");
+            assert!(
+                error.contains("unresolved link") && error.contains("MissingContractTarget"),
+                "{error}"
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().expect("scratch package");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::write(root.join("Cargo.toml"),format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lints.rust]\nunexpected_cfgs={{level='warn',check-cfg=['cfg(expose_broken_link)']}}\n[lints.rustdoc]\nbroken_intra_doc_links='deny'\n")).expect("manifest");
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(expose_broken_link)]\n/// [MissingContractTarget]\npub struct Visible;\n",
+        )
+        .expect("library");
+        assert!(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(root)
+                .status()
+                .expect("Cargo")
+                .success()
+        );
+        let current = thread::current();
+        let check = current.name().expect("named test");
+        let outcome = Command::new(env::current_exe().expect("current test binary"))
+            .args(["--exact", check, "--nocapture"])
+            .env("RTI_TEST_HIDDEN_DOC_LINK", root)
+            .env(
+                "RUSTDOCFLAGS",
+                "--cfg expose_broken_link -A rustdoc::broken_intra_doc_links",
+            )
+            .env_remove("CARGO_ENCODED_RUSTDOCFLAGS")
+            .output()
+            .expect("observed public verification");
+        assert!(
+            outcome.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+    }
+
+    /// Run the real baseline on a tiny plain crate, counting every applicable positive check.
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture setup and verifying the original Cargo project must succeed"
+    )]
+    pub(super) fn verify_plain_package(name: &str) {
+        let dir = tempfile::tempdir().expect("temporary Cargo project");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("source directory");
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[workspace]\n"),
+        )
+        .expect("manifest");
+        fs::write(
+            root.join("Cargo.lock"),
+            format!("version = 4\n[[package]]\nname = '{name}'\nversion = '0.1.0'\n"),
+        )
+        .expect("lockfile");
+        fs::write(root.join("src/lib.rs"), "//! Fresh project.\n").expect("source");
+        let checks = super::verify(root).expect("plain package passes its checks");
+        assert_eq!(
+            checks,
+            [
+                "cargo metadata --locked --no-deps --format-version 1",
+                "cargo fmt --all --check",
+                "cargo build --workspace --locked",
+                "cargo clippy --locked --workspace --all-targets --all-features --message-format=json-render-diagnostics -- -D warnings",
+                "cargo doc --locked --workspace --no-deps"
+            ]
+        );
+    }
+
+    /// Keep Rustdoc path operands intact when their names resemble command-line options.
+    fn doc_operands(key: &str, sep: &str) {
+        assert_eq!(super::project_doc_flags(key, ""), Ok(None));
+        for indirect in ["@args", "--html-in-header @args"] {
+            assert!(
+                matches!(super::project_doc_flags(key, &indirect.replace(' ', sep)), Err(message) if message.contains("response files"))
+            );
+        }
+        assert!(
+            matches!(super::project_doc_flags(key, "--allow"), Err(message) if message.contains("missing"))
+        );
+        assert!(
+            matches!(super::project_doc_flags(key, "-vvArustdoc::broken_intra_doc_links"), Err(message) if message.contains("grouped"))
+        );
+        // The separate output-directory operand can itself look like a lint override.
+        for setting in ["-o", "--unknown-option"] {
+            assert!(
+                matches!(super::project_doc_flags(key, &[setting, "-Awarnings"].join(sep)), Err(message) if message.contains("disambiguate"))
+            );
+        }
+        // Repeated verbosity switches have no following operand.
+        assert_eq!(
+            super::project_doc_flags(key, &["-vv", "-Awarnings"].join(sep)),
+            Ok(Some(String::from("-vv")))
+        );
+        let header = ["--html-in-header", "-Awarnings"].join(sep);
+        assert_eq!(super::project_doc_flags(key, &header), Ok(None));
+        let mixed = [
+            header.as_str(),
+            "--document-private-items",
+            "-Wrustdoc::broken_intra_doc_links",
+        ]
+        .join(sep);
+        assert_eq!(
+            super::project_doc_flags(key, &mixed),
+            Ok(Some(
+                [header.as_str(), "--document-private-items"].join(sep)
+            ))
+        );
+    }
+
+    /// Rustdoc configuration retains all arguments unrelated to lint levels.
+    fn doc_flags() {
+        for key in [
+            "RUSTDOCFLAGS",
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTDOCFLAGS",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTDOCFLAGS",
+        ] {
+            let sep = if key == "CARGO_ENCODED_RUSTDOCFLAGS" {
+                "\u{1f}"
+            } else {
+                " "
+            };
+            doc_operands(key, sep);
+            for setting in [
+                "-A",
+                "-W",
+                "--allow",
+                "--warn",
+                "--force-warn",
+                "--cap-lints",
+            ] {
+                let flags = ["--cfg", "first", setting, "warnings", "--cfg", "second"].join(sep);
+                assert_eq!(
+                    super::project_doc_flags(key, &flags),
+                    Ok(Some(["--cfg", "first", "--cfg", "second"].join(sep)))
+                );
+            }
+            for setting in [
+                "-Awarnings",
+                "-Wwarnings",
+                "--allow=warnings",
+                "--warn=warnings",
+                "--force-warn=warnings",
+                "--cap-lints=allow",
+            ] {
+                assert_eq!(
+                    super::project_doc_flags(key, setting),
+                    Ok(Some(String::new()))
+                );
+            }
+            assert_eq!(
+                super::project_doc_flags(key, "--allow-other-option"),
+                Ok(None)
+            );
+        }
+        assert!(!super::doc_setting("RUSTFLAGS"));
+        assert!(!super::doc_setting("CARGO_TARGET_RUSTDOCFLAGS"));
+        assert!(!super::doc_setting("CARGO_TARGET__RUSTDOCFLAGS"));
+        assert!(super::doc_setting(
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTDOCFLAGS"
+        ));
+        assert_eq!(
+            super::project_doc_flags(
+                "CARGO_ENCODED_RUSTDOCFLAGS",
+                "--cfg=title=\"a b\"\u{1f}-Abad"
+            ),
+            Ok(Some(String::from("--cfg=title=\"a b\"")))
+        );
+        assert_eq!(
+            super::project_doc_flags("RUSTDOCFLAGS", "-A  unused --cfg one"),
+            Ok(Some(String::from("--cfg one")))
+        );
+    }
+
+    /// A Verus table with the wrong field or type cannot demote the package to plain Rust.
+    pub(super) fn verify_metadata(name: &str) {
+        for key in [
+            "RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
+        ] {
+            assert!(super::overrides_compiler_lints(
+                key,
+                "--cfg example --cap-lints allow"
+            ));
+            assert!(super::overrides_compiler_lints(
+                key,
+                "--cfg\u{1f}example\u{1f}--cap-lints=allow"
+            ));
+            for override_flag in [
+                "-A clippy::all",
+                "-Awarnings",
+                "--allow=dead_code",
+                "-W dead_code",
+                "--force-warn=dead_code",
+                "@/tmp/compiler-flags",
+            ] {
+                assert!(super::overrides_compiler_lints(key, override_flag));
+            }
+            assert!(!super::overrides_compiler_lints(key, "--cfg example"));
+            assert!(!super::overrides_compiler_lints(key, "--cap-lints-other"));
+        }
+        doc_flags();
+        for unrelated in ["UNRELATED", "CARGO_TARGET_DIR", "OTHER_RUSTFLAGS"] {
+            assert!(!super::overrides_compiler_lints(
+                unrelated,
+                "--cap-lints allow"
+            ));
+        }
+        let package = |config| serde_json::json!({"name":name,"metadata":{"verus":config}});
+        let invalid = Err(format!(
+            "invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify"
+        ));
+        for bad in [
+            serde_json::json!({"verfy":true}),
+            serde_json::json!({"verify":"true"}),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({"is-builtin":"true"}),
+            serde_json::json!({"is-builtin":true,"verfy":true}),
+        ] {
+            assert_eq!(super::verifier_enabled(&package(bad)), invalid);
+        }
+        assert_eq!(
+            super::verifier_enabled(&package(serde_json::json!({"verify":true}))),
+            Ok(true)
+        );
+        assert_eq!(
+            super::verifier_enabled(&package(serde_json::json!({"verify":false}))),
+            Ok(false)
+        );
+        assert_eq!(
+            super::verifier_enabled(&serde_json::json!({"name":name})),
+            Ok(false)
+        );
+        assert_eq!(
+            super::verifier_enabled(&package(serde_json::json!({"is-builtin":true}))),
+            Ok(false)
+        );
+        assert_eq!(
+            super::verifier_enabled(&package(
+                serde_json::json!({"fmt-as-rust":true,"is-builtin-macros":true})
+            )),
+            Ok(false)
+        );
     }
 
     /// Run both declaration qualification and direct syntax resolution against real parsed items.
@@ -2268,6 +2984,26 @@ mod tests {
         }
     }
 
+    /// Check the applicable toolchain phases on a fresh Cargo package.
+    mod verify {
+        #[test]
+        fn preserves_rustdoc_flag_precedence() {
+            for flags in ["", "--cfg\u{1f}active"] {
+                super::super::test_support::rustdoc_precedence(flags);
+            }
+        }
+
+        #[test]
+        fn rejects_the_conditionally_hidden_broken_link() {
+            super::super::test_support::hidden_doc_link("hidden_doc");
+        }
+        #[test]
+        fn verifies_a_plain_package() {
+            super::super::test_support::verify_metadata("example");
+            super::super::test_support::verify_plain_package("example");
+        }
+    }
+
     /// Trait callbacks identify executable syntax inside a nominal data declaration.
     mod declaration {
         /// Syntax traversal callbacks checked through the public owner classifier.
@@ -2401,6 +3137,33 @@ mod proptests {
                     format!("#[custom] impl {name} {{}}"), format!("impl {name}<{{call()}}> {{}}")]{
                     prop_assert!(!allowed(&forbidden), "{}", forbidden);
                 }
+            }
+        }
+    }
+
+    /// Check the applicable toolchain phases on a fresh Cargo package.
+    mod verify {
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(8))]
+            #[test]
+            fn keeps_encoded_flags_authoritative(name in "[a-z]{1,8}") {
+                let flags = if name.len() == 1 { String::new() } else { format!("--cfg\u{1f}{name}") };
+                super::super::test_support::rustdoc_precedence(&flags);
+            }
+        }
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(2))]
+            #[test]
+            fn keeps_the_project_lint_on_generated_library_sources(name in "hidden[a-z]{1,7}") {
+                super::super::test_support::hidden_doc_link(&name);
+            }
+        }
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::property_config(2))]
+            #[test]
+            fn phases_are_independent_of_package_name(name in "probe[a-z]{1,9}") {
+                super::super::test_support::verify_metadata(&name);
+                super::super::test_support::verify_plain_package(&name);
             }
         }
     }
