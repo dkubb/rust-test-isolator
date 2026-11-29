@@ -113,7 +113,11 @@ fn evaluate(
     } else {
         PropertyOutcome::Survived
     };
-    let evidence = CheckEvidence::Suites(UnitOutcome::Killed, property);
+    let evidence = if status == "lint" {
+        CheckEvidence::EquivalentByLint
+    } else {
+        CheckEvidence::Suites(UnitOutcome::Killed, property)
+    };
     let result = Observation {
         id: item.candidate.id.clone(),
         evidence,
@@ -203,8 +207,7 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> Result<()> {
         check_superseded_with_failed_journal(&root, &tools)?;
         check_missing_result(&root, &tools)?;
         check_unrestored(&root, &tools)?;
-        command(&root, "git", &["add", "src/lib.rs", "src/tests.rs"])?;
-        commit(&root, "accept changed source")?;
+        check_policy(&root, name, &tools)?;
         // The external suite is now the only modification; its production owner is unchanged.
         fs::write(&suite, boundary.replace("boundary", "different_boundary"))?;
         ensure!(command(&root, "git", &["diff", "--name-only"])? == "src/tests.rs");
@@ -612,6 +615,165 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Re
     Ok(())
 }
 
+/// Report the outstanding named policy and the genuine test kill when execution ends early.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_interrupted_policy(root: &Path, tools: &Verification) -> Result<()> {
+    let interrupted = Verification {
+        evaluate: |checkout, target, output, selected, observations| {
+            evaluate(checkout, target, output, selected, observations)?;
+            anyhow::bail!("interrupted after ordinary tests")
+        },
+        ..*tools
+    };
+    let partial = run(None, Ok(root.to_owned()), &interrupted);
+    let error = partial["error"]
+        .as_str()
+        .context("missing partial policy diagnostic")?;
+    ensure!(
+        partial["status"] == "incomplete"
+            && partial["mutants"][0]["closed"] == true
+            && partial["mutants"][0]["id"] == "selected"
+            && partial["mutants"][0]["outcome"] == "suites"
+            && error.contains("selected")
+            && error.contains("is contradicted by a test failure")
+            && error.contains("interrupted after ordinary tests"),
+        "{partial}"
+    );
+    Ok(())
+}
+
+/// Replay the same approved mutation in a mixed diff and a policy-only diff.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_policy(root: &Path, name: &str, tools: &Verification) -> Result<()> {
+    let src = "src/lib.rs";
+    let start = fs::read_to_string(root.join(src))?
+        .find('>')
+        .context("missing comparison")?;
+    let blob = command(root, "git", &["hash-object", "--no-filters", src])?;
+    let policy = root.join(".rti-equivalents.toml");
+    let document = format!(
+        r#"[[equivalent]]
+id = "selected"
+file = "src/lib.rs"
+source_blob = "{blob}"
+start = {start}
+original = ">"
+replacement = ">="
+justification = "scoped policy fixture"
+lint = "clippy::bool_comparison"
+"#
+    );
+    fs::write(&policy, document)?;
+    // Two generated edits are in scope, but the policy names only one of them.
+    let additional_edit = Verification {
+        inventory: |checkout| {
+            let mut candidates = inventory(checkout)?;
+            let mut extra = candidates
+                .last()
+                .context("missing source mutation")?
+                .clone();
+            extra.id = "source-only".into();
+            extra.replacement = "<=".into();
+            candidates.push(extra);
+            Ok(candidates)
+        },
+        evaluate: |_, _, _, _, _| anyhow::bail!("stop after selection"),
+        ..*tools
+    };
+    let selection = run(None, Ok(root.to_owned()), &additional_edit);
+    let journal = selection["events"]
+        .as_str()
+        .context("missing policy journal")?;
+    let receipts = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Value>>>()?;
+    let receipt = receipts
+        .iter()
+        .find(|entry| entry["kind"] == "policy_mutations_selected")
+        .context("missing policy selection event")?;
+    ensure!(
+        receipt["details"] == json!({"mutants":["selected"],"requires_named_lint":["selected"]}),
+        "{receipt}"
+    );
+    let missed = run(None, Ok(root.to_owned()), tools);
+    ensure!(
+        missed["status"] == "incomplete"
+            && missed["mutants"][0]["id"] == "selected"
+            && missed["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("is contradicted by a test failure")),
+        "{missed}"
+    );
+    check_interrupted_policy(root, tools)?;
+    fs::write(root.join("expected"), format!("{name} lint"))?;
+    // Keep the fixture's test-double configuration out of the comparison while leaving the source dirty.
+    command(root, "git", &["add", "expected"])?;
+    commit(root, "choose lint verdict")?;
+    let mixed = run(None, Ok(root.to_owned()), tools);
+    check_lint_report(&mixed, name)?;
+    command(root, "git", &["add", src, "src/tests.rs"])?;
+    commit(root, "accept changed source")?;
+    let policy_only = run(None, Ok(root.to_owned()), tools);
+    check_lint_report(&policy_only, name)?;
+    check_policy_campaign(root, tools)?;
+    command(root, "git", &["add", ".rti-equivalents.toml"])?;
+    commit(root, "review the equivalence")?;
+    let committed = run(Some("HEAD"), Ok(root.to_owned()), tools);
+    check_lint_report(&committed, name)?;
+    let no_change = run(None, Ok(root.to_owned()), tools);
+    ensure!(
+        no_change["status"] == "incomplete" && no_change["mutants"] == json!([]),
+        "{no_change}"
+    );
+    // Removal must reassess the same mutant under ordinary unit and property evidence.
+    fs::remove_file(&policy)?;
+    fs::write(root.join("expected"), format!("{name} passed"))?;
+    command(root, "git", &["add", "expected"])?;
+    commit(root, "choose suite verdicts")?;
+    let removal = run(None, Ok(root.to_owned()), tools);
+    check_suite_outcome(&removal, name, true)?;
+    command(root, "git", &["add", "-u", ".rti-equivalents.toml"])?;
+    commit(root, "remove the equivalence")?;
+    Ok(())
+}
+
+/// A reviewed substitution must belong to the generator for its source function.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_policy_campaign(root: &Path, tools: &Verification) -> Result<()> {
+    let wrong_campaign = Verification {
+        inventory: |checkout| {
+            let mut candidates = inventory(checkout)?;
+            let selected = candidates
+                .iter_mut()
+                .find(|entry| entry.id == "selected")
+                .context("missing source mutation")?;
+            selected.campaign = "exec".to_owned();
+            Ok(candidates)
+        },
+        ..*tools
+    };
+    let mismatched = run(None, Ok(root.to_owned()), &wrong_campaign);
+    ensure!(
+        mismatched["status"] == "incomplete"
+            && mismatched["mutants"] == json!([])
+            && mismatched["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("uses campaign exec for a rust function")),
+        "{mismatched}"
+    );
+    Ok(())
+}
+
 /// A documentation-only diff reports each completed project check.
 #[expect(
     clippy::indexing_slicing,
@@ -629,6 +791,27 @@ fn check_declarations(root: &Path, tools: &Verification) -> Result<()> {
             && declaration["mutants"] == json!([])
             && declaration["foundation_checks"] == json!(["cargo build"]),
         "{declaration}"
+    );
+    Ok(())
+}
+
+/// Compare the resolved owner and named lint against this fixture's output.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+fn check_lint_report(report: &Value, name: &str) -> Result<()> {
+    ensure!(
+        report["status"] == "passed"
+            && report["scope"]
+                .as_array()
+                .is_some_and(|owners| owners.len() == 1)
+            && report["scope"][0]["function"] == name
+            && report["mutants"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
+            && report["mutants"][0]["outcome"] == "equivalent_by_lint",
+        "{report}"
     );
     Ok(())
 }

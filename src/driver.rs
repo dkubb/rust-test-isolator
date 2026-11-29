@@ -393,7 +393,9 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
     let mut unresolved = Vec::new();
     for change in changes {
         let path = &change.path;
-        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+        if path == Path::new(".rti-equivalents.toml")
+            || path.file_name().is_some_and(|name| name == "Cargo.toml")
+        {
             continue;
         }
         let before = source(&change.path, change.before.as_deref())?;
@@ -586,6 +588,8 @@ struct Planned {
     challenge: Challenge,
     /// Production function that owns this mutation.
     function: String,
+    /// A newly asserted equivalence must reproduce its specific lint.
+    requires_lint: bool,
 }
 
 /// Attach each native mutation to its unique changed function in the actual checkout.
@@ -643,6 +647,7 @@ fn challenges(
             let item = Planned {
                 challenge: owner.challenge(candidate),
                 function: function.identity.clone(),
+                requires_lint: false,
             };
             ensure!(
                 plan.insert(candidate.id.clone(), item).is_none(),
@@ -659,6 +664,101 @@ fn challenges(
         );
     }
     Ok(plan)
+}
+
+/// Resolve a mutation explicitly selected by a change to the equivalence policy.
+fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> Result<Owner> {
+    let root = checkout.root();
+    let read = |path: &Path| checkout.working_file(path);
+    let targets = adapter(selection::source_targets_at(
+        root,
+        &candidate.file,
+        project,
+        &read,
+    ))?;
+    let mut matching = targets
+        .into_iter()
+        .filter(|target| target.package == candidate.package);
+    let target = matching
+        .next()
+        .context("policy mutation source has no Cargo target")?;
+    ensure!(
+        matching.next().is_none(),
+        "ambiguous Cargo targets for policy mutation {}",
+        candidate.id
+    );
+    let bytes = adapter(read(&candidate.file))?
+        .context("policy source missing from the captured checkout")?;
+    let working = str::from_utf8(&bytes)?;
+    let function = adapter(selection::resolve_edit_at(
+        root,
+        &candidate.file,
+        &target,
+        working,
+        candidate.start..candidate.end,
+        &read,
+    ))?;
+    let campaign = if function.verus { "exec" } else { "rust" };
+    ensure!(
+        candidate.campaign == campaign,
+        "policy mutation {} uses campaign {} for a {campaign} function",
+        candidate.id,
+        candidate.campaign
+    );
+    Ok(Owner { target, function })
+}
+
+/// Replay every changed equivalence claim on the current working source.
+fn include_policy(
+    checkout: &Checkout,
+    change: &Change,
+    project: &Value,
+    inventory: &[Candidate],
+    plan: &mut BTreeMap<String, Planned>,
+    scope: &mut Value,
+    journal: &Journal,
+) -> Result<()> {
+    use crate::equivalent;
+
+    let claims: Vec<equivalent::PolicyCase> = equivalent::changed_at(
+        checkout,
+        source(&change.path, change.before.as_deref())?,
+        source(&change.path, change.after.as_deref())?,
+        inventory,
+    )?;
+    let mut selected = Vec::new();
+    let mut required = Vec::new();
+    for claim in &claims {
+        let candidate = &claim.candidate;
+        selected.push(&candidate.id);
+        if claim.expects_lint {
+            required.push(&candidate.id);
+        }
+        match plan.entry(candidate.id.clone()) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().requires_lint = claim.expects_lint;
+            }
+            Entry::Vacant(entry) => {
+                let owner = policy_owner(checkout, project, candidate)?;
+                let description = owner.describe();
+                let functions = scope.as_array_mut().context("invalid scope")?;
+                if !functions.contains(&description) {
+                    functions.push(description);
+                }
+                entry.insert(Planned {
+                    challenge: owner.challenge(candidate),
+                    function: owner.function.identity,
+                    requires_lint: claim.expects_lint,
+                });
+            }
+        }
+    }
+    journal.record(
+        "policy_mutations_selected",
+        None,
+        &json!({"mutants":selected,"requires_named_lint":required}),
+    )?;
+    Ok(())
 }
 
 vstd::prelude::verus! {
@@ -709,6 +809,8 @@ fn results(
     completion: Result<()>,
     report: &mut Value,
 ) -> Result<()> {
+    use crate::CheckEvidence;
+
     let mut attribution: BTreeMap<_, _> = pending
         .into_iter()
         .map(|(id, item)| (id, (item, Observations::Missing)))
@@ -735,6 +837,7 @@ fn results(
         errors.push(format!("missing mutation results for {missing:?}"));
     }
     let mut closed = true;
+    let mut unconfirmed_claims = Vec::new();
     let rows = report["mutants"]
         .as_array_mut()
         .context("invalid report mutant list")?;
@@ -743,6 +846,26 @@ fn results(
         let Some((item, _)) = attribution.remove(id) else {
             continue;
         };
+        if item.requires_lint {
+            use crate::{PropertyOutcome, UnitOutcome};
+            match observation.evidence {
+                CheckEvidence::EquivalentByLint => {}
+                CheckEvidence::Suites(UnitOutcome::Killed, _)
+                | CheckEvidence::Suites(_, PropertyOutcome::Killed) => {
+                    errors.push(format!(
+                        "new equivalence policy for {id} is contradicted by a test failure"
+                    ));
+                }
+                CheckEvidence::Proof | CheckEvidence::Structure => {
+                    errors.push(format!(
+                        "new equivalence policy for {id} cannot be verified because the mutant was rejected before tests"
+                    ));
+                }
+                CheckEvidence::Open | CheckEvidence::Suites(..) => {
+                    unconfirmed_claims.push(observation.id.clone());
+                }
+            }
+        }
         let (outcome, suites) = observation.evidence.report_labels();
         let mut row = json!({"id":id,"file":item.challenge.candidate.file,"function":item.function,"outcome":outcome,"closed":observation.evidence.closed(),"evidence":observation.evidence,"detail":observation.detail});
         if let Some((unit, property)) = suites {
@@ -751,6 +874,12 @@ fn results(
         }
         closed &= observation.evidence.closed();
         rows.push(row);
+    }
+    if !unconfirmed_claims.is_empty() {
+        errors.push(format!(
+            "new equivalence policy for {} did not produce its named lint",
+            unconfirmed_claims.join(", ")
+        ));
     }
     if !errors.is_empty() {
         let reason = errors.join("; ");
@@ -791,7 +920,10 @@ fn assess(
         journal.record("foundation_passed", None, &report["foundation_checks"])?;
         adapter(checkout.check())?;
     }
-    if scope.owners.is_empty() {
+    let policy_change = changes
+        .iter()
+        .find(|change| change.path == Path::new(".rti-equivalents.toml"));
+    if scope.owners.is_empty() && policy_change.is_none() {
         ensure!(
             !scope.declarations.is_empty(),
             "no selected functions or declarations"
@@ -800,7 +932,18 @@ fn assess(
         return Ok(());
     }
     let inventory = (tools.inventory)(checkout)?;
-    let plan = challenges(&scope, &inventory, changes)?;
+    let mut plan = challenges(&scope, &inventory, changes)?;
+    if let Some(change) = policy_change {
+        include_policy(
+            checkout,
+            change,
+            project,
+            &inventory,
+            &mut plan,
+            &mut report["scope"],
+            journal,
+        )?;
+    }
     let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
     let mut observations = Vec::new();
     let completion = (tools.evaluate)(
