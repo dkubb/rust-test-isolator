@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod checkout;
 mod events;
 pub mod foundation;
+pub mod mutation;
 mod parser;
 
 /// Source and named test selection.
@@ -106,6 +107,24 @@ vstd::prelude::verus! {
                 },
         {
             if start < end { Some(Self { end, start }) } else { None }
+        }
+
+        /// Accept exactly a nonempty edit whose advertised original has the same byte length.
+        #[inline]
+        #[expect(clippy::single_call_fn, reason = "the mutation validator enters a verified byte-range contract here")]
+        pub(crate) const fn new_for_original(start: usize, end: usize, width: usize) -> (result: Option<Self>)
+            ensures
+                match result {
+                    Some(span) => span.bounds() == (start, end) && vstd::prelude::SpecOrd::spec_lt(start, end)
+                        && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int,
+                    None => !(vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int),
+                },
+        {
+            if matches!(end.checked_sub(start), Some(actual) if actual == width) {
+                Self::new(start, end)
+            } else {
+                None
+            }
         }
 
         /// Empty and inverted ranges cannot denote source that RTI may mutate.

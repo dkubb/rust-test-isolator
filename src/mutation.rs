@@ -1,0 +1,230 @@
+//! Mutation identities and their source locations.
+
+use std::path::PathBuf;
+
+/// One substitution advertised by the pinned mutation runner.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the mutation protocol exposes every field to callers"
+)]
+pub struct Candidate {
+    /// Generator that owns the substitution.
+    pub campaign: String,
+    /// Exclusive byte offset in the original source.
+    pub end: usize,
+    /// Workspace-relative source path.
+    pub file: PathBuf,
+    /// Owning function when supplied by the generator.
+    pub function: Option<String>,
+    /// Identifier accepted by the runner for this inventory.
+    pub id: String,
+    /// Bytes the runner expects to replace.
+    pub original: String,
+    /// Cargo workspace package containing the source.
+    pub package: String,
+    /// Text inserted by the substitution.
+    pub replacement: String,
+    /// Inclusive byte offset in the original source.
+    pub start: usize,
+}
+
+impl Candidate {
+    /// Confirm that this substitution can be passed to the in-place runner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty or unsafe filename component, an unknown mutation campaign, or an byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
+    #[inline]
+    pub fn validate(&self) -> Result<crate::EditSpan, String> {
+        if self.id.is_empty()
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(format!("invalid ID {}", self.id));
+        }
+        if !matches!(self.campaign.as_str(), "exec" | "rust") {
+            return Err(format!("unsupported {} campaign", self.campaign));
+        }
+        if self.original == self.replacement {
+            return Err(format!("mutation {} leaves source unchanged", self.id));
+        }
+        crate::EditSpan::new_for_original(self.start, self.end, self.original.len()).ok_or_else(
+            || {
+                format!(
+                    "invalid byte span {}..{} for {}",
+                    self.start, self.end, self.id
+                )
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::Candidate;
+
+    pub(super) fn validate(id: &str, campaign: &str) -> Result<(), String> {
+        validate_range(id, campaign, 0, 1)
+    }
+
+    pub(super) fn validate_range(
+        id: &str,
+        campaign: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(), String> {
+        candidate(id, campaign, start, end, "0", "1")
+            .validate()
+            .map(|_| ())
+    }
+
+    pub(super) fn candidate(
+        id: &str,
+        campaign: &str,
+        start: usize,
+        end: usize,
+        original: &str,
+        replacement: &str,
+    ) -> Candidate {
+        Candidate {
+            campaign: campaign.to_owned(),
+            end,
+            file: "src/lib.rs".into(),
+            function: None,
+            id: id.to_owned(),
+            original: original.to_owned(),
+            package: "sample".into(),
+            replacement: replacement.to_owned(),
+            start,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod candidate {
+        mod validate {
+            #[test]
+            fn admits_multibyte_substitutions_at_the_advertised_bounds() {
+                use super::super::super::test_support::candidate;
+                use crate::{FunctionSpan, contains_edit};
+
+                let item = candidate("edge", "rust", 3, 5, "\u{e9}", "e");
+                let span = item.validate().ok();
+                for (start, end, included) in [
+                    (3, 5, true),
+                    (2, 5, true),
+                    (3, 6, true),
+                    (3, 4, false),
+                    (4, 5, false),
+                ] {
+                    let actual = FunctionSpan::new(start, end)
+                        .zip(span)
+                        .is_some_and(|(function, edit)| contains_edit(function, edit));
+                    assert_eq!(actual, included);
+                }
+                assert_eq!(
+                    candidate("edge", "rust", 3, 5, "\u{e9}", "\u{e9}")
+                        .validate()
+                        .err(),
+                    Some("mutation edge leaves source unchanged".to_owned())
+                );
+                assert_eq!(
+                    candidate("edge", "rust", 3, 4, "\u{e9}", "e")
+                        .validate()
+                        .err(),
+                    Some("invalid byte span 3..4 for edge".to_owned())
+                );
+            }
+
+            #[test]
+            fn requires_nonempty_ranges_of_the_original_width() {
+                use super::super::super::test_support::validate_range;
+                assert_eq!(validate_range("D-2", "rust", 0, 1), Ok(()));
+                assert_eq!(
+                    validate_range("D-2", "rust", usize::MAX - 1, usize::MAX),
+                    Ok(())
+                );
+                for (start, end) in [
+                    (0, 0),
+                    (usize::MAX, usize::MAX),
+                    (1, 0),
+                    (usize::MAX, 0),
+                    (0, usize::MAX),
+                ] {
+                    assert_eq!(
+                        validate_range("D-2", "rust", start, end),
+                        Err(format!("invalid byte span {start}..{end} for D-2"))
+                    );
+                }
+            }
+
+            #[test]
+            fn rejects_unusable_ids_and_campaigns() {
+                use super::super::super::test_support::validate;
+                for campaign in ["exec", "rust"] {
+                    for id in ["VM-76", "-", "x", "3"] {
+                        assert_eq!(validate(id, campaign), Ok(()));
+                    }
+                    for id in ["", " ", "/", "..", "\u{f1}"] {
+                        assert_eq!(validate(id, campaign), Err(format!("invalid ID {id}")));
+                    }
+                }
+                for campaign in ["", "manual", "Exec"] {
+                    assert_eq!(
+                        validate("VM-76", campaign),
+                        Err(format!("unsupported {campaign} campaign"))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod candidate {
+        mod validate {
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 12, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn accepts_only_ranges_covering_the_original_bytes(start in any::<usize>(), end in any::<usize>()) {
+                    for (left, right) in [(start, end), (end, start), (start, start), (0, usize::MAX),(0,1),(usize::MAX-1,usize::MAX)] {
+                        let result = super::super::super::test_support::validate_range("M-1", "exec", left, right);
+                        let expected = if left.checked_add(1)==Some(right) { Ok(()) } else { Err(format!("invalid byte span {left}..{right} for M-1")) };
+                        prop_assert_eq!(result, expected);
+                    }
+                }
+                #[test]
+                fn a_substitution_must_change_the_original_utf8_bytes(original in ".{1,12}", offset in 0..=u16::MAX) {
+                    use super::super::super::test_support::candidate;
+                    use crate::{FunctionSpan,contains_edit};
+                    let start=usize::from(offset);
+                    let Some(end)=start.checked_add(original.len()) else {return Err(TestCaseError::fail("fixture range overflow"));};
+                    let same=candidate("M","exec",start,end,&original,&original);
+                    prop_assert_eq!(same.validate().err(),Some("mutation M leaves source unchanged".to_owned()));
+                    let changed=candidate("M","exec",start,end,&original,"");
+                    let span=changed.validate().ok();
+                    let matched=FunctionSpan::new(start,end).zip(span).is_some_and(|(owner,edit)|contains_edit(owner,edit));
+                    prop_assert!(matched);
+                }
+                #[test]
+                fn matches_the_runner_protocol(id in prop_oneof!["[-a-zA-Z0-9]{0,12}", ".{0,8}"], supported in prop_oneof![Just("rust"),Just("exec")], other in "[A-Z]{1,8}") {
+                    for text in ["", "-", "a", "!", id.as_str()] {
+                        let valid = !text.is_empty() && text.chars().all(|character| character.is_ascii_alphanumeric() || character == '-');
+                        for campaign in [supported, other.as_str()] {
+                            let result = super::super::super::test_support::validate(text, campaign);
+                            let expected = if !valid { Err(format!("invalid ID {text}")) } else if campaign == other.as_str() { Err(format!("unsupported {campaign} campaign")) } else { Ok(()) };
+                            prop_assert_eq!(result, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
