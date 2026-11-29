@@ -94,6 +94,15 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Uses the directory name as the shared parent/child run identity.
+fn run_name(directory: &Path) -> io::Result<&str> {
+    directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| invalid("run directory needs a nonempty UTF-8 name"))
+}
+
 #[expect(
     clippy::missing_inline_in_public_items,
     reason = "file I/O dominates these public operations"
@@ -110,12 +119,7 @@ impl Journal {
         let journal = Self {
             identity: Identity {
                 path: run_dir.join("events.jsonl"),
-                run: run_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .filter(|name| !name.trim().is_empty())
-                    .ok_or_else(|| invalid("run directory needs a nonempty UTF-8 name"))?
-                    .to_owned(),
+                run: run_name(run_dir)?.to_owned(),
                 working_tree: working_tree.to_owned(),
             },
         };
@@ -130,6 +134,40 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Joins an existing run, e.g. from a worker subprocess.
+    ///
+    /// # Errors
+    /// Returns an error if the run header is missing, inconsistent or unreadable.
+    pub fn open(run_dir: &Path, expected_tree: &str) -> io::Result<Self> {
+        use std::io::{BufRead as _, BufReader};
+
+        let run = run_name(run_dir)?;
+        let path = run_dir.join("events.jsonl");
+        let file = File::open(&path)?;
+        file.lock_shared()?;
+        let mut header = String::new();
+        BufReader::new(&file).read_line(&mut header)?;
+        let entry = decode_entry(&header)?;
+        if entry.kind != START
+            || entry.sequence != 0
+            || entry.run != run
+            || entry.working_tree.trim().is_empty()
+            || entry.mutant.is_some()
+            || !entry.details.is_null()
+        {
+            return Err(invalid("invalid run header"));
+        }
+        if entry.working_tree != expected_tree {
+            return Err(invalid("journal source differs from the expected tree"));
+        }
+        Ok(Self {
+            identity: Identity {
+                path,
+                run: entry.run,
+                working_tree: entry.working_tree,
+            },
+        })
+    }
     /// Appends a timestamped activity and any evidence collected.
     ///
     /// Checks the supplied receipt and the end of the journal. The producer records one

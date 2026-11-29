@@ -150,6 +150,69 @@ mod journal {
         }
     }
 
+    mod open {
+        use super::*;
+
+        #[test]
+        fn rejects_unframed_input_before_attachment() -> io::Result<()> {
+            use std::{fs, path::Path};
+            let dir = tempfile::tempdir()?;
+            let journal = dir.path().join("events.jsonl");
+            for bytes in ["", "\n", "{", "{\n", "{}{}\n"] {
+                fs::write(&journal, bytes)?;
+                assert_eq!(
+                    Journal::open(dir.path(), "tree").unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "accepted damaged header {bytes:?}",
+                );
+            }
+            assert_eq!(
+                Journal::open(Path::new("."), "tree").unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+            );
+            Ok(())
+        }
+        #[test]
+        fn rejects_every_invalid_header_field() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            let rows = run.rows()?;
+            for (field, bad) in [
+                ("extra_field", json!(true)),
+                ("kind", json!("other")),
+                ("sequence", json!(1)),
+                ("run", json!("other")),
+                ("working_tree", json!("")),
+                ("working_tree", json!(" \t")),
+                ("working_tree", json!("other")),
+                ("mutant", json!("stray")),
+                ("details", json!({})),
+            ] {
+                let mut broken = rows.clone();
+                broken[0][field] = bad;
+                run.overwrite(&broken, "\n")?;
+                assert_eq!(
+                    Journal::open(run.dir.path(), "tree").unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            run.overwrite(&rows, "")?;
+            assert_eq!(
+                Journal::open(run.dir.path(), "tree").unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            run.overwrite(&rows, "\n")?;
+            Journal::open(run.dir.path(), "tree")?.record("run_joined", None, &Value::Null)?;
+            let appended = run.rows()?;
+            assert_eq!(appended.len(), 2);
+            assert_eq!(appended[1]["sequence"], 1);
+            assert_eq!(appended[1]["kind"], "run_joined");
+            assert_eq!(appended[1]["details"], Value::Null);
+            assert_eq!(appended[1]["working_tree"], rows[0]["working_tree"]);
+            assert_eq!(appended[1]["run"], rows[0]["run"]);
+            Ok(())
+        }
+    }
+
     mod record {
         use super::*;
         use std::thread::scope;

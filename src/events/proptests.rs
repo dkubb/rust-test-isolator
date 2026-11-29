@@ -114,6 +114,65 @@ mod journal {
         }
     }
 
+    mod open {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn detects_truncated_and_replaced_headers(prefix in "[a-z]{0,40}") {
+                use std::{fs, io::ErrorKind};
+                let run = Run::new("source")?;
+                for bytes in [format!("{prefix}{{"), format!("{prefix}{{\n"), String::new()] {
+                    fs::write(run.dir.path().join("events.jsonl"), bytes)?;
+                    let err = Journal::open(run.dir.path(), "source").unwrap_err();
+                    prop_assert_eq!(err.kind(), ErrorKind::InvalidData);
+                }
+            }
+        }
+        proptest! {
+            #![proptest_config(config())]
+            #[test]
+            fn only_admits_an_intact_header(
+                tree in "[a-z]{1,16}", detail in any::<i32>(), blank in "[ \t]{1,16}",
+            ) {
+                use std::io::ErrorKind;
+                let run = Run::new(&tree)?;
+                let rows = run.rows()?;
+                let reopened = Journal::open(run.dir.path(), &tree)?;
+                reopened.record("joined", None, &json!(detail))?;
+                let appended = run.rows()?;
+                prop_assert_eq!(appended.len(), 2);
+                prop_assert_eq!(&appended[1]["sequence"], &json!(1));
+                prop_assert_eq!(&appended[1]["mutant"], &Value::Null);
+                prop_assert_eq!(&appended[1]["details"],&json!(detail));
+                prop_assert_eq!(&appended[1]["kind"],"joined");
+                prop_assert_eq!(&appended[1]["working_tree"], &rows[0]["working_tree"]);
+                prop_assert_eq!(&appended[1]["run"], &rows[0]["run"]);
+                for (field, value) in [
+                    ("extra_field",json!(detail)),
+                    ("working_tree", json!("")), ("kind", json!("joined")), ("details", json!(detail)),
+                    ("working_tree", json!(blank)),
+                    ("working_tree", json!(format!("{tree}_other"))),
+                    ("mutant", json!(tree)), ("run", json!(format!("{}_other", rows[0]["run"]))), ("sequence", json!(1)),
+                ] {
+                    let mut headers = rows.clone();
+                    headers[0][field] = value;
+                    run.overwrite(&headers,"\n")?;
+                    prop_assert_eq!(
+                        Journal::open(run.dir.path(), &tree).unwrap_err().kind(),
+                        ErrorKind::InvalidData
+                    );
+                }
+                run.overwrite(&rows,"")?;
+                prop_assert_eq!(
+                        Journal::open(run.dir.path(), &tree).unwrap_err().kind(),
+                        ErrorKind::InvalidData
+                    );
+            }
+        }
+    }
+
     mod record {
         use super::*;
 
