@@ -28,6 +28,26 @@ pub enum PropertyOutcome {
     Survived,
 }
 
+/// Evidence collected against one mutation on one source tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the verifier exhaustively checks the accepted evidence"
+)]
+pub enum CheckEvidence {
+    /// A configured lint rejected an equivalent mutation.
+    EquivalentByLint,
+    /// There is no conclusive evidence for this mutation.
+    Open,
+    /// Verus rejected a proof obligation introduced by the mutation.
+    Proof,
+    /// The mutation violates a type constraint.
+    Structure,
+    /// Independent, completed boundary-unit and property checks.
+    Suites(UnitOutcome, PropertyOutcome),
+}
+
 vstd::prelude::verus! {
 
 
@@ -41,6 +61,11 @@ vstd::prelude::verus! {
     #[verifier::external_type_specification]
     #[doc(hidden)]
     pub struct ExPropertyOutcome(PropertyOutcome);
+    /// Exposes the runtime `CheckEvidence` variants to the proof.
+    #[expect(dead_code, missing_copy_implementations, missing_debug_implementations, reason = "Verus requires a public proxy and disallows runtime trait implementations on it")]
+    #[verifier::external_type_specification]
+    #[doc(hidden)]
+    pub struct ExCheckEvidence(CheckEvidence);
     /// Returns whether both suites killed the mutant.
     ///
     /// The caller supplies completed, independent boundary unit and property
