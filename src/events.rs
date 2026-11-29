@@ -450,8 +450,17 @@ impl Journal {
     /// Joins an existing run, e.g. from a worker subprocess.
     ///
     /// # Errors
-    /// Returns an error if the run header is missing, inconsistent or unreadable.
+    /// Returns an error if the run header is missing, inconsistent, unreadable, or belongs to another tree.
     pub fn open(run_dir: &Path, expected_tree: &str) -> io::Result<Self> {
+        let (journal, _file) = Self::open_locked(run_dir)?;
+        if journal.identity.working_tree != expected_tree {
+            return Err(invalid("journal source differs from the expected tree"));
+        }
+        Ok(journal)
+    }
+
+    /// Keep the header and any subsequent receipt reads on the same locked inode.
+    fn open_locked(run_dir: &Path) -> io::Result<(Self, File)> {
         use std::io::{BufRead as _, BufReader};
 
         let run = run_name(run_dir)?;
@@ -470,17 +479,18 @@ impl Journal {
         {
             return Err(invalid("invalid run header"));
         }
-        if entry.working_tree != expected_tree {
-            return Err(invalid("journal source differs from the expected tree"));
-        }
-        Ok(Self {
-            identity: Identity {
-                path,
-                run: entry.run,
-                working_tree: entry.working_tree,
+        Ok((
+            Self {
+                identity: Identity {
+                    path,
+                    run: entry.run,
+                    working_tree: entry.working_tree,
+                },
             },
-        })
+            file,
+        ))
     }
+
     /// Appends a timestamped activity and any evidence collected.
     ///
     /// Checks the supplied receipt and the end of the journal. The producer records one
@@ -503,7 +513,7 @@ impl Journal {
     pub fn finish(&self, report: &Value) -> io::Result<()> {
         let checked = self.check_report(report)?;
         let (mut file, mut sequence) = self.writer()?;
-        self.check_receipts(&mut file, &checked)?;
+        self.check_receipts(&mut file, Some(&checked))?;
         let mut projection = Vec::new();
         for &(id, mutant) in &checked.mutants {
             self.append(&mut projection, sequence, "mutant_result", Some(id), mutant)?;
@@ -520,6 +530,15 @@ impl Journal {
         )?;
         file.write_all(&projection)?;
         file.sync_data()
+    }
+
+    /// Reconstructs the terminal report or returns `None` for an unfinished run.
+    ///
+    /// # Errors
+    /// Returns an error if entries are malformed, out of sequence or from another run.
+    pub fn replay(run_dir: &Path) -> io::Result<Option<Value>> {
+        let (journal, mut file) = Self::open_locked(run_dir)?;
+        journal.check_receipts(&mut file, None)
     }
 
     /// Binds an entry to this run, source and physical header position.
@@ -546,8 +565,13 @@ impl Journal {
         }
     }
 
-    /// Check the locked run's complete input stream before publishing its first result.
-    fn check_receipts(&self, file: &mut File, report: &Report<'_>) -> io::Result<()> {
+    /// Read one locked JSONL stream for either proposed completion or replay.
+    fn check_receipts(
+        &self,
+        file: &mut File,
+        proposed: Option<&Report<'_>>,
+    ) -> io::Result<Option<Value>> {
+        use core::mem;
         use std::io::{BufRead as _, BufReader, Seek as _};
 
         file.rewind()?;
@@ -555,23 +579,50 @@ impl Journal {
         let mut line = String::new();
         let mut expected = 0;
         let mut receipts = Receipts::default();
+        let mut mutants = Vec::new();
+        let mut terminal = None;
         while reader.read_line(&mut line)? != 0 {
             let entry = decode_entry(&line)?;
             if entry.sequence != expected {
                 return Err(invalid("noncontiguous journal sequence"));
             }
             self.check_entry(&entry, expected == 0)?;
+            if terminal.is_some() {
+                return Err(invalid("activity followed a terminal event"));
+            }
             match entry.kind.as_str() {
                 "mutant_result" => {
-                    let message = if entry.mutant.is_some() {
-                        "unexpected or mismatched projected mutant"
-                    } else {
-                        "result missing mutant ID"
-                    };
-                    return Err(invalid(message));
+                    let id = entry
+                        .mutant
+                        .as_deref()
+                        .ok_or_else(|| invalid("result missing mutant ID"))?;
+                    if proposed.is_some()
+                        || entry.details.get("id").and_then(Value::as_str) != Some(id)
+                    {
+                        return Err(invalid("unexpected or mismatched projected mutant"));
+                    }
+                    mutants.push(entry.details);
                 }
-                "run_finished" => return Err(invalid("unexpected terminal event")),
-                _ => receipts.observe(entry)?,
+                "run_finished" => {
+                    let mut summary = entry.details;
+                    if proposed.is_some() || entry.mutant.is_some() {
+                        return Err(invalid("unexpected terminal event"));
+                    }
+                    let existing = summary
+                        .as_object_mut()
+                        .ok_or_else(|| invalid("malformed run summary"))?
+                        .insert("mutants".to_owned(), Value::Array(mem::take(&mut mutants)));
+                    if existing.is_some() {
+                        return Err(invalid("terminal summary cannot replace projected mutants"));
+                    }
+                    terminal = Some(summary);
+                }
+                _ => {
+                    if !mutants.is_empty() {
+                        return Err(invalid("activity followed projected results"));
+                    }
+                    receipts.observe(entry)?;
+                }
             }
             expected = next(expected)?;
             line.clear();
@@ -579,8 +630,17 @@ impl Journal {
         if expected == 0 {
             return Err(invalid("missing journal header"));
         }
-        receipts.confirm(report)
+        if !mutants.is_empty() {
+            return Err(invalid("interrupted terminal projection"));
+        }
+        match (proposed, terminal.as_ref()) {
+            (Some(report), _) => receipts.confirm(report)?,
+            (None, Some(value)) => receipts.confirm(&self.check_report(value)?)?,
+            (None, None) => {}
+        }
+        Ok(terminal)
     }
+
     /// Checks the reported verdict against the independently recorded mutant evidence.
     fn check_report<'run>(&self, value: &'run Value) -> io::Result<Report<'run>> {
         use alloc::collections::BTreeSet;

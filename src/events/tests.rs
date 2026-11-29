@@ -467,6 +467,7 @@ mod journal {
             }
             let verified = report("source", "passed", json!([row]));
             original.log.finish(&verified)?;
+            assert_eq!(Journal::replay(original.dir.path())?, Some(verified));
             row["detail"] = diagnostics;
             row["evidence"] = json!("proof");
             assert_eq!(
@@ -480,6 +481,7 @@ mod journal {
             run.attest(&row)?;
             let terminal = report("source", "passed", json!([row]));
             run.log.finish(&terminal)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(terminal));
             Ok(())
         }
 
@@ -648,6 +650,7 @@ mod journal {
             assert!(run.log.finish(&result).is_err());
             result["error"] = json!("final source attestation failed");
             run.log.finish(&result)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(result));
             assert!(
                 run.rows()?
                     .iter()
@@ -683,6 +686,7 @@ mod journal {
                 let mut value = report("tree", status, json!([row]));
                 value["selection"] = json!(selection);
                 assert_eq!(run.log.finish(&value).is_ok(), valid);
+                assert_eq!(Journal::replay(run.dir.path())?, valid.then_some(value));
             }
             Ok(())
         }
@@ -712,6 +716,7 @@ mod journal {
             row["property"] = json!("killed");
             let expected = report("tree", "passed", json!([row]));
             run.log.finish(&expected)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(expected));
             Ok(())
         }
 
@@ -755,6 +760,7 @@ mod journal {
             stale["foundation_checks"] = checks.clone();
             assert!(run.log.finish(&stale).is_err());
             run.log.finish(&report)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(report));
             assert_eq!(run.rows()?[1]["details"], checks);
             Ok(())
         }
@@ -837,6 +843,7 @@ mod journal {
                     .is_err()
             );
             run.log.finish(&proposed)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(proposed));
             Ok(())
         }
 
@@ -1078,6 +1085,10 @@ mod journal {
             closed_run
                 .log
                 .finish(&report("a", "passed", json!([proof])))?;
+            assert_eq!(
+                Journal::replay(closed_run.dir.path())?,
+                Some(report("a", "passed", json!([proof])))
+            );
 
             let valid = report("a", "survived", json!([open]));
             assert!(run.log.finish(&valid).is_err());
@@ -1085,6 +1096,114 @@ mod journal {
             run.log.finish(&valid)?;
             assert!(run.log.finish(&valid).is_err());
             assert_eq!(run.rows()?.last().unwrap()["details"]["status"], "survived");
+            Ok(())
+        }
+    }
+
+    mod replay {
+        use super::*;
+
+        #[test]
+        fn replays_mutants_in_the_published_order() -> io::Result<()> {
+            let run = Run::new("source")?;
+            let proof = mutant("a", json!("proof"), true);
+            let open = mutant("b", json!("open"), false);
+            run.attest(&proof)?;
+            run.attest(&open)?;
+            let result = report("source", "survived", json!([open, proof]));
+            run.log.finish(&result)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(result));
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_unidentified_projected_results() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            run.log.record("worker", None, &Value::Null)?;
+            let mut rows = run.rows()?;
+            let projected = rows.last_mut().unwrap();
+            projected["kind"] = json!("mutant_result");
+            projected["details"] = json!({});
+            run.overwrite(&rows, "\n")?;
+            assert_eq!(
+                Journal::replay(run.dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            Ok(())
+        }
+        #[test]
+        fn reconstructs_terminal_evidence_and_rejects_damaged_streams() -> io::Result<()> {
+            let run = Run::new("a")?;
+            run.log
+                .record("checked", Some("m"), &json!("x".repeat(1025)))?;
+            assert_eq!(Journal::replay(run.dir.path())?, None);
+            let result = report("a", "passed", json!([mutant("m", json!("proof"), true)]));
+            run.attest(&mutant("m", json!("proof"), true))?;
+            run.log.finish(&result)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(result));
+            let rows = run.rows()?;
+            run.overwrite(&rows[..4], "\n")?;
+            assert_eq!(Journal::replay(run.dir.path())?, None);
+            run.overwrite(&rows[..5], "\n")?;
+            let error = Journal::replay(run.dir.path()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "interrupted terminal projection");
+            for (i, key, bad) in [
+                (1, "sequence", json!(0)),
+                (1, "run", json!("other")),
+                (1, "working_tree", json!("other")),
+                (1, "kind", json!("run_started")),
+                (4, "mutant", json!("other")),
+                (5, "mutant", json!("other")),
+            ] {
+                let mut broken = rows.clone();
+                broken[i][key] = bad;
+                run.overwrite(&broken, "\n")?;
+                assert_eq!(
+                    Journal::replay(run.dir.path()).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            let mut appended = rows.clone();
+            let mut row = rows[1].clone();
+            row["sequence"] = json!(rows.len());
+            appended.push(row);
+            run.overwrite(&appended, "\n")?;
+            assert_eq!(
+                Journal::replay(run.dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut interleaved = rows.clone();
+            interleaved[5]["kind"] = json!("activity");
+            interleaved[5]["details"] = Value::Null;
+            let mut summary = rows[5].clone();
+            summary["sequence"] = json!(interleaved.len());
+            interleaved.push(summary);
+            run.overwrite(&interleaved, "\n")?;
+            let interleaved_error = Journal::replay(run.dir.path()).unwrap_err();
+            assert_eq!(
+                interleaved_error.to_string(),
+                "activity followed projected results"
+            );
+
+            let mut malformed = rows.clone();
+            malformed[5]["details"] = Value::Null;
+            run.overwrite(&malformed, "\n")?;
+            let malformed_error = Journal::replay(run.dir.path()).unwrap_err();
+            assert_eq!(malformed_error.to_string(), "malformed run summary");
+
+            let mut forged = rows.clone();
+            forged[5]["details"]["mutants"] = json!([]);
+            run.overwrite(&forged, "\n")?;
+            assert_eq!(
+                Journal::replay(run.dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            run.overwrite(&rows, "")?;
+            assert_eq!(
+                Journal::replay(run.dir.path()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
             Ok(())
         }
     }
