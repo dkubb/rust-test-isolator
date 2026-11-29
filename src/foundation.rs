@@ -40,6 +40,23 @@ struct Declaration {
     unsupported: bool,
 }
 
+/// Previous items that can be matched once while traversing the current module.
+#[derive(Default)]
+#[expect(
+    clippy::absolute_paths,
+    reason = "keep history map types scoped to their owner"
+)]
+struct PreviousDeclarations {
+    /// Identical syntax must retain its ordinary or verified classification.
+    items: alloc::collections::BTreeMap<(bool, String), Vec<Item>>,
+    /// Derived comparisons use type identity across plain Rust and expanded Verus.
+    ordered: alloc::collections::BTreeMap<String, Item>,
+    /// Position of each implicit discriminant in a fieldless enum.
+    ordinals: BTreeMap<String, BTreeMap<String, usize>>,
+    /// Explicit wire names for existing declarations.
+    serde_names: alloc::collections::BTreeMap<String, Vec<(String, String)>>,
+}
+
 /// Context for additions whose executable owners were independently selected in this diff.
 struct Routing<'source> {
     /// Where the Cargo-resolved parent module looks up external children.
@@ -75,6 +92,47 @@ impl<'ast> Visit<'ast> for Declaration {
     }
 }
 
+impl PreviousDeclarations {
+    /// Record ordinary and wrapped declarations in their enclosing Rust module.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        clippy::wildcard_enum_match_arm,
+        reason = "record only borrowed nominal declarations with derived ordering"
+    )]
+    fn collect(&mut self, items: Vec<Item>, verus: bool) -> Result<(), String> {
+        use verus_syn::ext::IdentExt as _;
+        for item in items {
+            if let Some(wrapper) = verus_macro(&item) {
+                let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
+                    .map_err(|err| err.to_string())?;
+                self.collect(inner.items, true)?;
+            } else {
+                let ordered_name = match &item {
+                    Item::Enum(declared) if derives_order(&declared.attrs) => Some(&declared.ident),
+                    Item::Struct(declared) if derives_order(&declared.attrs) => {
+                        Some(&declared.ident)
+                    }
+                    _ => None,
+                };
+                if let Some(name) = ordered_name {
+                    self.ordered.insert(name.unraw().to_string(), item.clone());
+                }
+                if let Some((name, positions)) = ordinal_entry(&item) {
+                    self.ordinals.insert(name, positions);
+                }
+                if let Some((name, rules)) = serde_names(&item) {
+                    self.serde_names.insert(name, rules);
+                }
+                self.items
+                    .entry((verus, item.to_token_stream().to_string()))
+                    .or_default()
+                    .push(item);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "present module lookup before its coverage check"
@@ -95,7 +153,7 @@ impl Routing<'_> {
         clippy::pattern_type_mismatch,
         reason = "accept only the listed borrowed AST variants"
     )]
-    fn covered(&self, item: &Item) -> bool {
+    fn covered(&self, item: &Item, verus: bool) -> bool {
         match item {
             Item::Mod(module) => {
                 module.content.is_none()
@@ -103,7 +161,7 @@ impl Routing<'_> {
                     && self.module_selected(&module.ident.to_string())
             }
             Item::Use(import) if import.attrs.iter().all(declaration_attribute) => {
-                self.new_executables
+                !verus && self.new_executables
             }
             Item::ExternCrate(extern_crate) => {
                 self.new_executables
@@ -323,6 +381,290 @@ fn literal(expr: &Expr) -> bool {
     }
 }
 
+/// A Verus proxy declaration binds a runtime type to its verified representation.
+fn proxy(declaration: &Item) -> bool {
+    let external_type = |attr: &Attribute| matches!(&attr.meta, Meta::Path(path) if path.to_token_stream().to_string() == "verifier :: external_type_specification");
+    let allowed_attribute = |attr: &Attribute| {
+        external_type(attr)
+            || ((attr.path().is_ident("doc") || attr.path().is_ident("expect"))
+                && declaration_attribute(attr))
+            || matches!(&attr.meta, Meta::List(list) if list.path.is_ident("doc")
+                && matches!(list.delimiter, verus_syn::MacroDelimiter::Paren(_))
+                && list.parse_args::<verus_syn::Ident>().is_ok_and(|ident| ident == "hidden"))
+    };
+    matches!(declaration, Item::Struct(item) if item.attrs.iter().any(external_type)
+        && item.attrs.iter().all(allowed_attribute)
+        && matches!(item.mode, verus_syn::DataMode::Default) && item.generics.params.is_empty() && item.generics.where_clause.is_none()
+        && matches!(&item.fields, verus_syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1
+            && fields.unnamed.iter().all(|field| field.attrs.is_empty() && matches!(&field.ty, verus_syn::Type::Path(ty)
+                if ty.qself.is_none() && ty.path.get_ident().is_some()))))
+}
+
+/// Bind conventional Verus macro invocations before interpreting their token trees.
+/// Unknown macro expansion and explicit shadowing leave an unqualified invocation opaque.
+#[inline]
+pub(crate) fn bind_verus_wrappers(items: &mut [Item]) {
+    bind_wrappers(items, false);
+}
+
+/// Determine whether an imported name (or an unknown glob) can hide the expected crate.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow each part of the parsed Rust import tree"
+)]
+fn imports_name(tree: &verus_syn::UseTree, name: &str, parent_matches: bool) -> bool {
+    use verus_syn::{UseTree, ext::IdentExt as _};
+    match tree {
+        UseTree::Path(path) => imports_name(&path.tree, name, path.ident.unraw() == name),
+        UseTree::Name(import) if import.ident == "self" => parent_matches,
+        UseTree::Name(import) => import.ident.unraw() == name,
+        UseTree::Rename(import) => import.rename.unraw() == name,
+        UseTree::Glob(_) => true,
+        UseTree::Group(group) => group
+            .items
+            .iter()
+            .any(|item| imports_name(item, name, parent_matches)),
+    }
+}
+
+/// A bare name needs an explicit Verus import in this module and a known macro origin.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    clippy::pattern_type_mismatch,
+    reason = "only module namespace and macro bindings affect wrapper resolution"
+)]
+fn bind_wrappers(items: &mut [Item], parent_shadow: bool) {
+    use verus_syn::ext::IdentExt as _;
+    let (imported, shadow, crate_shadow) = wrapper_bindings(items, parent_shadow);
+    for item in items {
+        match item {
+            Item::Mod(module) => {
+                if let Some((_, nested)) = &mut module.content {
+                    bind_wrappers(nested, shadow || crate_shadow);
+                }
+            }
+            Item::Macro(wrapper)
+                if !crate_shadow && wrapper.attrs.is_empty() && wrapper.ident.is_none() =>
+            {
+                let path = &wrapper.mac.path;
+                let imported_bare = match (imported, shadow) {
+                    (true, false) => path.get_ident().is_some_and(|name| name.unraw() == "verus"),
+                    _ => false,
+                };
+                if path.to_token_stream().to_string() == "vstd :: prelude :: verus" || imported_bare
+                {
+                    wrapper.mac.path = verus_syn::parse_quote!(::vstd::prelude::verus);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect same-module `macro_rules!` definitions keyed by unraw identifier.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow local macro_rules definitions without cloning items"
+)]
+fn local_macro_definitions(items: &[Item]) -> BTreeMap<String, proc_macro2::TokenStream> {
+    use verus_syn::ext::IdentExt as _;
+    let mut macros = BTreeMap::new();
+    for item in items {
+        let Item::Macro(mac) = item else {
+            continue;
+        };
+        if let (true, Some(ident)) = (mac.mac.path.is_ident("macro_rules"), &mac.ident) {
+            macros.insert(ident.unraw().to_string(), mac.mac.tokens.clone());
+        }
+    }
+    macros
+}
+
+/// Return whether a local macro definition or invocation can emit a module-level `vstd`/`verus` binding.
+fn macro_can_shadow(
+    stream: &proc_macro2::TokenStream,
+    local_macros: &BTreeMap<String, proc_macro2::TokenStream>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    use proc_macro2::{Delimiter, TokenTree};
+    let mut tokens = stream.clone().into_iter().peekable();
+    let mut next_brace_is_body = false;
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Ident(ident) => {
+                let raw = ident.to_string();
+                let name = raw.trim_start_matches("r#");
+                if matches!(name, "macro_rules" | "mod" | "extern" | "use" | "macro_use") {
+                    return true;
+                }
+                if matches!(name, "impl" | "fn") {
+                    next_brace_is_body = true;
+                    continue;
+                }
+                if tokens
+                    .next_if(|next| matches!(next, TokenTree::Punct(mark) if mark.as_char() == '!'))
+                    .is_some()
+                {
+                    let Some(TokenTree::Group(group)) = tokens.next() else {
+                        return true;
+                    };
+                    if name == "verus" {
+                        if macro_can_shadow(&group.stream(), local_macros, visited) {
+                            return true;
+                        }
+                    } else if let Some(body) = local_macros.get(name) {
+                        if (visited.insert(name.to_owned())
+                            && macro_can_shadow(body, local_macros, visited))
+                            || macro_can_shadow(&group.stream(), local_macros, visited)
+                        {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
+            TokenTree::Punct(mark) if mark.as_char() == ';' => next_brace_is_body = false,
+            TokenTree::Group(group) => {
+                if group.delimiter() == Delimiter::Brace && next_brace_is_body {
+                    next_brace_is_body = false;
+                    continue;
+                }
+                if macro_can_shadow(&group.stream(), local_macros, visited) {
+                    return true;
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
+/// Inspect possible crate or textual macro bindings introduced at this exact module level.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    clippy::pattern_type_mismatch,
+    reason = "only module or macro bindings affect the Verus path"
+)]
+fn wrapper_bindings(items: &[Item], parent_shadow: bool) -> (bool, bool, bool) {
+    use verus_syn::ext::IdentExt as _;
+    let local_macros = local_macro_definitions(items);
+    let mut imported = false;
+    let mut shadow = parent_shadow;
+    let mut crate_shadow = parent_shadow;
+    let mut bare = false;
+    for item in items {
+        match item {
+            Item::Use(import) => {
+                let named = import.tree.to_token_stream().to_string();
+                if matches!(
+                    named.as_str(),
+                    "vstd :: prelude :: verus" | "vstd :: prelude :: *"
+                ) {
+                    imported |= import.attrs.is_empty();
+                } else {
+                    crate_shadow |= imports_name(&import.tree, "vstd", false);
+                    shadow |= imports_name(&import.tree, "verus", false);
+                }
+            }
+            Item::Mod(module) => {
+                crate_shadow |= module.ident.unraw() == "vstd";
+                shadow |= module.attrs.iter().any(|attr| {
+                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
+                });
+            }
+            Item::ExternCrate(external) => {
+                crate_shadow |= external
+                    .rename
+                    .as_ref()
+                    .is_some_and(|(_, name)| name.unraw() == "vstd");
+                shadow |= external.attrs.iter().any(|attr| {
+                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
+                });
+            }
+            Item::Macro(mac) if mac.ident.is_some() => {
+                shadow |= mac
+                    .ident
+                    .as_ref()
+                    .is_some_and(|name| name.unraw() == "verus");
+            }
+            Item::Macro(mac) => {
+                let path = mac.mac.path.to_token_stream().to_string();
+                bare |= mac
+                    .mac
+                    .path
+                    .get_ident()
+                    .is_some_and(|name| name.unraw() == "verus");
+                let parsed = matches!(
+                    path.as_str(),
+                    "verus"
+                        | "r#verus"
+                        | "vstd :: prelude :: verus"
+                        | ":: vstd :: prelude :: verus"
+                )
+                .then(|| verus_syn::parse2::<File>(mac.mac.tokens.clone()))
+                .and_then(Result::ok);
+                if let Some(body) = parsed {
+                    let (_, inner_macro, inner_crate) = wrapper_bindings(&body.items, false);
+                    shadow |= inner_macro;
+                    crate_shadow |= inner_crate;
+                } else {
+                    let safe_local = mac
+                        .mac
+                        .path
+                        .get_ident()
+                        .map(|ident| ident.unraw().to_string())
+                        .and_then(|name| {
+                            let body = local_macros.get(&name)?;
+                            let mut visited = BTreeSet::from([name]);
+                            Some(
+                                !macro_can_shadow(body, &local_macros, &mut visited)
+                                    && !macro_can_shadow(
+                                        &mac.mac.tokens,
+                                        &local_macros,
+                                        &mut visited,
+                                    ),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !safe_local {
+                        // The expansion may introduce both a macro and a Rust type-namespace binding.
+                        shadow = true;
+                        crate_shadow = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // An opaque bare `verus!` may itself emit a module or an import named `vstd`.
+    (
+        imported,
+        shadow,
+        crate_shadow || (bare && (!imported || shadow)),
+    )
+}
+
+/// Both declaration qualification and executable selection use the same resolved wrapper.
+#[inline]
+pub(crate) fn is_verus_wrapper(wrapper: &verus_syn::ItemMacro) -> bool {
+    wrapper.attrs.is_empty()
+        && wrapper.ident.is_none()
+        && wrapper.mac.path.to_token_stream().to_string() == ":: vstd :: prelude :: verus"
+}
+
+/// Identify the Verus wrapper whose contents own nested declarations.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow the syntax beneath the macro item"
+)]
+fn verus_macro(item: &Item) -> Option<&verus_syn::Macro> {
+    let Item::Macro(wrapper) = item else {
+        return None;
+    };
+    is_verus_wrapper(wrapper).then_some(&wrapper.mac)
+}
+
 /// Reordering the variants of a previously ordered enum changes its derived comparison.
 fn derives_order(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
@@ -373,6 +715,20 @@ fn implicit_ordinals(item: &verus_syn::ItemEnum) -> Option<BTreeMap<String, usiz
                 .map(|(position, variant)| (variant.ident.unraw().to_string(), position))
                 .collect()
         })
+}
+
+/// Pair each fieldless enum name with its implicit discriminants.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "inspect the borrowed enum variant"
+)]
+fn ordinal_entry(item: &Item) -> Option<(String, BTreeMap<String, usize>)> {
+    use verus_syn::ext::IdentExt as _;
+
+    let Item::Enum(declared) = item else {
+        return None;
+    };
+    implicit_ordinals(declared).map(|positions| (declared.ident.unraw().to_string(), positions))
 }
 
 /// Check field shape, retained field types, and comparison order.
@@ -431,56 +787,19 @@ fn preserves_order(original: &verus_syn::ItemEnum, current: &verus_syn::ItemEnum
         })
 }
 
-/// Pair each fieldless enum name with its implicit discriminants.
-#[expect(
-    clippy::pattern_type_mismatch,
-    reason = "inspect the borrowed enum variant"
-)]
-fn ordinal_entry(item: &Item) -> Option<(String, BTreeMap<String, usize>)> {
-    use verus_syn::ext::IdentExt as _;
-
-    let Item::Enum(declared) = item else {
-        return None;
-    };
-    implicit_ordinals(declared).map(|positions| (declared.ident.unraw().to_string(), positions))
-}
-
-/// Retain executable or unsupported items in declaration order, pairing old items within their own wrapper.
+/// Retain unsupported items in source order and consume each previous item only once.
 #[expect(
     clippy::pattern_type_mismatch,
     clippy::wildcard_enum_match_arm,
-    reason = "only borrowed enum declarations have derived variant ordering"
+    reason = "compare only borrowed nominal declarations with their recorded ordering"
 )]
 fn residual(
     file: &File,
-    previous: Option<&File>,
+    previous: &mut PreviousDeclarations,
     routing: Option<&Routing<'_>>,
+    verus: bool,
 ) -> Result<Vec<String>, String> {
-    use alloc::collections::BTreeMap;
-
     use verus_syn::ext::IdentExt as _;
-    let old_items = previous.into_iter().flat_map(|scope| &scope.items);
-    let ordinals: BTreeMap<_, _> = old_items.clone().filter_map(ordinal_entry).collect();
-    let names: BTreeMap<_, _> = old_items.clone().filter_map(serde_names).collect();
-    let ordered: BTreeMap<_, _> = old_items
-        .clone()
-        .filter_map(|item| match item {
-            Item::Enum(declared) if derives_order(&declared.attrs) => {
-                Some((declared.ident.unraw(), item))
-            }
-            Item::Struct(declared) if derives_order(&declared.attrs) => {
-                Some((declared.ident.unraw(), item))
-            }
-            _ => None,
-        })
-        .collect();
-    let mut existing = BTreeMap::<_, Vec<_>>::new();
-    for item in old_items {
-        existing
-            .entry(item.to_token_stream().to_string())
-            .or_default()
-            .push(item);
-    }
     let mut retained: Vec<String> = file.shebang.iter().cloned().collect();
     retained.extend(
         file.attrs
@@ -489,22 +808,33 @@ fn residual(
             .map(|attr| attr.to_token_stream().to_string()),
     );
     for item in &file.items {
+        if let Some(wrapper) = verus_macro(item) {
+            let inner =
+                verus_syn::parse2::<File>(wrapper.tokens.clone()).map_err(|err| err.to_string())?;
+            let nested = residual(&inner, previous, routing, true)?;
+            if !nested.is_empty() {
+                retained.push(format!("verus!{nested:?}"));
+            }
+            continue;
+        }
         if let Some((name, _)) = serde_names(item).filter(|(name, current)| {
-            names
+            previous
+                .serde_names
                 .get(name)
                 .is_some_and(|prior_rules| prior_rules != current)
         }) {
             return Err(format!("Serde naming rules changed for {name}"));
         }
         let changed_order = match item {
-            Item::Enum(current) => match ordered.get(&current.ident.unraw()) {
+            Item::Enum(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
                 Some(Item::Enum(original)) if !preserves_order(original, current) => {
                     Some(("enum", &current.ident))
                 }
                 Some(Item::Struct(_)) => Some(("enum", &current.ident)),
                 _ => None,
             },
-            Item::Struct(current) => match ordered.get(&current.ident.unraw()) {
+            Item::Struct(current) => match previous.ordered.get(&current.ident.unraw().to_string())
+            {
                 Some(Item::Struct(original))
                     if !preserves_parameters(&original.generics, &current.generics)
                         || !preserves_fields(&original.fields, &current.fields) =>
@@ -520,7 +850,8 @@ fn residual(
             return Err(format!("derived ordering changed for {kind} {name}"));
         }
         let shifted = ordinal_entry(item).and_then(|(name, positions)| {
-            ordinals
+            previous
+                .ordinals
                 .get(&name)
                 .is_some_and(|prior| {
                     positions.iter().any(|(variant, position)| {
@@ -532,9 +863,15 @@ fn residual(
         if let Some(name) = shifted {
             return Err(format!("implicit discriminant changed for enum {name}"));
         }
+        if verus && proxy(item) {
+            continue;
+        }
         let tokens = item.to_token_stream().to_string();
-        let prior = existing.get_mut(&tokens).and_then(Vec::pop);
-        if prior.is_none() && routing.is_some_and(|scope| scope.covered(item)) {
+        let prior = previous
+            .items
+            .get_mut(&(verus, tokens.clone()))
+            .and_then(Vec::pop);
+        if prior.is_none() && routing.is_some_and(|scope| scope.covered(item, verus)) {
             continue;
         }
         // Aliases can redirect calls from unchanged functions and have no runtime body of their own.
@@ -552,7 +889,7 @@ fn residual(
     Ok(retained)
 }
 
-/// Return nominal bindings introduced into an existing Rust module.
+/// Return nominal bindings introduced into an existing Rust module or a transparent Verus wrapper.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "only nominal declarations and their module owners introduce the bindings compared here"
@@ -566,7 +903,11 @@ fn introduced_nominal_syntax(before: File, after: File) -> Result<BTreeSet<Strin
         let mut result = BTreeMap::new();
         while let Some((scope, items)) = remaining.pop() {
             for item in items {
-                {
+                if let Some(wrapper) = verus_macro(&item) {
+                    let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
+                        .map_err(|err| err.to_string())?;
+                    remaining.push((scope.clone(), inner.items));
+                } else {
                     let (name, namespace) = match item {
                         Item::Struct(model) if matches!(model.fields, Fields::Unit) => {
                             (model.ident, NominalNamespace::UnitConstructor)
@@ -652,8 +993,10 @@ pub fn classify_rust(
         selected,
         new_executables: before.is_none() && file_selected,
     };
-    let original = residual(&old, None, None)?;
-    let current = residual(&new, Some(&old), Some(&routing))?;
+    let mut previous = PreviousDeclarations::default();
+    let original = residual(&old, &mut previous, None, false)?;
+    previous.collect(old.items, false)?;
+    let current = residual(&new, &mut previous, Some(&routing), false)?;
     if original == current {
         require_parent_names(before, after)
     } else {
@@ -695,8 +1038,195 @@ mod test_support {
         }
     }
 
+    /// Run both declaration qualification and direct syntax resolution against real parsed items.
+    pub(super) fn macro_origin(name: &str) {
+        nested_macro_origins(name);
+        for (context, call, bound) in [
+            ("", "vstd::prelude::verus", true),
+            ("", "::vstd::prelude::verus", true),
+            ("use vstd::prelude::verus;", "verus", true),
+            ("use vstd::prelude::*;", "verus", true),
+            ("", "verus", false),
+            ("", "other::verus", false),
+            (
+                "use vstd::prelude::verus; macro_rules! verus { () => {} }",
+                "verus",
+                false,
+            ),
+            (
+                "#[macro_use] mod foreign; use vstd::prelude::verus;",
+                "verus",
+                false,
+            ),
+            ("mod vstd {}", "vstd::prelude::verus", false),
+            ("mod r#vstd {}", "vstd::prelude::verus", false),
+            ("use other::r#vstd;", "vstd::prelude::verus", false),
+            ("use other::vstd::{self};", "vstd::prelude::verus", false),
+            ("use other::r#vstd::{self};", "vstd::prelude::verus", false),
+            (
+                "use other::vstd::{nested::{self}};",
+                "vstd::prelude::verus",
+                true,
+            ),
+            (
+                "use other::vstd::{self as alternate};",
+                "vstd::prelude::verus",
+                true,
+            ),
+            ("use other::value as r#vstd;", "vstd::prelude::verus", false),
+            (
+                "extern crate other as r#vstd;",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; macro_rules! r#verus { () => {} }",
+                "verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] mod foreign;",
+                "verus",
+                false,
+            ),
+            (
+                "use vstd::prelude::verus; #[cfg_attr(all(),macro_use)] extern crate foreign;",
+                "verus",
+                false,
+            ),
+            ("foreign!();", "vstd::prelude::verus", false),
+            (
+                "vstd::prelude::verus! { use other::r#vstd; }",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "vstd::prelude::verus! { use other::r#verus; } use vstd::prelude::verus;",
+                "verus",
+                false,
+            ),
+            ("foreign!();", "::vstd::prelude::verus", true),
+            ("use vstd::prelude::verus;", "r#verus", true),
+            ("use other::vstd;", "vstd::prelude::verus", false),
+        ] {
+            assert_macro_origin(name, context, call, bound);
+        }
+        local_macro_origins(name);
+    }
+
+    /// Separate provably non-shadowing local `macro_rules!` helpers from shadowing expansions.
+    fn local_macro_origins(name: &str) {
+        for (context, call, bound) in [
+            (
+                "macro_rules! emit { () => { mod vstd {} } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { foreign!(); } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { verus! { mod vstd {} } } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { () => { mod vstd {} } } macro_rules! emit { () => { inner!(); } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { ($($t:tt)*) => {} } macro_rules! emit { ($($t:tt)*) => { inner!($($t)*); } } emit!(mod vstd {});",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { impl Foo {} mod vstd {} } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! emit { () => { fn f(); { mod vstd {} } } } emit!();",
+                "vstd::prelude::verus",
+                false,
+            ),
+            (
+                "macro_rules! inner { () => { impl Bar { fn g() -> u8 { vec![1]; 0 } } } } macro_rules! emit { ($t:ty) => { verus! { impl Foo for $t { fn f() -> u8 { vec![1]; 0 } } } inner!(); } } use vstd::prelude::*; emit!(u8);",
+                "verus",
+                true,
+            ),
+        ] {
+            assert_macro_origin(name, context, call, bound);
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "every generated example supplies syntactically valid Rust"
+    )]
+    fn assert_macro_origin(name: &str, context: &str, call: &str, bound: bool) {
+        use super::{bind_verus_wrappers, verus_macro};
+        let body = format!("{context} {call}!{{enum {name} {{A,B}}}}");
+        let mut parsed = verus_syn::parse_file(&body).expect("fixture syntax");
+        bind_verus_wrappers(&mut parsed.items);
+        assert_eq!(
+            parsed.items.iter().any(|item| verus_macro(item).is_some()),
+            bound,
+            "{body}"
+        );
+        let path = Path::new("src/lib.rs");
+        let classified = fixture_rust(path, Path::new("src"), Some(context), Some(&body), &[]);
+        if bound {
+            assert_eq!(
+                classified,
+                Err(format!(
+                    "new nominal declarations {{\"{name}\"}} require parent name-resolution evidence"
+                )),
+                "{body}"
+            );
+        } else {
+            assert!(
+                classified.is_err_and(|error| error.contains("unsupported changed declaration")),
+                "{body}"
+            );
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "fixture syntax must parse")]
+    fn nested_macro_origins(name: &str) {
+        use super::{bind_verus_wrappers, verus_macro};
+        use verus_syn::Item;
+
+        for (context, bound) in [
+            ("", true),
+            ("macro_rules! unrelated { () => {} }", true),
+            ("use other::unrelated;", true),
+            ("mod vstd {}", false),
+            ("macro_rules! verus { () => {} }", false),
+        ] {
+            let source = format!(
+                "{context} mod child {{ vstd::prelude::verus! {{ enum {name} {{ A, B }} }} }}"
+            );
+            let mut parsed = verus_syn::parse_file(&source).expect("fixture syntax");
+            bind_verus_wrappers(&mut parsed.items);
+            let child = match parsed.items.pop() {
+                Some(Item::Mod(child)) => child.content,
+                _ => None,
+            };
+            let (_, items) = child.expect("inline child");
+            assert_eq!(
+                items.iter().any(|item| verus_macro(item).is_some()),
+                bound,
+                "{source}"
+            );
+        }
+    }
+
     /// A nested preexisting impl retains its source owner during unrelated module registration.
     fn nested_impl_rule(path: &Path, ident: &str, selected: &[&Path]) {
+        let inside = format!("vstd::prelude::verus!{{ impl {ident} {{}} }}");
         let shell = format!("impl {ident} {{}}");
         let twice = format!("{shell} {shell}");
         for (targets, allowed) in [([path], true), ([Path::new("src/unrelated.rs")], false)] {
@@ -712,6 +1242,30 @@ mod test_support {
         assert!(
             fixture_rust(path, Path::new("src"), Some(&twice), Some(&shell), selected).is_err()
         );
+        assert_eq!(
+            fixture_rust(
+                path,
+                Path::new("src"),
+                Some(&inside),
+                Some(&format!("{inside} {inside}")),
+                selected
+            ),
+            Ok(())
+        );
+        for (new, allowed) in [
+            (format!("mod {ident}; {inside}"), true),
+            (
+                format!("mod {ident}; pub use {ident}::Value; {inside}"),
+                false,
+            ),
+            (format!("{inside} impl {ident} {{}}"), true),
+            (format!("mod {ident}; impl {ident} {{}}"), false),
+        ] {
+            assert_eq!(
+                fixture_rust(path, Path::new("src"), Some(&inside), Some(&new), selected).is_ok(),
+                allowed
+            );
+        }
     }
 
     /// Only the Cargo-resolved module directory identifies a child's source.
@@ -733,8 +1287,8 @@ mod test_support {
         assert!(check(&sibling).is_err());
     }
 
-    /// Mutations in the relative order of shared variants change an existing generated contract.
-    fn ordered_variants(path: &Path, name: &str) {
+    /// Keep explicit Serde rules with the declarations and members they describe.
+    fn serde_rule_controls(path: &Path, name: &str) {
         let check =
             |old: &str, new: &str| fixture_rust(path, Path::new("src"), Some(old), Some(new), &[]);
         let model = format!(
@@ -755,6 +1309,8 @@ mod test_support {
             (&model, &no_rule),
             (&no_rule, &model),
             (&model, &renamed),
+            (&model, &format!("::vstd::prelude::verus!{{ {renamed} }}")),
+            (&format!("::vstd::prelude::verus!{{ {model} }}"), &renamed),
             (&field, &moved),
             (&variant, &variant.replace(r#""key""#, r#""other""#)),
         ] {
@@ -767,6 +1323,13 @@ mod test_support {
             check(&model, &format!("/// Domain outcomes\n{model}")),
             Ok(())
         );
+    }
+
+    /// Mutations in the relative order of shared variants change an existing generated contract.
+    fn ordered_variants(path: &Path, name: &str) {
+        let check =
+            |old: &str, new: &str| fixture_rust(path, Path::new("src"), Some(old), Some(new), &[]);
+        serde_rule_controls(path, name);
         for derive in ["Ord", "PartialOrd"] {
             let initial = format!("#[derive({derive})] enum {name} {{ Low, Middle, High }}");
             let swapped = initial.replace("Low, Middle, High", "High, Low, Middle");
@@ -792,7 +1355,37 @@ mod test_support {
                 check(&initial, &swapped.replace(name, &raw_name)),
                 Err(format!("derived ordering changed for enum {raw_name}"))
             );
-
+            let wrapped_original = format!("vstd::prelude::verus!{{{initial}}}");
+            let wrapped_reversal = format!("vstd::prelude::verus!{{{swapped}}}");
+            for (old, new) in [(&initial, &wrapped_reversal), (&wrapped_original, &swapped)] {
+                assert_eq!(
+                    check(old, new),
+                    Err(format!("derived ordering changed for enum {name}"))
+                );
+            }
+            for extra in [
+                "vstd::prelude::verus!{}",
+                "vstd::prelude::verus!{pub struct Marker;}",
+            ] {
+                let old = format!("vstd::prelude::verus!{{{initial}}}");
+                let reversed = format!("vstd::prelude::verus!{{{swapped}}}");
+                let expected = if extra.contains("Marker") {
+                    Err(String::from(
+                        "new nominal declarations {\"Marker\"} require parent name-resolution evidence",
+                    ))
+                } else {
+                    Ok(())
+                };
+                assert_eq!(check(&old, &format!("{extra} {old}")), expected);
+                assert_eq!(
+                    check(&old, &format!("{extra} {reversed}")),
+                    Err(format!("derived ordering changed for enum {name}"))
+                );
+                assert_eq!(
+                    check(&format!("{old} {extra}"), &format!("{extra} {reversed}")),
+                    Err(format!("derived ordering changed for enum {name}"))
+                );
+            }
             for (old, new) in [
                 (&initial.replace("Low", "r#Low"), &swapped),
                 (&initial, &swapped.replace("Low", "r#Low")),
@@ -802,6 +1395,14 @@ mod test_support {
                     Err(format!("derived ordering changed for enum {name}"))
                 );
             }
+
+            assert_eq!(
+                check(
+                    &format!("vstd::prelude::verus!{{ {initial} }}"),
+                    &format!("vstd::prelude::verus!{{ {swapped} }}")
+                ),
+                Err(format!("derived ordering changed for enum {name}"))
+            );
         }
         let unrelated = format!("#[derive(Eq, PartialEq)] enum {name} {{ Low, High }}");
         assert_eq!(
@@ -889,6 +1490,9 @@ mod test_support {
             "#[expect(dead_code)] struct S;",
             "#[expect(dead_code, unused)] struct S;",
             r#"#[expect(dead_code, unused, reason = "fixture")] struct S;"#,
+            "vstd::prelude::verus!{#[doc(hidden)] #[verifier::external_type_specification] struct Proxy(Target);}",
+            r#"vstd::prelude::verus!{#[doc = "Proxy documentation"] #[verifier::external_type_specification] struct Proxy(Target);}"#,
+            "vstd::prelude::verus!{#[expect(dead_code)] #[verifier::external_type_specification] struct Proxy(Target);}",
         ] {
             assert!(
                 super::classify_rust(path, Path::new("src"), None, Some(allowed), &[]).is_ok(),
@@ -917,6 +1521,10 @@ mod test_support {
             r#"#[expect(dead_code, unsafe_code, unused, reason = "fixture")] struct S;"#,
             "vstd::prelude::verus!{#[verifier::external_type_specification] struct Wrap(Target) where [u8; call()]: Sized;}",
             "vstd::prelude::verus!{#[derive(Debug)] #[verifier::external_type_specification] struct Wrap(Target);}",
+            "vstd::prelude::verus!{#[doc(alias = \"other\")] #[verifier::external_type_specification] struct Wrap(Target);}",
+            "vstd::prelude::verus!{#[doc[hidden]] #[verifier::external_type_specification] struct Wrap(Target);}",
+            "vstd::prelude::verus!{#[doc{hidden}] #[verifier::external_type_specification] struct Wrap(Target);}",
+            "vstd::prelude::verus!{#[doc(r#hidden)] #[verifier::external_type_specification] struct Wrap(Target);}",
         ] {
             assert!(
                 fixture_rust(path, Path::new("src"), None, Some(forbidden), &[path]).is_err(),
@@ -1066,8 +1674,13 @@ mod test_support {
         retained_attributes(file, ident, |old, text| check(old, text, &[]));
         let data = format!("enum {ident} {{ A, B }}");
         let executable = format!("fn {ident}()->u8 {{ {number} }}");
+        let proxy = format!(
+            "vstd::prelude::verus!{{ #[verifier::external_type_specification] struct Proxy({ident}); }}"
+        );
         for text in [
             data.clone(),
+            format!("vstd::prelude::verus!{{{data}}}"),
+            proxy,
             format!("#[derive(Clone, Copy)] #[must_use] #[non_exhaustive] {data}"),
             format!(r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] {data}"#),
             format!(r#"#[serde(rename = "{ident}")] {data}"#),
@@ -1157,6 +1770,18 @@ mod test_support {
     reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
 )]
 mod tests {
+    mod bind_verus_wrappers {
+        #[test]
+        fn binds_the_imported_macro_origin() {
+            super::super::test_support::macro_origin("Example");
+        }
+    }
+    mod is_verus_wrapper {
+        #[test]
+        fn rejects_foreign_macros() {
+            super::super::test_support::macro_origin("Observed");
+        }
+    }
 
     /// The selected method provenance is accepted only for a checked implementation header.
     mod covered_impl_header {
@@ -1277,6 +1902,12 @@ mod tests {
     reason = "test namespaces identify distinct owners and use explicit paths to their shared adapter"
 )]
 mod proptests {
+    mod bind_verus_wrappers {
+        proptest::proptest! { #![proptest_config(super::super::test_support::property_config(4))] #[test] fn binds_generated_imports(name in "Type[A-Z]{1,6}") {super::super::test_support::macro_origin(&name);} }
+    }
+    mod is_verus_wrapper {
+        proptest::proptest! { #![proptest_config(super::super::test_support::property_config(4))] #[test] fn matches_resolved_origins(name in "Item[A-Z]{1,6}") {super::super::test_support::macro_origin(&name);} }
+    }
 
     /// Generated owner identities all preserve the boundary between admissible and forbidden headers.
     mod covered_impl_header {

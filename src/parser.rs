@@ -113,8 +113,12 @@ impl VerusVisitMut for RestoreKeywords {
     reason = "the parser is shared within this crate only"
 )]
 pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, String> {
+    use crate::foundation::bind_verus_wrappers;
     let source_error = match verus_syn::parse_file(source) {
-        Ok(file) => return Ok(file),
+        Ok(mut file) => {
+            bind_verus_wrappers(&mut file.items);
+            return Ok(file);
+        }
         Err(error) => error,
     };
     let mut plain = syn::parse_file(source).map_err(|ordinary_error| {
@@ -129,6 +133,7 @@ pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, String> {
         .map_err(|error| format!("ordinary Rust conversion failed: {error}"))?;
     parsed.shebang = plain.shebang;
     VerusVisitMut::visit_file_mut(&mut RestoreKeywords, &mut parsed);
+    bind_verus_wrappers(&mut parsed.items);
     Ok(parsed)
 }
 
