@@ -633,3 +633,58 @@ fn reject_directory(comparison: &super::Comparison<'_>) {
         );
     }
 }
+
+/// Only the input and contents recorded in the source tree can satisfy this artifact's rule.
+pub(super) fn check_artifact(name: &str, contents: &[u8]) {
+    use super::validate_test_inputs;
+    use std::os::unix::fs::symlink;
+
+    let checkout = tempfile::tempdir().expect("fixture directory");
+    let root = checkout.path().canonicalize().expect("resolve fixture");
+    git(&root, &["init", "--quiet"]);
+    let source = root.join(name);
+    fs::write(&source, contents).expect("write declared input");
+    git(&root, &["add", "--", name]);
+    let tree = git(&root, &["write-tree"]);
+    let executable = root.join("example");
+    let depfile = executable.with_added_extension("d");
+    let escaped = name.replace(' ', "\\ ");
+    let rule = format!(
+        "{}: {escaped}\n\n{escaped}:\n\n# env-dep:RTI_EXAMPLE=ends-in-a-colon:\n",
+        executable.display()
+    );
+    fs::write(&depfile, &rule).expect("write artifact dependency list");
+    validate_test_inputs(&root, &tree, &executable).expect("captured input must validate");
+    let mut changed = contents.to_vec();
+    changed.push(0);
+    fs::write(&source, changed).expect("change captured source");
+    let rejection = validate_test_inputs(&root, &tree, &executable)
+        .expect_err("changed input must invalidate the artifact");
+    assert!(rejection.contains(name));
+    fs::write(&source, contents).expect("restore captured source");
+    fs::write(root.join("extra"), contents).expect("write untracked source");
+    fs::write(
+        &depfile,
+        format!(
+            "{}: {escaped} extra\n\n{escaped}:\nextra:\n",
+            executable.display()
+        ),
+    )
+    .expect("write second input in dependency rule");
+    let missing = validate_test_inputs(&root, &tree, &executable)
+        .expect_err("all reported inputs must be captured");
+    assert!(missing.contains("extra"));
+    symlink(&source, root.join("alias")).expect("create uncaptured alias to tracked input");
+    fs::write(
+        &depfile,
+        format!("{}: alias\n\nalias:\n", executable.display()),
+    )
+    .expect("write aliased input rule");
+    let aliased = validate_test_inputs(&root, &tree, &executable)
+        .expect_err("the compiler traversed an uncaptured symlink");
+    assert!(aliased.contains("symlink"));
+    fs::write(&depfile, format!("{rule}{rule}")).expect("write ambiguous dependency rules");
+    let ambiguous = validate_test_inputs(&root, &tree, &executable)
+        .expect_err("exactly one rule must name this artifact");
+    assert!(ambiguous.contains("ambiguous"));
+}

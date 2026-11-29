@@ -176,6 +176,27 @@ impl<'checkout> TreeCache<'checkout> {
             )),
         }
     }
+
+    /// Confirm an on-disk regular file matches the exact mode and bytes recorded in this tree.
+    pub(super) fn same_regular_input(
+        &self,
+        store: &BlobStore,
+        path: &Path,
+        checked_dirs: &mut HashSet<PathBuf>,
+    ) -> Result<bool, String> {
+        let Some(TreeEntry::Regular(executable, hash)) = self.entries()?.get(path) else {
+            return Ok(false);
+        };
+        let file = self.root.join(path);
+        let metadata = fs::symlink_metadata(&file).map_err(error)?;
+        if !metadata.is_file()
+            || !parent_is_canonical(self.root, path, checked_dirs)?
+            || *executable != (metadata.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(false);
+        }
+        Ok(fs::read(&file).map_err(error)? == store.read(self.root, hash)?)
+    }
 }
 
 /// Validate a repository-relative path with no parent, root, prefix, or trailing slash.

@@ -34,7 +34,7 @@ mod git;
 mod test_support;
 mod watch;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Display};
 use std::fs;
 use std::io::ErrorKind;
@@ -525,6 +525,71 @@ impl Checkout {
     }
 }
 
+/// Confirm that each source rustc named for this baseline exists in the Git input tree.
+///
+/// # Errors
+/// Fails if the executable has missing or ambiguous dep-info or references a source outside the captured input tree.
+#[inline]
+pub fn validate_test_inputs(root: &Path, tree: &str, executable: &Path) -> Result<(), String> {
+    // rustc uses the output path literally on the left, even when it contains spaces.
+    let artifact = executable.to_str().ok_or("non-UTF8 test artifact path")?;
+    let depfile = executable.with_added_extension("d");
+    let data = fs::read_to_string(&depfile)
+        .map_err(|err| format!("reading dep-info {}: {err}", depfile.display()))?;
+    let mut rules = data
+        .lines()
+        .filter_map(|line| line.strip_prefix(artifact)?.strip_prefix(": "));
+    let names = rules
+        .next()
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| format!("missing rustc dependency rule for {artifact}"))?;
+    if rules.next().is_some() {
+        return Err(format!("ambiguous rustc dependency rule for {artifact}"));
+    }
+    // Each prerequisite also has an empty rule. Checking the round trip keeps an
+    // unexpected Make escaping or continuation from silently dropping a source.
+    let inputs: Vec<_> = data
+        .lines()
+        .filter(|line| !line.starts_with("# env-dep:"))
+        .filter_map(|line| line.strip_suffix(':'))
+        .collect();
+    if inputs.join(" ") != names {
+        return Err(format!(
+            "unsupported rustc dependency listing for {artifact}"
+        ));
+    }
+    let snapshot = git::TreeCache::new(root, tree.to_owned());
+    let blobs = git::BlobStore::default();
+    let mut checked_dirs = HashSet::new();
+    for input in inputs {
+        let file = root.join(input.replace("\\ ", " "));
+        let canonical = file.canonicalize().map_err(error)?;
+        let relative = canonical.strip_prefix(root).map_err(|err| {
+            format!(
+                "test input {} is outside the captured checkout: {err}",
+                file.display()
+            )
+        })?;
+        // rustc retains ../ in paths such as include_bytes!("../README.md").
+        // Every traversed component must still refer to the physical checkout.
+        for ancestor in file.ancestors().take_while(|ancestor| *ancestor != root) {
+            if fs::symlink_metadata(ancestor).map_err(error)?.is_symlink() {
+                return Err(format!(
+                    "test input traverses a symlink: {}",
+                    ancestor.display()
+                ));
+            }
+        }
+        if !snapshot.same_regular_input(&blobs, relative, &mut checked_dirs)? {
+            return Err(format!(
+                "test input {} is absent from or differs from the captured working tree {tree}",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// Preserve the underlying diagnostic for both failure kinds.
@@ -663,6 +728,15 @@ mod tests {
             }
         }
     }
+
+    /// One zero-length file and a later uncaptured input exercise both boundaries.
+    mod validate_test_inputs {
+        /// Use an escaped path so a naïve split into words cannot identify the file.
+        #[test]
+        fn checks_the_exact_files_used_by_the_binary() {
+            super::super::test_support::check_artifact("tracked input", b"");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -784,6 +858,19 @@ mod proptests {
             proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::command(&name); }
+            }
+        }
+    }
+
+    /// Test compiler-input identity across path and content combinations.
+    mod validate_test_inputs {
+        use crate::checkout::test_support::cases;
+        use proptest::{collection::vec, num::u8::ANY};
+        proptest::proptest! {
+            #![proptest_config(cases(16))]
+            #[test]
+            fn accepts_only_the_captured_files_and_bytes(name in "source_[a-z ]{0,12}", bytes in vec(ANY,0..32)) {
+                super::super::test_support::check_artifact(&name,&bytes);
             }
         }
     }
