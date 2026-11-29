@@ -1,0 +1,497 @@
+//! Translate command-line requests and reports at the process boundary.
+
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::process::{ExitCode, Termination};
+
+use anyhow::{Result, ensure};
+use serde_json::Value;
+
+/// The result of one invocation, including errors that must be printed before exit.
+#[derive(Debug)]
+#[expect(
+    clippy::field_scoped_visibility_modifiers,
+    clippy::redundant_pub_crate,
+    reason = "the parent entry point wraps results from each native subprocess role"
+)]
+pub(super) struct Invocation(pub(super) Result<ExitCode>);
+
+impl Termination for Invocation {
+    fn report(self) -> ExitCode {
+        match self.0 {
+            Ok(status) => status,
+            Err(error) => {
+                let _diagnostic = writeln!(io::stderr().lock(), "{error:#}");
+                ExitCode::from(2)
+            }
+        }
+    }
+}
+
+/// Dispatch an oracle or a foreground check against the caller's selected source.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "only the parent binary dispatches CLI requests"
+)]
+pub(super) fn invoke(
+    args: &[String],
+    out: &mut impl io::Write,
+    run: impl FnOnce(super::driver::Request<'_>) -> Value,
+    oracle: impl FnOnce(&Path, &str, &str) -> Result<()>,
+    capture: impl FnOnce() -> Result<String>,
+) -> Result<ExitCode> {
+    use super::driver::Request;
+
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "match the CLI argument slice by reference"
+    )]
+    match args {
+        [entry, directory, phase, key] if entry == "__oracle" => {
+            oracle(Path::new(directory), phase, key)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [entry, ..] if entry == "__oracle" => {
+            anyhow::bail!("__oracle requires a run directory, phase and key");
+        }
+        [entry] if entry == "--capture-parent" => {
+            writeln!(out, "{}", capture()?)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        [entry] if matches!(entry.as_str(), "--help" | "-h") => {
+            writeln!(
+                out,
+                "Usage: rti [--json] [COMMIT | A..B]\n       rti [--json] --function FILE QUALIFIED_NAME\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+    let mut json = false;
+    let mut selection = None;
+    let mut arguments = args.iter();
+    while let Some(arg) = arguments.next() {
+        match arg.as_str() {
+            "--json" => {
+                ensure!(!json, "duplicate --json");
+                json = true;
+            }
+            "--function" if selection.is_none() => {
+                let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
+                    anyhow::bail!("expected --function FILE QUALIFIED_NAME");
+                };
+                for value in [file, identity] {
+                    ensure!(
+                        !value.is_empty() && !value.starts_with('-'),
+                        "expected --function FILE QUALIFIED_NAME"
+                    );
+                }
+                selection = Some(Request::Function { file, identity });
+            }
+            reference => {
+                ensure!(!reference.is_empty(), "empty Git reference");
+                ensure!(
+                    !reference.starts_with('-') && selection.is_none(),
+                    "expected rti [--json] [COMMIT | A..B] or --function FILE QUALIFIED_NAME"
+                );
+                selection = Some(Request::Diff(Some(reference)));
+            }
+        }
+    }
+    let report = run(selection.unwrap_or(Request::Diff(None)));
+    if json {
+        serde_json::to_writer(&mut *out, &report)?;
+        writeln!(out)?;
+    } else {
+        write_summary(out, &report)?;
+    }
+    Ok(match report.get("status").and_then(Value::as_str) {
+        Some("passed") => ExitCode::SUCCESS,
+        Some("survived") => ExitCode::FAILURE,
+        _ => ExitCode::from(2),
+    })
+}
+
+/// Show the caller the selected source, survivors, and full event log.
+fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
+    writeln!(
+        out,
+        "RTI {} for {} (working tree {})",
+        report["status"].as_str().unwrap_or("unknown"),
+        report["selection"].as_str().unwrap_or("unknown"),
+        report["working_tree"].as_str().unwrap_or("unknown")
+    )?;
+    if let Some(message) = report["error"].as_str() {
+        writeln!(out, "{message}")?;
+    }
+    if let Some(rows) = report["mutants"].as_array() {
+        for row in rows {
+            write!(
+                out,
+                "{} {} {} ",
+                row["id"].as_str().unwrap_or("unknown"),
+                row["function"].as_str().unwrap_or("unknown"),
+                row["outcome"].as_str().unwrap_or("unknown"),
+            )?;
+            if let Some(message) = row["detail"].as_str() {
+                writeln!(out, "{message}")?;
+            } else {
+                writeln!(out, "{}", row["detail"])?;
+            }
+        }
+    }
+    if let Some(path) = report["events"].as_str() {
+        writeln!(out, "Events: {path}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_support {
+    #![expect(
+        clippy::expect_used,
+        reason = "these fixtures must produce valid UTF-8"
+    )]
+    #![expect(
+        clippy::field_scoped_visibility_modifiers,
+        reason = "only the sibling suites inspect these observations"
+    )]
+    use super::invoke;
+    use std::path::Path;
+    use std::process::ExitCode;
+
+    use anyhow::Result;
+    use proptest::test_runner::{Config, FileFailurePersistence};
+    use serde_json::{Value, json};
+
+    pub(super) struct Response {
+        pub(super) capture_called: bool,
+        pub(super) code: Result<ExitCode>,
+        pub(super) oracle: Option<(String, String, String)>,
+        pub(super) output: String,
+        pub(super) selections: Vec<Option<String>>,
+    }
+
+    /// Preserve reproducible property failures in the checkout's declared regression file.
+    pub(super) fn cases() -> Config {
+        Config {
+            cases: 24,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                "proptest-regressions/lib.txt",
+            ))),
+            ..Config::default()
+        }
+    }
+
+    pub(super) fn sample(status: &str) -> Value {
+        json!({"status": status, "selection": "fixture", "working_tree": "abc",
+            "error":"diagnostic", "mutants":[{"id":"m","function":"f","outcome":"open","detail":42}],"events":"journal"})
+    }
+
+    pub(super) fn explicit(file: &str, identity: &str) {
+        let report = sample("survived");
+        for args in [
+            vec!["--json", "--function", file, identity],
+            vec!["--function", file, identity, "--json"],
+        ] {
+            let reply = request(&args, &report);
+            assert_eq!(reply.code.expect("reported survivor"), ExitCode::FAILURE);
+            assert_eq!(reply.selections, [Some(format!("{identity} in {file}"))]);
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply.output).expect("JSON report"),
+                report
+            );
+        }
+        for args in [
+            vec!["--function", "", identity],
+            vec!["--function", file, ""],
+            vec!["--function", file],
+            vec!["--function", file, identity, "HEAD"],
+            vec!["--function", "--json", file, identity],
+            vec!["--function", file, "--json", identity],
+            vec!["--function", "--help", identity],
+            vec!["--function", file, "--help"],
+            vec!["HEAD", "--function", file, identity],
+            vec!["--function", file, identity, "--function", file, identity],
+        ] {
+            let invalid = request(&args, &report);
+            let _rejected = invalid.code.expect_err("invalid explicit scope");
+            assert_eq!(invalid.selections, []);
+        }
+        assert_eq!(request(&[], &report).selections, [None]);
+    }
+
+    /// A successful parent capture prints one identifier. A failed capture prints none.
+    pub(super) fn parent_receipt(id: &str) {
+        let receipt = Value::String(id.to_owned());
+        let captured = request(&["--capture-parent"], &receipt);
+        assert_eq!(captured.code.expect("parent captured"), ExitCode::SUCCESS);
+        assert_eq!(captured.output, format!("{id}\n"));
+        assert_eq!(
+            (
+                captured.capture_called,
+                captured.selections,
+                captured.oracle
+            ),
+            (true, Vec::new(), None)
+        );
+        let failure = request(&["--capture-parent"], &Value::Null);
+        let _capture_error = failure.code.expect_err("unavailable parent receipt");
+        assert_eq!(failure.output, "");
+        assert_eq!(
+            (failure.capture_called, failure.selections, failure.oracle),
+            (true, Vec::new(), None)
+        );
+        for invalid in [
+            ["--capture-parent", "HEAD"],
+            ["--json", "--capture-parent"],
+            ["--capture-parent", "--json"],
+        ] {
+            let rejected = request(&invalid, &receipt);
+            let _usage_error = rejected
+                .code
+                .expect_err("conflicting parent-capture arguments");
+            assert_eq!(rejected.output, "");
+            assert_eq!(
+                (
+                    rejected.capture_called,
+                    rejected.selections,
+                    rejected.oracle
+                ),
+                (false, Vec::new(), None)
+            );
+        }
+        let help = request(&["--help"], &Value::Null);
+        assert_eq!(help.code.expect("valid help"), ExitCode::SUCCESS);
+        assert!(help.output.contains("rti --capture-parent"));
+        assert_eq!(
+            (help.capture_called, help.selections, help.oracle),
+            (false, Vec::new(), None)
+        );
+    }
+
+    pub(super) fn request(args: &[&str], report: &Value) -> Response {
+        use crate::driver::Request;
+
+        let arguments: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut out = Vec::new();
+        let mut selections = Vec::new();
+        let mut oracle = None;
+        let mut capture_called = false;
+        let code = invoke(
+            &arguments,
+            &mut out,
+            |request| {
+                selections.push(match request {
+                    Request::Diff(reference) => reference.map(str::to_owned),
+                    Request::Function { file, identity } => Some(format!("{identity} in {file}")),
+                });
+                report.clone()
+            },
+            |path: &Path, phase, key| {
+                oracle = Some((path.display().to_string(), phase.to_owned(), key.to_owned()));
+                Ok(())
+            },
+            || {
+                capture_called = true;
+                report
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("parent capture failed"))
+            },
+        );
+        Response {
+            capture_called,
+            code,
+            output: String::from_utf8(out).expect("UTF-8 CLI output"),
+            selections,
+            oracle,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::expect_used,
+        reason = "successful fixture requests must return their expected status and JSON"
+    )]
+    mod invoke {
+        use crate::cli::test_support::{explicit, parent_receipt, request, sample};
+        use serde_json::Value;
+        use std::process::ExitCode;
+
+        #[test]
+        fn prints_the_parent_receipt() {
+            parent_receipt("0123456789abcdef");
+        }
+
+        #[test]
+        fn accepts_one_exact_scope() {
+            explicit("src/parser.rs", "parser::Parser::new");
+        }
+
+        #[test]
+        fn reports_check_status_and_output() {
+            let report = sample("survived");
+            let response = request(&["--json", "HEAD"], &report);
+            assert_eq!(response.code.expect("reported status"), ExitCode::FAILURE);
+            assert_eq!(response.selections, [Some(String::from("HEAD"))]);
+            assert_eq!(
+                response
+                    .output
+                    .strip_suffix('\n')
+                    .map(|line| serde_json::from_str::<Value>(line).expect("JSON")),
+                Some(report)
+            );
+
+            let mut diagnosis = sample("incomplete");
+            *diagnosis
+                .pointer_mut("/mutants/0/detail")
+                .expect("fixture detail") = Value::String("assertion rejected".into());
+            assert!(
+                request(&[], &diagnosis)
+                    .output
+                    .contains("m f open assertion rejected\n")
+            );
+
+            let human = request(&[], &sample("passed"));
+            assert_eq!(human.code.expect("clean run"), ExitCode::SUCCESS);
+            assert_eq!(human.selections, [None]);
+            assert_eq!(
+                human.output,
+                "RTI passed for fixture (working tree abc)\ndiagnostic\nm f open 42\nEvents: journal\n"
+            );
+            assert_eq!(
+                request(&[], &sample("incomplete"))
+                    .code
+                    .expect("incomplete"),
+                ExitCode::from(2)
+            );
+        }
+
+        #[test]
+        fn distinguishes_help_oracles_and_invalid_arguments() {
+            for args in [["--help"], ["-h"]] {
+                let reply = request(&args, &Value::Null);
+                assert_eq!(reply.code.expect("help"), ExitCode::SUCCESS);
+                assert!(reply.output.starts_with("Usage: rti "));
+                assert_eq!(reply.selections, []);
+            }
+            let reply = request(&["__oracle", "here", "mutant", "m1"], &Value::Null);
+            assert_eq!(reply.code.expect("oracle success"), ExitCode::SUCCESS);
+            assert_eq!(
+                reply.oracle,
+                Some(("here".into(), "mutant".into(), "m1".into()))
+            );
+            for args in [
+                vec!["__oracle"],
+                vec!["__oracle", "here", "mutant"],
+                vec!["__oracle", "here", "mutant", "m1", "extra"],
+                vec!["--json", "--json"],
+                vec!["HEAD", "HEAD^"],
+                vec!["--bad"],
+                vec![""],
+                vec!["other", "here", "mutant", "m1"],
+            ] {
+                let invalid = request(&args, &Value::Null);
+                let _why = invalid.code.expect_err("invalid arguments");
+                assert_eq!((invalid.selections, invalid.oracle), (Vec::new(), None));
+            }
+        }
+    }
+
+    mod invocation {
+        mod termination {
+            mod report {
+                use crate::cli::Invocation;
+                use std::process::{ExitCode, Termination as _};
+
+                #[test]
+                fn forwards_nonzero_and_reports_errors() {
+                    assert_eq!(
+                        Invocation(Ok(ExitCode::from(101))).report(),
+                        ExitCode::from(101)
+                    );
+                    assert_eq!(
+                        Invocation(Err(anyhow::anyhow!("fixture error"))).report(),
+                        ExitCode::from(2)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    #![expect(
+        clippy::expect_used,
+        reason = "valid generated requests must report their status and JSON"
+    )]
+    mod invoke {
+        use crate::cli::test_support::{cases, explicit, parent_receipt, request, sample};
+        use proptest::prelude::*;
+        use serde_json::Value;
+        use std::process::ExitCode;
+
+        proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn prints_only_the_supplied_parent_receipt(id in "[a-f0-9]{40}") {
+                parent_receipt(&id);
+            }
+            #[test]
+            fn routes_a_generated_function(file in "src/[a-z]{1,6}\\.rs",identity in "module::[a-z]{1,7}") {
+                explicit(&file,&identity);
+            }
+            #[test]
+            fn preserves_agent_commands(reference in "[a-zA-Z0-9]{1,10}", flag_first in any::<bool>()) {
+                for (status,code) in [("passed",ExitCode::SUCCESS),("survived",ExitCode::FAILURE),("superseded",ExitCode::from(2))] {
+                    let expected=sample(status);
+                    let args=if flag_first {["--json",&reference]} else {[&reference,"--json"]};
+                    let reply=request(&args,&expected);
+                    prop_assert_eq!(reply.code.expect("status"),code);
+                    prop_assert_eq!(reply.selections,[Some(reference.clone())]);
+                    prop_assert_eq!(serde_json::from_str::<Value>(&reply.output).expect("JSON"),expected);
+                    let mut message=sample(status);
+                    *message.pointer_mut("/mutants/0/detail").expect("fixture detail")=Value::String(reference.clone());
+                    let expected_line=format!("m f open {reference}");
+                    prop_assert!(request(&[&reference],&message).output.lines().any(|line| line==expected_line));
+                    let human=request(&[&reference],&sample(status));
+                    prop_assert!(human.output.contains("diagnostic\n"));
+                    prop_assert!(human.output.contains("open 42\n"));
+                    prop_assert!(human.output.ends_with("Events: journal\n"));
+                }
+                let help=request(&["-h"],&Value::Null);
+                prop_assert_eq!(help.selections,Vec::<Option<String>>::new());
+                prop_assert!(help.output.contains("Usage: rti "));
+                let callback=request(&["__oracle",&reference,"baseline","package"],&Value::Null);
+                prop_assert!(request(&["__oracle", &reference], &Value::Null).code.expect_err("short oracle").to_string().contains("__oracle requires"));
+                prop_assert_eq!(callback.oracle,Some((reference.clone(),"baseline".into(),"package".into())));
+                for args in [vec![reference.as_str(),"x","y","z"],vec!["--json","--json"],vec!["--bogus"],vec![""]] {
+                    let invalid=request(&args,&Value::Null);
+                    prop_assert!(invalid.code.is_err());
+                    prop_assert_eq!((invalid.selections,invalid.oracle),(Vec::new(),None));
+                }
+            }
+        }
+    }
+
+    mod invocation {
+        mod termination {
+            mod report {
+                use crate::cli::{Invocation, test_support::cases};
+                use proptest::prelude::*;
+                use std::process::{ExitCode, Termination as _};
+                proptest! {
+                #![proptest_config(cases())]
+                        #[test]
+                        fn preserves_status(status in 0..=u8::MAX) {
+                            prop_assert_eq!(Invocation(Ok(ExitCode::from(status))).report(),ExitCode::from(status));
+                        }
+                    }
+            }
+        }
+    }
+}

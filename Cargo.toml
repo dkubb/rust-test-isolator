@@ -13,6 +13,10 @@ keywords = ["testing", "mutation", "verification"]
 [package.metadata.verus]
 verify = true
 
+[[bin]]
+name = "rti"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
