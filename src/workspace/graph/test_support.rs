@@ -28,6 +28,126 @@ pub(in crate::workspace) fn cases() -> Config {
     }
 }
 
+/// Check both the attribute name and the condition it carries, including raw and Boolean predicates.
+pub(super) fn check_test_attribute(other: &str) {
+    use super::configured_for_tests;
+    use verus_syn::{Attribute, parse::Parser as _};
+
+    for (source, expected) in [
+        ("#[cfg(test)]".to_owned(), true),
+        ("#[r#cfg(r#test)]".to_owned(), true),
+        (format!("#[cfg(all(test, {other}))]"), true),
+        ("#[cfg(all(true, test))]".to_owned(), true),
+        ("#[cfg(r#all(r#test))]".to_owned(), true),
+        ("#[cfg(any(test, false))]".to_owned(), true),
+        ("#[cfg(any(test, all(test, unix)))]".to_owned(), true),
+        ("#[cfg(any(test, true))]".to_owned(), false),
+        ("#[cfg(any(false))]".to_owned(), false),
+        ("#[cfg(any())]".to_owned(), false),
+        (format!("#[cfg(any(test, {other}))]"), false),
+        (format!("#[cfg({other})]"), false),
+        ("#[cfg(not(test))]".to_owned(), false),
+        ("#[cfg(feature = \"test\")]".to_owned(), false),
+        ("#[cfg(true)]".to_owned(), false),
+        ("#[cfg(false)]".to_owned(), false),
+        ("#[allow(test)]".to_owned(), false),
+    ] {
+        let attribute = Attribute::parse_outer
+            .parse_str(&source)
+            .expect("valid attribute")
+            .pop()
+            .expect("one attribute");
+        assert_eq!(configured_for_tests(&attribute), expected, "{source}");
+    }
+}
+
+/// The module must have a recognized name and require the test configuration.
+pub(super) fn check_suite_module(other: &str) {
+    use super::is_test_module;
+    use verus_syn::ItemMod;
+
+    for (name, suite_name) in [
+        ("tests", true),
+        ("proptests", true),
+        ("r#test_support", true),
+        (other, false),
+    ] {
+        for (attribute, test_only) in [
+            ("#[cfg(test)]", true),
+            ("#[r#cfg(r#test)]", true),
+            ("#[cfg(unix)]", false),
+            ("", false),
+        ] {
+            let source = format!("{attribute} mod {name};");
+            let module: ItemMod = verus_syn::parse_str(&source).expect("valid module");
+            assert_eq!(is_test_module(&module), suite_name && test_only, "{source}");
+        }
+    }
+}
+
+/// Verify depth-1, depth-2 external, nested `#[cfg(test)]`, and inline `#[cfg(test)]` owner provenance.
+pub(super) fn owner_provenance(name: &str) {
+    let tmp = tempfile::tempdir().expect("workspace");
+    let root = tmp.path().canonicalize().expect("root");
+    let lib = root.join("lib.rs");
+    let meta = json!({"workspace_members":["id"],"packages":[{"id":"id","name":"p","targets":[{"name":"p","kind":["lib"],"src_path":lib}]}]});
+
+    // Ordinary non-cfg(test) test_support has no test owner; mixed cfg(test)/cfg(not(test)) is ambiguous.
+    let support = root.join("test_support.rs");
+    fs::write(&support, "pub fn production(){}").expect("production helper");
+    fs::write(&lib, "mod test_support;").expect("ordinary test_support");
+    let prod = source_targets(&root, &support, &meta).expect("ordinary test_support");
+    let prod_target = prod.first().expect("one helper");
+    assert!(prod_target.owner().is_none());
+    assert_eq!(prod_target.source().file(), support.as_path());
+    assert_eq!(prod_target.module_dir(), root.join("test_support"));
+    assert_eq!(prod_target.module, ["test_support"]);
+
+    fs::write(
+        &lib,
+        "#[cfg(test)] mod test_support; #[cfg(not(test))] mod test_support;",
+    )
+    .expect("mixed ownership");
+    assert!(
+        source_targets(&root, &support, &meta)
+            .expect_err("mixed owner roles are ambiguous")
+            .contains("multiple module paths")
+    );
+
+    // Depth-2 external submodule (`tests.rs -> mod child;`) and nested `#[cfg(test)] mod tests;`
+    // inside `tests.rs` both retain `lib.rs` as their production owner.
+    fs::create_dir_all(root.join("tests/tests")).expect("nested tests dir");
+    fs::write(&lib, "#[cfg(test)] mod tests;").expect("root test mod");
+    fs::write(
+        root.join("tests.rs"),
+        format!("mod {name}; #[cfg(test)] mod tests;"),
+    )
+    .expect("outer tests file");
+    let child = root.join("tests").join(format!("{name}.rs"));
+    let nested_tests = root.join("tests/tests.rs");
+    fs::write(&child, "").expect("depth-2 child");
+    fs::write(&nested_tests, "").expect("nested cfg(test) suite");
+    for file in [&child, &nested_tests] {
+        let targets = source_targets(&root, file, &meta).expect("nested suite target");
+        let owner = targets
+            .first()
+            .and_then(super::Target::owner)
+            .expect("production owner");
+        assert_eq!(owner.file(), lib.as_path());
+    }
+
+    // Inline `#[cfg(test)] mod tests { mod child; }` propagates `lib.rs` to `tests/<name>.rs`.
+    fs::write(&lib, format!("#[cfg(test)] mod tests {{ mod {name}; }}")).expect("inline test mod");
+    let inline_targets = source_targets(&root, &child, &meta).expect("inline suite child");
+    assert_eq!(
+        inline_targets
+            .first()
+            .and_then(super::Target::owner)
+            .map(super::ModuleFile::file),
+        Some(lib.as_path())
+    );
+}
+
 /// Resolve both the target root and compiled child files, including raw `mod r#mod;`.
 pub(super) fn directory(name: &str) {
     let tmp = tempfile::tempdir().expect("workspace");

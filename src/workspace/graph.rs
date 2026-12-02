@@ -15,9 +15,21 @@ use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Pu
 use super::alloc::collections::BTreeSet;
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
+/// A `cfg(...)` predicate, including Rust 1.88+ Boolean literals.
+enum CfgPredicate {
+    /// Boolean literal `true` or `false`.
+    Bool(bool),
+    /// Any other configuration predicate.
+    Meta(Box<Meta>),
+}
+
 /// Physical source and its logical module path from a particular target root.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct ModuleFile {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) struct ModuleFile {
     /// Directory containing this file's ordinary child modules.
     directory: PathBuf,
     /// Canonical source file location.
@@ -26,11 +38,22 @@ pub(super) struct ModuleFile {
     module: Vec<String>,
 }
 
+impl ModuleFile {
+    /// Canonical source file location.
+    #[must_use]
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
 /// A Cargo target that includes the source file, with its crate-relative module path.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 #[expect(
-    clippy::field_scoped_visibility_modifiers,
+    clippy::arbitrary_source_item_ordering,
+    reason = "preserve derived ordering of existing Target fields"
+)]
+#[expect(
     clippy::partial_pub_fields,
     reason = "the resolver owns source provenance and callers can read target identity"
 )]
@@ -44,7 +67,9 @@ pub struct Target {
     /// Name accepted by Cargo's package selector.
     pub package: String,
     /// Physical source and its child module directory.
-    pub(super) source: ModuleFile,
+    source: ModuleFile,
+    /// File containing the production owners, for an external suite.
+    owner: Option<ModuleFile>,
 }
 
 impl Target {
@@ -53,6 +78,18 @@ impl Target {
     #[inline]
     pub fn module_dir(&self) -> &Path {
         &self.source.directory
+    }
+
+    /// Enclosing production file when this target points to an external test suite.
+    #[must_use]
+    pub(crate) const fn owner(&self) -> Option<&ModuleFile> {
+        self.owner.as_ref()
+    }
+
+    /// Physical source provenance of this target.
+    #[must_use]
+    pub(crate) const fn source(&self) -> &ModuleFile {
+        &self.source
     }
 }
 
@@ -91,7 +128,11 @@ where
 }
 
 /// Strip the caller or canonical checkout root from an absolute path without reading disk.
-pub(super) fn workspace_relative<'input>(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn workspace_relative<'input>(
     root: &Path,
     canonical: &Path,
     path: &'input Path,
@@ -110,7 +151,11 @@ pub(super) fn workspace_relative<'input>(
 }
 
 /// Normalize `.` components and optionally collapse `..` components while staying inside the workspace.
-pub(super) fn normalize_relative(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn normalize_relative(
     relative: &Path,
     allow_parent: bool,
     display: &Path,
@@ -218,6 +263,7 @@ pub(super) fn source_targets_from(
                 target_directory,
                 &[],
                 &wanted,
+                None,
                 &mut Vec::new(),
                 &mut modules,
                 &reader,
@@ -230,12 +276,13 @@ pub(super) fn source_targets_from(
                     field(target, "name")?
                 ));
             }
-            for source_file in modules {
+            for (source_file, owner) in modules {
                 found.insert(Target {
                     package: field(package, "name")?.to_owned(),
                     name: field(target, "name")?.to_owned(),
                     kind: kind.to_owned(),
                     module: source_file.module.clone(),
+                    owner,
                     source: source_file,
                 });
             }
@@ -301,8 +348,9 @@ fn find_file(
     directory: &Path,
     module: &[String],
     wanted: &Path,
+    test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
-    modules: &mut BTreeSet<ModuleFile>,
+    modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
     bytes: &[u8],
 ) -> Result<(), String> {
@@ -316,7 +364,8 @@ fn find_file(
         return Err(format!("recursive module includes {}", file.display()));
     }
     if source.file == wanted {
-        modules.insert(source.clone());
+        let owner = test_owner.and_then(|index| chain.get(index)).cloned();
+        modules.insert((source.clone(), owner));
     }
     chain.push(source);
     let input = from_utf8(bytes).map_err(|error| format!("{}: {error}", file.display()))?;
@@ -327,6 +376,7 @@ fn find_file(
         file.parent().ok_or("module has no parent directory")?,
         module,
         wanted,
+        test_owner,
         chain,
         modules,
         read,
@@ -364,7 +414,7 @@ fn module_file(directory: &Path, path: &str) -> Result<PathBuf, String> {
 /// Resolve inline, external and explicitly named module paths.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the traversal carries the source and attribute directories"
+    reason = "the traversal carries the source and attribute directories and the physical test owner"
 )]
 fn visit_items(
     items: Vec<Item>,
@@ -372,8 +422,9 @@ fn visit_items(
     attribute_base: &Path,
     module: &[String],
     wanted: &Path,
+    test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
-    modules: &mut BTreeSet<ModuleFile>,
+    modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<(), String> {
     use verus_syn::ext::IdentExt as _;
@@ -390,6 +441,7 @@ fn visit_items(
                 attribute_base,
                 module,
                 wanted,
+                test_owner,
                 chain,
                 modules,
                 read,
@@ -400,6 +452,11 @@ fn visit_items(
             continue;
         };
         let name = item.ident.unraw().to_string();
+        let role = if test_owner.is_none() && is_test_module(&item) {
+            chain.len().checked_sub(1)
+        } else {
+            test_owner
+        };
         let mut nested = module.to_vec();
         nested.push(name.clone());
         let mut custom = None;
@@ -434,6 +491,7 @@ fn visit_items(
                 &inline_dir,
                 &nested,
                 wanted,
+                role,
                 chain,
                 modules,
                 read,
@@ -462,9 +520,74 @@ fn visit_items(
                 }
             };
             if let Some((file, base, bytes)) = loaded {
-                find_file(&file, &base, &nested, wanted, chain, modules, read, &bytes)?;
+                find_file(
+                    &file, &base, &nested, wanted, role, chain, modules, read, &bytes,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// Parse a `cfg(...)` predicate, including Rust 1.88+ Boolean literals.
+fn parse_cfg_predicate(input: ParseStream<'_>) -> verus_syn::Result<CfgPredicate> {
+    use verus_syn::LitBool;
+    if input.peek(LitBool) {
+        return Ok(CfgPredicate::Bool(input.parse::<LitBool>()?.value));
+    }
+    Ok(CfgPredicate::Meta(Box::new(input.parse()?)))
+}
+
+/// A condition that cannot hold when the Rust test configuration is disabled.
+fn requires_test(predicate: &CfgPredicate) -> bool {
+    let CfgPredicate::Meta(meta) = predicate else {
+        return false;
+    };
+    if let Meta::Path(path) = meta.as_ref() {
+        return ident_is(path, "test");
+    }
+    let Meta::List(list) = meta.as_ref() else {
+        return false;
+    };
+    let Ok(parts) = list.parse_args_with(|input: ParseStream<'_>| {
+        Punctuated::<CfgPredicate, Token![,]>::parse_terminated_with(input, parse_cfg_predicate)
+    }) else {
+        return false;
+    };
+    if ident_is(&list.path, "all") {
+        return parts.iter().any(requires_test);
+    }
+    if ident_is(&list.path, "any") {
+        let mut active = parts
+            .iter()
+            .filter(|part| !matches!(part, CfgPredicate::Bool(false)))
+            .peekable();
+        return active.peek().is_some() && active.all(requires_test);
+    }
+    false
+}
+
+/// A declared Rust test condition applies equally to helpers and to named suite modules.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn configured_for_tests(attr: &verus_syn::Attribute) -> bool {
+    ident_is(attr.path(), "cfg")
+        && attr
+            .parse_args_with(parse_cfg_predicate)
+            .is_ok_and(|predicate| requires_test(&predicate))
+}
+
+/// Shared fixtures belong to the public owners of their enclosing production module.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn is_test_module(module: &verus_syn::ItemMod) -> bool {
+    use verus_syn::ext::IdentExt as _;
+    matches!(
+        module.ident.unraw().to_string().as_str(),
+        "tests" | "proptests" | "test_support"
+    ) && module.attrs.iter().any(configured_for_tests)
 }

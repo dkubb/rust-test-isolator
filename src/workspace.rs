@@ -69,6 +69,18 @@ fn verify_regular_path(canonical: &Path, raw: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Canonicalize the checkout root and validate a live workspace-relative source path.
+pub(crate) fn regular_relative_path(
+    root: &Path,
+    path: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let canonical = fs::canonicalize(root).map_err(|error| error.to_string())?;
+    let raw = workspace_relative(root, &canonical, path)?;
+    let requested = normalize_relative(raw, true, path)?;
+    verify_regular_path(&canonical, raw)?;
+    Ok((canonical, requested))
+}
+
 /// Resolve an input source against workspace library and binary module declarations.
 ///
 /// # Errors
@@ -76,10 +88,7 @@ fn verify_regular_path(canonical: &Path, raw: &Path) -> Result<(), String> {
 /// Returns an error for an unowned file or an unreadable or ambiguous module tree.
 #[inline]
 pub fn source_targets(root: &Path, path: &Path, metadata: &Value) -> Result<Vec<Target>, String> {
-    let canonical = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let raw = workspace_relative(root, &canonical, path)?;
-    let requested = normalize_relative(raw, true, path)?;
-    verify_regular_path(&canonical, raw)?;
+    let (canonical, requested) = regular_relative_path(root, path)?;
     source_targets_from(
         root,
         &canonical,
@@ -113,6 +122,13 @@ pub fn source_targets(root: &Path, path: &Path, metadata: &Value) -> Result<Vec<
 
 #[cfg(test)]
 mod tests {
+    mod regular_relative_path {
+        #[test]
+        fn rejects_symlinks_and_out_of_workspace_paths() {
+            super::super::graph::test_support::path_controls::live_path_controls("worker");
+        }
+    }
+
     mod source_targets {
         #[test]
         fn finds_only_workspace_targets_that_declare_the_source() {
@@ -128,6 +144,17 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod regular_relative_path {
+        use super::super::graph::test_support::cases;
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn enforces_regular_paths_for_each_name(owner in "x[a-z]{1,8}") {
+                super::super::graph::test_support::path_controls::live_path_controls(&owner);
+            }
+        }
+    }
+
     mod source_targets {
         use super::super::graph::test_support::cases;
         proptest::proptest! {

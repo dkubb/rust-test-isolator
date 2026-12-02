@@ -5,6 +5,9 @@ mod events;
 pub mod foundation;
 mod parser;
 
+/// Source and named test selection.
+pub mod selection;
+
 /// Cargo target ownership for Rust source files.
 pub mod workspace;
 

@@ -5,6 +5,29 @@
     reason = "each nested module supplies an owning function name to the test harness"
 )]
 
+mod configured_for_tests {
+    #[test]
+    fn requires_a_cfg_attribute_that_implies_test() {
+        super::super::test_support::check_test_attribute("unix");
+    }
+}
+
+mod is_test_module {
+    #[test]
+    fn recognizes_only_test_scoped_suite_names() {
+        super::super::test_support::check_suite_module("production");
+    }
+}
+
+mod module_file {
+    mod file {
+        #[test]
+        fn returns_the_resolved_source_file() {
+            super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+}
+
 mod normalize_relative {
     #[test]
     fn normalizes_current_and_parent_components() {
@@ -36,6 +59,20 @@ mod target {
         #[test]
         fn roots_children_at_the_declared_source() {
             super::super::super::test_support::directory("reader");
+        }
+    }
+
+    mod owner {
+        #[test]
+        fn binds_nested_and_inline_test_suites_to_their_production_file() {
+            super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+
+    mod source {
+        #[test]
+        fn exposes_read_only_target_provenance() {
+            super::super::super::test_support::owner_provenance("leaf");
         }
     }
 }
