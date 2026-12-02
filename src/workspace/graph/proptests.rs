@@ -17,6 +17,18 @@ mod configured_for_tests {
     }
 }
 
+mod explicit_module_path {
+    use super::super::test_support::{cases, explicit_path_cases};
+
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn validates_generated_module_path_attributes(name in "leaf_[a-z]{1,7}") {
+            explicit_path_cases(&name);
+        }
+    }
+}
+
 mod is_test_module {
     use super::super::test_support::{cases, check_suite_module};
 
@@ -30,6 +42,17 @@ mod is_test_module {
 }
 
 mod module_file {
+    mod directory {
+        use super::super::super::test_support::cases;
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn returns_the_generated_directory(name in "leaf_[a-z]{1,6}") {
+                super::super::super::test_support::owner_provenance(&name);
+            }
+        }
+    }
+
     mod file {
         use super::super::super::test_support::cases;
         proptest::proptest! {
@@ -38,6 +61,28 @@ mod module_file {
             fn returns_the_generated_file(name in "leaf_[a-z]{1,6}") {
                 super::super::super::test_support::owner_provenance(&name);
             }
+        }
+    }
+
+    mod module {
+        use super::super::super::test_support::cases;
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn returns_the_generated_module_path(name in "leaf_[a-z]{1,6}") {
+                super::super::super::test_support::owner_provenance(&name);
+            }
+        }
+    }
+}
+
+mod module_path {
+    use super::super::test_support::cases;
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn handles_generated_feature_names(feature in "path_[a-z]{1,7}") {
+            super::super::test_support::attribute_cases(&feature);
         }
     }
 }
@@ -49,6 +94,18 @@ mod normalize_relative {
         #[test]
         fn normalizes_generated_segments(name in "item_[a-z]{1,7}") {
             super::super::test_support::path_controls::path_normalization(&name);
+        }
+    }
+}
+
+mod resolve_module_path {
+    use super::super::test_support::{cases, resolve_path_cases};
+
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn resolves_generated_relative_module_paths(name in "item_[a-z]{1,7}") {
+            resolve_path_cases(&name);
         }
     }
 }

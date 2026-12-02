@@ -12,6 +12,13 @@ mod configured_for_tests {
     }
 }
 
+mod explicit_module_path {
+    #[test]
+    fn extracts_literal_paths_and_rejects_ambiguous_or_conditional_ones() {
+        super::super::test_support::explicit_path_cases("leaf");
+    }
+}
+
 mod is_test_module {
     #[test]
     fn recognizes_only_test_scoped_suite_names() {
@@ -20,11 +27,32 @@ mod is_test_module {
 }
 
 mod module_file {
+    mod directory {
+        #[test]
+        fn returns_the_child_module_directory() {
+            super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+
     mod file {
         #[test]
         fn returns_the_resolved_source_file() {
             super::super::super::test_support::owner_provenance("leaf");
         }
+    }
+
+    mod module {
+        #[test]
+        fn returns_the_logical_module_path() {
+            super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+}
+
+mod module_path {
+    #[test]
+    fn examines_attribute_names_instead_of_string_contents() {
+        super::super::test_support::attribute_cases("file_path");
     }
 }
 
@@ -32,6 +60,13 @@ mod normalize_relative {
     #[test]
     fn normalizes_current_and_parent_components() {
         super::super::test_support::path_controls::path_normalization("leaf");
+    }
+}
+
+mod resolve_module_path {
+    #[test]
+    fn resolves_relative_paths_and_rejects_invalid_parent_steps() {
+        super::super::test_support::resolve_path_cases("leaf");
     }
 }
 

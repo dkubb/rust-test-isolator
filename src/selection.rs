@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+mod external;
 mod index;
 mod visibility;
 
@@ -87,6 +88,58 @@ pub fn changed_functions(
     select(path, old, new, &current)
 }
 
+/// Select using each revision's own production source and external test modules.
+///
+/// # Errors
+///
+/// Rejects unresolved file or module paths and any inconsistent source or test ownership.
+#[inline]
+pub fn select_source<Before, After, Working>(
+    root: &Path,
+    path: &Path,
+    target: &Target,
+    before: &Before,
+    after: &After,
+    working: &Working,
+) -> Result<Selection, String>
+where
+    Before: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
+    After: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
+    Working: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
+{
+    use std::path::Component;
+    let (canonical, relative) = if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        regular_relative_path(root, path)?
+    } else {
+        captured_relative_path(root, path)?
+    };
+    if canonical.join(&relative) != target.source().file() {
+        return Err(format!(
+            "target does not own requested source {}",
+            path.display()
+        ));
+    }
+    let owner = target.owner().unwrap_or_else(|| target.source());
+    let owner_path = owner
+        .file()
+        .strip_prefix(&canonical)
+        .map_err(|error| error.to_string())?;
+    let old = external::parse(owner, &canonical, &relative, before)?;
+    let new = external::parse(owner, &canonical, &relative, after)?;
+    let current = external::parse(owner, &canonical, &relative, working)?;
+    let mut selected = select(owner_path, old, new, &current)?;
+    if target.owner().is_some() {
+        // Executable declarations belong to the production file's own comparison.
+        selected.declarations_changed = false;
+        selected.declarations_before.clear();
+        selected.declarations_after.clear();
+    }
+    Ok(selected)
+}
+
 /// Resolve one concrete edit from a policy against the actual source byte range.
 ///
 /// # Errors
@@ -101,8 +154,22 @@ pub fn resolve_edit(
     span: Range<usize>,
 ) -> Result<Function, String> {
     let (canonical, relative) = regular_relative_path(root, path)?;
-    let absolute = canonical.join(relative);
-    if target.source().file() != absolute
+    resolve_edit_at(&canonical, &relative, target, working, span, &|file| {
+        external::working_file(&canonical, &relative, working, file)
+    })
+}
+
+/// Resolve the owner from an immutable working image, including external test suites.
+pub(crate) fn resolve_edit_at(
+    root: &Path,
+    path: &Path,
+    target: &Target,
+    working: &str,
+    span: Range<usize>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Function, String> {
+    let (canonical, relative) = captured_relative_path(root, path)?;
+    if target.source().file() != canonical.join(&relative)
         || target.owner().is_some()
         || span.is_empty()
         || working.get(span.clone()).is_none()
@@ -114,7 +181,7 @@ pub fn resolve_edit(
             path.display()
         ));
     }
-    let index = Index::parse(&target.module, working)?;
+    let index = external::parse(target.source(), &canonical, &relative, read)?;
     let owners: Vec<_> = index
         .functions
         .iter()
@@ -126,7 +193,23 @@ pub fn resolve_edit(
             path.display()
         ));
     };
-    resolve(path, name, owner, &index)
+    resolve(&relative, name, owner, &index)
+}
+
+/// Resolve a snapshot root and workspace-relative source path without consulting live files.
+fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    use crate::workspace::graph::{normalize_relative, workspace_relative};
+    use std::{fs, io::ErrorKind};
+    let canonical = match fs::canonicalize(root) {
+        Ok(real) => real,
+        Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => {
+            root.to_path_buf()
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let raw = workspace_relative(root, &canonical, path)?;
+    let normalized = normalize_relative(raw, false, path)?;
+    Ok((canonical, normalized))
 }
 
 /// Compare indexed revisions and project selected identities onto the working source.
@@ -240,6 +323,18 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    mod select_source {
+        #[test]
+        fn keeps_the_parent_child_and_working_sources_distinct() {
+            super::super::test_support::historical_source("parser");
+        }
+    }
+    mod resolve_edit_at {
+        #[test]
+        fn uses_captured_sibling_suites() {
+            super::super::test_support::captured_edit("entry");
+        }
+    }
     mod resolve_edit {
         #[test]
         fn resolves_only_an_edit_entirely_inside_its_declared_function() {
@@ -273,6 +368,20 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod select_source {
+        use crate::selection::test_support::cases;
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn selects_the_named_owner_at_each_snapshot(name in "item_[a-z]{1,8}") {
+                super::super::test_support::historical_source(&name);
+            }
+        }
+    }
+    mod resolve_edit_at {
+        use crate::selection::test_support::cases;
+        proptest::proptest! { #![proptest_config(cases())] #[test] fn checks_each_captured_owner(name in "item_[a-z]{1,7}") { super::super::test_support::captured_edit(&name); } }
+    }
     mod resolve_edit {
         use crate::selection::test_support::cases;
         proptest::proptest! {
@@ -327,7 +436,9 @@ mod test_support {
         let temporary = tempfile::tempdir().expect("test package");
         let root = temporary.path();
         fs::create_dir_all(root.join("src")).expect("package directory");
-        let source = format!("pub fn {name}() {{}} pub fn other() {{}} fn helper(){{}}");
+        let source = format!(
+            "pub fn {name}() {{}} pub fn other() {{}} fn helper(){{}} #[cfg(test)] mod tests;"
+        );
         let file = Path::new("src/lib.rs");
         fs::write(root.join(file), &source).expect("source");
         let test_file = Path::new("src/tests.rs");
@@ -336,20 +447,29 @@ mod test_support {
         fs::write(root.join(test_file), &tests).expect("tests");
         let metadata = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","manifest_path":root.join("Cargo.toml"),"targets":[{"name":"pkg","kind":["lib"],"src_path":root.join(file)}]}]});
         let production_targets = source_targets(root, file, &metadata).expect("declared source");
+        let test_targets = source_targets(root, test_file, &metadata).expect("test owners");
         let prod = production_targets.first().expect("one production target");
+        let test = test_targets.first().expect("one test target");
         let location = source.find(name).expect("function identifier");
         let end = location.checked_add(name.len()).expect("bounded fixture");
         let function =
             resolve_edit(root, file, prod, &source, location..end).expect("contained edit");
         assert_eq!(function.name, name);
+        fs::create_dir_all(root.join("src/nested")).expect("alternate spelling");
+        fs::write(root.join(file), "pub fn later() {}").expect("later working source");
+        for alternate in [
+            root.join(file),
+            "src/nested/../lib.rs".into(),
+            "./src/lib.rs".into(),
+        ] {
+            let owner = resolve_edit(root, &alternate, prod, &source, location..end)
+                .expect("original supplied source");
+            assert_eq!(owner, function);
+        }
         assert!(resolve_edit(root, file, prod, &source, location..location).is_err());
         assert!(resolve_edit(root, file, prod, &source, source.len()..usize::MAX).is_err());
         assert!(resolve_edit(root, file, prod, &source, location..source.len()).is_err());
         assert!(resolve_edit(root, test_file, prod, &source, location..end).is_err());
-        fs::write(root.join(file), format!("{source} #[cfg(test)] mod tests;"))
-            .expect("test declaration");
-        let test_targets = source_targets(root, test_file, &metadata).expect("test owners");
-        let test = test_targets.first().expect("one test target");
         assert!(resolve_edit(root, test_file, test, &tests, 1..4).is_err());
         let fixture = format!("pub fn {name}() -> bool {{ true }}");
         fs::write(root.join(test_file), &fixture).expect("external fixture helper");
@@ -377,6 +497,342 @@ mod test_support {
             symlink(root.join(file), root.join(alias)).expect("source symlink");
             assert!(resolve_edit(root, alias, prod, &source, location..end).is_err());
         }
+    }
+
+    /// Changing a live helper suite cannot redirect a captured policy edit.
+    pub(super) fn captured_edit(name: &str) {
+        use super::resolve_edit_at;
+        use crate::selection::source_targets_at;
+        use serde_json::json;
+        let root = Path::new("/captured");
+        let path = Path::new("src/lib.rs");
+        let module = format!("pub fn {name}(){{}} fn helper(){{}} #[cfg(test)] mod tests;");
+        let tests = "mod helper{}";
+        let read = |file: &Path| {
+            Ok(if file == path {
+                Some(module.as_bytes().to_vec())
+            } else if file == Path::new("src/tests.rs") {
+                Some(tests.as_bytes().to_vec())
+            } else {
+                None
+            })
+        };
+        let metadata = json!({"workspace_members":["p"],"packages":[{"id":"p","name":"p","targets":[{"name":"p","kind":["lib"],"src_path":root.join(path)}]}]});
+        let targets = source_targets_at(root, path, &metadata, &read).expect("captured graph");
+        let target = targets.first().expect("owner");
+        let body = module.find(name).expect("public function");
+        let end = body.checked_add(name.len()).expect("bounded public name");
+        let test_file = Path::new("src/tests.rs");
+        let test_targets =
+            source_targets_at(root, test_file, &metadata, &read).expect("test graph");
+        let test_target = test_targets.first().expect("external test target");
+        assert_eq!(
+            resolve_edit_at(root, path, target, &module, body..end, &read)
+                .expect("captured public owner")
+                .name,
+            name
+        );
+        assert_eq!(
+            resolve_edit_at(
+                root,
+                Path::new("./src/lib.rs"),
+                target,
+                &module,
+                body..end,
+                &read
+            )
+            .expect("normalized captured path")
+            .file,
+            path
+        );
+        assert!(
+            resolve_edit_at(
+                root,
+                Path::new("src/sub/../lib.rs"),
+                target,
+                &module,
+                body..end,
+                &read
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_edit_at(
+                Path::new("missing-relative-root"),
+                path,
+                target,
+                &module,
+                body..end,
+                &read
+            )
+            .is_err()
+        );
+        for (file, candidate, source, span) in [
+            (path, target, module.as_str(), body..body),
+            (path, target, module.as_str(), body..usize::MAX),
+            (test_file, target, tests, 1..2),
+            (test_file, test_target, tests, 1..2),
+        ] {
+            assert!(
+                resolve_edit_at(root, file, candidate, source, span, &read)
+                    .expect_err("invalid captured production edit")
+                    .contains("invalid production edit span")
+            );
+        }
+        let offset = module.find("helper").expect("helper");
+        let span = offset..offset.checked_add(1).expect("valid edit");
+        assert!(
+            resolve_edit_at(root, path, target, &module, span, &read)
+                .expect_err("private owner")
+                .contains("private function helper")
+        );
+    }
+
+    /// Keep dependent production functions and test submodules on the same Git revision.
+    pub(super) fn historical_source(name: &str) {
+        use super::alloc::collections::BTreeMap;
+        use super::select_source;
+        use crate::selection::source_targets;
+        use serde_json::json;
+        use std::{fs, path::PathBuf};
+        let tmp = tempfile::tempdir().expect("project");
+        let root = tmp.path();
+        let file = Path::new("src/lib.rs");
+        let tests = Path::new("src/tests.rs");
+        let sub = PathBuf::from(format!("src/tests/{name}.rs"));
+        let original =
+            format!("pub fn {name}()->u8{{1}} pub fn other(){{}} #[cfg(test)] mod tests;");
+        let changed = original.replace("{1}", "{2}");
+        let dirty = changed
+            .replace("{2}", "{3}")
+            .replace("pub fn other(){}", "");
+        let before = BTreeMap::from([
+            (file.to_owned(), original),
+            (tests.to_owned(), format!("mod {name};")),
+            (sub, "#[test] fn boundary(){assert!(true);}".into()),
+        ]);
+        let after = BTreeMap::from([
+            (file.to_owned(), changed),
+            (
+                tests.to_owned(),
+                format!("mod {name}{{#[test] fn postimage(){{}}}}"),
+            ),
+        ]);
+        let working = BTreeMap::from([
+            (file.to_owned(), dirty),
+            (
+                tests.to_owned(),
+                format!("mod {name}{{#[test] fn uncommitted(){{}}}}"),
+            ),
+        ]);
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        for (path, content) in &working {
+            fs::write(root.join(path), content).expect("working file");
+        }
+        let metadata = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":root.join(file)}]}]});
+        let targets = source_targets(root, tests, &metadata).expect("test targets");
+        let test = targets.first().expect("one target");
+        let reader = |map: &BTreeMap<PathBuf, String>, path: &Path| {
+            Ok(map.get(path).map(|source| source.as_bytes().to_vec()))
+        };
+        let old = |path: &Path| reader(&before, path);
+        let new = |path: &Path| reader(&after, path);
+        let current = |path: &Path| reader(&working, path);
+        let scope =
+            select_source(root, tests, test, &old, &new, &current).expect("historical scopes");
+        fs::create_dir_all(root.join("src/nested")).expect("alternate path spelling");
+        let alternate = select_source(
+            root,
+            Path::new("src/nested/../tests.rs"),
+            test,
+            &old,
+            &new,
+            &current,
+        )
+        .expect("same historical snapshots through an alternate spelling");
+        assert_eq!(alternate.functions, scope.functions);
+        assert_eq!(scope.functions.len(), 1);
+        let owner = scope.functions.first().expect("one selected owner");
+        assert_eq!(owner.name, name);
+        assert_eq!(owner.file, file);
+        assert!(
+            working
+                .get(file)
+                .expect("working owner")
+                .get(owner.span.clone())
+                .expect("working span")
+                .contains("{3}")
+        );
+        assert!(select_source(root, file, test, &old, &new, &current).is_err());
+        reject_source_symlink(root, tests, test, &old);
+        virtual_source(name);
+    }
+
+    /// Reject a symlinked source alias passed to `select_source`.
+    #[cfg(unix)]
+    fn reject_source_symlink(
+        root: &Path,
+        tests: &Path,
+        target: &super::Target,
+        read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    ) {
+        use super::select_source;
+        use std::os::unix::fs::symlink;
+        let alias = Path::new("src/tests_alias.rs");
+        symlink(root.join(tests), root.join(alias)).expect("test symlink");
+        assert!(select_source(root, alias, target, read, read, read).is_err());
+    }
+
+    /// Non-Unix targets skip the symlink alias check.
+    #[cfg(not(unix))]
+    fn reject_source_symlink(
+        _root: &Path,
+        _tests: &Path,
+        _target: &super::Target,
+        _read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    ) {
+    }
+
+    /// Exercise `select_source` on a virtual snapshot root, including `verus!{}` external tests.
+    fn virtual_source(name: &str) {
+        use super::alloc::collections::BTreeMap;
+        use super::select_source;
+        use crate::selection::source_targets_at;
+        use serde_json::json;
+        use std::path::PathBuf;
+        let root = Path::new("/captured");
+        let file = Path::new("src/lib.rs");
+        let tests = Path::new("src/tests.rs");
+        let before = BTreeMap::from([
+            (
+                file.to_owned(),
+                format!(
+                    "vstd::prelude::verus! {{ pub fn {name}() -> u8 {{ 1 }} #[cfg(test)] mod tests; }}"
+                ),
+            ),
+            (
+                tests.to_owned(),
+                format!("mod {name} {{ #[test] fn case() {{ let _ = 1; }} }}"),
+            ),
+        ]);
+        let after = BTreeMap::from([
+            (
+                file.to_owned(),
+                format!(
+                    "vstd::prelude::verus! {{ pub fn {name}() -> u8 {{ 1 }} #[cfg(test)] mod tests; }}"
+                ),
+            ),
+            (
+                tests.to_owned(),
+                format!("mod {name} {{ #[test] fn case() {{ let _ = 2; }} }}"),
+            ),
+        ]);
+        let read_map = |map: &BTreeMap<PathBuf, String>, requested: &Path| {
+            Ok(map.get(requested).map(|source| source.as_bytes().to_vec()))
+        };
+        let metadata = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":root.join(file)}]}]});
+        let targets = source_targets_at(root, tests, &metadata, &|requested| {
+            read_map(&after, requested)
+        })
+        .expect("virtual verus test target");
+        let target = targets.first().expect("one target");
+        let selected = select_source(
+            root,
+            tests,
+            target,
+            &|requested| read_map(&before, requested),
+            &|requested| read_map(&after, requested),
+            &|requested| read_map(&after, requested),
+        )
+        .expect("virtual verus external test selection");
+        assert!(!selected.declarations_changed);
+        assert_eq!(selected.functions.len(), 1);
+        let owner = selected.functions.first().expect("one verus owner");
+        assert_eq!(owner.name, name);
+        assert!(owner.verus);
+        assert_eq!(owner.file, file);
+        assert!(
+            after
+                .get(file)
+                .expect("verus source")
+                .get(owner.span.clone())
+                .expect("verus span")
+                .contains(name)
+        );
+        snapshot_only_live_root(name, &before, &after);
+        let relative_error = select_source(
+            Path::new("missing-relative-root"),
+            tests,
+            target,
+            &|requested| read_map(&before, requested),
+            &|requested| read_map(&after, requested),
+            &|requested| read_map(&after, requested),
+        )
+        .expect_err("missing relative root must be rejected");
+        assert!(
+            !relative_error.contains("target does not own"),
+            "missing relative root should fail before target check: {relative_error}"
+        );
+    }
+
+    /// Snapshot-only files on an existing checkout root must work without live disk files.
+    fn snapshot_only_live_root(
+        name: &str,
+        before: &super::alloc::collections::BTreeMap<super::PathBuf, String>,
+        after: &super::alloc::collections::BTreeMap<super::PathBuf, String>,
+    ) {
+        use super::{PathBuf, alloc::collections::BTreeMap, resolve_edit_at, select_source};
+        use crate::selection::source_targets_at;
+        use serde_json::json;
+        use std::fs;
+        let file = Path::new("src/lib.rs");
+        let read_map = |map: &BTreeMap<PathBuf, String>, requested: &Path| {
+            Ok(map.get(requested).map(|source| source.as_bytes().to_vec()))
+        };
+        let live_tmp = tempfile::tempdir().expect("live snapshot root");
+        let live_root = live_tmp.path();
+        let live_meta = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":live_root.join(file)}]}]});
+        let live_targets = source_targets_at(live_root, file, &live_meta, &|requested| {
+            read_map(after, requested)
+        })
+        .expect("live snapshot target");
+        let live_target = live_targets.first().expect("one live snapshot target");
+        let live_selected = select_source(
+            live_root,
+            file,
+            live_target,
+            &|requested| read_map(before, requested),
+            &|requested| read_map(after, requested),
+            &|requested| read_map(after, requested),
+        )
+        .expect("snapshot-only file on existing root");
+        assert_eq!(live_selected.functions.len(), 1);
+        let live_src = after.get(file).expect("verus source");
+        let start = live_src.find(name).expect("fn offset");
+        let end = start.checked_add(name.len()).expect("bounded fn offset");
+        assert_eq!(
+            resolve_edit_at(live_root, file, live_target, live_src, start..end, &|req| {
+                read_map(after, req)
+            })
+            .expect("captured edit on live root without disk file")
+            .name,
+            name
+        );
+        let file_as_dir = live_root.join("not_a_dir");
+        fs::write(&file_as_dir, "").expect("marker file");
+        let non_dir_error = select_source(
+            &file_as_dir.join("sub"),
+            file,
+            live_target,
+            &|requested| read_map(before, requested),
+            &|requested| read_map(after, requested),
+            &|requested| read_map(after, requested),
+        )
+        .expect_err("non-directory root prefix must be rejected");
+        assert!(
+            !non_dir_error.contains("target does not own"),
+            "non-directory root should fail before target check: {non_dir_error}"
+        );
     }
 
     /// Identify nested suite namespaces, attributes, and public prefix overlaps.

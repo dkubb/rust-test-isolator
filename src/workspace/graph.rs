@@ -39,10 +39,22 @@ pub(crate) struct ModuleFile {
 }
 
 impl ModuleFile {
+    /// Directory containing this file's ordinary child modules.
+    #[must_use]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// Canonical source file location.
     #[must_use]
     pub(crate) fn file(&self) -> &Path {
         &self.file
+    }
+
+    /// Module in which this file begins.
+    #[must_use]
+    pub(crate) fn module(&self) -> &[String] {
+        &self.module
     }
 }
 
@@ -320,7 +332,11 @@ fn parse_cfg_attr_metas(input: ParseStream<'_>) -> verus_syn::Result<Punctuated<
 }
 
 /// Whether Rust may use this attribute to assign a different module source path.
-fn module_path(meta: &Meta) -> bool {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn module_path(meta: &Meta) -> bool {
     let Meta::List(list) = meta else {
         return ident_is(meta.path(), "path");
     };
@@ -385,8 +401,44 @@ fn find_file(
     Ok(())
 }
 
+/// Extract a literal `#[path = "..."]` module override while rejecting ambiguous or conditional paths.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn explicit_module_path(
+    attrs: &[verus_syn::Attribute],
+    name: &str,
+) -> Result<Option<String>, String> {
+    let mut custom = None;
+    for attr in attrs {
+        if ident_is(attr.path(), "path") {
+            let Meta::NameValue(value) = &attr.meta else {
+                return Err("invalid module path attribute".into());
+            };
+            let Expr::Lit(lit) = &value.value else {
+                return Err("unsupported module path attribute".into());
+            };
+            let Lit::Str(path) = &lit.lit else {
+                return Err("module path must be a string".into());
+            };
+            if !lit.attrs.is_empty() || custom.replace(path.value()).is_some() {
+                return Err(format!("ambiguous module path on {name}"));
+            }
+        }
+        if ident_is(attr.path(), "cfg_attr") && module_path(&attr.meta) {
+            return Err(format!("conditional module path on {name} is ambiguous"));
+        }
+    }
+    Ok(custom)
+}
+
 /// Interpret a relative module path against its declaring file without consulting the live checkout.
-fn module_file(directory: &Path, path: &str) -> Result<PathBuf, String> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling selection module"
+)]
+pub(crate) fn resolve_module_path(directory: &Path, path: &str) -> Result<PathBuf, String> {
     use std::path::Component;
     let mut resolved = directory.to_owned();
     let mut entered_child = false;
@@ -459,30 +511,11 @@ fn visit_items(
         };
         let mut nested = module.to_vec();
         nested.push(name.clone());
-        let mut custom = None;
-        for attr in &item.attrs {
-            if ident_is(attr.path(), "path") {
-                let Meta::NameValue(value) = &attr.meta else {
-                    return Err("invalid module path attribute".into());
-                };
-                let Expr::Lit(lit) = &value.value else {
-                    return Err("unsupported module path attribute".into());
-                };
-                let Lit::Str(path) = &lit.lit else {
-                    return Err("module path must be a string".into());
-                };
-                if !lit.attrs.is_empty() || custom.replace(path.value()).is_some() {
-                    return Err(format!("ambiguous module path on {name}"));
-                }
-            }
-            if ident_is(attr.path(), "cfg_attr") && module_path(&attr.meta) {
-                return Err(format!("conditional module path on {name} is ambiguous"));
-            }
-        }
+        let custom = explicit_module_path(&item.attrs, &name)?;
         let child_dir = directory.join(&name);
         if let Some((_, contents)) = item.content {
             let inline_dir = match custom {
-                Some(path) => module_file(attribute_base, &path)?,
+                Some(path) => resolve_module_path(attribute_base, &path)?,
                 None => child_dir,
             };
             visit_items(
@@ -498,7 +531,7 @@ fn visit_items(
             )?;
         } else {
             let loaded = if let Some(path) = custom {
-                let route = module_file(attribute_base, &path)?;
+                let route = resolve_module_path(attribute_base, &path)?;
                 let base = route
                     .parent()
                     .ok_or("module file has no directory")?

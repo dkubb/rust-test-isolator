@@ -85,6 +85,129 @@ pub(super) fn check_suite_module(other: &str) {
     }
 }
 
+/// Only active attribute positions can introduce a custom module path.
+pub(super) fn attribute_cases(feature: &str) {
+    for (meta, redirects) in [
+        (
+            format!("cfg_attr(feature=\"{feature}\",allow(dead_code))"),
+            false,
+        ),
+        ("cfg_attr(false,allow(dead_code))".into(), false),
+        ("cfg_attr(true,allow(dead_code))".into(), false),
+        ("cfg_attr(path,allow(dead_code))".into(), false),
+        (
+            "cfg_attr(test,cfg_attr(unix,path=\"source.rs\"))".into(),
+            true,
+        ),
+        ("r#cfg_attr(true,r#path=\"source.rs\")".into(), true),
+        ("path=\"source.rs\"".into(), true),
+        ("r#path=\"source.rs\"".into(), true),
+        ("path(custom)".into(), true),
+        ("allow(path)".into(), false),
+        ("cfg_attr(,allow(dead_code))".into(), true),
+        ("cfg_attr(test)".into(), true),
+        ("cfg_attr(test,path=)".into(), true),
+    ] {
+        let parsed = verus_syn::parse_str(&meta).expect("opaque attribute");
+        assert_eq!(super::module_path(&parsed), redirects, "{meta}");
+    }
+}
+
+/// Exercise literal, raw, duplicate, non-string, annotated, and conditional `#[path]` attributes.
+pub(super) fn explicit_path_cases(name: &str) {
+    use crate::parser::parse_file;
+    let parse_attrs = |source: &str| {
+        let file = parse_file(source).expect("valid module");
+        let module = file
+            .items
+            .iter()
+            .find_map(|item| {
+                if let verus_syn::Item::Mod(found) = item {
+                    Some(found)
+                } else {
+                    None
+                }
+            })
+            .expect("module item");
+        super::explicit_module_path(&module.attrs, name)
+    };
+    assert_eq!(
+        parse_attrs(&format!("#[cfg(test)] mod {name};")).expect("no path"),
+        None
+    );
+    assert_eq!(
+        parse_attrs(&format!(
+            "#[cfg_attr(test, allow(dead_code))] #[path = \"{name}_test.rs\"] mod {name};"
+        ))
+        .expect("literal path"),
+        Some(format!("{name}_test.rs"))
+    );
+    assert_eq!(
+        parse_attrs(&format!("#[r#path = \"custom/{name}.rs\"] mod {name};")).expect("raw path"),
+        Some(format!("custom/{name}.rs"))
+    );
+    for (source, expected) in [
+        (format!("#[path(a)] mod {name};"), "invalid module path"),
+        (
+            format!("#[path = concat!(\"{name}.rs\")] mod {name};"),
+            "unsupported module path",
+        ),
+        (format!("#[path = 1] mod {name};"), "must be a string"),
+        (
+            format!("#[path = \"{name}.rs\"] #[path = \"other.rs\"] mod {name};"),
+            "ambiguous module path",
+        ),
+        (
+            format!("#[cfg_attr(test, path = \"{name}.rs\")] mod {name};"),
+            "conditional module path",
+        ),
+    ] {
+        assert!(
+            parse_attrs(&source).expect_err(&source).contains(expected),
+            "{source}"
+        );
+    }
+    let mut annotated: verus_syn::ItemMod =
+        verus_syn::parse_str(&format!("#[path = \"{name}.rs\"] mod {name};")).expect("annotated");
+    let extra: verus_syn::ItemMod =
+        verus_syn::parse_str("#[allow(dead_code)] mod stub;").expect("stub");
+    if let Some(attr) = annotated.attrs.first_mut()
+        && let verus_syn::Meta::NameValue(value) = &mut attr.meta
+        && let verus_syn::Expr::Lit(lit) = &mut value.value
+    {
+        lit.attrs.extend(extra.attrs);
+    }
+    assert!(
+        super::explicit_module_path(&annotated.attrs, name)
+            .expect_err("annotated path literal")
+            .contains("ambiguous module path")
+    );
+}
+
+/// Exercise relative path resolution, `.` filtering, leading `..`, mid-path `..`, and root escape.
+pub(super) fn resolve_path_cases(name: &str) {
+    assert_eq!(
+        super::resolve_module_path(Path::new("src/client"), &format!("./{name}_test.rs"))
+            .expect("curdir filtered"),
+        Path::new(&format!("src/client/{name}_test.rs"))
+    );
+    assert_eq!(
+        super::resolve_module_path(Path::new("src/client"), &format!("../tests/{name}.rs"))
+            .expect("leading parent allowed"),
+        Path::new(&format!("src/tests/{name}.rs"))
+    );
+    assert!(
+        super::resolve_module_path(Path::new("src"), &format!("child/../{name}.rs"))
+            .expect_err("parent after child rejected")
+            .contains("child module directory")
+    );
+    assert!(
+        super::resolve_module_path(Path::new("src"), &format!("../../{name}.rs"))
+            .expect_err("escape rejected")
+            .contains("escapes filesystem root")
+    );
+}
+
 /// Verify depth-1, depth-2 external, nested `#[cfg(test)]`, and inline `#[cfg(test)]` owner provenance.
 pub(super) fn owner_provenance(name: &str) {
     let tmp = tempfile::tempdir().expect("workspace");
@@ -100,6 +223,8 @@ pub(super) fn owner_provenance(name: &str) {
     let prod_target = prod.first().expect("one helper");
     assert!(prod_target.owner().is_none());
     assert_eq!(prod_target.source().file(), support.as_path());
+    assert_eq!(prod_target.source().directory(), root.join("test_support"));
+    assert_eq!(prod_target.source().module(), ["test_support"]);
     assert_eq!(prod_target.module_dir(), root.join("test_support"));
     assert_eq!(prod_target.module, ["test_support"]);
 
