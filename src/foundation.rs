@@ -1597,7 +1597,7 @@ pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Resul
     let accepted = match path.to_str() {
         Some("Cargo.toml") => return classify_manifest(before, after, &[]),
         Some("clippy.toml") => after.is_some_and(|source| retains_clippy_rules(before, source)),
-        Some("Cargo.lock" | "rust-toolchain.toml" | "README.md") => after.is_some(),
+        Some("Cargo.lock" | "rust-toolchain.toml" | "README.md" | "SKILL.md") => after.is_some(),
         Some(".gitignore") => {
             after.is_some()
                 && before.iter().chain(after.iter()).all(|source| {
@@ -4132,6 +4132,15 @@ mod tests {
         #[test]
         fn file_kinds_and_deletions() {
             super::super::test_support::file_rules("unregistered-file");
+            let skill = std::path::Path::new("SKILL.md");
+            assert_eq!(
+                super::super::classify(skill, None, Some("unregistered-file")),
+                Ok(())
+            );
+            assert_eq!(
+                super::super::classify(skill, Some("unregistered-file"), None).ok(),
+                None
+            );
         }
     }
 
@@ -4353,6 +4362,9 @@ mod proptests {
             #[test]
             fn file_identity(word in "other[a-z]{1,10}") {
                 super::super::test_support::file_rules(&word);
+                let skill = std::path::Path::new("SKILL.md");
+                assert_eq!(super::super::classify(skill, None, Some(&word)), Ok(()));
+                assert_eq!(super::super::classify(skill, Some(&word), None).ok(), None);
             }
         }
     }
