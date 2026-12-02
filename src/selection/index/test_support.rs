@@ -429,7 +429,7 @@ fn trait_and_proof_owners(owner: &str) {
                     Some(&selection.declarations_before),
                     Some(&selection.declarations_after),
                     &[(path, after.as_str())],
-                    false,
+                    selection.all_functions_selected,
                 )
                 .is_ok()
         });

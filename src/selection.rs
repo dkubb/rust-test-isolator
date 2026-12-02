@@ -59,6 +59,8 @@ pub struct Function {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Selection {
+    /// Whether the selection is nonempty and covers every postimage and working executable.
+    pub all_functions_selected: bool,
     /// Corresponding projection of the requested postimage.
     pub declarations_after: String,
     /// Parseable baseline source with selected executable definitions removed.
@@ -67,6 +69,17 @@ pub struct Selection {
     pub declarations_changed: bool,
     /// Added or changed functions, including owners of changed named tests.
     pub functions: Vec<Function>,
+}
+
+vstd::prelude::verus! {
+    /// Completeness requires at least one selected identity and equal cardinality on both sides.
+    /// The caller has independently resolved every selected identity in each inventory.
+    #[inline]
+    const fn complete_scope(selected: usize, postimage: usize, working: usize) -> (complete: bool)
+        ensures complete == (selected != 0 && postimage == selected && working == postimage),
+    {
+        selected != 0 && selected == postimage && selected == working
+    }
 }
 
 /// Select on the requested diff and resolve its identities against current source.
@@ -256,6 +269,8 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
         }
         selected.extend(owners.map(|(name, _)| name.clone()));
     }
+    let all_functions_selected =
+        complete_scope(selected.len(), new.functions.len(), current.functions.len());
     let mut functions = Vec::with_capacity(selected.len());
     for identity in selected {
         let definition = current
@@ -265,6 +280,7 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
         functions.push(resolve(path, &identity, definition, current)?);
     }
     Ok(Selection {
+        all_functions_selected,
         functions,
         declarations_changed: old.declarations != new.declarations,
         declarations_before: old.declarations,
@@ -651,6 +667,7 @@ mod test_support {
         )
         .expect("same historical snapshots through an alternate spelling");
         assert_eq!(alternate.functions, scope.functions);
+        assert!(!scope.all_functions_selected);
         assert_eq!(scope.functions.len(), 1);
         let owner = scope.functions.first().expect("one selected owner");
         assert_eq!(owner.name, name);
@@ -664,6 +681,30 @@ mod test_support {
                 .contains("{3}")
         );
         assert!(select_source(root, file, test, &old, &new, &current).is_err());
+
+        let only_owner = |path: &Path| {
+            if path == file {
+                return Ok(before
+                    .get(file)
+                    .map(|text| text.replace("pub fn other(){}", "").into_bytes()));
+            }
+            old(path)
+        };
+        assert!(
+            select_source(root, tests, test, &only_owner, &current, &current)
+                .expect("one owner at both revisions")
+                .all_functions_selected
+        );
+        assert!(
+            !select_source(root, tests, test, &only_owner, &current, &new)
+                .expect("working tree adds a second owner")
+                .all_functions_selected
+        );
+        assert!(
+            !select_source(root, tests, test, &old, &old, &old)
+                .expect("empty executable selection")
+                .all_functions_selected
+        );
         reject_source_symlink(root, tests, test, &old);
         virtual_source(name);
     }
