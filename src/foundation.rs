@@ -1077,8 +1077,42 @@ fn manifest_residual(mut manifest: toml::Table) -> toml::Table {
     manifest
 }
 
-/// Preserve existing compiler and lint settings when qualifying dependency additions.
-fn preserves_manifest(old: &toml::Table, new: &toml::Table) -> bool {
+/// Admit additive features on an existing dependency without changing its other settings.
+fn adds_dependency_features(prior: &toml::Value, current: &toml::Value) -> bool {
+    let (Some(prior_table), Some(current_table)) = (prior.as_table(), current.as_table()) else {
+        return false;
+    };
+    let Some(features) = current_table
+        .get("features")
+        .and_then(toml::Value::as_array)
+    else {
+        return false;
+    };
+    let retains_features = prior_table
+        .get("features")
+        .map_or(!features.is_empty(), |value| {
+            value.as_array().is_some_and(|old| {
+                features.len() > old.len() && old.iter().all(|feature| features.contains(feature))
+            })
+        });
+    retains_features
+        && features.iter().enumerate().all(|(index, feature)| {
+            feature.as_str().is_some_and(|name| !name.is_empty())
+                && !features
+                    .iter()
+                    .take(index)
+                    .any(|earlier| earlier == feature)
+        })
+        && prior_table
+            .iter()
+            .all(|(key, value)| key == "features" || current_table.get(key) == Some(value))
+        && current_table
+            .keys()
+            .all(|key| key == "features" || prior_table.contains_key(key))
+}
+
+/// Preserve compiler, lint and dependency settings while allowing owned feature additions.
+fn preserves_manifest(old: &toml::Table, new: &toml::Table, selected: &[&Path]) -> bool {
     let lookup = |manifest: &toml::Table, section: &str, key: &str| {
         manifest
             .get(section)
@@ -1095,7 +1129,14 @@ fn preserves_manifest(old: &toml::Table, new: &toml::Table) -> bool {
             .and_then(toml::Value::as_table)
             .is_none_or(|prior| {
                 prior.iter().all(|(key, value)| {
-                    new.get(*section).and_then(|table| table.get(key)) == Some(value)
+                    new.get(*section)
+                        .and_then(|table| table.get(key))
+                        .is_some_and(|current| {
+                            value == current
+                                || (*section == "dependencies"
+                                    && !selected.is_empty()
+                                    && adds_dependency_features(value, current))
+                        })
                         || (*section == "dev-dependencies"
                             && new.get(*section).and_then(|table| table.get(key)).is_none()
                             && new.get("dependencies").and_then(|table| table.get(key))
@@ -1125,7 +1166,7 @@ pub fn classify_manifest(
     if before.is_some() && old.contains_key("workspace") != new.contains_key("workspace") {
         return Err("changed Cargo manifest moves the package boundary".to_owned());
     }
-    if before.is_some() && !preserves_manifest(&old, &new) {
+    if before.is_some() && !preserves_manifest(&old, &new, selected) {
         return Err(
             "changed compiler, lint or dependency settings require separate qualification"
                 .to_owned(),
@@ -1927,6 +1968,64 @@ mod test_support {
         assert!(!check(None, "#[unknown] vstd::prelude::verus!{}", &[]));
     }
 
+    /// A feature addition must preserve the existing dependency and have an owner.
+    fn manifest_feature_rules(manifest: impl Fn(&str) -> String) {
+        let featured = manifest("[dependencies]\nbackend={version='1',features=['old']}");
+        let extended = featured.replace("['old']", "['old','new']");
+        let rejected_settings = Err(
+            "changed compiler, lint or dependency settings require separate qualification"
+                .to_owned(),
+        );
+        let owner = [Path::new("src/lib.rs")];
+        assert_eq!(
+            super::classify_manifest(Some(&featured), Some(&extended), &owner),
+            Ok(())
+        );
+        assert_eq!(
+            super::classify_manifest(Some(&featured), Some(&extended), &[]),
+            rejected_settings
+        );
+        for rejected in [
+            extended.replace("'old',", ""),
+            extended.replace("'old'", "'extra'"),
+            extended.replace("version='1'", "version='2'"),
+            extended.replace("'new'", "true"),
+            extended.replace("'new'", "''"),
+            extended.replace("'new'", "'old'"),
+            extended.replace("features=", "default-features=false,features="),
+        ] {
+            assert_eq!(
+                super::classify_manifest(Some(&featured), Some(&rejected), &owner),
+                rejected_settings
+            );
+        }
+        let plain = manifest("[dependencies]\nbackend={version='1'}");
+        let enabled = manifest("[dependencies]\nbackend={features=['new'],version='1'}");
+        assert_eq!(
+            super::classify_manifest(Some(&plain), Some(&enabled), &owner),
+            Ok(())
+        );
+        let empty = enabled.replace("['new']", "[]");
+        let reordered = extended.replace("['old','new']", "['new','old']");
+        let shorthand = manifest("[dependencies]\nbackend='1'");
+        let dev_featured = featured.replace("[dependencies]", "[dev-dependencies]");
+        for (before, after) in [
+            (&plain, &empty),
+            (&extended, &reordered),
+            (&shorthand, &enabled),
+            (&dev_featured, &extended),
+            (
+                &dev_featured,
+                &extended.replace("[dependencies]", "[dev-dependencies]"),
+            ),
+        ] {
+            assert_eq!(
+                super::classify_manifest(Some(before), Some(after), &owner),
+                rejected_settings
+            );
+        }
+    }
+
     /// Check Cargo's explicit target bindings and verifier opt-in across independent source lists.
     pub(super) fn manifest_rules(name: &str) {
         let manifest = |tail: &str| {
@@ -1951,6 +2050,7 @@ mod test_support {
             super::classify_manifest(Some(&old), Some(&added), &[]),
             Ok(())
         );
+        manifest_feature_rules(manifest);
         let selected_path = format!("src/{name}.rs");
         let selected = [Path::new(&selected_path)];
         let binary = format!("[[bin]]\nname='{name}'\npath='{selected_path}'");
