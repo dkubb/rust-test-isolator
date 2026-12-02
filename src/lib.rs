@@ -5,6 +5,9 @@ mod events;
 pub mod foundation;
 mod parser;
 
+/// Cargo target ownership for Rust source files.
+pub mod workspace;
+
 /// A single run's append-only JSON Lines journal.
 #[derive(Clone)]
 pub struct Journal {

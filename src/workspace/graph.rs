@@ -1,0 +1,470 @@
+//! Locate source files in the actual library and binary module graphs.
+
+#[cfg(test)]
+mod proptests;
+#[cfg(test)]
+pub(super) mod test_support;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
+
+use super::alloc::collections::BTreeSet;
+use crate::{foundation::is_verus_wrapper, parser::parse_file};
+
+/// Physical source and its logical module path from a particular target root.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ModuleFile {
+    /// Directory containing this file's ordinary child modules.
+    directory: PathBuf,
+    /// Canonical source file location.
+    file: PathBuf,
+    /// Module in which this file begins.
+    module: Vec<String>,
+}
+
+/// A Cargo target that includes the source file, with its crate-relative module path.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+#[expect(
+    clippy::field_scoped_visibility_modifiers,
+    clippy::partial_pub_fields,
+    reason = "the resolver owns source provenance and callers can read target identity"
+)]
+pub struct Target {
+    /// Cargo target kind.
+    pub kind: String,
+    /// Lexical module path from this target's root.
+    pub module: Vec<String>,
+    /// Name of the library or binary target.
+    pub name: String,
+    /// Name accepted by Cargo's package selector.
+    pub package: String,
+    /// Physical source and its child module directory.
+    pub(super) source: ModuleFile,
+}
+
+impl Target {
+    /// Absolute directory in which this source declares ordinary child modules.
+    #[must_use]
+    #[inline]
+    pub fn module_dir(&self) -> &Path {
+        &self.source.directory
+    }
+}
+
+/// Follow Cargo's module graph using only files in the captured working tree.
+///
+/// # Errors
+///
+/// Rejects unreadable sources and ambiguous or unresolved module declarations.
+#[inline]
+pub fn source_targets_at<Read>(
+    root: &Path,
+    path: &Path,
+    metadata: &Value,
+    read: &Read,
+) -> Result<Vec<Target>, String>
+where
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+{
+    use std::io::ErrorKind;
+    let canonical = match root.canonicalize() {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let raw = workspace_relative(root, &canonical, path)?;
+    let requested = normalize_relative(raw, false, path)?;
+    source_targets_from(
+        root,
+        &canonical,
+        &requested,
+        path,
+        metadata,
+        &|_| Ok(()),
+        read,
+    )
+}
+
+/// Strip the caller or canonical checkout root from an absolute path without reading disk.
+pub(super) fn workspace_relative<'input>(
+    root: &Path,
+    canonical: &Path,
+    path: &'input Path,
+) -> Result<&'input Path, String> {
+    if !path.is_absolute() {
+        return Ok(path);
+    }
+    path.strip_prefix(root)
+        .or_else(|_| path.strip_prefix(canonical))
+        .map_err(|error| {
+            format!(
+                "source path {} is outside the workspace: {error}",
+                path.display()
+            )
+        })
+}
+
+/// Normalize `.` components and optionally collapse `..` components while staying inside the workspace.
+pub(super) fn normalize_relative(
+    relative: &Path,
+    allow_parent: bool,
+    display: &Path,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir if allow_parent => {
+                if !normalized.pop() {
+                    return Err(format!(
+                        "source path {} is outside the workspace",
+                        display.display()
+                    ));
+                }
+            }
+            Component::ParentDir => {
+                return Err(format!(
+                    "captured source path cannot contain a parent component: {}",
+                    display.display()
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "source path {} is outside the workspace",
+                    display.display()
+                ));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Metadata and the physical source files may use different spellings for the same checkout root.
+pub(super) fn source_targets_from(
+    root: &Path,
+    canonical: &Path,
+    requested: &Path,
+    display: &Path,
+    metadata: &Value,
+    verify_declared: &impl Fn(&Path) -> Result<(), String>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<Target>, String> {
+    let wanted = canonical.join(requested);
+    let reader = |absolute: &Path| {
+        let relative = absolute
+            .strip_prefix(canonical)
+            .map_err(|error| error.to_string())?;
+        read(relative)
+    };
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata packages")?;
+    let members = metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata members")?;
+    let mut found = BTreeSet::new();
+    for package in packages {
+        if !members.contains(&package["id"]) {
+            continue;
+        }
+        let targets = package["targets"]
+            .as_array()
+            .ok_or("invalid Cargo metadata targets")?;
+        for target in targets {
+            let kinds = target["kind"]
+                .as_array()
+                .ok_or("invalid Cargo metadata kind")?;
+            let Some(kind) = kinds.iter().filter_map(Value::as_str).find(|kind| {
+                matches!(
+                    *kind,
+                    "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            }) else {
+                continue;
+            };
+            let declared = Path::new(field(target, "src_path")?);
+            let raw_relative = declared
+                .strip_prefix(root)
+                .or_else(|_| declared.strip_prefix(canonical))
+                .map_err(|error| {
+                    format!(
+                        "Cargo target {} is outside the workspace: {error}",
+                        declared.display()
+                    )
+                })?;
+            let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
+                format!(
+                    "Cargo target {} is outside the workspace: {error}",
+                    declared.display()
+                )
+            })?;
+            verify_declared(raw_relative)?;
+            let source = canonical.join(&relative);
+            let target_directory = source.parent().ok_or("target source has no directory")?;
+            let mut modules = BTreeSet::new();
+            let input = reader(&source)?
+                .ok_or_else(|| format!("missing Cargo source {}", source.display()))?;
+            find_file(
+                &source,
+                target_directory,
+                &[],
+                &wanted,
+                &mut Vec::new(),
+                &mut modules,
+                &reader,
+                &input,
+            )?;
+            if modules.len() > 1 {
+                return Err(format!(
+                    "multiple module paths to {} in {}",
+                    display.display(),
+                    field(target, "name")?
+                ));
+            }
+            for source_file in modules {
+                found.insert(Target {
+                    package: field(package, "name")?.to_owned(),
+                    name: field(target, "name")?.to_owned(),
+                    kind: kind.to_owned(),
+                    module: source_file.module.clone(),
+                    source: source_file,
+                });
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "no library or binary declares source {}",
+            display.display()
+        ));
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Compare a single-segment attribute name after stripping any `r#` prefix.
+fn ident_is(path: &verus_syn::Path, expected: &str) -> bool {
+    use verus_syn::ext::IdentExt as _;
+    path.get_ident()
+        .is_some_and(|ident| ident.unraw() == expected)
+}
+
+/// Parse the attributes emitted by `cfg_attr(predicate, attr1, ...)` after its predicate.
+fn parse_cfg_attr_metas(input: ParseStream<'_>) -> verus_syn::Result<Punctuated<Meta, Token![,]>> {
+    use proc_macro2::TokenTree;
+    let mut saw_predicate = false;
+    while !input.is_empty() && !input.peek(Token![,]) {
+        drop(input.parse::<TokenTree>()?);
+        saw_predicate = true;
+    }
+    if !saw_predicate {
+        return Err(input.error("missing cfg_attr predicate"));
+    }
+    let _: Token![,] = input.parse()?;
+    Punctuated::<Meta, Token![,]>::parse_terminated(input)
+}
+
+/// Whether Rust may use this attribute to assign a different module source path.
+fn module_path(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else {
+        return ident_is(meta.path(), "path");
+    };
+    if !ident_is(&list.path, "cfg_attr") {
+        return ident_is(&list.path, "path");
+    }
+    list.parse_args_with(parse_cfg_attr_metas)
+        .map_or(true, |parts| parts.iter().any(module_path))
+}
+
+/// Read a required string field from Cargo metadata.
+fn field<'record>(record: &'record Value, key: &str) -> Result<&'record str, String> {
+    record[key]
+        .as_str()
+        .ok_or_else(|| format!("Cargo metadata missing {key}"))
+}
+
+/// Search an external module while detecting recursive path declarations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the module graph carries its source bytes and snapshot reader"
+)]
+fn find_file(
+    file: &Path,
+    directory: &Path,
+    module: &[String],
+    wanted: &Path,
+    chain: &mut Vec<ModuleFile>,
+    modules: &mut BTreeSet<ModuleFile>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use core::str::from_utf8;
+    let source = ModuleFile {
+        file: file.to_owned(),
+        directory: directory.to_owned(),
+        module: module.to_vec(),
+    };
+    if chain.iter().any(|ancestor| ancestor.file == source.file) {
+        return Err(format!("recursive module includes {}", file.display()));
+    }
+    if source.file == wanted {
+        modules.insert(source.clone());
+    }
+    chain.push(source);
+    let input = from_utf8(bytes).map_err(|error| format!("{}: {error}", file.display()))?;
+    let parsed = parse_file(input).map_err(|error| format!("{}: {error}", file.display()))?;
+    visit_items(
+        parsed.items,
+        directory,
+        file.parent().ok_or("module has no parent directory")?,
+        module,
+        wanted,
+        chain,
+        modules,
+        read,
+    )?;
+    chain.pop();
+    Ok(())
+}
+
+/// Interpret a relative module path against its declaring file without consulting the live checkout.
+fn module_file(directory: &Path, path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut resolved = directory.to_owned();
+    let mut entered_child = false;
+    for component in Path::new(path)
+        .components()
+        .filter(|component| *component != Component::CurDir)
+    {
+        if component == Component::ParentDir {
+            if entered_child {
+                return Err(format!(
+                    "cannot resolve a parent step through a child module directory: {path}"
+                ));
+            }
+            if !resolved.pop() {
+                return Err("module path escapes filesystem root".into());
+            }
+        } else {
+            entered_child |= matches!(component, Component::Normal(_));
+            resolved.push(component);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolve inline, external and explicitly named module paths.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the traversal carries the source and attribute directories"
+)]
+fn visit_items(
+    items: Vec<Item>,
+    directory: &Path,
+    attribute_base: &Path,
+    module: &[String],
+    wanted: &Path,
+    chain: &mut Vec<ModuleFile>,
+    modules: &mut BTreeSet<ModuleFile>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<(), String> {
+    use verus_syn::ext::IdentExt as _;
+    for declaration in items {
+        if let Item::Macro(mac) = &declaration {
+            if !is_verus_wrapper(mac) {
+                continue;
+            }
+            let nested: verus_syn::File = verus_syn::parse2(mac.mac.tokens.clone())
+                .map_err(|error| format!("Verus module parse: {error}"))?;
+            visit_items(
+                nested.items,
+                directory,
+                attribute_base,
+                module,
+                wanted,
+                chain,
+                modules,
+                read,
+            )?;
+            continue;
+        }
+        let Item::Mod(item) = declaration else {
+            continue;
+        };
+        let name = item.ident.unraw().to_string();
+        let mut nested = module.to_vec();
+        nested.push(name.clone());
+        let mut custom = None;
+        for attr in &item.attrs {
+            if ident_is(attr.path(), "path") {
+                let Meta::NameValue(value) = &attr.meta else {
+                    return Err("invalid module path attribute".into());
+                };
+                let Expr::Lit(lit) = &value.value else {
+                    return Err("unsupported module path attribute".into());
+                };
+                let Lit::Str(path) = &lit.lit else {
+                    return Err("module path must be a string".into());
+                };
+                if !lit.attrs.is_empty() || custom.replace(path.value()).is_some() {
+                    return Err(format!("ambiguous module path on {name}"));
+                }
+            }
+            if ident_is(attr.path(), "cfg_attr") && module_path(&attr.meta) {
+                return Err(format!("conditional module path on {name} is ambiguous"));
+            }
+        }
+        let child_dir = directory.join(&name);
+        if let Some((_, contents)) = item.content {
+            let inline_dir = match custom {
+                Some(path) => module_file(attribute_base, &path)?,
+                None => child_dir,
+            };
+            visit_items(
+                contents,
+                &inline_dir,
+                &inline_dir,
+                &nested,
+                wanted,
+                chain,
+                modules,
+                read,
+            )?;
+        } else {
+            let loaded = if let Some(path) = custom {
+                let route = module_file(attribute_base, &path)?;
+                let base = route
+                    .parent()
+                    .ok_or("module file has no directory")?
+                    .to_owned();
+                read(&route)?.map(|bytes| (route, base, bytes))
+            } else {
+                let flat = directory.join(format!("{name}.rs"));
+                let index = child_dir.join("mod.rs");
+                match (read(&flat)?, read(&index)?) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "multiple source files for module {}",
+                            nested.join("::")
+                        ));
+                    }
+                    (Some(bytes), None) => Some((flat, child_dir, bytes)),
+                    (None, Some(bytes)) => Some((index, child_dir, bytes)),
+                    (None, None) => None,
+                }
+            };
+            if let Some((file, base, bytes)) = loaded {
+                find_file(&file, &base, &nested, wanted, chain, modules, read, &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
