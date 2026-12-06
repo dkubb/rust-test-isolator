@@ -93,7 +93,7 @@ pub(super) fn type_rejection(
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == &item.target_kind))
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))
             && code.is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
             && message
                 .get("spans")
@@ -148,6 +148,7 @@ mod test_support {
     //! Exercise the boundary between compiler diagnostics and mutation verdicts.
     use super::{Path, Value, json, type_rejection};
     use crate::execution::{Candidate, Challenge};
+    use crate::workspace::TargetKind;
     use core::slice;
     use std::fs;
 
@@ -266,7 +267,7 @@ mod test_support {
                 original: "prior".into(),
                 replacement: "x".repeat(usize::from(length)),
             },
-            target_kind: "lib".into(),
+            target_kind: TargetKind::Lib,
             target_name: "member".into(),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),

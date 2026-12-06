@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use graph::{Target, source_targets_at};
+pub use graph::{Target, TargetKind, source_targets_at};
 
 /// Reject any symlink component or non-directory parent traversed by a workspace-relative path.
 fn verify_regular_path(canonical: &Path, raw: &Path) -> Result<(), String> {

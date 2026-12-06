@@ -21,6 +21,7 @@
 )]
 
 use crate::mutation::Challenge;
+use crate::workspace::TargetKind;
 use anyhow::{Context as _, Result, bail, ensure};
 use core::str;
 use serde::Deserialize;
@@ -200,10 +201,14 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation> {
         "-p",
         &item.candidate.package,
     ]);
-    match item.target_kind.as_str() {
-        "lib" | "proc-macro" | "rlib" | "staticlib" | "cdylib" | "dylib" => args.push("--lib"),
-        "bin" => args.extend(["--bin", &item.target_name]),
-        kind => bail!("unsupported lint target {kind}"),
+    match item.target_kind {
+        TargetKind::Lib
+        | TargetKind::ProcMacro
+        | TargetKind::Rlib
+        | TargetKind::Staticlib
+        | TargetKind::Cdylib
+        | TargetKind::Dylib => args.push("--lib"),
+        TargetKind::Bin => args.extend(["--bin", &item.target_name]),
     }
     let dylint_flags = if rule.dylint_library.is_some() {
         use std::env;
@@ -291,7 +296,7 @@ fn selected_target(record: &Value, item: &Challenge) -> bool {
     record["target"]["name"] == item.target_name
         && record["target"]["kind"]
             .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == &item.target_kind))
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))
 }
 
 /// Identify top-level compiler errors for attribution.

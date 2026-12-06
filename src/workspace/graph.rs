@@ -58,6 +58,30 @@ impl ModuleFile {
     }
 }
 
+vs::closed_set! {
+    /// Supported Cargo target kind for mutation and verification scoping.
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "Cargo target kinds admitted by RTI form a closed set"
+    )]
+    pub enum TargetKind {
+        /// Binary crate target.
+        Bin = "bin",
+        /// C-compatible dynamic library target.
+        Cdylib = "cdylib",
+        /// Rust dynamic library target.
+        Dylib = "dylib",
+        /// Default library crate target.
+        Lib = "lib",
+        /// Procedural macro library target.
+        ProcMacro = "proc-macro",
+        /// Rust static archive library target.
+        Rlib = "rlib",
+        /// C-compatible static library target.
+        Staticlib = "staticlib",
+    }
+}
+
 /// A Cargo target that includes the source file, with its crate-relative module path.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
@@ -71,7 +95,7 @@ impl ModuleFile {
 )]
 pub struct Target {
     /// Cargo target kind.
-    pub kind: String,
+    pub kind: TargetKind,
     /// Lexical module path from this target's root.
     pub module: Vec<String>,
     /// Name of the library or binary target.
@@ -240,12 +264,11 @@ pub(super) fn source_targets_from(
             let kinds = target["kind"]
                 .as_array()
                 .ok_or("invalid Cargo metadata kind")?;
-            let Some(kind) = kinds.iter().filter_map(Value::as_str).find(|kind| {
-                matches!(
-                    *kind,
-                    "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
-                )
-            }) else {
+            let Some(kind) = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(|raw| TargetKind::parse(raw).ok())
+            else {
                 continue;
             };
             let declared = Path::new(field(target, "src_path")?);
@@ -292,7 +315,7 @@ pub(super) fn source_targets_from(
                 found.insert(Target {
                     package: field(package, "name")?.to_owned(),
                     name: field(target, "name")?.to_owned(),
-                    kind: kind.to_owned(),
+                    kind,
                     module: source_file.module.clone(),
                     owner,
                     source: source_file,

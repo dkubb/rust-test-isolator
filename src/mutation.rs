@@ -1,5 +1,6 @@
 //! Mutation identities and their source locations.
 
+use crate::workspace::TargetKind;
 use std::path::PathBuf;
 
 /// One substitution advertised by the pinned mutation runner.
@@ -41,7 +42,7 @@ pub struct Challenge {
     /// Fully qualified property test module prefixes.
     pub property_prefixes: Vec<String>,
     /// Cargo target kind supplied by selection.
-    pub target_kind: String,
+    pub target_kind: TargetKind,
     /// Compiled Cargo target owning the changed code.
     pub target_name: String,
     /// Fully qualified unit test module prefixes.

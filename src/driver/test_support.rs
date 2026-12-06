@@ -6,6 +6,7 @@
 )]
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use crate::workspace::TargetKind;
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use anyhow::{Context as _, Result, ensure};
 use core::str;
@@ -95,7 +96,9 @@ fn evaluate(
         anyhow::bail!("incorrect selected mutations")
     };
     ensure!(
-        item.candidate.id == "selected" && item.target_kind == "lib" && item.target_name == "trial"
+        item.candidate.id == "selected"
+            && item.target_kind == TargetKind::Lib
+            && item.target_name == "trial"
     );
     let expected = fs::read_to_string(checkout.root().join("expected"))?;
     let (name, status) = expected

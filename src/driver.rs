@@ -26,6 +26,7 @@ use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command
 use crate::execution::Observation;
 use crate::mutation::{Candidate, Challenge};
 use crate::selection::{self, Function, Target};
+use crate::workspace::TargetKind;
 use crate::{contains_edit, foundation};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
@@ -666,7 +667,7 @@ fn qualify_manifests(
 }
 
 /// One Cargo target and source-level identity from the working checkout.
-type OwnerKey = (String, String, String, PathBuf, String);
+type OwnerKey = (String, TargetKind, String, PathBuf, String);
 
 /// Bind test-only and production edits to the same working declaration.
 fn add_owner(
@@ -676,7 +677,7 @@ fn add_owner(
 ) -> Result<()> {
     let identity = (
         target.package.clone(),
-        target.kind.clone(),
+        target.kind,
         target.name.clone(),
         function.file.clone(),
         function.identity.clone(),
@@ -705,7 +706,7 @@ impl Owner {
         Challenge {
             candidate: candidate.clone(),
             target_name: self.target.name.clone(),
-            target_kind: self.target.kind.clone(),
+            target_kind: self.target.kind,
             unit_prefixes: self.function.unit_prefixes.clone(),
             property_prefixes: self.function.property_prefixes.clone(),
         }

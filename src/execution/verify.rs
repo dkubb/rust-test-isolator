@@ -7,6 +7,7 @@ use super::{
     receipt,
 };
 use crate::CheckEvidence;
+use crate::workspace::TargetKind;
 use anyhow::{Context as _, Result, bail, ensure};
 use core::result::Result as ParseResult;
 use serde_json::json;
@@ -74,14 +75,22 @@ fn forward(
     match operation.to_str() {
         Some("build") => {
             command.arg("rustc").args(args);
-            match flag("RTI_VERUS_CARGO_PROXY")?.as_str() {
-                "lib" | "proc-macro" | "rlib" | "staticlib" | "cdylib" | "dylib" => {
+            let target = flag("RTI_VERUS_CARGO_PROXY")?;
+            match TargetKind::parse(&target) {
+                Ok(
+                    TargetKind::Lib
+                    | TargetKind::ProcMacro
+                    | TargetKind::Rlib
+                    | TargetKind::Staticlib
+                    | TargetKind::Cdylib
+                    | TargetKind::Dylib,
+                ) => {
                     command.arg("--lib");
                 }
-                "bin" => {
+                Ok(TargetKind::Bin) => {
                     command.arg("--bin").arg(flag("RTI_VERUS_TARGET_NAME")?);
                 }
-                target => bail!("unsupported Verus target {target}"),
+                Err(_) => bail!("unsupported Verus target {target}"),
             }
             command
                 .args(["--", "--diagnostic-width"])
@@ -203,7 +212,7 @@ fn verus_command(
         .env("CARGO", env::current_exe()?)
         .env("RTI_ORIGINAL_CARGO", cargo)
         .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
-        .env("RTI_VERUS_CARGO_PROXY", &item.target_kind)
+        .env("RTI_VERUS_CARGO_PROXY", item.target_kind.as_str())
         .env("RTI_VERUS_TARGET_NAME", &item.target_name)
         .env("CARGO_TERM_COLOR", "never")
         .env("RTI_VERUS_WIDTH", "90")
@@ -250,7 +259,7 @@ pub(super) fn target(
     if !result.status.success() {
         output.write_all(log.as_bytes())?;
         if mutant {
-            let kind = if item.target_kind == "bin" {
+            let kind = if item.target_kind == TargetKind::Bin {
                 format!("bin \"{}\"", item.target_name)
             } else {
                 "lib".to_owned()
@@ -431,7 +440,7 @@ mod test_support {
                 original: "0".into(),
                 replacement: "1".into(),
             },
-            target_kind: "lib".into(),
+            target_kind: super::TargetKind::Lib,
             target_name: "subject".into(),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),

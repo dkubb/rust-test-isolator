@@ -22,6 +22,7 @@ pub(crate) fn cases(cases: u32) -> Config {
 
 use super::{Edit, Supervision, diagnostic, inventory, runner};
 use crate::mutation::{Candidate, Challenge};
+use crate::workspace::TargetKind;
 use serde_json::{Value, json};
 use std::{
     env::current_exe,
@@ -72,7 +73,7 @@ pub(crate) fn challenge(name: &str) -> Challenge {
             replacement: ">=".into(),
         },
         target_name: "demo".into(),
-        target_kind: "lib".into(),
+        target_kind: TargetKind::Lib,
         unit_prefixes: Vec::new(),
         property_prefixes: Vec::new(),
     }

@@ -2,6 +2,7 @@
 
 use super::compiler::type_rejection;
 use super::{Campaign, Challenge, diagnostic, receipt};
+use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -197,14 +198,18 @@ fn build(
         &item.candidate.package,
         "--message-format=json",
     ]);
-    match item.target_kind.as_str() {
-        "lib" | "proc-macro" | "rlib" | "staticlib" | "cdylib" | "dylib" => {
+    match item.target_kind {
+        TargetKind::Lib
+        | TargetKind::ProcMacro
+        | TargetKind::Rlib
+        | TargetKind::Staticlib
+        | TargetKind::Cdylib
+        | TargetKind::Dylib => {
             command.arg("--lib");
         }
-        "bin" => {
+        TargetKind::Bin => {
             command.args(["--bin", &item.target_name]);
         }
-        kind => bail!("unsupported Cargo target kind {kind}"),
     }
     if !matches!(mode, Mode::StrictOriginal) {
         command.args(["--", "--cap-lints", "allow"]);
@@ -251,7 +256,7 @@ fn build(
                 && record
                     .pointer("/target/kind")
                     .and_then(Value::as_array)
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == &item.target_kind))
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))
         })
         .filter(|record| record.get("executable").and_then(Value::as_str).is_some());
     let artifact = artifacts
@@ -720,7 +725,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 replacement: "b".into(),
             },
             target_name: "chosen".into(),
-            target_kind: "cdylib".into(),
+            target_kind: super::TargetKind::Cdylib,
             unit_prefixes: vec![format!("tests::{owner}::")],
             property_prefixes: vec![format!("proptests::{owner}::")],
         };
