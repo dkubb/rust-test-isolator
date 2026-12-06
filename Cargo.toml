@@ -30,10 +30,12 @@ rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+vs = { git = "https://github.com/dkubb/vs.git", rev = "2d96a54987b33107fc831cd665300c01be5f364f", default-features = false, features = ["hex", "serde"] }
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+vs = { git = "https://github.com/dkubb/vs.git", rev = "2d96a54987b33107fc831cd665300c01be5f364f", default-features = false, features = ["proptest"] }
 
 [workspace]
 

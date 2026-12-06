@@ -1,5 +1,10 @@
 //! Decision rules for Rust Test Isolator.
 
+#![expect(
+    unused_crate_dependencies,
+    reason = "vs dependency is integrated in the next commit"
+)]
+
 pub mod artifacts;
 pub mod checkout;
 pub mod discovery;
