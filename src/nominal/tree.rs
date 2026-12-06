@@ -1,49 +1,50 @@
 //! Canonical Git object names for compiler evidence.
 
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use vs::{HexFixedLower, Or, Rule as _, StringError, refinement};
 
-/// A full lowercase Git tree object ID in either supported repository format.
-#[derive(Serialize)]
-pub(super) struct GitTreeId(String);
+/// Canonical Git object ID rule accepting 40-char SHA-1 or 64-char SHA-256 lowercase hex.
+type GitObjectIdRule = Or<HexFixedLower<40>, HexFixedLower<64>>;
 
-impl GitTreeId {
-    /// Parse a full lowercase Git tree object ID in either supported repository format.
-    pub(super) fn parse(value: String) -> Result<Self, &'static str> {
-        if valid_object_id(&value) {
-            Ok(Self(value))
-        } else {
-            Err("invalid parent evidence tree ID")
-        }
-    }
-}
+refinement! {
+    /// A full lowercase Git tree object ID in either supported repository format.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub(super) GitTreeId: String, GitObjectIdRule;
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "use Serde's default deserialize_in_place implementation"
-)]
-impl<'de> Deserialize<'de> for GitTreeId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Self::parse(value).map_err(D::Error::custom)
+    /// Rejection when an input is not a canonical 40- or 64-character lowercase hex Git object ID.
+    #[derive(Clone, Copy)]
+    error [StringError; 2] => pub(super) GitTreeIdError {
+        /// Input length is neither 40 (SHA-1) nor 64 (SHA-256) bytes.
+        [StringError::BadHexLength { actual }, StringError::BadHexLength { .. }] => BadLength {
+            /// Observed UTF-8 byte length.
+            actual: usize,
+        }: "invalid parent evidence tree ID length {actual}",
+        /// Input has a valid length but contains a non-lowercase-hex character.
+        [StringError::BadChar { offset }, StringError::BadHexLength { .. }]
+        | [StringError::BadHexLength { .. }, StringError::BadChar { offset }] => BadChar {
+            /// UTF-8 byte offset of the offending character.
+            offset: usize,
+        }: "invalid parent evidence tree ID character at byte offset {offset}",
+        unreachable [StringError::BadChar { .. }, StringError::BadChar { .. }]
+            | [
+                StringError::ByteLenOutOfRange { .. }
+                | StringError::CharCountOutOfRange { .. }
+                | StringError::Empty
+                | StringError::BadFirstChar,
+                _,
+            ]
+            | [
+                _,
+                StringError::ByteLenOutOfRange { .. }
+                | StringError::CharCountOutOfRange { .. }
+                | StringError::Empty
+                | StringError::BadFirstChar,
+            ],
     }
 }
 
 /// Validate the full lowercase hex spelling shared by SHA-1 and SHA-256 Git objects.
 pub(super) fn valid_object_id(identity: &str) -> bool {
-    matches!(identity.len(), 40 | 64)
-        && identity
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
-impl AsRef<str> for GitTreeId {
-    /// View the canonical object ID without exposing the stored string.
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
+    GitObjectIdRule::accepts(identity)
 }
 
 #[cfg(test)]
@@ -52,66 +53,50 @@ mod test_support {
         clippy::expect_used,
         reason = "fixture IDs must round-trip through JSON and AsRef"
     )]
-    use super::GitTreeId;
+    use super::{GitTreeId, GitTreeIdError};
     use serde_json::{from_value, json, to_value};
 
     /// Exercise canonical tree-ID parsing, deserialization, and reference projection.
     pub(super) fn check_tree_id(valid: &str) {
-        let parsed = GitTreeId::parse(valid.to_owned()).expect("valid tree ID");
-        assert_eq!(parsed.as_ref(), valid);
+        let parsed = GitTreeId::try_new(valid.to_owned()).expect("valid tree ID");
+        assert_eq!(parsed.as_inner(), valid);
         assert_eq!(to_value(&parsed).expect("serialize tree ID"), json!(valid));
         let decoded: GitTreeId = from_value(json!(valid)).expect("deserialize tree ID");
-        assert_eq!(decoded.as_ref(), valid);
-        for invalid in [
-            "wrong-tree".to_owned(),
-            "A".repeat(40),
-            "g".repeat(64),
-            "a".repeat(39),
-            "0".repeat(41),
-            "f".repeat(65),
+        assert_eq!(decoded.as_inner(), valid);
+        for (invalid, expected) in [
+            (
+                "wrong-tree".to_owned(),
+                GitTreeIdError::BadLength { actual: 10 },
+            ),
+            ("A".repeat(40), GitTreeIdError::BadChar { offset: 0 }),
+            ("g".repeat(64), GitTreeIdError::BadChar { offset: 0 }),
+            ("a".repeat(39), GitTreeIdError::BadLength { actual: 39 }),
+            ("0".repeat(41), GitTreeIdError::BadLength { actual: 41 }),
+            ("f".repeat(65), GitTreeIdError::BadLength { actual: 65 }),
         ] {
-            assert!(GitTreeId::parse(invalid.clone()).is_err());
-            assert!(from_value::<GitTreeId>(json!(invalid)).is_err());
+            assert_eq!(
+                GitTreeId::try_new(invalid.clone()).expect_err("invalid tree ID"),
+                expected
+            );
+            assert_eq!(
+                from_value::<GitTreeId>(json!(invalid))
+                    .expect_err("invalid JSON tree ID")
+                    .to_string(),
+                expected.to_string()
+            );
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    mod git_tree_id {
-        use super::super::test_support::check_tree_id;
-
-        mod as_ref {
-            mod str {
-                use super::super::check_tree_id;
-                #[test]
-                fn projects_sha1_and_sha256_ids() {
-                    check_tree_id(&"0".repeat(40));
-                    check_tree_id(&"f".repeat(64));
-                }
-            }
-        }
-        mod deserialize {
-            use super::check_tree_id;
-            #[test]
-            fn accepts_only_canonical_lowercase_hex_ids() {
-                check_tree_id(&"0".repeat(40));
-                check_tree_id(&"f".repeat(64));
-            }
-        }
-        mod parse {
-            use super::check_tree_id;
-            #[test]
-            fn accepts_only_canonical_lowercase_hex_ids() {
-                check_tree_id(&"0".repeat(40));
-                check_tree_id(&"f".repeat(64));
-            }
-        }
-    }
     mod valid_object_id {
+        use super::super::test_support::check_tree_id;
         use super::super::valid_object_id;
         #[test]
         fn accepts_only_canonical_sha1_and_sha256_ids() {
+            check_tree_id(&"0".repeat(40));
+            check_tree_id(&"f".repeat(64));
             assert!(valid_object_id(&"0".repeat(40)));
             assert!(valid_object_id(&"f".repeat(64)));
             assert!(!valid_object_id(&"A".repeat(40)));
@@ -123,60 +108,22 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
-    mod git_tree_id {
-        use super::super::test_support::check_tree_id;
-        use crate::nominal::test_support::cases;
-
-        mod as_ref {
-            mod str {
-                use super::super::{cases, check_tree_id};
-                use proptest::prelude::*;
-                proptest! {
-                    #![proptest_config(cases())]
-                    #[test]
-                    fn projects_generated_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
-                        check_tree_id(&sha1);
-                        check_tree_id(&sha256);
-                    }
-                }
-            }
-        }
-        mod deserialize {
-            use super::{cases, check_tree_id};
-            use proptest::prelude::*;
-            proptest! {
-                #![proptest_config(cases())]
-                #[test]
-                fn accepts_only_generated_canonical_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
-                    check_tree_id(&sha1);
-                    check_tree_id(&sha256);
-                }
-            }
-        }
-        mod parse {
-            use super::{cases, check_tree_id};
-            use proptest::prelude::*;
-            proptest! {
-                #![proptest_config(cases())]
-                #[test]
-                fn accepts_only_generated_canonical_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
-                    check_tree_id(&sha1);
-                    check_tree_id(&sha256);
-                }
-            }
-        }
-    }
     mod valid_object_id {
-        use super::super::valid_object_id;
+        use super::super::test_support::check_tree_id;
+        use super::super::{GitTreeId, valid_object_id};
         use crate::nominal::test_support::cases;
         use proptest::prelude::*;
         proptest! {
             #![proptest_config(cases())]
             #[test]
-            fn accepts_only_generated_canonical_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
+            fn accepts_only_generated_canonical_ids(generated in any::<GitTreeId>(), sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
                 let oversized = format!("{sha1}0");
                 let upper = format!("A{}", sha1.get(1..).unwrap_or(""));
                 let non_hex = format!("g{}", sha256.get(1..).unwrap_or(""));
+                check_tree_id(generated.as_inner());
+                check_tree_id(&sha1);
+                check_tree_id(&sha256);
+                prop_assert!(valid_object_id(generated.as_inner()));
                 prop_assert!(valid_object_id(&sha1));
                 prop_assert!(valid_object_id(&sha256));
                 prop_assert!(!valid_object_id(&oversized));

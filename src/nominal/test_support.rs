@@ -138,7 +138,7 @@ pub(super) fn receipt(name: &str, word: &str) {
     let value = object(&root, &id).expect("receipt object");
     let mut receipt: Receipt = serde_json::from_slice(&value).expect("receipt");
     let checkout = Checkout::capture(&root, &root.join("target"), &[]).expect("checkout");
-    assert_eq!(receipt.tree.as_ref(), checkout.tree());
+    assert_eq!(receipt.tree.as_inner(), checkout.tree());
     contents(&root, &receipt);
     assert_eq!(
         receipt
@@ -205,7 +205,7 @@ pub(super) fn receipt(name: &str, word: &str) {
         .to_string()
         .contains("normalized")
     );
-    let wrong = GitTreeId::parse("0".repeat(checkout.tree().len())).expect("valid tree spelling");
+    let wrong = GitTreeId::try_new("0".repeat(checkout.tree().len())).expect("valid tree spelling");
     let initial = replace(&mut receipt.tree, wrong);
     let invalid =
         store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");

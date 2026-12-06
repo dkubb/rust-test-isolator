@@ -720,7 +720,7 @@ pub fn capture(directory: &Path) -> Result<String> {
         "compiler or configuration changed during parent capture"
     );
     let receipt = Receipt {
-        tree: GitTreeId::parse(head).map_err(anyhow::Error::msg)?,
+        tree: GitTreeId::try_new(head)?,
         configuration: original_configuration,
         project: store(&root, &raw)?,
         expansions,
@@ -802,7 +802,7 @@ fn enforced(
     })?;
     let receipt: Receipt = serde_json::from_slice(&object(root, id)?)?;
     ensure!(
-        receipt.tree.as_ref() == before,
+        receipt.tree.as_inner() == &before,
         "parent evidence refers to a different source tree"
     );
     let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
