@@ -632,13 +632,21 @@ fn qualify_manifests(
             .is_some_and(|name| name == "Cargo.toml")
     }) {
         let parent = change.path.parent().context("manifest has no directory")?;
-        let manifest = root.join(&change.path);
-        let package = project["packages"]
-            .as_array()
-            .and_then(|packages| {
-                packages.iter().find(|entry| {
-                    entry["manifest_path"].as_str().map(Path::new) == Some(manifest.as_path())
-                })
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        let expected_manifest = adapter(normalize_relative(&change.path, true, &change.path))?;
+        let package = adapter(workspace_member_packages(project))?
+            .into_iter()
+            .find(|entry| {
+                entry["manifest_path"]
+                    .as_str()
+                    .map(Path::new)
+                    .and_then(|declared| {
+                        workspace_relative(root, &canonical, declared)
+                            .and_then(|relative| normalize_relative(relative, true, declared))
+                            .ok()
+                    })
+                    .as_deref()
+                    == Some(expected_manifest.as_path())
             })
             .and_then(|entry| entry["name"].as_str());
         let in_package: Vec<_> = owners
