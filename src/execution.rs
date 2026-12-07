@@ -124,7 +124,7 @@ where
         .args(["--in-place", "--jobs", "1"]);
     for item in selected {
         let candidate = &item.candidate;
-        candidate.validate().map_err(anyhow::Error::msg)?;
+        let substitution = candidate.substitution().map_err(anyhow::Error::msg)?;
         ensure!(
             !directory
                 .join(format!("{}.json", candidate.id))
@@ -134,12 +134,9 @@ where
         );
         command.arg(format!("--mutant={}", candidate.id));
         edits.push(Edit {
-            id: candidate.id.as_inner().clone(),
+            id: candidate.id.clone(),
             path: candidate.file.clone(),
-            start: candidate.start,
-            end: candidate.end,
-            original: candidate.original.as_bytes().to_vec(),
-            replacement: candidate.replacement.as_bytes().to_vec(),
+            substitution,
         });
     }
     fs::write(

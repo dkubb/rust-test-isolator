@@ -139,6 +139,59 @@ vs::record! {
     }
 }
 
+vs::record! {
+    /// Non-empty, non-trivial byte substitution (`end - start == original.len()` and `original != replacement`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SourceSubstitution {
+        /// Half-open byte range replaced in the source file.
+        span: EditSpan,
+        /// Exact original bytes expected across `span`.
+        original: Vec<u8>,
+        /// Replacement bytes differing from `original`.
+        replacement: Vec<u8>,
+    }
+
+    exec_rule(span, original, replacement) {
+        if vs::VerifiedEq::verified_eq(original, replacement) {
+            Err(SourceSubstitutionError::Unchanged)
+        } else if span.end().checked_sub(*span.start()) == Some(original.len()) {
+            Ok(())
+        } else {
+            Err(SourceSubstitutionError::WidthMismatch)
+        }
+    }
+
+    spec_rule(span, original, replacement) {
+        if original == replacement {
+            Err(SourceSubstitutionError::Unchanged)
+        } else if span.1 - span.0 == original.len() as vstd::prelude::int {
+            Ok(())
+        } else {
+            Err(SourceSubstitutionError::WidthMismatch)
+        }
+    }
+
+    proof_equiv(span, original, replacement) {
+        span.lemma_wf();
+        let _ = (original, replacement);
+    }
+
+    verified(Clone, Eq)
+
+    /// Rejection when a byte substitution leaves source unchanged or disagrees with its span width.
+    #[derive(Clone, Copy)]
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "a source substitution fails only on unchanged bytes or span width mismatch"
+    )]
+    error SourceSubstitutionError {
+        /// Original and replacement bytes are identical.
+        Unchanged => "substitution leaves source unchanged",
+        /// Original byte length does not equal `span.end - span.start`.
+        WidthMismatch => "substitution original byte length disagrees with edit span width",
+    }
+}
+
 ::vstd::prelude::verus! {
     impl EditSpan {
         /// Byte offsets of the range, in inclusive-start, exclusive-end order.

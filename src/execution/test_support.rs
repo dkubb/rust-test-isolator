@@ -71,11 +71,16 @@ pub(super) fn results(name: &str) {
             assert_eq!(edits.len(), 1);
             let edit = edits.first().expect("declared edit");
             assert_eq!(
-                (&edit.id, &edit.path, edit.start, edit.end),
-                (item.candidate.id.as_inner(), &item.candidate.file, 1, 2)
+                (
+                    &edit.id,
+                    &edit.path,
+                    *edit.substitution.span().start(),
+                    *edit.substitution.span().end()
+                ),
+                (&item.candidate.id, &item.candidate.file, 1, 2)
             );
-            assert_eq!(edit.original, b">");
-            assert_eq!(edit.replacement, b">=");
+            assert_eq!(edit.substitution.original().as_slice(), b">");
+            assert_eq!(edit.substitution.replacement().as_slice(), b">=");
             let ctx: Campaign =
                 serde_json::from_slice(&fs::read(folder.join("campaign.json")).expect("context"))
                     .expect("parse context");

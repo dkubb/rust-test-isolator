@@ -97,6 +97,39 @@ pub struct Challenge {
 }
 
 impl Candidate {
+    /// Build the verified byte substitution described by this candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
+    #[inline]
+    pub fn substitution(&self) -> Result<crate::SourceSubstitution, String> {
+        let Some(span) =
+            crate::EditSpan::new_for_original(self.start, self.end, self.original.len())
+        else {
+            return Err(format!(
+                "invalid byte span {}..{} for {}",
+                self.start, self.end, self.id
+            ));
+        };
+        crate::SourceSubstitution::try_new(
+            span,
+            self.original.as_bytes().to_vec(),
+            self.replacement.as_bytes().to_vec(),
+        )
+        .map_err(|error| match error {
+            crate::SourceSubstitutionError::Unchanged => {
+                format!("mutation {} leaves source unchanged", self.id)
+            }
+            crate::SourceSubstitutionError::WidthMismatch => {
+                format!(
+                    "invalid byte span {}..{} for {}",
+                    self.start, self.end, self.id
+                )
+            }
+        })
+    }
+
     /// Confirm that this substitution can be passed to the in-place runner.
     ///
     /// # Errors
@@ -104,17 +137,7 @@ impl Candidate {
     /// Returns an error for a byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
     #[inline]
     pub fn validate(&self) -> Result<crate::EditSpan, String> {
-        if self.original == self.replacement {
-            return Err(format!("mutation {} leaves source unchanged", self.id));
-        }
-        crate::EditSpan::new_for_original(self.start, self.end, self.original.len()).ok_or_else(
-            || {
-                format!(
-                    "invalid byte span {}..{} for {}",
-                    self.start, self.end, self.id
-                )
-            },
-        )
+        self.substitution().map(|substitution| *substitution.span())
     }
 }
 

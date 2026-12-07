@@ -5,6 +5,8 @@
 )]
 
 use super::InputPaths;
+use crate::mutation::MutantId;
+use crate::{EditSpan, SourceSubstitution};
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -504,18 +506,21 @@ pub(super) fn command(name: &str) {
     assert_eq!(output.status.code(), Some("7".parse().expect("exit code")));
     assert_eq!(output.stdout, name.as_bytes());
     assert_eq!(output.stderr, b"trouble");
+    let mutant_id = name.replace(' ', "-");
     let edit = super::Edit {
-        id: name.to_owned(),
+        id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
         path: PathBuf::from("input"),
-        start: 0,
-        end: 8,
-        original: b"original".to_vec(),
-        replacement: b"mutated".to_vec(),
+        substitution: SourceSubstitution::try_new(
+            EditSpan::try_new(0, 8).expect("valid span"),
+            b"original".to_vec(),
+            b"mutated".to_vec(),
+        )
+        .expect("valid fixture substitution"),
     };
     let mut runner = super::campaign::test_support::invoke("omit-restore");
     runner
         .current_dir(&fixture.paths.root)
-        .env("RTI_TEST_MUTANT", name);
+        .env("RTI_TEST_MUTANT", &mutant_id);
     let failed = snapshot
         .run(&mut runner, &[edit])
         .expect_err("runner omitted restoration");
@@ -524,7 +529,7 @@ pub(super) fn command(name: &str) {
         fs::read(fixture.paths.root.join("input")).expect("remaining mutant"),
         b"mutated"
     );
-    assert!(failed.contains(name));
+    assert!(failed.contains(&mutant_id));
     assert_eq!(
         snapshot.check().expect_err("failed session stays terminal"),
         failed
@@ -549,18 +554,21 @@ fn foreign_write(name: &str) {
     let snapshot = checkout(&fixture);
     let backup = "target/verus-mutants/in-place-original.json";
     fixture.write(backup, b"recovery information");
+    let mutant_id = name.replace(' ', "-");
     let edit = super::Edit {
-        id: name.to_owned(),
+        id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
         path: PathBuf::from("input"),
-        start: 0,
-        end: 8,
-        original: b"original".to_vec(),
-        replacement: b"mutated".to_vec(),
+        substitution: SourceSubstitution::try_new(
+            EditSpan::try_new(0, 8).expect("valid span"),
+            b"original".to_vec(),
+            b"mutated".to_vec(),
+        )
+        .expect("valid fixture substitution"),
     };
     let mut runner = super::campaign::test_support::invoke("foreign");
     runner
         .current_dir(&fixture.paths.root)
-        .env("RTI_TEST_MUTANT", name);
+        .env("RTI_TEST_MUTANT", &mutant_id);
     let failed = snapshot
         .run(&mut runner, &[edit])
         .expect_err("runner wrote an unauthorized file");

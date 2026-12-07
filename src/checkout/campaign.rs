@@ -415,13 +415,12 @@ impl Active<'_> {
 fn prepared<'source>(checkout: &Checkout, edit: &'source Edit) -> Result<Active<'source>, String> {
     let original = git::blob(checkout.root(), checkout.tree(), &edit.path)?
         .ok_or("missing captured source for mutation")?;
-    if original.get(edit.start..edit.end) != Some(edit.original.as_slice())
-        || edit.original == edit.replacement
-    {
+    let range = edit.substitution.span().range();
+    if original.get(range.clone()) != Some(edit.substitution.original().as_slice()) {
         return Err(format!("invalid edit span or bytes for {}", edit.id));
     }
     let mut mutated = original.clone();
-    mutated.splice(edit.start..edit.end, edit.replacement.iter().copied());
+    mutated.splice(range, edit.substitution.replacement().iter().copied());
     let metadata = fs::symlink_metadata(checkout.root().join(&edit.path)).map_err(error)?;
     let active = Active {
         edit,
@@ -465,7 +464,7 @@ impl Campaign<'_> {
                 let active = self
                     .active
                     .as_mut()
-                    .filter(|active| active.edit.id == id)
+                    .filter(|active| active.edit.id.as_inner() == id)
                     .ok_or_else(|| format!("unexpected {phase} for {id}"))?;
                 let file = active.edit.path.as_path();
                 let milestone = match phase {
@@ -700,13 +699,12 @@ pub(super) fn run(
         .map_err(error)?;
     let mut pending = BTreeMap::new();
     for edit in edits {
-        if edit.id.is_empty()
-            || !edit
-                .path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_)))
+        if !edit
+            .path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
             || checkout.paths.optional(&edit.path)
-            || pending.insert(edit.id.as_str(), edit).is_some()
+            || pending.insert(edit.id.as_inner().as_str(), edit).is_some()
         {
             return Err(format!("invalid or duplicate mutation {}", edit.id));
         }
@@ -800,6 +798,8 @@ pub(super) mod test_support {
         arm_interrupts, env, fs, interruption, lifecycle_callback, prepared, run, thread,
     };
     use crate::checkout::test_support::{Fixture, checkout};
+    use crate::mutation::MutantId;
+    use crate::{EditSpan, SourceSubstitution, SourceSubstitutionError};
     use std::io::{Read as _, Write as _};
     use std::os::fd::OwnedFd;
     use std::path::Path;
@@ -807,6 +807,27 @@ pub(super) mod test_support {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use std::{io::ErrorKind, process, ptr, slice};
+
+    /// Construct a valid fixture edit from primitive span and byte slices.
+    fn fixture_edit(
+        name: &str,
+        path: &str,
+        start: usize,
+        end: usize,
+        original: &[u8],
+        replacement: &[u8],
+    ) -> Edit {
+        Edit {
+            id: MutantId::try_new(name.to_owned()).expect("valid fixture mutant ID"),
+            path: path.into(),
+            substitution: SourceSubstitution::try_new(
+                EditSpan::try_new(start, end).expect("valid fixture span"),
+                original.to_vec(),
+                replacement.to_vec(),
+            )
+            .expect("valid fixture substitution"),
+        }
+    }
 
     /// Spawn this exact test in an isolated process to drive signal and mutation fixtures.
     pub(in crate::checkout) fn invoke(mode: &str) -> Command {
@@ -1153,14 +1174,7 @@ pub(super) mod test_support {
                 .current_dir(&fixture.paths.root)
                 .env("RTI_TEST_DESCENDANT", socket)
                 .env("RTI_TEST_MUTANT", name);
-            let edit = Edit {
-                id: name.to_owned(),
-                path: "input".into(),
-                start: 0,
-                end: 1,
-                original: vec![0],
-                replacement: vec![1],
-            };
+            let edit = fixture_edit(name, "input", 0, 1, &[0], &[1]);
             let edits = if scenario == "foreign-child" {
                 slice::from_ref(&edit)
             } else {
@@ -1253,14 +1267,7 @@ pub(super) mod test_support {
         fixture.write("input", b"original");
         fixture.write("replacement", name.as_bytes());
         let checkout = checkout(&fixture);
-        let edit = Edit {
-            id: name.into(),
-            path: "input".into(),
-            start: 0,
-            end: 8,
-            original: b"original".to_vec(),
-            replacement: name.as_bytes().to_vec(),
-        };
+        let edit = fixture_edit(name, "input", 0, 8, b"original", name.as_bytes());
         let mut active = prepared(&checkout, &edit).expect("prepare recovery witness");
         let input = fixture.paths.root.join("input");
         let replacement = fixture.paths.root.join("replacement");
@@ -1338,14 +1345,7 @@ pub(super) mod test_support {
         let fixture = Fixture::create();
         fixture.write("nested/input", b"original");
         let checkout = checkout(&fixture);
-        let edit = Edit {
-            id: name.into(),
-            path: "nested/input".into(),
-            start: 0,
-            end: 8,
-            original: b"original".to_vec(),
-            replacement: name.as_bytes().to_vec(),
-        };
+        let edit = fixture_edit(name, "nested/input", 0, 8, b"original", name.as_bytes());
         let active = prepared(&checkout, &edit).expect("prepare nested witness");
         let replacement = fixture.paths.root.join("target/replacement");
         fs::write(&replacement, b"original").expect("same-byte replacement");
@@ -1490,6 +1490,26 @@ pub(super) mod test_support {
         check_scenarios(name);
     }
 
+    /// Verify smart-constructor rejections for invalid byte substitutions.
+    fn check_substitution_rejections() {
+        assert_eq!(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(0, 9).expect("valid span"),
+                b"original".to_vec(),
+                b"mutated".to_vec(),
+            ),
+            Err(SourceSubstitutionError::WidthMismatch)
+        );
+        assert_eq!(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(0, 8).expect("valid span"),
+                b"original".to_vec(),
+                b"original".to_vec(),
+            ),
+            Err(SourceSubstitutionError::Unchanged)
+        );
+    }
+
     /// Evaluate each runner outcome against a fresh checkout.
     fn check_scenarios(name: &str) {
         for (scenario, expected) in [
@@ -1509,14 +1529,7 @@ pub(super) mod test_support {
             let fixture = Fixture::create();
             fixture.write("input", b"original");
             let snapshot = checkout(&fixture);
-            let mut edit = Edit {
-                id: name.to_owned(),
-                path: "input".into(),
-                start: 0,
-                end: 8,
-                original: b"original".to_vec(),
-                replacement: b"mutated".to_vec(),
-            };
+            let mut edit = fixture_edit(name, "input", 0, 8, b"original", b"mutated");
             let journal_dir = fixture.paths.root.join("target/campaign-journal");
             if scenario == "valid" {
                 fs::create_dir_all(&journal_dir).expect("create run directory");
@@ -1557,24 +1570,20 @@ pub(super) mod test_support {
                         .expect_err("output path")
                         .contains("invalid")
                 );
-                edit.path = Path::new("input").to_owned();
-                edit.end = 9;
+                let out_of_bounds = fixture_edit(name, "input", 0, 9, b"original!", b"mutated");
                 assert!(
-                    run_one(slice::from_ref(&edit))
+                    run_one(slice::from_ref(&out_of_bounds))
                         .expect_err("invalid original span")
                         .contains("span")
                 );
-                edit.end = 8;
-                edit.replacement = b"original".to_vec();
+                check_substitution_rejections();
+                let duplicate = [
+                    fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
+                    fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
+                ];
                 assert!(
-                    run_one(slice::from_ref(&edit))
-                        .expect_err("empty mutation")
-                        .contains("span")
-                );
-                edit.id.clear();
-                assert!(
-                    run_one(slice::from_ref(&edit))
-                        .expect_err("missing identity")
+                    run_one(&duplicate)
+                        .expect_err("duplicate identity")
                         .contains("invalid")
                 );
             } else {
@@ -1626,7 +1635,7 @@ mod tests {
         /// Exercise the fixed boundary values.
         #[test]
         fn enforces_its_contract() {
-            super::super::test_support::protocol("file with spaces");
+            super::super::test_support::protocol("mutant-with-hyphens");
         }
     }
 }

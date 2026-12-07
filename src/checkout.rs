@@ -35,6 +35,8 @@ mod oid;
 mod test_support;
 mod watch;
 
+use crate::SourceSubstitution;
+use crate::mutation::MutantId;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Display};
 use std::fs;
@@ -193,17 +195,11 @@ impl Comparison<'_> {
 )]
 pub struct Edit {
     /// Exact ID from the native mutation inventory.
-    pub id: String,
+    pub id: MutantId,
     /// Repository-relative path named by that inventory.
     pub path: PathBuf,
-    /// Inclusive byte offset of the original expression.
-    pub start: usize,
-    /// Exclusive byte offset of the original expression.
-    pub end: usize,
-    /// Expected expression bytes between the two offsets.
-    pub original: Vec<u8>,
-    /// Bytes to substitute at that span.
-    pub replacement: Vec<u8>,
+    /// Verified non-empty, non-trivial byte substitution at the edit span.
+    pub substitution: SourceSubstitution,
 }
 
 /// Resolve an existing Cargo cache, including a new suffix underneath a real directory.
