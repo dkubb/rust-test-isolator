@@ -25,32 +25,32 @@ pub struct Journal {
     identity: events::Identity,
 }
 
-/// The outcome of a completed unit test run against one mutant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "completed runs have two possible outcomes"
-)]
-pub enum UnitOutcome {
-    /// The suite killed the mutant.
-    Killed,
-    /// The mutant survived the suite.
-    Survived,
+vs::closed_set! {
+    /// The outcome of a completed unit test run against one mutant.
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "completed runs have two possible outcomes"
+    )]
+    pub enum UnitOutcome {
+        /// The suite killed the mutant.
+        Killed = "killed",
+        /// The mutant survived the suite.
+        Survived = "survived",
+    }
 }
 
-/// The outcome of a completed property test run against one mutant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "completed runs have two possible outcomes"
-)]
-pub enum PropertyOutcome {
-    /// The suite killed the mutant.
-    Killed,
-    /// The mutant survived the suite.
-    Survived,
+vs::closed_set! {
+    /// The outcome of a completed property test run against one mutant.
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "completed runs have two possible outcomes"
+    )]
+    pub enum PropertyOutcome {
+        /// The suite killed the mutant.
+        Killed = "killed",
+        /// The mutant survived the suite.
+        Survived = "survived",
+    }
 }
 
 /// Evidence collected against one mutation on one source tree.
@@ -166,16 +166,6 @@ vstd::prelude::verus! {
         }
     }
 
-    /// Exposes the runtime `UnitOutcome` variants to the proof.
-    #[expect(dead_code, missing_copy_implementations, missing_debug_implementations, reason = "Verus requires a public proxy and disallows runtime trait implementations on it")]
-    #[verifier::external_type_specification]
-    #[doc(hidden)]
-    pub struct ExUnitOutcome(UnitOutcome);
-    /// Exposes the runtime `PropertyOutcome` variants to the proof.
-    #[expect(dead_code, missing_copy_implementations, missing_debug_implementations, reason = "Verus requires a public proxy and disallows runtime trait implementations on it")]
-    #[verifier::external_type_specification]
-    #[doc(hidden)]
-    pub struct ExPropertyOutcome(PropertyOutcome);
     /// Exposes the runtime `CheckEvidence` variants to the proof.
     #[expect(dead_code, missing_copy_implementations, missing_debug_implementations, reason = "Verus requires a public proxy and disallows runtime trait implementations on it")]
     #[verifier::external_type_specification]

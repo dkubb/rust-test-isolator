@@ -1,6 +1,7 @@
 //! Attribute compiler type errors to the precise expression introduced by a mutation.
 
 use super::Challenge;
+use super::harness::PackageId;
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -40,7 +41,7 @@ pub(super) fn type_rejection(
     root: &Path,
     item: &Challenge,
     records: &[Value],
-    selected_package: impl FnOnce() -> Result<String>,
+    selected_package: impl FnOnce() -> Result<PackageId>,
 ) -> Result<Option<Value>> {
     let candidate = &item.candidate;
     let file = root.join(&candidate.file);
@@ -136,7 +137,7 @@ pub(super) fn type_rejection(
     let Some(diagnostic_owner) = owner else {
         return Ok(None);
     };
-    Ok((diagnostic_owner == selected_package()?).then(|| json!(evidence)))
+    Ok((diagnostic_owner == selected_package()?.as_inner()).then(|| json!(evidence)))
 }
 
 #[cfg(test)]
@@ -146,7 +147,7 @@ mod test_support {
         reason = "failed fixture setup or execution must fail this test"
     )]
     //! Exercise the boundary between compiler diagnostics and mutation verdicts.
-    use super::{Path, Value, json, type_rejection};
+    use super::{PackageId, Path, Value, json, type_rejection};
     use crate::execution::{Candidate, Challenge};
     use crate::mutation::{MutantId, MutationCampaign};
     use crate::workspace::TargetKind;
@@ -160,7 +161,8 @@ mod test_support {
     )]
     #[expect(clippy::expect_used, reason = "the fixture has a package ID")]
     fn rejects_malformed_records(root: &Path, item: &Challenge, record: &Value) {
-        let package = || Ok("member".to_owned());
+        let package =
+            || Ok(PackageId::try_new("member".to_owned()).expect("valid fixture package ID"));
         for malformed in [
             json!({}),
             json!({"reason":false}),
@@ -227,7 +229,7 @@ mod test_support {
         collision["manifest_path"] = json!(member.join("Cargo.toml"));
         let from_workspace = |sample: &Value| {
             type_rejection(workspace, item, slice::from_ref(sample), || {
-                Ok("member".to_owned())
+                Ok(PackageId::try_new("member".to_owned()).expect("valid fixture package ID"))
             })
             .expect("workspace diagnostic")
             .is_some()
@@ -277,9 +279,11 @@ mod test_support {
             "package_id":"member","target":{"name":"member","kind":["lib"]},"message":{"level":"error","code":{"code":"E0308"},"message":"type mismatch",
             "spans":[{"expansion":null,"is_primary":true,"file_name":"src/lib.rs","byte_start":start,"byte_end":end}]}});
         let rejected = |rows: &[Value]| {
-            type_rejection(root, &item, rows, || Ok("member".to_owned()))
-                .expect("well-formed challenge")
-                .is_some()
+            type_rejection(root, &item, rows, || {
+                Ok(PackageId::try_new("member".to_owned()).expect("valid fixture package ID"))
+            })
+            .expect("well-formed challenge")
+            .is_some()
         };
         assert!(!rejected(&[]));
         rejects_malformed_records(root, &item, &record);

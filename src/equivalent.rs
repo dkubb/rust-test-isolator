@@ -30,6 +30,35 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use vs::primitive::AsciiLowercase;
+use vs::{And, AsciiDigit, CharEither, EachChar, NonEmpty, StringError, char_literal};
+
+/// Snake-case lint identifier grammar (`[a-z0-9_]+`).
+type LintSegmentRule =
+    And<NonEmpty, EachChar<CharEither<AsciiLowercase, CharEither<AsciiDigit, char_literal!('_')>>>>;
+
+vs::refinement! {
+    /// Non-empty snake-case lint name segment accepted for Clippy or Dylint policy rules.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    LintSegment: String, LintSegmentRule;
+    impl Display;
+
+    /// Rejection when a lint name segment is empty or contains a character outside `[a-z0-9_]`.
+    #[derive(Clone, Copy)]
+    error StringError => LintSegmentError {
+        /// Lint name is empty.
+        StringError::Empty => Empty: "policy lint name must not be empty",
+        /// Lint name contains an unsupported character.
+        StringError::BadChar { offset } => BadChar {
+            /// UTF-8 byte offset of the offending character.
+            offset: usize,
+        }: "policy lint name contains unsupported character at byte offset {offset}",
+        unreachable StringError::ByteLenOutOfRange { .. }
+            | StringError::CharCountOutOfRange { .. }
+            | StringError::BadFirstChar
+            | StringError::BadHexLength { .. },
+    }
+}
 
 /// Repository policy entries accepted by the project reviewers.
 const CONFIG: &str = ".rti-equivalents.toml";
@@ -194,13 +223,7 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation> {
                 .context("expected a named Clippy lint")?,
         )
     };
-    ensure!(
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
-        "invalid policy lint name"
-    );
+    let _segment = LintSegment::try_new(name.to_owned()).context("invalid policy lint name")?;
     args.extend([
         "--locked",
         "--message-format=json",

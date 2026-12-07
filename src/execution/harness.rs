@@ -138,8 +138,25 @@ enum Mode {
     TestMutant,
 }
 
+vs::closed_set! {
+    /// Independent test suite class executed against each mutant.
+    enum SuiteClass {
+        /// Boundary unit test suite.
+        Unit = "unit",
+        /// Property-based test suite.
+        Property = "property",
+    }
+}
+
+vs::refinement! {
+    /// Non-empty Cargo package specification ID reported by `cargo pkgid`.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub(super) PackageId: String, vs::NonEmpty;
+    impl Display;
+}
+
 /// Ask Cargo which opaque package identity it selected for this exact package specification.
-pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<String> {
+pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<PackageId> {
     let output = Command::new(cargo)
         .current_dir(root)
         .args(["pkgid", "--locked", "-p", package])
@@ -150,8 +167,7 @@ pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<Str
         diagnostic(&output)
     );
     let id = str::from_utf8(&output.stdout)?.trim_end();
-    ensure!(!id.is_empty(), "Cargo returned an empty package ID");
-    Ok(id.to_owned())
+    PackageId::try_new(id.to_owned()).context("Cargo returned an empty package ID")
 }
 
 /// Record a Cargo invocation and read its structured diagnostics and build artifacts.
@@ -477,7 +493,8 @@ pub(super) fn check(
             Some(id),
             &json!({"artifact":binary.path,"scope":scope}),
         )?;
-        let observed_suite = |label: &str, names: &BTreeSet<String>| {
+        let observed_suite = |suite_class: SuiteClass, names: &BTreeSet<String>| {
+            let label = suite_class.as_str();
             let log = campaign.output.join(format!("{id}.{label}.log"));
             journal.record(
                 "suite_started",
@@ -493,8 +510,8 @@ pub(super) fn check(
             suite_outcome
         };
         let (unit_thread, property_thread) = thread::scope(|threads| {
-            let unit = threads.spawn(|| observed_suite("unit", &scope.unit));
-            let property = threads.spawn(|| observed_suite("property", &scope.property));
+            let unit = threads.spawn(|| observed_suite(SuiteClass::Unit, &scope.unit));
+            let property = threads.spawn(|| observed_suite(SuiteClass::Property, &scope.property));
             (unit.join(), property.join())
         });
         let unit = unit_thread
@@ -991,8 +1008,10 @@ cat artifacts
             ),
         );
         assert_eq!(
-            super::package_id(dir.path(), &cargo, package).expect("resolved package id"),
-            expected
+            super::package_id(dir.path(), &cargo, package)
+                .expect("resolved package id")
+                .as_inner(),
+            &expected
         );
         executable(&cargo, "#!/bin/sh\nset -eu\nprintf '\\n'\n");
         let empty =

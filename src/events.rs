@@ -76,26 +76,21 @@ struct Entry {
     details: Value,
 }
 
-/// Public run status accepted at the journal boundary.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    /// Every obligation closed.
-    Passed,
-    /// At least one mutant remains open.
-    Survived,
-    /// Execution stopped without complete evidence.
-    Incomplete,
-    /// The watched source changed during execution.
-    Superseded,
+vs::closed_set! {
+    /// Public run status accepted at the journal boundary.
+    enum Status {
+        /// Every obligation closed.
+        Passed = "passed",
+        /// At least one mutant remains open.
+        Survived = "survived",
+        /// Execution stopped without complete evidence.
+        Incomplete = "incomplete",
+        /// The watched source changed during execution.
+        Superseded = "superseded",
+    }
 }
 
-vstd::prelude::verus! {
-    /// Makes the external wire enum available to the proof.
-    #[expect(dead_code, reason = "the proxy exists only for Verus")]
-    #[verifier::external_type_specification]
-    struct ExStatus(Status);
-
+::vstd::prelude::verus! {
     /// The three realizable conclusions across checked obligations.
     #[derive(Clone, Copy)]
     enum EvidenceSummary {
@@ -123,16 +118,16 @@ vstd::prelude::verus! {
 
     impl Status {
         /// A pass has positive evidence and no survivors; a survivor report has an open mutant.
-        const fn permits(&self, summary: EvidenceSummary) -> (permitted: bool)
+        const fn permits(self, summary: EvidenceSummary) -> (permitted: bool)
             ensures
-                permitted == match *self {
+                permitted == match self {
                     Self::Passed => summary is Closed,
                     Self::Survived => summary is Open,
                     Self::Incomplete => true,
                     Self::Superseded => summary is Empty,
                 },
         {
-            match *self {
+            match self {
                 Self::Passed => matches!(summary, EvidenceSummary::Closed),
                 Self::Survived => matches!(summary, EvidenceSummary::Open),
                 Self::Incomplete => true,
@@ -141,7 +136,7 @@ vstd::prelude::verus! {
         }
 
         /// A diagnosed unsuccessful run may withdraw the complete set of active claims.
-        const fn withdraws(&self, empty: bool, diagnosed: bool) -> (withdrawn: bool)
+        const fn withdraws(self, empty: bool, diagnosed: bool) -> (withdrawn: bool)
             ensures
                 withdrawn == (empty && diagnosed && (self is Incomplete || self is Superseded)),
         {
