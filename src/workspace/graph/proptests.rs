@@ -178,3 +178,14 @@ mod workspace_relative {
         }
     }
 }
+
+mod workspace_member_packages {
+    use super::super::test_support::cases;
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn filters_workspace_members_for_generated_ids(member in "pkg_[a-z]{1,6}") {
+            super::super::test_support::member_packages_controls(&member);
+        }
+    }
+}

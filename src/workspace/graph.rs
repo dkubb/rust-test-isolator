@@ -244,19 +244,8 @@ pub(super) fn source_targets_from(
             .map_err(|error| error.to_string())?;
         read(relative)
     };
-    let packages = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata packages")?;
-    let members = metadata
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata members")?;
     let mut found = BTreeSet::new();
-    for package in packages {
-        if !members.contains(&package["id"]) {
-            continue;
-        }
+    for package in workspace_member_packages(metadata)? {
         let targets = package["targets"]
             .as_array()
             .ok_or("invalid Cargo metadata targets")?;
@@ -330,6 +319,38 @@ pub(super) fn source_targets_from(
         ));
     }
     Ok(found.into_iter().collect())
+}
+
+/// Return the workspace member packages from Cargo metadata, failing closed on malformed entries.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver metadata validation"
+)]
+pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>, String> {
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata packages")?;
+    let members = metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata members")?;
+    let mut member_ids = BTreeSet::new();
+    for entry in members {
+        let id = entry.as_str().ok_or("invalid Cargo metadata members")?;
+        member_ids.insert(id);
+    }
+    let mut selected = Vec::new();
+    for package in packages {
+        if package
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| member_ids.contains(id))
+        {
+            selected.push(package);
+        }
+    }
+    Ok(selected)
 }
 
 /// Compare a single-segment attribute name after stripping any `r#` prefix.
