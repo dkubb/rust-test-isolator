@@ -23,8 +23,9 @@ extern crate alloc;
 use crate::artifacts::cargo_target;
 use crate::checkout::{Checkout, GitBlobId, GitTreeId, git_command};
 use crate::foundation::verifier_enabled;
+use crate::workspace::graph::workspace_member_packages;
 use alloc::collections::{BTreeMap, BTreeSet};
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use core::str;
 use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
@@ -609,36 +610,27 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
 
 /// Resolve the precise default library and reject target configurations this capture cannot cover.
 fn library_package(project: &Value) -> Result<&Value> {
-    let members = project
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .context("missing workspace members")?;
-    let member = members
+    let members = workspace_member_packages(project).map_err(|error| anyhow!(error))?;
+    let package = members
         .first()
+        .copied()
         .filter(|_| members.len() == 1)
         .context("parent evidence currently requires one workspace package")?;
-    let package = project
-        .get("packages")
-        .and_then(Value::as_array)
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|candidate| candidate.get("id") == Some(member))
-        })
-        .context("missing parent package")?;
     let targets = package
         .get("targets")
         .and_then(Value::as_array)
         .context("missing parent targets")?;
+    let target = targets
+        .first()
+        .filter(|_| targets.len() == 1)
+        .context("parent evidence currently requires a library-only package")?;
+    let no_required_features = target
+        .get("required-features")
+        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
     ensure!(
-        targets.len() == 1
-            && targets
-                .first()
-                .and_then(|target| target.get("test"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            && targets.first().and_then(|target| target.get("kind"))
-                == Some(&serde_json::json!(["lib"])),
+        no_required_features
+            && target.get("test").and_then(Value::as_bool) == Some(true)
+            && target.get("kind") == Some(&serde_json::json!(["lib"])),
         "parent evidence currently requires a library-only package"
     );
     Ok(package)
