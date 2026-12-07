@@ -364,10 +364,8 @@ fn verifies_functions(
     {
         return Ok(false);
     }
-    let package = project["packages"]
-        .as_array()
-        .context("missing Cargo packages")?
-        .iter()
+    let package = adapter(workspace_member_packages(project))?
+        .into_iter()
         .find(|package| package["name"].as_str() == Some(target.package.as_str()))
         .context("missing Verus owner package")?;
     adapter(foundation::verifier_enabled(package))
