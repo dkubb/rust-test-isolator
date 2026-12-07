@@ -150,7 +150,7 @@ mod test_support {
     use super::{PackageId, Path, Value, json, type_rejection};
     use crate::execution::{Candidate, Challenge};
     use crate::mutation::{MutantId, MutationCampaign};
-    use crate::workspace::TargetKind;
+    use crate::workspace::{SourcePath, TargetKind};
     use core::slice;
     use std::fs;
 
@@ -263,7 +263,7 @@ mod test_support {
                 id: MutantId::try_new("mutation".to_owned()).expect("valid fixture mutant ID"),
                 campaign: MutationCampaign::Rust,
                 package: "member".into(),
-                file: "member/src/lib.rs".into(),
+                file: SourcePath::try_new("member/src/lib.rs".to_owned()).expect("fixture path"),
                 function: Some("choose".into()),
                 start: usize::from(start),
                 end: usize::from(end),

@@ -429,12 +429,13 @@ mod test_support {
     /// Bind proof evidence to the selected package and library target.
     fn proof_challenge() -> Challenge {
         use crate::mutation::{MutantId, MutationCampaign};
+        use crate::workspace::SourcePath;
         Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
                 campaign: MutationCampaign::Exec,
                 package: "fixture".into(),
-                file: "src/lib.rs".into(),
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("fixture path"),
                 function: None,
                 start: 0,
                 end: 1,

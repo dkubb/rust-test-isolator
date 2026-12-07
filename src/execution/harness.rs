@@ -721,6 +721,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
     )]
     pub(super) fn scenario(owner: &str) {
         use crate::checkout::GitTreeId;
+        use crate::workspace::SourcePath;
         dynamic_library_path_contract(owner);
         let dir = tempfile::tempdir().expect("fixture");
         let root = dir.path().canonicalize().expect("absolute fixture");
@@ -737,7 +738,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
                 campaign: MutationCampaign::Rust,
                 package: "member".into(),
-                file: "pkg/lib.rs".into(),
+                file: SourcePath::try_new("pkg/lib.rs".to_owned()).expect("fixture path"),
                 function: Some(owner.into()),
                 start: 0,
                 end: 1,

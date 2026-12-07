@@ -6,6 +6,7 @@
 
 use super::InputPaths;
 use crate::mutation::MutantId;
+use crate::workspace::SourcePath;
 use crate::{EditSpan, SourceSubstitution};
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::fs;
@@ -509,7 +510,7 @@ pub(super) fn command(name: &str) {
     let mutant_id = name.replace(' ', "-");
     let edit = super::Edit {
         id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
-        path: PathBuf::from("input"),
+        path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
         substitution: SourceSubstitution::try_new(
             EditSpan::try_new(0, 8).expect("valid span"),
             b"original".to_vec(),
@@ -557,7 +558,7 @@ fn foreign_write(name: &str) {
     let mutant_id = name.replace(' ', "-");
     let edit = super::Edit {
         id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
-        path: PathBuf::from("input"),
+        path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
         substitution: SourceSubstitution::try_new(
             EditSpan::try_new(0, 8).expect("valid span"),
             b"original".to_vec(),

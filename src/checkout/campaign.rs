@@ -11,7 +11,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,9 +179,9 @@ impl Active<'_> {
     /// Permit writes only within the explicit apply and restore intervals.
     fn access(&self) -> super::watch::Access<'_> {
         if self.phase.checking() {
-            super::watch::Access::Checking(&self.edit.path, &self.mutated)
+            super::watch::Access::Checking(self.edit.path.as_path(), &self.mutated)
         } else {
-            super::watch::Access::Write(&self.edit.path)
+            super::watch::Access::Write(self.edit.path.as_path())
         }
     }
 
@@ -291,7 +291,7 @@ impl Active<'_> {
         let limit = self
             .original
             .len()
-            .checked_add(self.edit.path.as_os_str().len())
+            .checked_add(self.edit.path.as_inner().len())
             .and_then(|bytes| bytes.checked_mul(6))
             .and_then(|bytes| bytes.checked_add(128))
             .and_then(|bytes| u64::try_from(bytes).ok())
@@ -312,7 +312,9 @@ impl Active<'_> {
             return Err(String::from("expected a recovery record object"));
         }
         let document: Record = serde_json::from_slice(&bytes).map_err(error)?;
-        if document.file != self.edit.path || document.original.as_bytes() != self.original {
+        if document.file != self.edit.path.as_path()
+            || document.original.as_bytes() != self.original
+        {
             return Err(String::from(
                 "recovery record does not match the restored source",
             ));
@@ -363,7 +365,7 @@ impl Active<'_> {
             if cause.kind() == ErrorKind::NotFound {
                 checkout.watch.superseded(format!(
                     "superseded: source path {} disappeared during {step}",
-                    self.edit.path.display()
+                    self.edit.path
                 ))
             } else if matches!(
                 cause.kind(),
@@ -372,7 +374,7 @@ impl Active<'_> {
             {
                 checkout.watch.superseded(format!(
                     "superseded: source path {} changed during {step}: {cause}",
-                    self.edit.path.display()
+                    self.edit.path
                 ))
             } else {
                 error(cause)
@@ -399,8 +401,7 @@ impl Active<'_> {
         if !matches {
             let detail = format!(
                 "{step} bytes differ for {} at {}",
-                self.edit.id,
-                self.edit.path.display()
+                self.edit.id, self.edit.path,
             );
             if foreign {
                 return Err(checkout.watch.superseded(format!("superseded: {detail}")));
@@ -413,7 +414,7 @@ impl Active<'_> {
 
 /// Check the listed span against the captured source before authorizing mutation.
 fn prepared<'source>(checkout: &Checkout, edit: &'source Edit) -> Result<Active<'source>, String> {
-    let original = git::blob(checkout.root(), checkout.tree(), &edit.path)?
+    let original = git::blob(checkout.root(), checkout.tree(), edit.path.as_path())?
         .ok_or("missing captured source for mutation")?;
     let range = edit.substitution.span().range();
     if original.get(range.clone()) != Some(edit.substitution.original().as_slice()) {
@@ -699,11 +700,7 @@ pub(super) fn run(
         .map_err(error)?;
     let mut pending = BTreeMap::new();
     for edit in edits {
-        if !edit
-            .path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-            || checkout.paths.optional(&edit.path)
+        if checkout.paths.optional(edit.path.as_path())
             || pending.insert(edit.id.as_inner().as_str(), edit).is_some()
         {
             return Err(format!("invalid or duplicate mutation {}", edit.id));
@@ -799,6 +796,7 @@ pub(super) mod test_support {
     };
     use crate::checkout::test_support::{Fixture, checkout};
     use crate::mutation::MutantId;
+    use crate::workspace::SourcePath;
     use crate::{EditSpan, SourceSubstitution, SourceSubstitutionError};
     use std::io::{Read as _, Write as _};
     use std::os::fd::OwnedFd;
@@ -819,7 +817,7 @@ pub(super) mod test_support {
     ) -> Edit {
         Edit {
             id: MutantId::try_new(name.to_owned()).expect("valid fixture mutant ID"),
-            path: path.into(),
+            path: SourcePath::try_new(path.to_owned()).expect("valid fixture source path"),
             substitution: SourceSubstitution::try_new(
                 EditSpan::try_new(start, end).expect("valid fixture span"),
                 original.to_vec(),
@@ -1434,7 +1432,7 @@ pub(super) mod test_support {
         let limit = active
             .original
             .len()
-            .checked_add(active.edit.path.as_os_str().len())
+            .checked_add(active.edit.path.as_inner().len())
             .and_then(|bytes| bytes.checked_mul(6))
             .and_then(|bytes| bytes.checked_add(128))
             .expect("record limit");
@@ -1558,13 +1556,10 @@ pub(super) mod test_support {
                     b"original"
                 );
                 recorded(&journal_dir, name);
-                edit.path = Path::new("../input").to_owned();
-                assert!(
-                    run_one(slice::from_ref(&edit))
-                        .expect_err("invalid relative path")
-                        .contains("invalid")
-                );
-                edit.path = Path::new("target/generated").to_owned();
+                let _err =
+                    SourcePath::try_new("../input".to_owned()).expect_err("invalid relative path");
+                edit.path = SourcePath::try_new("target/generated".to_owned())
+                    .expect("syntactically valid output path");
                 assert!(
                     run_one(slice::from_ref(&edit))
                         .expect_err("output path")

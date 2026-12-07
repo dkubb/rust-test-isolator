@@ -23,7 +23,7 @@ pub(crate) fn cases(cases: u32) -> Config {
 use super::{Edit, Supervision, diagnostic, inventory, runner};
 use crate::checkout::GitTreeId;
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
-use crate::workspace::TargetKind;
+use crate::workspace::{SourcePath, TargetKind};
 use serde_json::{Value, json};
 use std::{
     env::current_exe,
@@ -70,7 +70,7 @@ pub(crate) fn challenge(name: &str) -> Challenge {
             id: MutantId::try_new(format!("VM-{name}")).expect("valid fixture mutant ID"),
             package: "demo".into(),
             campaign: MutationCampaign::Rust,
-            file: "src/lib.rs".into(),
+            file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid fixture source path"),
             function: Some(name.into()),
             start: 1,
             end: 2,

@@ -317,7 +317,7 @@ fn auto_candidate<'campaign>(
             let candidate = &item.candidate;
             candidate.package == package
                 && candidate.campaign == MutationCampaign::Rust
-                && path == candidate.file
+                && path == candidate.file.as_path()
         })
         .peekable();
     let selected_path = &selected

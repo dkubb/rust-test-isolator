@@ -1,7 +1,6 @@
 //! Mutation identities and their source locations.
 
-use crate::workspace::TargetKind;
-use std::path::PathBuf;
+use crate::workspace::{SourcePath, TargetKind};
 use vs::{And, AsciiAlphanumeric, CharEither, EachChar, NonEmpty, StringError, char_literal};
 
 /// Character repertoire accepted in mutation identifiers (`[A-Za-z0-9-]`).
@@ -62,7 +61,7 @@ pub struct Candidate {
     /// Exclusive byte offset in the original source.
     pub end: usize,
     /// Workspace-relative source path.
-    pub file: PathBuf,
+    pub file: SourcePath,
     /// Owning function when supplied by the generator.
     pub function: Option<String>,
     /// Identifier accepted by the runner for this inventory.
@@ -147,7 +146,7 @@ mod test_support {
         clippy::expect_used,
         reason = "fixture IDs and campaigns are valid test literals"
     )]
-    use super::{Candidate, MutantId, MutationCampaign};
+    use super::{Candidate, MutantId, MutationCampaign, SourcePath};
 
     pub(super) fn validate(id: &str, campaign: &str) -> Result<(), String> {
         let Ok(parsed_id) = MutantId::try_new(id.to_owned()) else {
@@ -201,7 +200,7 @@ mod test_support {
         Candidate {
             campaign,
             end,
-            file: "src/lib.rs".into(),
+            file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid fixture source path"),
             function: None,
             id,
             original: original.to_owned(),

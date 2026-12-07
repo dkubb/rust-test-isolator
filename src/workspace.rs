@@ -24,8 +24,10 @@
 extern crate alloc;
 
 pub(crate) mod graph;
+mod path;
 
 use graph::{normalize_relative, source_targets_from, workspace_relative};
+pub use path::{NormalRelativePath, SourcePath, SourcePathError, SourcePathErrorModel};
 use serde_json::Value;
 use std::{
     fs,

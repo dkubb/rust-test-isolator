@@ -37,6 +37,7 @@ mod watch;
 
 use crate::SourceSubstitution;
 use crate::mutation::MutantId;
+use crate::workspace::SourcePath;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{self, Display};
 use std::fs;
@@ -197,7 +198,7 @@ pub struct Edit {
     /// Exact ID from the native mutation inventory.
     pub id: MutantId,
     /// Repository-relative path named by that inventory.
-    pub path: PathBuf,
+    pub path: SourcePath,
     /// Verified non-empty, non-trivial byte substitution at the edit span.
     pub substitution: SourceSubstitution,
 }

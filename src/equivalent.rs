@@ -22,7 +22,7 @@
 
 use crate::checkout::GitBlobId;
 use crate::mutation::{Challenge, MutantId};
-use crate::workspace::TargetKind;
+use crate::workspace::{SourcePath, TargetKind};
 use anyhow::{Context as _, Result, bail, ensure};
 use core::str;
 use serde::Deserialize;
@@ -84,7 +84,7 @@ struct Rule {
     /// Runner candidate identifier.
     id: MutantId,
     /// Workspace-relative source path.
-    file: PathBuf,
+    file: SourcePath,
     /// Unfiltered Git blob ID of the entire original file.
     source_blob: GitBlobId,
     /// Byte offset of the original fragment.
@@ -128,7 +128,7 @@ fn matches_original(
     let bytes = fs::read(root.join(&candidate.file))?;
     Ok(
         bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
-            && &blob(root, &candidate.file)? == expected,
+            && &blob(root, candidate.file.as_path())? == expected,
     )
 }
 
@@ -590,7 +590,7 @@ pub fn changed_at(
     let working = policy.as_deref().map(str::from_utf8).transpose()?;
     replay(before, after, working, inventory, |candidate, expected| {
         let source = checkout
-            .working_blob(&candidate.file)
+            .working_blob(candidate.file.as_path())
             .map_err(anyhow::Error::msg)?;
         Ok(source.is_some_and(|(id, bytes)| {
             &id == expected

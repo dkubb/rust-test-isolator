@@ -15,6 +15,7 @@ use crate::checkout::GitTreeId;
 pub(super) use crate::discovery::test_support::cases;
 use crate::discovery::test_support::{Stub, challenge, output};
 use crate::mutation::{MutantId, MutationCampaign};
+use crate::workspace::SourcePath;
 use core::slice;
 use serde_json::json;
 use std::{
@@ -260,7 +261,10 @@ pub(super) fn callback(name: &str) {
         match reason {
             "package" => other.candidate.package = "another".into(),
             "campaign" => other.candidate.campaign = MutationCampaign::Exec,
-            "file" => other.candidate.file = "src/main.rs".into(),
+            "file" => {
+                other.candidate.file =
+                    SourcePath::try_new("src/main.rs".to_owned()).expect("fixture path");
+            }
             "fragment" => other.candidate.original = "!".into(),
             "patch" => other.candidate.replacement = "<".into(),
             _ => {}

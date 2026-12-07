@@ -760,7 +760,7 @@ fn challenges(
                     candidate.id,
                     candidate.start,
                     candidate.end,
-                    candidate.file.display()
+                    candidate.file
                 );
             }
             Ok((candidate, span))
@@ -774,10 +774,14 @@ fn challenges(
         } else {
             MutationCampaign::Rust
         };
-        let expected = (&owner.target.package, &function.file, campaign);
+        let expected = (&owner.target.package, function.file.as_path(), campaign);
         let mut found = false;
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
-            (&candidate.package, &candidate.file, candidate.campaign) == expected
+            (
+                &candidate.package,
+                candidate.file.as_path(),
+                candidate.campaign,
+            ) == expected
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
@@ -808,7 +812,7 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
     let read = |path: &Path| checkout.working_file(path);
     let targets = adapter(selection::source_targets_at(
         root,
-        &candidate.file,
+        candidate.file.as_path(),
         project,
         &read,
     ))?;
@@ -823,12 +827,12 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
         "ambiguous Cargo targets for policy mutation {}",
         candidate.id
     );
-    let bytes = adapter(read(&candidate.file))?
+    let bytes = adapter(read(candidate.file.as_path()))?
         .context("policy source missing from the captured checkout")?;
     let working = str::from_utf8(&bytes)?;
     let function = adapter(selection::resolve_edit_at(
         root,
-        &candidate.file,
+        candidate.file.as_path(),
         &target,
         working,
         candidate.start..candidate.end,

@@ -7,7 +7,7 @@
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
 use crate::mutation::{MutantId, MutationCampaign};
-use crate::workspace::TargetKind;
+use crate::workspace::{SourcePath, TargetKind};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use anyhow::{Context as _, Result, ensure};
 use core::str;
@@ -43,7 +43,7 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
         id: MutantId::try_new("selected".to_owned())?,
         campaign: MutationCampaign::Rust,
         package: "trial".to_owned(),
-        file: "src/lib.rs".into(),
+        file: SourcePath::try_new("src/lib.rs".to_owned())?,
         function: None,
         start,
         end,
@@ -74,7 +74,7 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
         },
         Candidate {
             id: MutantId::try_new("other-file".to_owned())?,
-            file: "src/other.rs".into(),
+            file: SourcePath::try_new("src/other.rs".to_owned())?,
             ..candidate.clone()
         },
         candidate,
