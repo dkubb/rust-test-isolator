@@ -654,6 +654,203 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
     );
 }
 
+/// Exercise `required-features`, `features.default` closure, and `test = false` target eligibility.
+pub(in crate::workspace) fn target_eligibility_controls(feature: &str) {
+    let (temporary, metadata) = eligibility_fixture(feature);
+    let root = temporary.path();
+
+    // 1. Inactive feature-gated target with conditional path must not poison unrelated lib files.
+    let router = source_targets(root, Path::new("src/router.rs"), &metadata)
+        .expect("inactive fuzz target must not poison unrelated lib file");
+    assert_eq!(router.len(), 1);
+    assert_eq!(router.first().expect("lib").name, "pkg");
+
+    // 2. Shared file included by an inactive feature-gated bin must not cause false ambiguity.
+    let shared = source_targets(root, Path::new("src/wire_input_invariants.rs"), &metadata)
+        .expect("inactive fuzz target must not cause false ambiguity");
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared.first().expect("lib").name, "pkg");
+
+    // 3. Querying the inactive feature-gated target root itself must fail closed clearly,
+    //    while an undeclared orphan file must not be misattributed to an inactive target.
+    let inactive_err = source_targets(root, Path::new("fuzz/wire_input.rs"), &metadata)
+        .expect_err("inactive feature-gated target must fail closed");
+    assert!(
+        inactive_err.contains("wire-input")
+            && inactive_err.contains("requires non-default features"),
+        "{inactive_err}"
+    );
+    let orphan_err = source_targets(root, Path::new("src/orphan.rs"), &metadata)
+        .expect_err("undeclared orphan must fail closed");
+    assert!(
+        orphan_err.contains("no library or binary declares"),
+        "{orphan_err}"
+    );
+
+    // 4. Weak dep? syntax must not activate a feature; transitive default + non-weak dep/feat must.
+    let enabled = source_targets(root, Path::new("src/bin/enabled_cli.rs"), &metadata)
+        .expect("default-enabled required-features target");
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(enabled.first().expect("cli").name, "enabled-cli");
+    let weak_err = source_targets(root, Path::new("src/bin/weak_only.rs"), &metadata)
+        .expect_err("weak feature syntax must not enable required-features");
+    assert!(
+        weak_err.contains("requires non-default features"),
+        "{weak_err}"
+    );
+    let ext_err = source_targets(root, Path::new("src/bin/ext_only.rs"), &metadata)
+        .expect_err("external crate dep/feat must not enable a local feature");
+    assert!(
+        ext_err.contains("requires non-default features"),
+        "{ext_err}"
+    );
+
+    // 5. Active target with test = false must fail closed when selected, naming the target.
+    let untestable_err = source_targets(root, Path::new("src/bin/no_tests.rs"), &metadata)
+        .expect_err("test = false target must fail closed");
+    assert!(
+        untestable_err.contains("no-tests") && untestable_err.contains("test = false"),
+        "{untestable_err}"
+    );
+
+    malformed_target_metadata(root);
+}
+
+/// Build a temporary workspace and Cargo metadata covering feature-gated and `test = false` targets.
+fn eligibility_fixture(feature: &str) -> (tempfile::TempDir, serde_json::Value) {
+    let temporary = tempfile::tempdir().expect("eligibility fixture");
+    let root = temporary.path();
+    fs::create_dir_all(root.join("src/bin")).expect("src dirs");
+    fs::create_dir_all(root.join("fuzz")).expect("fuzz dir");
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod router; mod wire_input_invariants;",
+    )
+    .expect("lib");
+    for file in [
+        "src/router.rs",
+        "src/wire_input_invariants.rs",
+        "src/orphan.rs",
+        "src/bin/enabled_cli.rs",
+        "src/bin/weak_only.rs",
+        "src/bin/ext_only.rs",
+    ] {
+        fs::write(root.join(file), "").expect("source fixture");
+    }
+    // Active test = false binaries with conditional path and shared file include must not poison lib.
+    fs::write(
+        root.join("src/bin/no_tests.rs"),
+        "#[cfg_attr(fuzzing, path = \"../wire_input_invariants.rs\")] mod wire_input_invariants;",
+    )
+    .expect("no tests");
+    fs::write(
+        root.join("src/bin/no_tests_shared.rs"),
+        "#[path = \"../wire_input_invariants.rs\"] mod wire_input_invariants;",
+    )
+    .expect("no tests shared");
+    fs::write(
+        root.join("fuzz/wire_input.rs"),
+        "#[cfg_attr(fuzzing, path = \"../src/wire_input_invariants.rs\")] mod wire_input_invariants;",
+    )
+    .expect("fuzz");
+    fs::write(
+        root.join("fuzz/wire_input_shared.rs"),
+        "#[path = \"../src/wire_input_invariants.rs\"] mod wire_input_invariants;",
+    )
+    .expect("fuzz shared");
+    let fuzz_feature = format!("{feature}_fuzz");
+    let weak_feature = format!("{feature}_weak");
+    let metadata = json!({
+        "workspace_members": ["pkg"],
+        "packages": [{
+            "id": "pkg",
+            "name": "pkg",
+            "manifest_path": root.join("Cargo.toml"),
+            "features": {
+                "default": ["tier_a", "cyc_a"],
+                "tier_a": ["tier_b", format!("{weak_feature}?/sub"), "dep:hidden_dep", "ext_dep/sub"],
+                "tier_b": ["opt_dep/sub"],
+                "opt_dep": ["dep:opt_dep"],
+                "cyc_a": ["cyc_b"],
+                "cyc_b": ["cyc_a"],
+                fuzz_feature.clone(): [],
+                weak_feature.clone(): [],
+            },
+            "targets": [
+                {"name": "pkg", "kind": ["lib"], "src_path": root.join("src/lib.rs"), "test": true},
+                {"name": "wire-input", "kind": ["bin"], "src_path": root.join("fuzz/wire_input.rs"), "required-features": [fuzz_feature], "test": false},
+                {"name": "wire-input-shared", "kind": ["bin"], "src_path": root.join("fuzz/wire_input_shared.rs"), "required-features": [fuzz_feature], "test": false},
+                {"name": "enabled-cli", "kind": ["bin"], "src_path": root.join("src/bin/enabled_cli.rs"), "required-features": ["default", "tier_b", "opt_dep"], "test": true},
+                {"name": "weak-only", "kind": ["bin"], "src_path": root.join("src/bin/weak_only.rs"), "required-features": [weak_feature], "test": true},
+                {"name": "ext-only", "kind": ["bin"], "src_path": root.join("src/bin/ext_only.rs"), "required-features": ["ext_dep"], "test": true},
+                {"name": "no-tests", "kind": ["bin"], "src_path": root.join("src/bin/no_tests.rs"), "test": false},
+                {"name": "no-tests-shared", "kind": ["bin"], "src_path": root.join("src/bin/no_tests_shared.rs"), "test": false}
+            ]
+        }]
+    });
+    (temporary, metadata)
+}
+
+/// Verify malformed `features`, `required-features`, and `test` metadata fields fail closed.
+fn malformed_target_metadata(root: &Path) {
+    for (label, bad_metadata) in [
+        (
+            "bad required-features type",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs"),"required-features":"fuzz"}
+            ]}]}),
+        ),
+        (
+            "bad required-features entry",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs"),"required-features":["missing", true]}
+            ]}]}),
+        ),
+        (
+            "bad test flag",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs"),"test":"yes"}
+            ]}]}),
+        ),
+        (
+            "bad features table",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","features":["bad"],"targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs")}
+            ]}]}),
+        ),
+        (
+            "bad features entry",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","features":{"a":[false]},"targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs")}
+            ]}]}),
+        ),
+        (
+            "null workspace member",
+            json!({"workspace_members":[null],"packages":[{"name":"pkg","targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs")}
+            ]}]}),
+        ),
+        (
+            "bad target kind entry",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[
+                {"name":"pkg","kind":["lib", true],"src_path":root.join("src/lib.rs")}
+            ]}]}),
+        ),
+        (
+            "bad inactive target src_path",
+            json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[
+                {"name":"pkg","kind":["lib"],"src_path":root.join("src/lib.rs")},
+                {"name":"wire-input","kind":["bin"],"src_path":true,"required-features":["fuzz"]}
+            ]}]}),
+        ),
+    ] {
+        assert!(
+            source_targets(root, Path::new("src/router.rs"), &bad_metadata).is_err(),
+            "{label}"
+        );
+    }
+}
+
 /// Exercise `workspace_member_packages` filtering and fail-closed validation.
 pub(in crate::workspace) fn member_packages_controls(member: &str) {
     let other = format!("{member}_dep");

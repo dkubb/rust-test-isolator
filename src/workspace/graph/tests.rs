@@ -87,6 +87,11 @@ mod source_targets_from {
     fn matches_cargo_module_layouts_and_detects_cycles_through_queried_files() {
         super::super::test_support::module_routing_controls("leaf");
     }
+
+    #[test]
+    fn enforces_default_feature_and_test_target_eligibility() {
+        super::super::test_support::target_eligibility_controls("inference");
+    }
 }
 
 mod target {
