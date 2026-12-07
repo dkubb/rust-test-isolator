@@ -24,7 +24,7 @@ use crate::artifacts::cargo_target;
 use crate::checkout::{Checkout, GitBlobId, GitTreeId, git_command};
 use crate::foundation::verifier_enabled;
 use alloc::collections::{BTreeMap, BTreeSet};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use core::str;
 use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
@@ -553,12 +553,16 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
         .and_then(Value::as_array)
         .context("missing Cargo packages")?
     {
-        if package.get("source") == Some(&Value::Null) {
-            let manifest = package
-                .get("manifest_path")
-                .and_then(Value::as_str)
-                .context("missing local dependency path")?;
-            captured_input(checkout, Path::new(manifest))?;
+        match package.get("source") {
+            Some(&Value::Null) => {
+                let manifest = package
+                    .get("manifest_path")
+                    .and_then(Value::as_str)
+                    .context("missing local dependency path")?;
+                captured_input(checkout, Path::new(manifest))?;
+            }
+            Some(&Value::String(_)) => {}
+            _ => bail!("invalid Cargo package source"),
         }
     }
     captured_input(checkout, &checkout.root().join("Cargo.lock"))?;
