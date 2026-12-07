@@ -24,7 +24,7 @@ extern crate alloc;
 use crate::Journal;
 use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
 use crate::execution::Observation;
-use crate::mutation::{Candidate, Challenge};
+use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, Target};
 use crate::workspace::TargetKind;
 use crate::{contains_edit, foundation};
@@ -737,7 +737,7 @@ fn challenges(
     scope: &Scope,
     candidates: &[Candidate],
     changes: &[Change],
-) -> Result<BTreeMap<String, Planned>> {
+) -> Result<BTreeMap<MutantId, Planned>> {
     use crate::FunctionSpan;
 
     let working_files: BTreeMap<_, _> = changes
@@ -773,15 +773,15 @@ fn challenges(
         let function = &owner.function;
         let function_span = FunctionSpan::new(function.span.start, function.span.end)
             .with_context(|| format!("invalid function span for {}", function.identity))?;
-        let campaign = if function.verus { "exec" } else { "rust" };
+        let campaign = if function.verus {
+            MutationCampaign::Exec
+        } else {
+            MutationCampaign::Rust
+        };
         let expected = (&owner.target.package, &function.file, campaign);
         let mut found = false;
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
-            (
-                &candidate.package,
-                &candidate.file,
-                candidate.campaign.as_str(),
-            ) == expected
+            (&candidate.package, &candidate.file, candidate.campaign) == expected
                 && contains_edit(function_span, edit)
         }) {
             let item = Planned {
@@ -838,7 +838,11 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
         candidate.start..candidate.end,
         &read,
     ))?;
-    let campaign = if function.verus { "exec" } else { "rust" };
+    let campaign = if function.verus {
+        MutationCampaign::Exec
+    } else {
+        MutationCampaign::Rust
+    };
     ensure!(
         candidate.campaign == campaign,
         "policy mutation {} uses campaign {} for a {campaign} function",
@@ -854,7 +858,7 @@ fn include_policy(
     change: &Change,
     project: &Value,
     inventory: &[Candidate],
-    plan: &mut BTreeMap<String, Planned>,
+    plan: &mut BTreeMap<MutantId, Planned>,
     scope: &mut Value,
     journal: &Journal,
 ) -> Result<()> {
@@ -944,7 +948,7 @@ vstd::prelude::verus! {
     reason = "JSON object access is checked at the boundary"
 )]
 fn results(
-    pending: BTreeMap<String, Planned>,
+    pending: BTreeMap<MutantId, Planned>,
     observations: Vec<Observation>,
     completion: Result<()>,
     report: &mut Value,
@@ -1016,9 +1020,13 @@ fn results(
         rows.push(row);
     }
     if !unconfirmed_claims.is_empty() {
+        let unconfirmed: Vec<&str> = unconfirmed_claims
+            .iter()
+            .map(|id| id.as_inner().as_str())
+            .collect();
         errors.push(format!(
             "new equivalence policy for {} did not produce its named lint",
-            unconfirmed_claims.join(", ")
+            unconfirmed.join(", ")
         ));
     }
     if !errors.is_empty() {

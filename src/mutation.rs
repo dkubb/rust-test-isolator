@@ -2,6 +2,53 @@
 
 use crate::workspace::TargetKind;
 use std::path::PathBuf;
+use vs::{And, AsciiAlphanumeric, CharEither, EachChar, NonEmpty, StringError, char_literal};
+
+/// Character repertoire accepted in mutation identifiers (`[A-Za-z0-9-]`).
+type MutantIdChar = CharEither<AsciiAlphanumeric, char_literal!('-')>;
+/// Non-empty mutation identifier grammar accepted by the pinned runner.
+type MutantIdRule = And<NonEmpty, EachChar<MutantIdChar>>;
+
+vs::closed_set! {
+    /// Mutation generator campaign supported by RTI.
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "RTI admits exactly the Verus exec and Rust mutation campaigns"
+    )]
+    pub enum MutationCampaign {
+        /// Verus executable mutation campaign.
+        Exec = "exec",
+        /// Ordinary Rust mutation campaign.
+        Rust = "rust",
+    }
+}
+
+vs::refinement! {
+    /// Non-empty ASCII alphanumeric-or-hyphen mutation identifier accepted by the runner.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub MutantId: String, MutantIdRule;
+    impl Display;
+
+    /// Rejection when a mutation identifier is empty or contains an unsupported character.
+    #[derive(Clone, Copy)]
+    #[expect(
+        clippy::exhaustive_enums,
+        reason = "mutation ID rejections are closed over Empty and BadChar"
+    )]
+    error StringError => pub MutantIdError {
+        /// Identifier is empty.
+        StringError::Empty => Empty: "mutation ID must not be empty",
+        /// Identifier contains a character outside `[A-Za-z0-9-]`.
+        StringError::BadChar { offset } => BadChar {
+            /// UTF-8 byte offset of the offending character.
+            offset: usize,
+        }: "mutation ID contains unsupported character at byte offset {offset}",
+        unreachable StringError::ByteLenOutOfRange { .. }
+            | StringError::CharCountOutOfRange { .. }
+            | StringError::BadFirstChar
+            | StringError::BadHexLength { .. },
+    }
+}
 
 /// One substitution advertised by the pinned mutation runner.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -11,7 +58,7 @@ use std::path::PathBuf;
 )]
 pub struct Candidate {
     /// Generator that owns the substitution.
-    pub campaign: String,
+    pub campaign: MutationCampaign,
     /// Exclusive byte offset in the original source.
     pub end: usize,
     /// Workspace-relative source path.
@@ -19,7 +66,7 @@ pub struct Candidate {
     /// Owning function when supplied by the generator.
     pub function: Option<String>,
     /// Identifier accepted by the runner for this inventory.
-    pub id: String,
+    pub id: MutantId,
     /// Bytes the runner expects to replace.
     pub original: String,
     /// Cargo workspace package containing the source.
@@ -54,20 +101,9 @@ impl Candidate {
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty or unsafe filename component, an unknown mutation campaign, or an byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
+    /// Returns an error for a byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
     #[inline]
     pub fn validate(&self) -> Result<crate::EditSpan, String> {
-        if self.id.is_empty()
-            || !self
-                .id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return Err(format!("invalid ID {}", self.id));
-        }
-        if !matches!(self.campaign.as_str(), "exec" | "rust") {
-            return Err(format!("unsupported {} campaign", self.campaign));
-        }
         if self.original == self.replacement {
             return Err(format!("mutation {} leaves source unchanged", self.id));
         }
@@ -84,15 +120,27 @@ impl Candidate {
 
 #[cfg(test)]
 mod test_support {
-    use super::Candidate;
+    #![expect(
+        clippy::expect_used,
+        reason = "fixture IDs and campaigns are valid test literals"
+    )]
+    use super::{Candidate, MutantId, MutationCampaign};
 
     pub(super) fn validate(id: &str, campaign: &str) -> Result<(), String> {
-        validate_range(id, campaign, 0, 1)
+        let Ok(parsed_id) = MutantId::try_new(id.to_owned()) else {
+            return Err(format!("invalid ID {id}"));
+        };
+        let Ok(parsed_campaign) = MutationCampaign::parse(campaign) else {
+            return Err(format!("unsupported {campaign} campaign"));
+        };
+        candidate_typed(parsed_id, parsed_campaign, 0, 1, "0", "1")
+            .validate()
+            .map(|_| ())
     }
 
     pub(super) fn validate_range(
         id: &str,
-        campaign: &str,
+        campaign: MutationCampaign,
         start: usize,
         end: usize,
     ) -> Result<(), String> {
@@ -103,18 +151,36 @@ mod test_support {
 
     pub(super) fn candidate(
         id: &str,
-        campaign: &str,
+        campaign: MutationCampaign,
+        start: usize,
+        end: usize,
+        original: &str,
+        replacement: &str,
+    ) -> Candidate {
+        candidate_typed(
+            MutantId::try_new(id.to_owned()).expect("valid fixture mutant ID"),
+            campaign,
+            start,
+            end,
+            original,
+            replacement,
+        )
+    }
+
+    fn candidate_typed(
+        id: MutantId,
+        campaign: MutationCampaign,
         start: usize,
         end: usize,
         original: &str,
         replacement: &str,
     ) -> Candidate {
         Candidate {
-            campaign: campaign.to_owned(),
+            campaign,
             end,
             file: "src/lib.rs".into(),
             function: None,
-            id: id.to_owned(),
+            id,
             original: original.to_owned(),
             package: "sample".into(),
             replacement: replacement.to_owned(),
@@ -127,12 +193,14 @@ mod test_support {
 mod tests {
     mod candidate {
         mod validate {
+            use super::super::super::MutationCampaign;
+
             #[test]
             fn admits_multibyte_substitutions_at_the_advertised_bounds() {
                 use super::super::super::test_support::candidate;
                 use crate::{FunctionSpan, contains_edit};
 
-                let item = candidate("edge", "rust", 3, 5, "\u{e9}", "e");
+                let item = candidate("edge", MutationCampaign::Rust, 3, 5, "\u{e9}", "e");
                 let span = item.validate().ok();
                 for (start, end, included) in [
                     (3, 5, true),
@@ -147,13 +215,13 @@ mod tests {
                     assert_eq!(actual, included);
                 }
                 assert_eq!(
-                    candidate("edge", "rust", 3, 5, "\u{e9}", "\u{e9}")
+                    candidate("edge", MutationCampaign::Rust, 3, 5, "\u{e9}", "\u{e9}")
                         .validate()
                         .err(),
                     Some("mutation edge leaves source unchanged".to_owned())
                 );
                 assert_eq!(
-                    candidate("edge", "rust", 3, 4, "\u{e9}", "e")
+                    candidate("edge", MutationCampaign::Rust, 3, 4, "\u{e9}", "e")
                         .validate()
                         .err(),
                     Some("invalid byte span 3..4 for edge".to_owned())
@@ -163,9 +231,9 @@ mod tests {
             #[test]
             fn requires_nonempty_ranges_of_the_original_width() {
                 use super::super::super::test_support::validate_range;
-                assert_eq!(validate_range("D-2", "rust", 0, 1), Ok(()));
+                assert_eq!(validate_range("D-2", MutationCampaign::Rust, 0, 1), Ok(()));
                 assert_eq!(
-                    validate_range("D-2", "rust", usize::MAX - 1, usize::MAX),
+                    validate_range("D-2", MutationCampaign::Rust, usize::MAX - 1, usize::MAX),
                     Ok(())
                 );
                 for (start, end) in [
@@ -176,7 +244,7 @@ mod tests {
                     (0, usize::MAX),
                 ] {
                     assert_eq!(
-                        validate_range("D-2", "rust", start, end),
+                        validate_range("D-2", MutationCampaign::Rust, start, end),
                         Err(format!("invalid byte span {start}..{end} for D-2"))
                     );
                 }
@@ -208,6 +276,7 @@ mod tests {
 mod proptests {
     mod candidate {
         mod validate {
+            use super::super::super::{MutantId, MutationCampaign};
             use proptest::prelude::*;
             use proptest::test_runner::FileFailurePersistence;
             proptest! {
@@ -215,20 +284,20 @@ mod proptests {
                 #[test]
                 fn accepts_only_ranges_covering_the_original_bytes(start in any::<usize>(), end in any::<usize>()) {
                     for (left, right) in [(start, end), (end, start), (start, start), (0, usize::MAX),(0,1),(usize::MAX-1,usize::MAX)] {
-                        let result = super::super::super::test_support::validate_range("M-1", "exec", left, right);
+                        let result = super::super::super::test_support::validate_range("M-1", MutationCampaign::Exec, left, right);
                         let expected = if left.checked_add(1)==Some(right) { Ok(()) } else { Err(format!("invalid byte span {left}..{right} for M-1")) };
                         prop_assert_eq!(result, expected);
                     }
                 }
                 #[test]
-                fn a_substitution_must_change_the_original_utf8_bytes(original in ".{1,12}", offset in 0..=u16::MAX) {
+                fn a_substitution_must_change_the_original_utf8_bytes(id in any::<MutantId>(), campaign in any::<MutationCampaign>(), original in ".{1,12}", offset in 0..=u16::MAX) {
                     use super::super::super::test_support::candidate;
                     use crate::{FunctionSpan,contains_edit};
                     let start=usize::from(offset);
                     let Some(end)=start.checked_add(original.len()) else {return Err(TestCaseError::fail("fixture range overflow"));};
-                    let same=candidate("M","exec",start,end,&original,&original);
-                    prop_assert_eq!(same.validate().err(),Some("mutation M leaves source unchanged".to_owned()));
-                    let changed=candidate("M","exec",start,end,&original,"");
+                    let same=candidate(id.as_inner(),campaign,start,end,&original,&original);
+                    prop_assert_eq!(same.validate().err(),Some(format!("mutation {id} leaves source unchanged")));
+                    let changed=candidate(id.as_inner(),campaign,start,end,&original,"");
                     let span=changed.validate().ok();
                     let matched=FunctionSpan::new(start,end).zip(span).is_some_and(|(owner,edit)|contains_edit(owner,edit));
                     prop_assert!(matched);

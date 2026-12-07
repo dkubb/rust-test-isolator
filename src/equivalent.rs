@@ -20,7 +20,7 @@
     reason = "separate Cargo execution, configuration, and attribution"
 )]
 
-use crate::mutation::Challenge;
+use crate::mutation::{Challenge, MutantId};
 use crate::workspace::TargetKind;
 use anyhow::{Context as _, Result, bail, ensure};
 use core::str;
@@ -52,7 +52,7 @@ struct Policies {
 #[serde(deny_unknown_fields)]
 struct Rule {
     /// Runner candidate identifier.
-    id: String,
+    id: MutantId,
     /// Workspace-relative source path.
     file: PathBuf,
     /// Unfiltered Git blob ID of the entire original file.
@@ -583,7 +583,7 @@ fn replay(
     use alloc::collections::BTreeMap;
 
     /// Reject duplicate identifiers before comparing the two sets of reviewed claims.
-    fn entries(text: Option<&str>) -> Result<BTreeMap<String, Rule>> {
+    fn entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>> {
         let mut rules = BTreeMap::new();
         if let Some(document) = text {
             for rule in toml::from_str::<Policies>(document)?.equivalent {

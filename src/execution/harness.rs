@@ -214,7 +214,7 @@ fn build(
     if !matches!(mode, Mode::StrictOriginal) {
         command.args(["--", "--cap-lints", "allow"]);
     }
-    let id = matches!(mode, Mode::TestMutant).then_some(item.candidate.id.as_str());
+    let id = matches!(mode, Mode::TestMutant).then_some(item.candidate.id.as_inner().as_str());
     let (output, records) = run_build(&mut command, journal, id)?;
     if !output.status.success() {
         let failure = || {
@@ -460,7 +460,7 @@ pub(super) fn check(
     journal: &Journal,
 ) -> Result<()> {
     if let Some(item) = mutant {
-        let id = &item.candidate.id;
+        let id = item.candidate.id.as_inner().as_str();
         let result = build(&campaign.root, cargo, item, Mode::TestMutant, journal)?;
         let binary = match result {
             Build::Ready(binary) => binary,
@@ -617,6 +617,7 @@ mod test_support {
     //! Isolate Cargo and libtest with executable adapters; keep the real journal and Git input tree.
     use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
     use crate::execution::{Candidate, Observation};
+    use crate::mutation::{MutantId, MutationCampaign};
     use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
@@ -714,8 +715,8 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
         let tree = git(&root, &["write-tree"]);
         let item = Challenge {
             candidate: Candidate {
-                id: "one".into(),
-                campaign: "rust".into(),
+                id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
+                campaign: MutationCampaign::Rust,
                 package: "member".into(),
                 file: "pkg/lib.rs".into(),
                 function: Some(owner.into()),

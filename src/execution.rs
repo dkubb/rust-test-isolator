@@ -35,7 +35,7 @@ pub use verify::verus_cargo_proxy;
 use crate::artifacts;
 use crate::checkout::Edit;
 use crate::discovery::{Supervision, diagnostic, runner, write_config};
-use crate::mutation::{Candidate, Challenge};
+use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::{CheckEvidence, Journal};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ const REPORT_VERSION: u64 = 1;
 )]
 pub struct Observation {
     /// Identifier of the mutation that actually ran.
-    pub id: String,
+    pub id: MutantId,
     /// Reason to close the mutant or keep it open.
     pub evidence: CheckEvidence,
     /// Verifier diagnostic, suite witnesses or lint evidence.
@@ -134,7 +134,7 @@ where
         );
         command.arg(format!("--mutant={}", candidate.id));
         edits.push(Edit {
-            id: candidate.id.clone(),
+            id: candidate.id.as_inner().clone(),
             path: candidate.file.clone(),
             start: candidate.start,
             end: candidate.end,
@@ -172,7 +172,7 @@ fn validate_report(
     );
     let mut pending: BTreeMap<_, _> = selected
         .iter()
-        .map(|candidate| (candidate.candidate.id.as_str(), candidate))
+        .map(|candidate| (candidate.candidate.id.as_inner().as_str(), candidate))
         .collect();
     ensure!(pending.len() == selected.len(), "duplicate challenge");
     let mut rows = Vec::new();
@@ -247,7 +247,10 @@ fn corroborate(directory: &Path, id: &str, row: &Value) -> Result<Observation> {
         &fs::read(directory.join(format!("{id}.json")))
             .with_context(|| format!("missing oracle receipt for {id}"))?,
     )?;
-    ensure!(observation.id == id, "misattributed oracle receipt");
+    ensure!(
+        observation.id.as_inner() == id,
+        "misattributed oracle receipt"
+    );
     if observation.evidence == CheckEvidence::Proof {
         ensure!(
             outcome == "killed-by-proof"
@@ -315,7 +318,9 @@ fn auto_candidate<'campaign>(
         .iter()
         .filter(|item| {
             let candidate = &item.candidate;
-            candidate.package == package && candidate.campaign == "rust" && path == candidate.file
+            candidate.package == package
+                && candidate.campaign == MutationCampaign::Rust
+                && path == candidate.file
         })
         .peekable();
     let selected_path = &selected
@@ -377,7 +382,7 @@ fn oracle_with(
             campaign
                 .selected
                 .iter()
-                .find(|candidate| candidate.candidate.id == key)
+                .find(|candidate| candidate.candidate.id.as_inner() == key)
                 .context("unexpected mutation ID")?,
         ),
         "auto" => auto_candidate(&campaign, key)?,
@@ -391,14 +396,14 @@ fn oracle_with(
         .collect();
     ensure!(!selected.is_empty(), "unknown package {package}");
     let journal = Journal::open(context, &campaign.tree)?;
-    let id = candidate.map(|item| item.candidate.id.as_str());
+    let id = candidate.map(|item| item.candidate.id.as_inner().as_str());
     journal.record("oracle_started", id, &json!({"package":package}))?;
     let mut targets = BTreeSet::new();
     for item in candidate
         .into_iter()
         .chain(selected.iter().copied().filter(|_| candidate.is_none()))
     {
-        if item.candidate.campaign == "exec"
+        if item.candidate.campaign == MutationCampaign::Exec
             && targets.insert((&item.target_kind, &item.target_name))
         {
             let scope =

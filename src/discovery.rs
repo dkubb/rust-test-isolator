@@ -269,6 +269,7 @@ mod tests {
                 Edit, inventory,
                 test_support::{Stub, challenge},
             };
+            use crate::mutation::MutantId;
             use serde_json::json;
             use std::process::Command;
 
@@ -277,7 +278,8 @@ mod tests {
             let physical = dir.path().canonicalize()?;
             for (start, end) in [(24, 24), (24, 0), (0, usize::MAX)] {
                 let mut invalid = valid.clone();
-                invalid.id = "VM-invalid".to_owned();
+                invalid.id =
+                    MutantId::try_new("VM-invalid".to_owned()).map_err(io::Error::other)?;
                 invalid.start = start;
                 invalid.end = end;
                 let payload = json!([valid, invalid]).to_string();
@@ -354,13 +356,15 @@ mod proptests {
             #[test] fn inventory_roundtrip(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::discovery(&name);}
             #[test] fn mixed_ranges(name in "[a-z]{1,12}", offset in 1..=u16::MAX) {
                 use super::super::{Edit, inventory, test_support::{Stub,challenge,output}};
+                use crate::mutation::MutantId;
                 use serde_json::json;
+                use std::io;
                 use std::process::Command;
 
                 let dir=tempfile::tempdir()?;
                 let valid=challenge(&name).candidate;
                 let start=usize::from(offset);
-                let mut malformed=valid.clone(); malformed.id=format!("invalid-{name}");
+                let mut malformed=valid.clone(); malformed.id=MutantId::try_new(format!("invalid-{name}")).map_err(io::Error::other)?;
                 for (left,right) in [(start,start),(start,0),(0,usize::MAX)] {
                     malformed.start=left; malformed.end=right;
                     let entries=json!([valid,malformed]);

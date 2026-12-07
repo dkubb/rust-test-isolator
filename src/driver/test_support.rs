@@ -6,6 +6,7 @@
 )]
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::TargetKind;
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use anyhow::{Context as _, Result, ensure};
@@ -39,8 +40,8 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
         .checked_add(matched.len())
         .context("invalid comparison span")?;
     let candidate = Candidate {
-        id: "selected".to_owned(),
-        campaign: "rust".to_owned(),
+        id: MutantId::try_new("selected".to_owned())?,
+        campaign: MutationCampaign::Rust,
         package: "trial".to_owned(),
         file: "src/lib.rs".into(),
         function: None,
@@ -52,7 +53,7 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
     let outside = source.find("true").context("missing second function")?;
     Ok(vec![
         Candidate {
-            id: "other-function".into(),
+            id: MutantId::try_new("other-function".to_owned())?,
             original: "true".into(),
             replacement: "false".into(),
             start: outside,
@@ -62,17 +63,17 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
             ..candidate.clone()
         },
         Candidate {
-            id: "other-package".into(),
+            id: MutantId::try_new("other-package".to_owned())?,
             package: "another".into(),
             ..candidate.clone()
         },
         Candidate {
-            id: "other-generator".into(),
-            campaign: "exec".into(),
+            id: MutantId::try_new("other-generator".to_owned())?,
+            campaign: MutationCampaign::Exec,
             ..candidate.clone()
         },
         Candidate {
-            id: "other-file".into(),
+            id: MutantId::try_new("other-file".to_owned())?,
             file: "src/other.rs".into(),
             ..candidate.clone()
         },
@@ -96,7 +97,7 @@ fn evaluate(
         anyhow::bail!("incorrect selected mutations")
     };
     ensure!(
-        item.candidate.id == "selected"
+        item.candidate.id.as_inner() == "selected"
             && item.target_kind == TargetKind::Lib
             && item.target_name == "trial"
     );
@@ -127,10 +128,10 @@ fn evaluate(
         detail: json!({"unit":"boundary","property":"generated"}),
     };
     let journal = Journal::open(output, checkout.tree())?;
-    journal.record("restored", Some(&result.id), &Value::Null)?;
+    journal.record("restored", Some(result.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
-        Some(&result.id),
+        Some(result.id.as_inner()),
         &serde_json::to_value(&result)?,
     )?;
     observations.push(result);
@@ -378,7 +379,7 @@ fn check_malformed(root: &Path, tools: &Verification) -> Result<()> {
                 .last()
                 .context("missing valid inventory control")?
                 .clone();
-            invalid.id = "invalid-after-valid".into();
+            invalid.id = MutantId::try_new("invalid-after-valid".to_owned())?;
             invalid.start = usize::MAX - 1;
             invalid.end = usize::MAX;
             listed.push(invalid);
@@ -418,10 +419,10 @@ fn check_root_errors(name: &str, tools: &Verification) -> Result<()> {
 
 /// Record the restore and oracle evidence, exactly as an honest evaluator would.
 fn attest(journal: &Journal, observation: &Observation) -> Result<()> {
-    journal.record("restored", Some(&observation.id), &Value::Null)?;
+    journal.record("restored", Some(observation.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
-        Some(&observation.id),
+        Some(observation.id.as_inner()),
         &serde_json::to_value(observation)?,
     )?;
     Ok(())
@@ -439,7 +440,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
             let candidate = items.last().context("missing inventory fixture")?.clone();
             for (id, replacement) in [("first", "<="), ("last", "==")] {
                 items.push(Candidate {
-                    id: id.into(),
+                    id: MutantId::try_new(id.to_owned())?,
                     replacement: replacement.into(),
                     ..candidate.clone()
                 });
@@ -461,7 +462,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
                 ("last", CheckEvidence::Proof, false),
             ] {
                 let value = Observation {
-                    id: id.to_owned(),
+                    id: MutantId::try_new(id.to_owned())?,
                     evidence,
                     detail: json!("witness"),
                 };
@@ -472,7 +473,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
             }
             if flipped {
                 observations.push(Observation {
-                    id: "selected".into(),
+                    id: MutantId::try_new("selected".to_owned())?,
                     evidence: CheckEvidence::Proof,
                     detail: json!("third observation"),
                 });
@@ -503,7 +504,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
     verifier.evaluate = |checkout, _, output, _, observations| {
         let log = Journal::open(output, checkout.tree())?;
         let event = Observation {
-            id: "first".into(),
+            id: MutantId::try_new("first".to_owned())?,
             evidence: CheckEvidence::Proof,
             detail: json!("proof without tests"),
         };
@@ -784,7 +785,7 @@ lint = "clippy::bool_comparison"
                 .last()
                 .context("missing source mutation")?
                 .clone();
-            extra.id = "source-only".into();
+            extra.id = MutantId::try_new("source-only".to_owned())?;
             extra.replacement = "<=".into();
             candidates.push(extra);
             Ok(candidates)
@@ -861,9 +862,9 @@ fn check_policy_campaign(root: &Path, tools: &Verification) -> Result<()> {
             let mut candidates = inventory(checkout)?;
             let selected = candidates
                 .iter_mut()
-                .find(|entry| entry.id == "selected")
+                .find(|entry| entry.id.as_inner() == "selected")
                 .context("missing source mutation")?;
-            selected.campaign = "exec".to_owned();
+            selected.campaign = MutationCampaign::Exec;
             Ok(candidates)
         },
         ..*tools

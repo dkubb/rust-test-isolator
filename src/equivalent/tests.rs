@@ -271,7 +271,7 @@ mod changed {
         ensure!(changed(trial.root(), None, Some(&document), None, live).is_err());
         ensure!(changed(trial.root(), None, Some(&document), Some(&document), &[]).is_err());
         let mut invalid = candidate.clone();
-        "bad".clone_into(&mut invalid.campaign);
+        invalid.end = invalid.start;
         ensure!(
             changed(
                 trial.root(),
@@ -282,7 +282,7 @@ mod changed {
             )
             .is_err()
         );
-        "rust".clone_into(&mut invalid.campaign);
+        invalid.end = candidate.end;
         "def".clone_into(&mut invalid.original);
         let forged = document.replace("abc", "def");
         ensure!(

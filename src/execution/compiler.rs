@@ -148,6 +148,7 @@ mod test_support {
     //! Exercise the boundary between compiler diagnostics and mutation verdicts.
     use super::{Path, Value, json, type_rejection};
     use crate::execution::{Candidate, Challenge};
+    use crate::mutation::{MutantId, MutationCampaign};
     use crate::workspace::TargetKind;
     use core::slice;
     use std::fs;
@@ -257,8 +258,8 @@ mod test_support {
             .expect("bounded fixture");
         let item = Challenge {
             candidate: Candidate {
-                id: "mutation".into(),
-                campaign: "rust".into(),
+                id: MutantId::try_new("mutation".to_owned()).expect("valid fixture mutant ID"),
+                campaign: MutationCampaign::Rust,
                 package: "member".into(),
                 file: "member/src/lib.rs".into(),
                 function: Some("choose".into()),

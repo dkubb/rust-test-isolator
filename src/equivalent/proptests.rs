@@ -286,9 +286,12 @@ mod changed {
                 }
             }
         }
-        for campaign in ["", "unknown"] {
+        let Some(too_wide) = candidate.end.checked_add(1) else {
+            anyhow::bail!("fixture end overflow");
+        };
+        for bad_end in [candidate.start, too_wide] {
             let mut invalid = candidate.clone();
-            campaign.clone_into(&mut invalid.campaign);
+            invalid.end = bad_end;
             ensure!(
                 changed(
                     trial.root(),

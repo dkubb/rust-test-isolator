@@ -13,6 +13,7 @@ use super::{
 };
 pub(super) use crate::discovery::test_support::cases;
 use crate::discovery::test_support::{Stub, challenge, output};
+use crate::mutation::{MutantId, MutationCampaign};
 use core::slice;
 use serde_json::json;
 use std::{
@@ -30,7 +31,7 @@ pub(super) fn results(name: &str) {
     let dir = tempfile::tempdir().expect("fixture");
     let outside = tempfile::tempdir().expect("externally shared target");
     let mut item = challenge(name);
-    item.candidate.id = format!("--{name}");
+    item.candidate.id = MutantId::try_new(format!("--{name}")).expect("valid fixture mutant ID");
     mixed_results(dir.path(), name);
     for mode in [
         "open",
@@ -70,7 +71,7 @@ pub(super) fn results(name: &str) {
             let edit = edits.first().expect("declared edit");
             assert_eq!(
                 (&edit.id, &edit.path, edit.start, edit.end),
-                (&item.candidate.id, &item.candidate.file, 1, 2)
+                (item.candidate.id.as_inner(), &item.candidate.file, 1, 2)
             );
             assert_eq!(edit.original, b">");
             assert_eq!(edit.replacement, b">=");
@@ -196,7 +197,8 @@ fn mixed_results(root: &Path, name: &str) {
             assert!(retained.is_empty() && error.contains("duplicate"));
         } else {
             assert!(
-                error.contains(&failed.candidate.id) && error.contains("infrastructure-failure")
+                error.contains(failed.candidate.id.as_inner())
+                    && error.contains("infrastructure-failure")
             );
             assert_eq!(
                 retained.iter().map(|row| &row.id).collect::<Vec<_>>(),
@@ -250,7 +252,7 @@ pub(super) fn callback(name: &str) {
         let mut other = item.clone();
         match reason {
             "package" => other.candidate.package = "another".into(),
-            "campaign" => other.candidate.campaign = "exec".into(),
+            "campaign" => other.candidate.campaign = MutationCampaign::Exec,
             "file" => other.candidate.file = "src/main.rs".into(),
             "fragment" => other.candidate.original = "!".into(),
             "patch" => other.candidate.replacement = "<".into(),
@@ -307,8 +309,8 @@ pub(super) fn callback(name: &str) {
         "echo 'verification results:: 0 verified, 1 errors'; echo 'error: postcondition not satisfied' >&2; echo 'error: could not compile `demo` (lib) due to 1 previous error' >&2; exit 101",
     );
     let mut proof = item.clone();
-    proof.candidate.id = "VM-proof".into();
-    proof.candidate.campaign = "exec".into();
+    proof.candidate.id = MutantId::try_new("VM-proof".to_owned()).expect("valid fixture mutant ID");
+    proof.candidate.campaign = MutationCampaign::Exec;
     campaign.selected = vec![proof, item];
     fs::write(
         folder.join("campaign.json"),
@@ -389,8 +391,9 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
     )
     .expect("demo lock");
     let mut item = existing.selected.first().expect("proof challenge").clone();
-    item.candidate.id = "VM-structure".into();
-    item.candidate.campaign = "exec".into();
+    item.candidate.id =
+        MutantId::try_new("VM-structure".to_owned()).expect("valid fixture mutant ID");
+    item.candidate.campaign = MutationCampaign::Exec;
     let mut campaign = Campaign {
         root: existing.root.clone(),
         tree: existing.tree.clone(),

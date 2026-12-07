@@ -234,7 +234,7 @@ pub(super) fn target(
     output: &mut impl Write,
 ) -> Result<TargetOutcome> {
     let key = if mutant {
-        item.candidate.id.clone()
+        item.candidate.id.as_inner().clone()
     } else {
         format!(
             "baseline.{}.{}.{}",
@@ -428,10 +428,11 @@ mod test_support {
 
     /// Bind proof evidence to the selected package and library target.
     fn proof_challenge() -> Challenge {
+        use crate::mutation::{MutantId, MutationCampaign};
         Challenge {
             candidate: Candidate {
-                id: "one".into(),
-                campaign: "exec".into(),
+                id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
+                campaign: MutationCampaign::Exec,
                 package: "fixture".into(),
                 file: "src/lib.rs".into(),
                 function: None,

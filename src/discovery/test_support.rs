@@ -21,7 +21,7 @@ pub(crate) fn cases(cases: u32) -> Config {
 }
 
 use super::{Edit, Supervision, diagnostic, inventory, runner};
-use crate::mutation::{Candidate, Challenge};
+use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::TargetKind;
 use serde_json::{Value, json};
 use std::{
@@ -62,9 +62,9 @@ pub(crate) fn output(code: i32, json: &Value) -> Output {
 pub(crate) fn challenge(name: &str) -> Challenge {
     Challenge {
         candidate: Candidate {
-            id: format!("VM-{name}"),
+            id: MutantId::try_new(format!("VM-{name}")).expect("valid fixture mutant ID"),
             package: "demo".into(),
-            campaign: "rust".into(),
+            campaign: MutationCampaign::Rust,
             file: "src/lib.rs".into(),
             function: Some(name.into()),
             start: 1,
