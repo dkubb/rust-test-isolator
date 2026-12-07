@@ -184,3 +184,10 @@ mod workspace_relative {
         super::super::test_support::path_controls::alias_stripping("leaf");
     }
 }
+
+mod workspace_member_packages {
+    #[test]
+    fn returns_only_validated_workspace_member_packages() {
+        super::super::test_support::member_packages_controls("app");
+    }
+}

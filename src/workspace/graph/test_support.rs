@@ -12,7 +12,7 @@
 pub(in crate::workspace) mod path_controls;
 
 use super::super::source_targets;
-use super::source_targets_at;
+use super::{source_targets_at, workspace_member_packages};
 use proptest::test_runner::{Config, FileFailurePersistence};
 use serde_json::json;
 use std::{fs, path::Path};
@@ -652,4 +652,29 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
             .expect_err("ambiguous or unsupported source scope")
             .contains("no library or binary declares")
     );
+}
+
+/// Exercise `workspace_member_packages` filtering and fail-closed validation.
+pub(in crate::workspace) fn member_packages_controls(member: &str) {
+    let other = format!("{member}_dep");
+    let metadata = json!({
+        "workspace_members": [member],
+        "packages": [
+            {"id": member, "name": member},
+            {"id": other, "name": other},
+        ]
+    });
+    let members = workspace_member_packages(&metadata).expect("workspace members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(
+        members.first().and_then(|pkg| pkg["name"].as_str()),
+        Some(member)
+    );
+    for bad in [
+        json!({"workspace_members": [member]}),
+        json!({"packages": []}),
+        json!({"workspace_members": [null], "packages": [{"name": member}]}),
+    ] {
+        assert!(workspace_member_packages(&bad).is_err(), "{bad}");
+    }
 }
