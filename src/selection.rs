@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use crate::workspace::regular_relative_path;
 pub use crate::workspace::{Target, source_targets, source_targets_at};
+use crate::{EditSpan, FunctionSpan, contains_edit};
 use index::{Definition, Index};
 
 /// An executable declaration anchored in the working source under test.
@@ -48,7 +49,7 @@ pub struct Function {
     /// Prefixes immediately above the selected property test names.
     pub property_prefixes: Vec<String>,
     /// Half-open UTF-8 byte range in the working source.
-    pub span: Range<usize>,
+    pub span: FunctionSpan,
     /// Prefixes immediately above the selected unit test names.
     pub unit_prefixes: Vec<String>,
     /// Whether the declaration came from a Verus macro.
@@ -217,10 +218,17 @@ pub(crate) fn resolve_edit_at(
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Function, String> {
     let (canonical, relative) = captured_relative_path(root, path)?;
+    let Some(edit_span) = EditSpan::new(span.start, span.end) else {
+        return Err(format!(
+            "invalid production edit span {}..{} for {}",
+            span.start,
+            span.end,
+            path.display()
+        ));
+    };
     if target.source().file() != canonical.join(&relative)
         || target.owner().is_some()
-        || span.is_empty()
-        || working.get(span.clone()).is_none()
+        || working.get(edit_span.range()).is_none()
     {
         return Err(format!(
             "invalid production edit span {}..{} for {}",
@@ -233,7 +241,7 @@ pub(crate) fn resolve_edit_at(
     let owners: Vec<_> = index
         .functions
         .iter()
-        .filter(|(_, function)| function.span.start <= span.start && function.span.end >= span.end)
+        .filter(|(_, function)| contains_edit(function.span, edit_span))
         .collect();
     let [(name, owner)] = owners.as_slice() else {
         return Err(format!(
@@ -365,7 +373,7 @@ fn resolve(
         file: path.to_owned(),
         identity: identity.to_owned(),
         name: function.name.clone(),
-        span: function.span.clone(),
+        span: function.span,
         unit_prefixes,
         property_prefixes,
         verus: function.verus,
@@ -597,7 +605,7 @@ mod test_support {
             assert_eq!(selected.property_prefixes, [format!("proptests::{name}::")]);
             assert!(
                 source
-                    .get(selected.span)
+                    .get(selected.span.range())
                     .expect("captured span")
                     .contains(identity)
             );
@@ -881,7 +889,7 @@ mod test_support {
             working
                 .get(file)
                 .expect("working owner")
-                .get(owner.span.clone())
+                .get(owner.span.range())
                 .expect("working span")
                 .contains("{3}")
         );
@@ -1001,7 +1009,7 @@ mod test_support {
             after
                 .get(file)
                 .expect("verus source")
-                .get(owner.span.clone())
+                .get(owner.span.range())
                 .expect("verus span")
                 .contains(name)
         );
@@ -1165,7 +1173,7 @@ mod test_support {
             [format!("inner::proptests::{first}::")]
         );
         assert_eq!(
-            working.get(function.span.clone()),
+            working.get(function.span.range()),
             Some(format!("pub fn {first}() -> u16 {{ {new} }}").as_str())
         );
         let private_scope = compare(&baseline, &code(old, new, "B"), &code(old, new, "B"))

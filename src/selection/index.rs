@@ -1,10 +1,11 @@
 //! Index executable definitions, named suites and declaration-only projections.
 
 use super::alloc::collections::{BTreeMap, BTreeSet};
+use crate::FunctionSpan;
 use crate::foundation::is_verus_wrapper;
 use crate::parser::parse_file;
 use crate::workspace::graph::{configured_for_tests, is_test_module};
-use core::{fmt::Write as _, mem, ops::Range};
+use core::{fmt::Write as _, mem};
 
 use proc_macro2::Span;
 use quote::ToTokens;
@@ -32,7 +33,7 @@ pub(super) struct Definition {
     /// Whether this function may own named test modules.
     pub(super) public: bool,
     /// Byte range at which the complete declaration appears.
-    pub(super) span: Range<usize>,
+    pub(super) span: FunctionSpan,
     /// Whether the function was declared inside a Verus macro.
     pub(super) verus: bool,
 }
@@ -296,15 +297,7 @@ impl Index {
         let prefix = source.len().abs_diff(body.len());
         if prefix != 0 {
             for function in index.functions.values_mut() {
-                let range = &mut function.span;
-                range.start = range
-                    .start
-                    .checked_add(prefix)
-                    .ok_or("invalid function start")?;
-                range.end = range
-                    .end
-                    .checked_add(prefix)
-                    .ok_or("invalid function end")?;
+                function.span = function.span.shift(prefix).ok_or("invalid function span")?;
             }
         }
         Ok(index)
@@ -334,8 +327,10 @@ impl Index {
         path.push(name.clone());
         let identity = path.join("::");
         let range = span.byte_range();
+        let function_span = FunctionSpan::new(range.start, range.end)
+            .ok_or_else(|| format!("invalid source range for {identity}"))?;
         let raw = source
-            .get(range.clone())
+            .get(range)
             .ok_or_else(|| format!("invalid source range for {identity}"))?;
         let text = syntax.to_string();
         let uses_macro = text.contains('!') && invokes_macro(syntax);
@@ -367,7 +362,7 @@ impl Index {
                 |associated| associated.contract(&name),
             )?,
             name,
-            span: range,
+            span: function_span,
             fingerprint,
             public: super::visibility::owns_tests(vis, module)
                 || owner.is_some_and(|associated| associated.trait_path.is_some()),

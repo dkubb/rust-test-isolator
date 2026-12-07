@@ -151,7 +151,7 @@ pub(super) fn source_graph(name: &str) {
         let index = Index::from_source(&[], &source, syntax).expect("linked index");
         let function = index.functions.get(name).expect("function owner");
         assert_eq!(
-            source.get(function.span.clone()),
+            source.get(function.span.range()),
             Some(declaration.as_str())
         );
         assert!(function.fingerprint.contains(&declaration));
@@ -240,7 +240,7 @@ pub(super) fn keyword_source(name: &str) {
     let syntax = super::parse_file(&source).expect("ordinary Rust with a contextual identifier");
     let index = Index::from_source(&[], &source, syntax).expect("index");
     assert_eq!(
-        index.functions.get(name).expect("owner").span,
+        index.functions.get(name).expect("owner").span.range(),
         0..source.len()
     );
 }

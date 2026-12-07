@@ -738,8 +738,6 @@ fn challenges(
     candidates: &[Candidate],
     changes: &[Change],
 ) -> Result<BTreeMap<MutantId, Planned>> {
-    use crate::FunctionSpan;
-
     let working_files: BTreeMap<_, _> = changes
         .iter()
         .map(|change| (change.path.as_path(), change.working.as_deref()))
@@ -771,8 +769,6 @@ fn challenges(
     let mut plan = BTreeMap::new();
     for owner in &scope.owners {
         let function = &owner.function;
-        let function_span = FunctionSpan::new(function.span.start, function.span.end)
-            .with_context(|| format!("invalid function span for {}", function.identity))?;
         let campaign = if function.verus {
             MutationCampaign::Exec
         } else {
@@ -782,7 +778,7 @@ fn challenges(
         let mut found = false;
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
             (&candidate.package, &candidate.file, candidate.campaign) == expected
-                && contains_edit(function_span, edit)
+                && contains_edit(function.span, edit)
         }) {
             let item = Planned {
                 challenge: owner.challenge(candidate),
