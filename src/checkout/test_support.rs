@@ -94,8 +94,8 @@ pub(super) fn current_directory(name: &str) {
         let snapshot =
             super::Checkout::capture(&root, Path::new("target"), &[]).expect("current checkout");
         assert_eq!(
-            snapshot.tree(),
-            env::var("RTI_TEST_EXPECT_TREE").expect("committed source tree")
+            snapshot.tree().as_inner(),
+            &env::var("RTI_TEST_EXPECT_TREE").expect("committed source tree")
         );
         return;
     }
@@ -161,10 +161,11 @@ pub(super) fn captured_blob(name: &str, source: &[u8]) {
     let fixture = Fixture::create();
     fixture.write(name, source);
     let image = checkout(&fixture);
-    let hash = git(
+    let hash = super::GitBlobId::try_new(git(
         image.root(),
         &["rev-parse", &format!("{}:{name}", image.tree())],
-    );
+    ))
+    .expect("canonical captured blob ID");
     fixture.write(name, b"later save");
     let fetch = |path: &Path| {
         [
@@ -377,13 +378,13 @@ pub(super) fn tree(name: &str) {
     fixture.write(name, b"original");
     fixture.commit();
     assert_eq!(
-        checkout(&fixture).tree(),
-        git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
+        checkout(&fixture).tree().as_inner(),
+        &git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
     );
     fixture.write(name, b"dirty");
     assert_ne!(
-        checkout(&fixture).tree(),
-        git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
+        checkout(&fixture).tree().as_inner(),
+        &git(&fixture.paths.root, &["rev-parse", "HEAD^{tree}"])
     );
 }
 
@@ -700,7 +701,8 @@ pub(super) fn check_artifact(name: &str, contents: &[u8]) {
     let source = root.join(name);
     fs::write(&source, contents).expect("write declared input");
     git(&root, &["add", "--", name]);
-    let tree = git(&root, &["write-tree"]);
+    let tree =
+        super::GitTreeId::try_new(git(&root, &["write-tree"])).expect("canonical captured tree ID");
     let executable = root.join("example");
     let depfile = executable.with_added_extension("d");
     let escaped = name.replace(' ', "\\ ");

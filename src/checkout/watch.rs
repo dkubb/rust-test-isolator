@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::{CheckoutFailure, InputPaths, error, git};
+use super::{CheckoutFailure, GitTreeId, InputPaths, error, git};
 
 /// Expected access to the one source file occupied by an active mutant.
 #[derive(Clone, Copy)]
@@ -91,7 +91,7 @@ pub(super) struct Watch {
     /// Original device and inode distinguish the native watcher's retained create flag from replacement.
     files: RefCell<BTreeMap<PathBuf, (u64, u64)>>,
     /// Original Git input tree for disambiguating metadata-only notifications.
-    source_tree: OnceCell<String>,
+    source_tree: OnceCell<GitTreeId>,
     /// Last runner write confirmed on each mutated file.
     confirmed_write: RefCell<Option<(PathBuf, WriteStamp)>>,
     /// Filesystem clock sample from this checkout, taken before registration.
@@ -187,9 +187,9 @@ impl Watch {
     }
 
     /// Bind working-source metadata after the private index is complete.
-    pub(super) fn bind_tree(&self, tree: &str) -> Result<(), String> {
+    pub(super) fn bind_tree(&self, tree: &GitTreeId) -> Result<(), String> {
         self.source_tree
-            .set(tree.to_owned())
+            .set(tree.clone())
             .map_err(|previous| format!("source already captured as {previous}"))
     }
 
@@ -620,11 +620,14 @@ mod test_support {
     /// The watch binds the captured working tree exactly once.
     pub(super) fn binding(name: &str) {
         let fixture = Fixture::create();
+        fixture.write(name, b"initial");
+        let first = super::git::capture(&fixture.paths, |_, _| ()).expect("initial capture");
+        let other = super::GitTreeId::try_new("0".repeat(40)).expect("other canonical tree ID");
         let (watch, _send) = stream(&fixture);
-        watch.bind_tree(name).expect("initial tree");
+        watch.bind_tree(&first).expect("initial tree");
         assert!(
             watch
-                .bind_tree("another")
+                .bind_tree(&other)
                 .expect_err("tree rebound")
                 .contains("source already captured")
         );
@@ -1033,7 +1036,7 @@ mod test_support {
     }
 
     /// Accept observational events during verification only for the exact applied image.
-    fn checking(fixture: &Fixture, name: &str, snap: &str) {
+    fn checking(fixture: &Fixture, name: &str, snap: &super::GitTreeId) {
         let rel = Path::new(name);
         let path = fixture.paths.root.join(rel);
         let (watch, send) = stream(fixture);
@@ -1114,7 +1117,7 @@ mod test_support {
     }
 
     /// A delayed data notification can match a confirmed write only while its file stamp stays fixed.
-    fn confirmed_notifications(fixture: &Fixture, name: &str, snap: &str) {
+    fn confirmed_notifications(fixture: &Fixture, name: &str, snap: &super::GitTreeId) {
         use std::time::SystemTime;
         let rel = Path::new(name);
         let path = fixture.paths.root.join(rel);

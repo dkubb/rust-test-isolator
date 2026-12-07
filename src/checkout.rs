@@ -30,6 +30,7 @@
 )]
 mod campaign;
 mod git;
+mod oid;
 #[cfg(test)]
 mod test_support;
 mod watch;
@@ -42,6 +43,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
+pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -364,7 +366,7 @@ pub struct Checkout {
     /// Validated scope and allowed outputs.
     paths: InputPaths,
     /// Git tree containing original on-disk input bytes.
-    tree: String,
+    tree: GitTreeId,
     /// Live watcher armed before capture.
     watch: watch::Watch,
     /// Memoized Git blob reader shared across comparisons and working lookups.
@@ -441,7 +443,7 @@ impl Checkout {
     /// Return the tree ID of the original working source.
     #[must_use]
     #[inline]
-    pub fn tree(&self) -> &str {
+    pub const fn tree(&self) -> &GitTreeId {
         &self.tree
     }
 
@@ -451,7 +453,7 @@ impl Checkout {
     }
 
     /// Return the stored blob ID and bytes pinned at capture.
-    pub(crate) fn working_blob(&self, path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    pub(crate) fn working_blob(&self, path: &Path) -> Result<Option<(GitBlobId, Vec<u8>)>, String> {
         self.cache
             .identified_blob(self.root(), self.tree(), &self.blobs, path)
     }
@@ -550,7 +552,11 @@ impl Checkout {
 /// # Errors
 /// Fails if the executable has missing or ambiguous dep-info or references a source outside the captured input tree.
 #[inline]
-pub fn validate_test_inputs(root: &Path, tree: &str, executable: &Path) -> Result<(), String> {
+pub fn validate_test_inputs(
+    root: &Path,
+    tree: &GitTreeId,
+    executable: &Path,
+) -> Result<(), String> {
     validate_rustc_inputs(
         root,
         tree,
@@ -562,7 +568,7 @@ pub fn validate_test_inputs(root: &Path, tree: &str, executable: &Path) -> Resul
 /// Require a compiler-reported output rule whose source files all belong to the captured Git tree.
 pub(crate) fn validate_rustc_inputs(
     root: &Path,
-    tree: &str,
+    tree: &GitTreeId,
     depfile: &Path,
     output: &Path,
 ) -> Result<(), String> {
@@ -592,7 +598,7 @@ pub(crate) fn validate_rustc_inputs(
             "unsupported rustc dependency listing for {artifact}"
         ));
     }
-    let snapshot = git::TreeCache::new(root, tree.to_owned());
+    let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
     let blobs = git::BlobStore::default();
     let mut checked_dirs = HashSet::new();
     for input in inputs {

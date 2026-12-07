@@ -11,16 +11,16 @@ mod capture {
         #![proptest_config(super::super::test_support::cases())]
         #[test]
         fn accepts_only_full_lowercase_tree_ids(sha1 in "[0-9a-f]{40}", sha256 in "[0-9a-f]{64}") {
-            let read = |tree: &str| {
+            let read = |tree: &str, project: &str| {
                 from_value::<Receipt>(json!({
                     "tree": tree,
                     "configuration": {},
-                    "project": "",
+                    "project": project,
                     "expansions": {},
                 }))
             };
             for valid in [&sha1, &sha256] {
-                let parsed = read(valid);
+                let parsed = read(valid, &sha1);
                 proptest::prop_assert!(
                     parsed
                         .and_then(to_value)
@@ -31,7 +31,8 @@ mod capture {
             let upper = format!("A{}", sha1.get(1..).unwrap_or(""));
             let non_hex = format!("g{}", sha256.get(1..).unwrap_or(""));
             for invalid in [oversized, upper, non_hex, "a".repeat(39)] {
-                proptest::prop_assert!(read(&invalid).is_err());
+                proptest::prop_assert!(read(&invalid, &sha1).is_err());
+                proptest::prop_assert!(read(&sha1, &invalid).is_err());
             }
         }
     }

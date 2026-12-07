@@ -9,29 +9,31 @@ mod capture {
         use super::super::Receipt;
         use serde_json::{from_value, json, to_value};
 
-        let read = |tree| {
+        let valid_blob = "b".repeat(40);
+        let read = |tree, project: &str| {
             from_value::<Receipt>(json!({
                 "tree": tree,
                 "configuration": {},
-                "project": "",
+                "project": project,
                 "expansions": {},
             }))
         };
         for width in [40, 64] {
             let tree = "a".repeat(width);
             assert!(
-                read(tree.clone())
+                read(tree.clone(), &valid_blob)
                     .and_then(to_value)
                     .is_ok_and(|encoded| encoded.get("tree") == Some(&json!(tree)))
             );
         }
-        for tree in [
+        for invalid in [
             "wrong-tree".to_owned(),
             "A".repeat(40),
             "g".repeat(64),
             "a".repeat(39),
         ] {
-            assert!(read(tree).is_err());
+            assert!(read(invalid.clone(), &valid_blob).is_err());
+            assert!(read("a".repeat(40), &invalid).is_err());
         }
     }
 

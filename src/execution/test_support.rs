@@ -11,6 +11,7 @@ use super::{
     Campaign, Challenge, CheckEvidence, Edit, Journal, Observation, auto_candidate, oracle,
     oracle_with, receipt, run,
 };
+use crate::checkout::GitTreeId;
 pub(super) use crate::discovery::test_support::cases;
 use crate::discovery::test_support::{Stub, challenge, output};
 use crate::mutation::{MutantId, MutationCampaign};
@@ -49,7 +50,7 @@ pub(super) fn results(name: &str) {
     ] {
         let folder = dir.path().join(mode);
         fs::create_dir_all(&folder).expect("evidence directory");
-        Journal::create(&folder, "original-source-tree").expect("journal");
+        Journal::create(&folder, &"0".repeat(40)).expect("journal");
         let physical = dir.path().canonicalize().expect("physical checkout");
         let configured = if mode == "proof" {
             outside.path().to_owned()
@@ -78,7 +79,7 @@ pub(super) fn results(name: &str) {
             let ctx: Campaign =
                 serde_json::from_slice(&fs::read(folder.join("campaign.json")).expect("context"))
                     .expect("parse context");
-            assert_eq!(ctx.tree, "original-source-tree");
+            assert_eq!(ctx.tree.as_inner(), &"0".repeat(40));
             let args = command.get_args().collect::<Vec<_>>();
             assert!(args.windows(2).any(|pair| pair == ["--jobs", "1"]));
             assert!(args.contains(&"--in-place".as_ref()));
@@ -158,7 +159,7 @@ fn mixed_results(root: &Path, name: &str) {
     for duplicate in [false, true] {
         let folder = root.join(if duplicate { "tampered" } else { "partial" });
         fs::create_dir_all(&folder).expect("campaign directory");
-        Journal::create(&folder, "original-source-tree").expect("original");
+        Journal::create(&folder, &"0".repeat(40)).expect("original");
         let stub = Stub(root, |_: &mut Command, _: &[Edit]| {
             let ctx: Campaign = serde_json::from_slice(
                 &fs::read(folder.join("campaign.json")).expect("read context"),
@@ -218,14 +219,15 @@ pub(super) fn callback(name: &str) {
     let root = dir.path();
     let folder = root.join("target/evidence");
     fs::create_dir_all(&folder).expect("evidence");
-    Journal::create(&folder, "tree").expect("journal");
+    let tree = GitTreeId::try_new("0".repeat(40)).expect("canonical fixture tree ID");
+    Journal::create(&folder, tree.as_inner()).expect("journal");
     fs::create_dir_all(root.join("src")).expect("source directory");
     fs::create_dir_all(root.join("target/verus-mutants")).expect("recovery directory");
     let item = challenge(name);
     let backup = root.join("target/verus-mutants/in-place-original.json");
     let mut campaign = Campaign {
         root: root.into(),
-        tree: "tree".into(),
+        tree,
         output: folder.clone(),
         selected: vec![item.clone()],
     };

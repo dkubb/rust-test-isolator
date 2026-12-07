@@ -69,6 +69,9 @@ fn main() -> cli::Invocation {
             )
         },
         execution::oracle,
-        || nominal::capture(&checkout::root().map_err(anyhow::Error::msg)?),
+        || {
+            nominal::capture(&checkout::root().map_err(anyhow::Error::msg)?)
+                .map(checkout::GitBlobId::into_inner)
+        },
     ))
 }

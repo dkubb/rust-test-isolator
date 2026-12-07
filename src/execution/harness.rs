@@ -703,6 +703,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
         reason = "the fixture creates each object and its primary diagnostic span before editing"
     )]
     pub(super) fn scenario(owner: &str) {
+        use crate::checkout::GitTreeId;
         dynamic_library_path_contract(owner);
         let dir = tempfile::tempdir().expect("fixture");
         let root = dir.path().canonicalize().expect("absolute fixture");
@@ -712,7 +713,8 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
         fs::write(package.join("lib.rs"), "pub fn check(){}").expect("fixture input");
         git(&root, &["init", "-q"]);
         git(&root, &["add", "pkg/lib.rs"]);
-        let tree = git(&root, &["write-tree"]);
+        let tree =
+            GitTreeId::try_new(git(&root, &["write-tree"])).expect("canonical fixture tree ID");
         let item = Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
@@ -881,7 +883,7 @@ cat artifacts
             fs::write(package.join("names"), list).expect("list exact names");
             let output = root.join(mode);
             fs::create_dir_all(&output).expect("create evidence");
-            let journal = Journal::create(&output, &tree).expect("create journal");
+            let journal = Journal::create(&output, tree.as_inner()).expect("create journal");
             let campaign = Campaign {
                 tree: tree.clone(),
                 root: root.clone(),

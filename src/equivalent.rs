@@ -20,6 +20,7 @@
     reason = "separate Cargo execution, configuration, and attribution"
 )]
 
+use crate::checkout::GitBlobId;
 use crate::mutation::{Challenge, MutantId};
 use crate::workspace::TargetKind;
 use anyhow::{Context as _, Result, bail, ensure};
@@ -56,7 +57,7 @@ struct Rule {
     /// Workspace-relative source path.
     file: PathBuf,
     /// Unfiltered Git blob ID of the entire original file.
-    source_blob: String,
+    source_blob: GitBlobId,
     /// Byte offset of the original fragment.
     start: usize,
     /// Original fragment at the specified offset.
@@ -72,7 +73,7 @@ struct Rule {
 }
 
 /// Identify the literal bytes using the repository’s Git object format.
-fn blob(root: &Path, path: &Path) -> Result<String> {
+fn blob(root: &Path, path: &Path) -> Result<GitBlobId> {
     use crate::checkout::git_command;
 
     let result = git_command(root)
@@ -84,19 +85,21 @@ fn blob(root: &Path, path: &Path) -> Result<String> {
         "cannot identify {}",
         path.display()
     );
-    Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
+    Ok(GitBlobId::try_new(
+        String::from_utf8(result.stdout)?.trim_end().to_owned(),
+    )?)
 }
 
 /// Check the original fragment and the entire file's reviewed Git identity in the live checkout.
 fn matches_original(
     root: &Path,
     candidate: &super::mutation::Candidate,
-    expected: &str,
+    expected: &GitBlobId,
 ) -> Result<bool> {
     let bytes = fs::read(root.join(&candidate.file))?;
     Ok(
         bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
-            && blob(root, &candidate.file)? == expected,
+            && &blob(root, &candidate.file)? == expected,
     )
 }
 
@@ -125,7 +128,10 @@ fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool> {
         result.status.success(),
         "cannot identify reconstructed original"
     );
-    Ok(String::from_utf8(result.stdout)?.trim_end() == rule.source_blob)
+    Ok(
+        GitBlobId::try_new(String::from_utf8(result.stdout)?.trim_end().to_owned())?
+            == rule.source_blob,
+    )
 }
 
 /// Resolve the runner candidate to at most one applicable reviewed claim.
@@ -564,7 +570,7 @@ pub fn changed_at(
             .working_blob(&candidate.file)
             .map_err(anyhow::Error::msg)?;
         Ok(source.is_some_and(|(id, bytes)| {
-            id == expected
+            &id == expected
                 && bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
         }))
     })
@@ -576,7 +582,7 @@ fn replay(
     after: Option<&str>,
     working: Option<&str>,
     inventory: &[super::mutation::Candidate],
-    matches_source: impl Fn(&super::mutation::Candidate, &str) -> Result<bool>,
+    matches_source: impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool>,
 ) -> Result<Vec<PolicyCase>> {
     extern crate alloc;
     use super::mutation::Candidate;
@@ -601,7 +607,7 @@ fn replay(
     fn bind(
         rule: &Rule,
         inventory: &[Candidate],
-        matches_source: &impl Fn(&Candidate, &str) -> Result<bool>,
+        matches_source: &impl Fn(&Candidate, &GitBlobId) -> Result<bool>,
     ) -> Result<Candidate> {
         let mut matches = inventory.iter().filter(|entry| entry.id == rule.id);
         let entry = matches.next().with_context(|| {

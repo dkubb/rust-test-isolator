@@ -450,8 +450,9 @@ mod test_support {
 
     /// Retain all verifier logs and receipts under one disposable run directory.
     fn proof_campaign(directory: &Path) -> Campaign {
+        use crate::checkout::GitTreeId;
         Campaign {
-            tree: "test".into(),
+            tree: GitTreeId::try_new("0".repeat(40)).expect("canonical fixture tree ID"),
             root: directory.into(),
             output: directory.into(),
             selected: Vec::new(),

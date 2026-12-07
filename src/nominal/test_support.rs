@@ -98,7 +98,7 @@ fn contents(root: &Path, receipt: &Receipt) {
         );
     }
     for (phase, identity) in &receipt.expansions {
-        let bytes = git(root, &["cat-file", "blob", identity]).expect("expansion");
+        let bytes = git(root, &["cat-file", "blob", identity.as_inner()]).expect("expansion");
         let text = str::from_utf8(&bytes).expect("Rust source");
         assert_eq!(text.contains("harness_only_witness"), phase == "tests");
     }
@@ -138,7 +138,7 @@ pub(super) fn receipt(name: &str, word: &str) {
     let value = object(&root, &id).expect("receipt object");
     let mut receipt: Receipt = serde_json::from_slice(&value).expect("receipt");
     let checkout = Checkout::capture(&root, &root.join("target"), &[]).expect("checkout");
-    assert_eq!(receipt.tree.as_inner(), checkout.tree());
+    assert_eq!(&receipt.tree, checkout.tree());
     contents(&root, &receipt);
     assert_eq!(
         receipt
@@ -158,10 +158,10 @@ pub(super) fn receipt(name: &str, word: &str) {
     );
     let supplied = |evidence| enforced(&checkout, "HEAD", &names, evidence);
     assert!(
-        supplied(Some(&id))
+        supplied(Some(id.as_inner()))
             .expect("fresh name")
             .expect("supplied check")
-            .contains(&id)
+            .contains(id.as_inner().as_str())
     );
     assert!(
         supplied(None)
@@ -174,7 +174,7 @@ pub(super) fn receipt(name: &str, word: &str) {
             &checkout,
             "HEAD",
             &BTreeSet::from([word.to_owned()]),
-            Some(&id)
+            Some(id.as_inner())
         )
         .expect_err("already present name")
         .to_string()
@@ -188,7 +188,7 @@ pub(super) fn receipt(name: &str, word: &str) {
     let fingerprint = fs::read(&binding).expect("capture stored one opaque binding");
     fs::write(&binding, b"other environment").expect("replace input fingerprint");
     assert!(
-        supplied(Some(&id))
+        supplied(Some(id.as_inner()))
             .expect_err("changed compiler environment")
             .to_string()
             .contains("compiler environment changed")
@@ -199,18 +199,19 @@ pub(super) fn receipt(name: &str, word: &str) {
             &checkout,
             "HEAD",
             &BTreeSet::from([String::from("\u{212a}")]),
-            Some(&id)
+            Some(id.as_inner())
         )
         .expect_err("Rust normalizes the Kelvin sign to the ASCII identifier K")
         .to_string()
         .contains("normalized")
     );
-    let wrong = GitTreeId::try_new("0".repeat(checkout.tree().len())).expect("valid tree spelling");
+    let wrong = GitTreeId::try_new("0".repeat(checkout.tree().as_inner().len()))
+        .expect("valid tree spelling");
     let initial = replace(&mut receipt.tree, wrong);
     let invalid =
         store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");
     assert!(
-        supplied(Some(&invalid))
+        supplied(Some(invalid.as_inner()))
             .expect_err("incorrect tree")
             .to_string()
             .contains("different source tree")
@@ -220,7 +221,7 @@ pub(super) fn receipt(name: &str, word: &str) {
     let missing =
         store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("incomplete receipt");
     assert!(
-        supplied(Some(&missing))
+        supplied(Some(missing.as_inner()))
             .expect_err("incomplete targets")
             .to_string()
             .contains("incomplete parent compiler")
@@ -581,7 +582,7 @@ pub(super) fn proxy(word: &str) {
 }
 
 /// Build a single committed tree from relative path/content pairs and return its Git tree ID.
-fn tree_snapshot(root: &Path, files: &[(&str, &str)]) -> String {
+fn tree_snapshot(root: &Path, files: &[(&str, &str)]) -> GitTreeId {
     if root.exists() {
         fs::remove_dir_all(root).expect("reset tree snapshot");
     }
@@ -593,10 +594,13 @@ fn tree_snapshot(root: &Path, files: &[(&str, &str)]) -> String {
         fs::write(&path, body).expect("write snapshot file");
     }
     git(root, &["add", "-A"]).expect("stage snapshot files");
-    str::from_utf8(&git(root, &["write-tree"]).expect("write snapshot tree"))
-        .expect("tree ID UTF-8")
-        .trim_end()
-        .to_owned()
+    GitTreeId::try_new(
+        str::from_utf8(&git(root, &["write-tree"]).expect("write snapshot tree"))
+            .expect("tree ID UTF-8")
+            .trim_end()
+            .to_owned(),
+    )
+    .expect("canonical snapshot tree ID")
 }
 
 /// Exercise every simple-tree boundary condition in `source_inventory`.

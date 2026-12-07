@@ -21,6 +21,7 @@ pub(crate) fn cases(cases: u32) -> Config {
 }
 
 use super::{Edit, Supervision, diagnostic, inventory, runner};
+use crate::checkout::GitTreeId;
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::TargetKind;
 use serde_json::{Value, json};
@@ -30,6 +31,7 @@ use std::{
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf, absolute},
     process::{Command, ExitStatus, Output},
+    sync::OnceLock,
 };
 /// Substitute a deterministic fork command while the real adapter validates its configuration and outputs.
 #[expect(
@@ -41,8 +43,11 @@ impl<F: Fn(&mut Command, &[Edit]) -> Result<Output, String>> Supervision for Stu
     fn source_root(&self) -> &Path {
         self.0
     }
-    fn source_tree(&self) -> &'static str {
-        "original-source-tree"
+    fn source_tree(&self) -> &GitTreeId {
+        static TREE: OnceLock<GitTreeId> = OnceLock::new();
+        TREE.get_or_init(|| {
+            GitTreeId::try_new("0".repeat(40)).expect("canonical fixture source tree ID")
+        })
     }
     fn invoke_mutator(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
         self.1(command, edits)
@@ -173,7 +178,7 @@ pub(super) fn real_checkout(name: &str) {
     let checkout = Checkout::capture(&root, Path::new("target"), &[]).expect("capture checkout");
     assert_eq!(Supervision::source_root(&checkout), root);
     assert_eq!(
-        Supervision::source_tree(&checkout),
+        Supervision::source_tree(&checkout).as_inner(),
         String::from_utf8(expected.stdout).expect("Git tree").trim()
     );
     let output =

@@ -307,7 +307,7 @@ fn foreground(
         .prefix("run-")
         .tempdir_in(&runs)?
         .keep();
-    let journal = Journal::create(&dir, checkout.tree())?;
+    let journal = Journal::create(&dir, checkout.tree().as_inner())?;
     report["events"] = json!(dir.join("events.jsonl"));
     // A final source check is required even on tool failure. A superseding edit
     // invalidates observations collected earlier in the same invocation.

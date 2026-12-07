@@ -1,7 +1,10 @@
 //! Evidence that a newly introduced type name could not replace a reference in the previous compilation.
-#![expect(
-    clippy::self_named_module_files,
-    reason = "keep the receipt adapter at its established source path"
+#![cfg_attr(
+    test,
+    expect(
+        clippy::self_named_module_files,
+        reason = "keep the receipt adapter at its established source path"
+    )
 )]
 #![expect(
     clippy::question_mark_used,
@@ -18,7 +21,7 @@
 
 extern crate alloc;
 use crate::artifacts::cargo_target;
-use crate::checkout::{Checkout, git_command};
+use crate::checkout::{Checkout, GitBlobId, GitTreeId, git_command};
 use crate::foundation::verifier_enabled;
 use alloc::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, Result, ensure};
@@ -33,9 +36,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
 
-mod tree;
-use self::tree::GitTreeId;
-
 /// A Git object containing the actual compiler's expanded source for each observed target.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,9 +45,9 @@ struct Receipt {
     /// Identity of the producing executable and the configured compiler/tools.
     configuration: BTreeMap<String, String>,
     /// Active package, feature resolution and target membership reported at capture.
-    project: String,
+    project: GitBlobId,
     /// The Git blobs containing compiler stdout for each required target.
-    expansions: BTreeMap<String, String>,
+    expansions: BTreeMap<String, GitBlobId>,
 }
 
 /// Require a completed external operation and retain its diagnostic on failure.
@@ -69,7 +69,7 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
 }
 
 /// Store exact bytes without adding an entry to the project index or working tree.
-fn store(root: &Path, contents: &[u8]) -> Result<String> {
+fn store(root: &Path, contents: &[u8]) -> Result<GitBlobId> {
     let mut temp = tempfile::NamedTempFile::new()?;
     temp.write_all(contents)?;
     let raw = success(
@@ -79,16 +79,14 @@ fn store(root: &Path, contents: &[u8]) -> Result<String> {
             .output()?,
         "store parent evidence",
     )?;
-    Ok(str::from_utf8(&raw)?.trim_end().to_owned())
+    Ok(GitBlobId::try_new(
+        str::from_utf8(&raw)?.trim_end().to_owned(),
+    )?)
 }
 
 /// Read a referenced blob by full hexadecimal object identity.
-fn object(root: &Path, identity: &str) -> Result<Vec<u8>> {
-    ensure!(
-        tree::valid_object_id(identity),
-        "invalid parent evidence object ID"
-    );
-    git(root, &["cat-file", "blob", identity])
+fn object(root: &Path, identity: &GitBlobId) -> Result<Vec<u8>> {
+    git(root, &["cat-file", "blob", identity.as_inner()])
 }
 
 /// Compute a single local fingerprint of all inherited compiler inputs without writing their values to disk.
@@ -119,11 +117,11 @@ fn ambient_inputs(root: &Path) -> Result<Vec<u8>> {
 }
 
 /// Keep the combined environment fingerprint local to the physical Git worktree that captured the receipt.
-fn local_binding(root: &Path, receipt: &str) -> Result<PathBuf> {
+fn local_binding(root: &Path, receipt: &GitBlobId) -> Result<PathBuf> {
     let directory = git(root, &["rev-parse", "--absolute-git-dir"])?;
     Ok(Path::new(str::from_utf8(&directory)?.trim_end())
         .join("rti-parent-environments")
-        .join(receipt))
+        .join(receipt.as_inner()))
 }
 
 /// Collect identifiers recursively; literal strings and comment text do not name Rust types.
@@ -166,8 +164,8 @@ fn check_names(names: &BTreeSet<String>, source: &str) -> Result<()> {
 }
 
 /// Enumerate the entire captured tree, including unchanged modules and test code.
-fn source_inventory(root: &Path, tree: &str, names: &BTreeSet<String>) -> Result<bool> {
-    let records = git(root, &["ls-tree", "-r", "-z", tree])?;
+fn source_inventory(root: &Path, tree: &GitTreeId, names: &BTreeSet<String>) -> Result<bool> {
+    let records = git(root, &["ls-tree", "-r", "-z", tree.as_inner()])?;
     let mut simple = true;
     let mut root_manifest = false;
     let mut library = false;
@@ -182,12 +180,13 @@ fn source_inventory(root: &Path, tree: &str, names: &BTreeSet<String>) -> Result
         let spelling = folded.as_str();
         simple &= path.is_ascii();
         let fields: Vec<_> = info.split_whitespace().collect();
-        let ["100644" | "100755", "blob", identity] = *fields.as_slice() else {
+        let ["100644" | "100755", "blob", raw_identity] = *fields.as_slice() else {
             anyhow::bail!("unsupported Git input in prior source: {path}");
         };
+        let identity = GitBlobId::try_new(raw_identity.to_owned())?;
         if spelling == "cargo.toml" || spelling.ends_with("/cargo.toml") {
             root_manifest |= path == "Cargo.toml";
-            let bytes = object(root, identity)?;
+            let bytes = object(root, &identity)?;
             let cargo: toml::Table = toml::from_str(str::from_utf8(&bytes)?)?;
             simple &= path == "Cargo.toml"
                 && cargo
@@ -223,7 +222,7 @@ fn source_inventory(root: &Path, tree: &str, names: &BTreeSet<String>) -> Result
             .is_some_and(|ext| ext == "rs")
         {
             library |= path == "src/lib.rs";
-            let bytes = object(root, identity)?;
+            let bytes = object(root, &identity)?;
             let text = str::from_utf8(&bytes)?;
             check_names(names, text)?;
             simple &= !text.contains(['#', '!']);
@@ -233,18 +232,20 @@ fn source_inventory(root: &Path, tree: &str, names: &BTreeSet<String>) -> Result
 }
 
 /// Identify the source tree referenced by a Git tree or commit object.
-fn tree_id(root: &Path, treeish: &str) -> Result<String> {
-    Ok(str::from_utf8(&git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{treeish}^{{tree}}"),
-        ],
-    )?)?
-    .trim_end()
-    .to_owned())
+fn tree_id(root: &Path, treeish: &str) -> Result<GitTreeId> {
+    Ok(GitTreeId::try_new(
+        str::from_utf8(&git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{treeish}^{{tree}}"),
+            ],
+        )?)?
+        .trim_end()
+        .to_owned(),
+    )?)
 }
 
 /// Observe the configured executable through the same running checkout.
@@ -472,7 +473,7 @@ where
 }
 
 /// Run a Rust compilation that prints the program after macro expansion.
-fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> Result<String> {
+fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> Result<GitBlobId> {
     use crate::checkout::validate_rustc_inputs;
     let mut command = Command::new("cargo");
     command.args([
@@ -645,7 +646,7 @@ fn library_package(project: &Value) -> Result<&Value> {
 ///
 /// Returns an error for a dirty checkout, an unsupported target graph, or an incomplete compilation.
 #[inline]
-pub fn capture(directory: &Path) -> Result<String> {
+pub fn capture(directory: &Path) -> Result<GitBlobId> {
     let root = directory.canonicalize()?;
     let discovery = success(
         Command::new("cargo")
@@ -671,7 +672,7 @@ pub fn capture(directory: &Path) -> Result<String> {
     let checkout = Checkout::capture(&root, configured, &[]).map_err(anyhow::Error::msg)?;
     let head = tree_id(&root, "HEAD")?;
     ensure!(
-        head == checkout.tree(),
+        &head == checkout.tree(),
         "capture-parent requires the checked-out HEAD source tree"
     );
     let raw = observed(
@@ -720,7 +721,7 @@ pub fn capture(directory: &Path) -> Result<String> {
         "compiler or configuration changed during parent capture"
     );
     let receipt = Receipt {
-        tree: GitTreeId::try_new(head)?,
+        tree: head,
         configuration: original_configuration,
         project: store(&root, &raw)?,
         expansions,
@@ -795,14 +796,18 @@ fn enforced(
             "qualified fresh names {names:?} in closed Rust sources at {before}"
         )));
     }
-    let id = evidence.with_context(|| {
-        format!(
-            "new names {names:?} require explicit parent compiler evidence; run rti --capture-parent at {before_treeish} and pass RTI_PARENT_EVIDENCE"
-        )
-    })?;
-    let receipt: Receipt = serde_json::from_slice(&object(root, id)?)?;
+    let id = GitBlobId::try_new(
+        evidence
+            .with_context(|| {
+                format!(
+                    "new names {names:?} require explicit parent compiler evidence; run rti --capture-parent at {before_treeish} and pass RTI_PARENT_EVIDENCE"
+                )
+            })?
+            .to_owned(),
+    )?;
+    let receipt: Receipt = serde_json::from_slice(&object(root, &id)?)?;
     ensure!(
-        receipt.tree.as_inner() == &before,
+        receipt.tree == before,
         "parent evidence refers to a different source tree"
     );
     let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
@@ -820,7 +825,7 @@ fn enforced(
         configuration(checkout, verified)? == receipt.configuration,
         "parent evidence compiler or configuration changed"
     );
-    let expected_inputs = fs::read(local_binding(root, id)?)
+    let expected_inputs = fs::read(local_binding(root, &id)?)
         .context("missing local environment binding for this parent capture")?;
     ensure!(
         expected_inputs == ambient_inputs(root)?,

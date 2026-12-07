@@ -127,7 +127,7 @@ fn evaluate(
         evidence,
         detail: json!({"unit":"boundary","property":"generated"}),
     };
-    let journal = Journal::open(output, checkout.tree())?;
+    let journal = Journal::open(output, checkout.tree().as_inner())?;
     journal.record("restored", Some(result.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
@@ -448,7 +448,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
             Ok(items)
         },
         evaluate: |checkout, _, output, _, observations| {
-            let log = Journal::open(output, checkout.tree())?;
+            let log = Journal::open(output, checkout.tree().as_inner())?;
             let flipped = fs::read_to_string(checkout.root().join("expected"))?.ends_with("passed");
             let (prior, later) = if flipped {
                 (CheckEvidence::Open, CheckEvidence::Structure)
@@ -502,7 +502,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
         .context("missing directory")?;
     ensure!(Journal::replay(dir)? == Some(contradictory));
     verifier.evaluate = |checkout, _, output, _, observations| {
-        let log = Journal::open(output, checkout.tree())?;
+        let log = Journal::open(output, checkout.tree().as_inner())?;
         let event = Observation {
             id: MutantId::try_new("first".to_owned())?,
             evidence: CheckEvidence::Proof,

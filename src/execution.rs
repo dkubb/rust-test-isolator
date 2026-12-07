@@ -33,7 +33,7 @@ mod verify;
 pub use verify::verus_cargo_proxy;
 
 use crate::artifacts;
-use crate::checkout::Edit;
+use crate::checkout::{Edit, GitTreeId};
 use crate::discovery::{Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::{CheckEvidence, Journal};
@@ -75,7 +75,7 @@ struct Campaign {
     /// Workspace root used to resolve build inputs on the original.
     root: PathBuf,
     /// Git tree recording the working-source bytes when this campaign began.
-    tree: String,
+    tree: GitTreeId,
     /// Directory reserved for this run.
     output: PathBuf,
     /// Complete set of selected substitutions.
@@ -102,11 +102,11 @@ where
     let directory = output.canonicalize()?;
     let campaign = Campaign {
         root: checkout.source_root().canonicalize()?,
-        tree: checkout.source_tree().to_owned(),
+        tree: checkout.source_tree().clone(),
         output: directory.clone(),
         selected: selected.to_owned(),
     };
-    let journal = Journal::open(&directory, &campaign.tree)?;
+    let journal = Journal::open(&directory, campaign.tree.as_inner())?;
     let mut edits = Vec::new();
     let config = write_config(&campaign.root, &directory)?;
     let mut command = runner(&campaign.root, "run", &config, env::var_os("RTI_MUTANTS"))?;
@@ -395,7 +395,7 @@ fn oracle_with(
         .filter(|item| item.candidate.package == package)
         .collect();
     ensure!(!selected.is_empty(), "unknown package {package}");
-    let journal = Journal::open(context, &campaign.tree)?;
+    let journal = Journal::open(context, campaign.tree.as_inner())?;
     let id = candidate.map(|item| item.candidate.id.as_inner().as_str());
     journal.record("oracle_started", id, &json!({"package":package}))?;
     let mut targets = BTreeSet::new();

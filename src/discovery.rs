@@ -22,7 +22,7 @@
 
 #[cfg(test)]
 pub(crate) mod test_support;
-use crate::checkout::{Checkout, Edit};
+use crate::checkout::{Checkout, Edit, GitTreeId};
 use crate::mutation::Candidate;
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeSet;
@@ -37,7 +37,7 @@ pub trait Supervision {
     /// Checkout whose working source and child processes this supervisor observes.
     fn source_root(&self) -> &Path;
     /// Original source tree captured before inventory discovery.
-    fn source_tree(&self) -> &str;
+    fn source_tree(&self) -> &GitTreeId;
     /// Run the child with the declared mutation lifecycle under observation.
     ///
     /// # Errors
@@ -51,7 +51,7 @@ impl Supervision for Checkout {
         Self::root(self)
     }
     #[inline]
-    fn source_tree(&self) -> &str {
+    fn source_tree(&self) -> &GitTreeId {
         Self::tree(self)
     }
     #[inline]
