@@ -12,10 +12,13 @@
 pub(in crate::workspace) mod path_controls;
 
 use super::super::source_targets;
-use super::{source_targets_at, workspace_member_packages};
+use super::{source_targets_at, testable_target_sources, workspace_member_packages};
 use proptest::test_runner::{Config, FileFailurePersistence};
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Keep replay seeds under the checkout's declared regression output.
 pub(in crate::workspace) fn cases() -> Config {
@@ -873,5 +876,31 @@ pub(in crate::workspace) fn member_packages_controls(member: &str) {
         json!({"workspace_members": [null], "packages": [{"name": member}]}),
     ] {
         assert!(workspace_member_packages(&bad).is_err(), "{bad}");
+    }
+}
+
+/// Exercise `testable_target_sources` filtering, normalization, and fail-closed validation.
+pub(in crate::workspace) fn testable_sources_controls(feature: &str) {
+    let root = Path::new("/virtual-workspace");
+    let pkg = json!({
+        "id": "app",
+        "name": "app",
+        "features": {"default": [], feature: []},
+        "targets": [
+            {"name": "app", "kind": ["lib"], "src_path": root.join("crates/app/src/../custom/lib.rs"), "test": true},
+            {"name": "wire-input", "kind": ["bin"], "src_path": root.join("fuzz/wire_input.rs"), "required-features": [feature], "test": false},
+            {"name": "no-tests", "kind": ["bin"], "src_path": root.join("src/bin/no_tests.rs"), "test": false},
+            {"name": "demo", "kind": ["example"], "src_path": root.join("demo.rs"), "test": false},
+            {"name": "build", "kind": ["custom-build"], "src_path": root.join("build.rs"), "test": false}
+        ]
+    });
+    let sources = testable_target_sources(root, root, &pkg).expect("testable sources");
+    assert_eq!(sources, [PathBuf::from("crates/app/custom/lib.rs")]);
+    for bad in [
+        json!({"id": "app", "name": "app"}),
+        json!({"id": "app", "targets": [{"name": "a", "kind": [true], "src_path": root.join("src/lib.rs")}]}),
+        json!({"id": "app", "targets": [{"name": "a", "kind": ["bin"], "src_path": true, "test": false}]}),
+    ] {
+        assert!(testable_target_sources(root, root, &bad).is_err(), "{bad}");
     }
 }

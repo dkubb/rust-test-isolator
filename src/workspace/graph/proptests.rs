@@ -233,6 +233,17 @@ mod workspace_relative {
     }
 }
 
+mod testable_target_sources {
+    use super::super::test_support::cases;
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn filters_ineligible_targets_for_generated_features(feature in "feat_[a-z]{1,6}") {
+            super::super::test_support::testable_sources_controls(&feature);
+        }
+    }
+}
+
 mod workspace_member_packages {
     use super::super::test_support::cases;
     proptest::proptest! {
