@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+use crate::workspace::graph::workspace_member_packages;
 use alloc::collections::{BTreeMap, BTreeSet};
 use quote::ToTokens as _;
 use std::path::Path;
@@ -1949,10 +1950,16 @@ where
         .and_then(serde_json::Value::as_str)
         .ok_or("Cargo metadata omitted target directory")?;
     let (_, target) = cargo_target(root, Path::new(configured))?;
-    let packages = project
-        .get("packages")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("Cargo metadata omitted packages")?;
+    let packages = if project.get("workspace_members").is_some() {
+        workspace_member_packages(project)?
+    } else {
+        project
+            .get("packages")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("Cargo metadata omitted packages")?
+            .iter()
+            .collect()
+    };
     if packages.is_empty() {
         return Err("Cargo metadata has no packages to check".to_owned());
     }
@@ -2295,9 +2302,11 @@ mod test_support {
         write(root.join("Cargo.toml"), "[workspace]\n").expect("physical fixture manifest");
         let project = serde_json::json!({
             "target_directory": root.join("target"), "workspace_root": root,
+            "workspace_members": ["plain", name],
             "packages": [
-                {"name":"plain","metadata":{}},
-                {"name":name,"metadata":{"verus":{"verify":true}}}
+                {"id":"plain","name":"plain","metadata":{}},
+                {"id":name,"name":name,"metadata":{"verus":{"verify":true}}},
+                {"id":"dep","name":"external_dep","metadata":{"verus":{"verify":true}}}
             ]
         });
         let phases = [
