@@ -1657,15 +1657,21 @@ fn cargo(
 
 /// Read the verification switch for this workspace member without silently dropping malformed metadata.
 pub(crate) fn verifier_enabled(package: &serde_json::Value) -> Result<bool, String> {
-    let Some(metadata) = package.pointer("/metadata/verus") else {
-        return Ok(false);
-    };
     let name = package
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("<unnamed>");
     let invalid = || {
         format!("invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify")
+    };
+    let Some(raw_metadata) = package.get("metadata").filter(|value| !value.is_null()) else {
+        return Ok(false);
+    };
+    let Some(table) = raw_metadata.as_object() else {
+        return Err(invalid());
+    };
+    let Some(metadata) = table.get("verus") else {
+        return Ok(false);
     };
     if let Some(value) = metadata.get("verify") {
         return value.as_bool().ok_or_else(invalid);
@@ -2637,6 +2643,16 @@ mod test_support {
             super::verifier_enabled(&serde_json::json!({"name":name})),
             Ok(false)
         );
+        assert_eq!(
+            super::verifier_enabled(&serde_json::json!({"name":name,"metadata":null})),
+            Ok(false)
+        );
+        for bad_metadata in [serde_json::json!([]), serde_json::json!(true)] {
+            assert_eq!(
+                super::verifier_enabled(&serde_json::json!({"name":name,"metadata":bad_metadata})),
+                invalid
+            );
+        }
         assert_eq!(
             super::verifier_enabled(&package(serde_json::json!({"is-builtin":true}))),
             Ok(false)
