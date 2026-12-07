@@ -182,6 +182,7 @@ mod source_targets_from {
         fn distinguishes_generated_target_owners(name in "snapshot_[a-z]{1,7}") {
             super::super::test_support::target_graph(&name);
             super::super::test_support::module_routing_controls(&name);
+            super::super::test_support::target_eligibility_controls(&name);
         }
     }
 }

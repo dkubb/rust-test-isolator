@@ -23,6 +23,17 @@ enum CfgPredicate {
     Meta(Box<Meta>),
 }
 
+/// Whether a Cargo library or binary target can be built and tested under default features.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetEligibility {
+    /// Requires at least one Cargo feature not enabled by `features.default`.
+    InactiveFeatures,
+    /// Active under default features and builds unit tests (`test != false`).
+    Testable,
+    /// Active under default features, but disables unit tests (`test = false`).
+    TestsDisabled,
+}
+
 /// Physical source and its logical module path from a particular target root.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[expect(
@@ -353,37 +364,27 @@ pub(super) fn source_targets_from(
         read(relative)
     };
     let mut found = BTreeSet::new();
+    let mut skipped_match = None;
     for package in workspace_member_packages(metadata)? {
+        let default_features = default_package_features(package)?;
         let targets = package["targets"]
             .as_array()
             .ok_or("invalid Cargo metadata targets")?;
         for target in targets {
-            let kinds = target["kind"]
-                .as_array()
-                .ok_or("invalid Cargo metadata kind")?;
-            let Some(kind) = kinds
-                .iter()
-                .filter_map(Value::as_str)
-                .find_map(|raw| TargetKind::parse(raw).ok())
-            else {
+            let Some(kind) = target_kind(target)? else {
                 continue;
             };
-            let declared = Path::new(field(target, "src_path")?);
-            let raw_relative = declared
-                .strip_prefix(root)
-                .or_else(|_| declared.strip_prefix(canonical))
-                .map_err(|error| {
-                    format!(
-                        "Cargo target {} is outside the workspace: {error}",
-                        declared.display()
-                    )
-                })?;
-            let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
-                format!(
-                    "Cargo target {} is outside the workspace: {error}",
-                    declared.display()
-                )
-            })?;
+            let eligibility = target_eligibility(&default_features, target)?;
+            if eligibility != TargetEligibility::Testable {
+                let _: &str = field(target, "src_path")?;
+                if target_source_path(root, canonical, target)
+                    .is_ok_and(|(_, relative)| canonical.join(relative) == wanted)
+                {
+                    skipped_match = Some((eligibility, field(target, "name")?));
+                }
+                continue;
+            }
+            let (raw_relative, relative) = target_source_path(root, canonical, target)?;
             verify_declared(raw_relative)?;
             let source = canonical.join(&relative);
             let target_directory = source.parent().ok_or("target source has no directory")?;
@@ -421,10 +422,18 @@ pub(super) fn source_targets_from(
         }
     }
     if found.is_empty() {
-        return Err(format!(
-            "no library or binary declares source {}",
-            display.display()
-        ));
+        return match skipped_match {
+            Some((TargetEligibility::InactiveFeatures, name)) => {
+                Err(format!("Cargo target {name} requires non-default features"))
+            }
+            Some((TargetEligibility::TestsDisabled, name)) => Err(format!(
+                "Cargo target {name} disables unit tests (test = false)"
+            )),
+            Some((TargetEligibility::Testable, _)) | None => Err(format!(
+                "no library or binary declares source {}",
+                display.display()
+            )),
+        };
     }
     Ok(found.into_iter().collect())
 }
@@ -459,6 +468,123 @@ pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>,
         }
     }
     Ok(selected)
+}
+
+/// Parse a Cargo target's `kind` array, failing closed on malformed non-string entries.
+fn target_kind(target: &Value) -> Result<Option<TargetKind>, String> {
+    let kinds = target["kind"]
+        .as_array()
+        .ok_or("invalid Cargo metadata kind")?;
+    let mut parsed = None;
+    for entry in kinds {
+        let raw = entry.as_str().ok_or("invalid Cargo metadata kind")?;
+        if parsed.is_none() {
+            parsed = TargetKind::parse(raw).ok();
+        }
+    }
+    Ok(parsed)
+}
+
+/// Compute the transitive set of local package features enabled by `features.default`.
+fn default_package_features(package: &Value) -> Result<BTreeSet<&str>, String> {
+    let Some(raw) = package.get("features") else {
+        return Ok(BTreeSet::new());
+    };
+    let table = raw.as_object().ok_or("invalid Cargo metadata features")?;
+    for entries in table.values() {
+        let list = entries
+            .as_array()
+            .ok_or("invalid Cargo metadata features")?;
+        if list.iter().any(|entry| entry.as_str().is_none()) {
+            return Err("invalid Cargo metadata features".to_owned());
+        }
+    }
+    let mut enabled = BTreeSet::new();
+    let mut pending = Vec::new();
+    if table.contains_key("default") {
+        pending.push("default");
+    }
+    while let Some(name) = pending.pop() {
+        if !enabled.insert(name) {
+            continue;
+        }
+        if let Some(entries) = table.get(name).and_then(Value::as_array) {
+            for dep in entries.iter().filter_map(Value::as_str) {
+                let local = if table.contains_key(dep) {
+                    Some(dep)
+                } else {
+                    dep.split_once('/')
+                        .filter(|&(prefix, _)| !prefix.ends_with('?') && table.contains_key(prefix))
+                        .map(|(prefix, _)| prefix)
+                };
+                if let Some(next) = local {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    Ok(enabled)
+}
+
+/// Classify whether a Cargo target is active under default features and builds unit tests.
+fn target_eligibility(
+    default_features: &BTreeSet<&str>,
+    target: &Value,
+) -> Result<TargetEligibility, String> {
+    let active = match target.get("required-features") {
+        None => true,
+        Some(value) => {
+            let features = value
+                .as_array()
+                .ok_or("invalid Cargo metadata required-features")?;
+            let mut satisfied = true;
+            for entry in features {
+                let feature = entry
+                    .as_str()
+                    .ok_or("invalid Cargo metadata required-features")?;
+                if !default_features.contains(feature) {
+                    satisfied = false;
+                }
+            }
+            satisfied
+        }
+    };
+    let testable = match target.get("test") {
+        None => true,
+        Some(value) => value.as_bool().ok_or("invalid Cargo metadata test")?,
+    };
+    if !active {
+        Ok(TargetEligibility::InactiveFeatures)
+    } else if !testable {
+        Ok(TargetEligibility::TestsDisabled)
+    } else {
+        Ok(TargetEligibility::Testable)
+    }
+}
+
+/// Resolve a Cargo target's declared `src_path` to its raw and normalized workspace-relative paths.
+fn target_source_path<'target>(
+    root: &Path,
+    canonical: &Path,
+    target: &'target Value,
+) -> Result<(&'target Path, PathBuf), String> {
+    let declared = Path::new(field(target, "src_path")?);
+    let raw_relative = declared
+        .strip_prefix(root)
+        .or_else(|_| declared.strip_prefix(canonical))
+        .map_err(|error| {
+            format!(
+                "Cargo target {} is outside the workspace: {error}",
+                declared.display()
+            )
+        })?;
+    let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
+        format!(
+            "Cargo target {} is outside the workspace: {error}",
+            declared.display()
+        )
+    })?;
+    Ok((raw_relative, relative))
 }
 
 /// Compare a single-segment attribute name after stripping any `r#` prefix.
