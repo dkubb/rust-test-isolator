@@ -362,6 +362,35 @@ pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>,
     Ok(selected)
 }
 
+/// Return normalized workspace-relative root paths of testable library and binary targets in `package`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver regression-path discovery"
+)]
+pub(crate) fn testable_target_sources(
+    root: &Path,
+    canonical: &Path,
+    package: &Value,
+) -> Result<Vec<PathBuf>, String> {
+    let default_features = default_package_features(package)?;
+    let targets = package["targets"]
+        .as_array()
+        .ok_or("invalid Cargo metadata targets")?;
+    let mut sources = Vec::new();
+    for target in targets {
+        let Some(_) = target_kind(target)? else {
+            continue;
+        };
+        if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
+            let _: &str = field(target, "src_path")?;
+            continue;
+        }
+        let (_, relative) = target_source_path(root, canonical, target)?;
+        sources.push(relative);
+    }
+    Ok(sources)
+}
+
 /// Parse a Cargo target's `kind` array, failing closed on malformed non-string entries.
 fn target_kind(target: &Value) -> Result<Option<TargetKind>, String> {
     let kinds = target["kind"]

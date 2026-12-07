@@ -26,7 +26,12 @@ use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command
 use crate::execution::Observation;
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, Target};
-use crate::workspace::TargetKind;
+use crate::workspace::{
+    TargetKind,
+    graph::{
+        normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
+    },
+};
 use crate::{contains_edit, foundation};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
@@ -170,41 +175,28 @@ fn cargo_target(project: &Value) -> Result<&Path> {
 /// Map tracked and newly created Rust sources to their exact Proptest seed locations.
 fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
     let mut sources = BTreeSet::new();
-    for package in project["packages"]
-        .as_array()
-        .context("missing Cargo packages")?
-    {
+    for package in adapter(workspace_member_packages(project))? {
         let manifest = Path::new(
             package["manifest_path"]
                 .as_str()
                 .context("missing package manifest")?,
         );
-        let directory = manifest
-            .strip_prefix(root)?
+        let raw_manifest = adapter(workspace_relative(root, root, manifest))?;
+        let normalized_manifest = adapter(normalize_relative(raw_manifest, true, manifest))?;
+        let directory = normalized_manifest
             .parent()
-            .context("manifest has no parent")?;
-        sources.insert((directory.to_owned(), directory.join("src")));
-        for target in package["targets"].as_array().into_iter().flatten() {
-            if target["kind"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "custom-build"))
-            {
-                continue;
-            }
-            let entry = Path::new(
-                target["src_path"]
-                    .as_str()
-                    .context("missing Cargo target source")?,
-            );
-            let relative_entry = entry.strip_prefix(root)?;
+            .context("manifest has no parent")?
+            .to_owned();
+        sources.insert((directory.clone(), directory.join("src")));
+        for relative_entry in adapter(testable_target_sources(root, root, package))? {
             ensure!(
-                relative_entry.starts_with(directory),
+                relative_entry.starts_with(&directory),
                 "target source lies outside its package"
             );
             let source = relative_entry
                 .parent()
                 .context("target source has no parent")?;
-            sources.insert((directory.to_owned(), source.to_owned()));
+            sources.insert((directory.clone(), source.to_owned()));
         }
     }
     if sources.is_empty() {
@@ -1212,14 +1204,17 @@ mod tests {
             fs::create_dir_all(root.join("member"))?;
             fs::write(root.join("member/lib.rs"), "")?;
             fs::write(root.join("member/inner.rs"), "")?;
-            let project = json!({"packages": [
-                {"manifest_path": root.join("Cargo.toml"), "targets": [
-                    {"kind": ["custom-build"], "src_path": root.join("build.rs")}
-                ]},
-                {"manifest_path": root.join("member/Cargo.toml"), "targets": [
-                    {"kind": ["lib"], "src_path": root.join("member/lib.rs")}
-                ]},
-            ]});
+            let project = json!({
+                "workspace_members": ["root", "member"],
+                "packages": [
+                    {"id": "root", "manifest_path": root.join("Cargo.toml"), "targets": [
+                        {"kind": ["custom-build"], "src_path": root.join("build.rs")}
+                    ]},
+                    {"id": "member", "manifest_path": root.join("member/Cargo.toml"), "targets": [
+                        {"kind": ["lib"], "src_path": root.join("member/lib.rs")}
+                    ]},
+                ]
+            });
             ensure!(
                 regression_paths(&root, &project)?
                     == [
@@ -1242,13 +1237,17 @@ mod tests {
             for path in ["custom/lib.rs", "custom/probe/case.rs", "other/entry.rs"] {
                 fs::write(root.join(path), "")?;
             }
-            let project = json!({"packages": [{
-                "manifest_path": root.join("Cargo.toml"),
-                "targets": [
-                    {"src_path": root.join("custom/lib.rs")},
-                    {"src_path": root.join("other/entry.rs")},
-                ],
-            }]});
+            let project = json!({
+                "workspace_members": ["root"],
+                "packages": [{
+                    "id": "root",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [
+                        {"kind": ["lib"], "src_path": root.join("custom/lib.rs")},
+                        {"kind": ["bin"], "src_path": root.join("other/entry.rs")},
+                    ],
+                }]
+            });
             let seeds = regression_paths(&root, &project)?;
             for seed in [
                 "proptest-regressions/probe/case.txt",
@@ -1256,6 +1255,58 @@ mod tests {
             ] {
                 ensure!(seeds.contains(&PathBuf::from(seed)));
             }
+            Ok(())
+        }
+
+        #[test]
+        fn ignores_ineligible_targets_and_normalizes_target_sources() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().canonicalize()?;
+            ensure!(git_command(&root).arg("init").output()?.status.success());
+            fs::create_dir_all(root.join("crates/app/src"))?;
+            fs::create_dir_all(root.join("crates/app/custom"))?;
+            fs::create_dir_all(root.join("fuzz"))?;
+            for file in [
+                "crates/app/src/lib.rs",
+                "crates/app/custom/entry.rs",
+                "fuzz/wire_input.rs",
+                "demo.rs",
+                "unrelated.rs",
+            ] {
+                fs::write(root.join(file), "")?;
+            }
+            let project = json!({
+                "workspace_members": ["app"],
+                "packages": [
+                    {
+                        "id": "app",
+                        "name": "app",
+                        "manifest_path": root.join("crates/app/Cargo.toml"),
+                        "features": {"default": [], "inference-fuzz": []},
+                        "targets": [
+                            {"name": "app", "kind": ["lib"], "src_path": root.join("crates/app/src/../custom/entry.rs"), "test": true},
+                            {"name": "wire-input", "kind": ["bin"], "src_path": root.join("fuzz/wire_input.rs"), "required-features": ["inference-fuzz"], "test": false},
+                            {"name": "demo", "kind": ["example"], "src_path": root.join("demo.rs"), "test": false}
+                        ]
+                    },
+                    {
+                        "id": "excluded",
+                        "name": "excluded",
+                        "manifest_path": root.join("excluded/Cargo.toml"),
+                        "targets": [
+                            {"name": "excluded", "kind": ["lib"], "src_path": root.join("unrelated.rs"), "test": true}
+                        ]
+                    }
+                ]
+            });
+            let seeds = regression_paths(&root, &project)?;
+            ensure!(seeds.contains(&PathBuf::from("crates/app/proptest-regressions/lib.txt")));
+            ensure!(seeds.contains(&PathBuf::from(
+                "crates/app/custom/entry.proptest-regressions"
+            )));
+            ensure!(!seeds.contains(&PathBuf::from("unrelated.proptest-regressions")));
+            ensure!(!seeds.contains(&PathBuf::from("demo.proptest-regressions")));
+            ensure!(!seeds.contains(&PathBuf::from("fuzz/wire_input.proptest-regressions")));
             Ok(())
         }
 
@@ -1338,7 +1389,10 @@ mod proptests {
                 prop_assert!(git_command(&root).arg("init").output()?.status.success());
                 fs::create_dir_all(root.join(format!("src/{directory}")))?;
                 fs::write(root.join(format!("src/{directory}/{name}.rs")), "")?;
-                let project = serde_json::json!({"packages": [{"manifest_path": root.join("Cargo.toml")}]});
+                let project = serde_json::json!({
+                    "workspace_members": ["root"],
+                    "packages": [{"id": "root", "manifest_path": root.join("Cargo.toml"), "targets": []}]
+                });
                 let paths = regression_paths(&root, &project)
                     .map_err(|error| TestCaseError::fail(error.to_string()))?;
                 let mut expected = [
@@ -1351,13 +1405,20 @@ mod proptests {
                 fs::write(root.join("custom/lib.rs"), "")?;
                 fs::write(root.join(format!("custom/{directory}/alt_{name}.rs")), "")?;
                 fs::write(root.join("build.rs"), "")?;
-                let custom_project = serde_json::json!({"packages": [{
-                    "manifest_path": root.join("Cargo.toml"),
-                    "targets": [
-                        {"kind": ["lib"], "src_path": root.join("custom/lib.rs")},
-                        {"kind": ["custom-build"], "src_path": root.join("build.rs")},
-                    ],
-                }]});
+                fs::write(root.join("demo.rs"), "")?;
+                let custom_project = serde_json::json!({
+                    "workspace_members": ["root"],
+                    "packages": [{
+                        "id": "root",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "features": {"default": [], "fuzz": []},
+                        "targets": [
+                            {"kind": ["lib"], "src_path": root.join("src/../custom/lib.rs")},
+                            {"kind": ["custom-build"], "src_path": root.join("build.rs")},
+                            {"kind": ["bin"], "src_path": root.join("demo.rs"), "required-features": ["fuzz"], "test": false},
+                        ],
+                    }]
+                });
                 let custom_paths = regression_paths(&root, &custom_project)
                     .map_err(|error| TestCaseError::fail(error.to_string()))?;
                 let expected_custom =
@@ -1367,6 +1428,7 @@ mod proptests {
                 ));
                 prop_assert!(custom_paths.contains(&expected_custom));
                 prop_assert!(!custom_paths.contains(&PathBuf::from("build.proptest-regressions")));
+                prop_assert!(!custom_paths.contains(&PathBuf::from("demo.proptest-regressions")));
                 prop_assert!(!custom_paths.contains(&unexpected_sibling));
             }
 

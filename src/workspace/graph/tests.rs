@@ -124,6 +124,13 @@ mod workspace_relative {
     }
 }
 
+mod testable_target_sources {
+    #[test]
+    fn selects_normalized_testable_library_and_binary_sources() {
+        super::super::test_support::testable_sources_controls("fuzz");
+    }
+}
+
 mod workspace_member_packages {
     #[test]
     fn returns_only_validated_workspace_member_packages() {
