@@ -20,12 +20,15 @@ use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
 
 /// Default nightly toolchain providing LLVM branch coverage instrumentation.
 const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-09-03";
@@ -278,6 +281,7 @@ fn build_instrumented(
         .current_dir(root)
         .env("RUSTUP_TOOLCHAIN", &tools.toolchain)
         .env("CARGO_TARGET_DIR", cov_target)
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .env(
             "RUSTFLAGS",
             "-C instrument-coverage -Z coverage-options=branch",
@@ -359,12 +363,22 @@ fn build_instrumented(
     })
 }
 
+/// Strip `r#` raw-identifier prefixes from every `::`-separated path segment.
+fn strip_raw_segments(path: &str) -> String {
+    path.split("::")
+        .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 /// Select exact single-leaf test names matching any prefix.
 fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec<String> {
     all.iter()
         .filter(|name| {
+            let normalized = strip_raw_segments(name);
             prefixes.iter().any(|prefix| {
-                name.strip_prefix(prefix.trim_end_matches("::"))
+                normalized
+                    .strip_prefix(prefix.trim_end_matches("::"))
                     .and_then(|rest| rest.strip_prefix("::"))
                     .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
             })
@@ -671,28 +685,16 @@ struct ClientExports {
 /// Cache key identifying one public client's test prefixes within one file and target.
 type ClientKey = (String, TargetKind, String, PathBuf, String, String);
 
-/// Run and cache the unit, property, and combined LLVM exports for one public client prefix pair.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "binds coverage tools, binary, workspace path, prefixes, work dir, and cache"
-)]
-fn ensure_client_exports<'cache>(
+/// Measure unit, property, and combined LLVM exports for one public client prefix pair.
+fn measure_client_exports(
     cov_work: &Path,
     tools: &LlvmTools,
     binary: &InstrumentedBinary,
-    key: ClientKey,
+    id: usize,
     abs_file: &Path,
     unit_prefix: &str,
     prop_prefix: &str,
-    cache: &'cache mut BTreeMap<ClientKey, ClientExports>,
-    next_id: &mut usize,
-) -> Result<&'cache ClientExports> {
-    let slot = match cache.entry(key) {
-        Entry::Occupied(entry) => return Ok(entry.into_mut()),
-        Entry::Vacant(vacant) => vacant,
-    };
-    let id = *next_id;
-    *next_id = add_usize(*next_id, 1);
+) -> Result<ClientExports> {
     let unit_tests = matching_tests(&binary.tests, &[unit_prefix.to_owned()]);
     let prop_tests = matching_tests(&binary.tests, &[prop_prefix.to_owned()]);
 
@@ -746,11 +748,97 @@ fn ensure_client_exports<'cache>(
         )?)
     };
 
-    Ok(slot.insert(ClientExports {
+    Ok(ClientExports {
         combined: combined_export,
         property: (prop_tests, prop_export),
         unit: (unit_tests, unit_export),
-    }))
+    })
+}
+
+/// Collect and execute all unique public-client coverage measurements in parallel.
+fn populate_client_cache(
+    root: &Path,
+    cov_work: &Path,
+    tools: &LlvmTools,
+    binaries: &BTreeMap<(&str, TargetKind, &str), InstrumentedBinary>,
+    items: &[TargetItem<'_>],
+) -> Result<BTreeMap<ClientKey, ClientExports>> {
+    let mut seen = BTreeSet::new();
+    let mut jobs: Vec<ClientKey> = Vec::new();
+    for item in items {
+        let abs_file = root.join(item.file);
+        if item.public {
+            let key = (
+                item.package.to_owned(),
+                item.target_kind,
+                item.target_name.to_owned(),
+                abs_file,
+                item.unit_prefixes.first().cloned().unwrap_or_default(),
+                item.property_prefixes.first().cloned().unwrap_or_default(),
+            );
+            if seen.insert(key.clone()) {
+                jobs.push(key);
+            }
+        } else {
+            for (unit_prefix, prop_prefix) in
+                item.unit_prefixes.iter().zip(item.property_prefixes.iter())
+            {
+                let key = (
+                    item.package.to_owned(),
+                    item.target_kind,
+                    item.target_name.to_owned(),
+                    abs_file.clone(),
+                    unit_prefix.clone(),
+                    prop_prefix.clone(),
+                );
+                if seen.insert(key.clone()) {
+                    jobs.push(key);
+                }
+            }
+        }
+    }
+    let workers = thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(jobs.len().max(1));
+    let cursor = AtomicUsize::new(0);
+    let results: Result<Vec<Vec<(ClientKey, ClientExports)>>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| -> Result<Vec<(ClientKey, ClientExports)>> {
+                let mut local = Vec::new();
+                loop {
+                    let index = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(key) = jobs.get(index) else {
+                        break;
+                    };
+                    let bin_key = (key.0.as_str(), key.1, key.2.as_str());
+                    let binary = binaries
+                        .get(&bin_key)
+                        .context("missing instrumented binary for coverage client")?;
+                    let exports = measure_client_exports(
+                        cov_work, tools, binary, index, &key.3, &key.4, &key.5,
+                    )?;
+                    local.push((key.clone(), exports));
+                }
+                Ok(local)
+            }));
+        }
+        let mut batches = Vec::with_capacity(workers);
+        for handle in handles {
+            let batch = handle
+                .join()
+                .map_err(|panic| anyhow::anyhow!("coverage worker panicked: {panic:?}"))??;
+            batches.push(batch);
+        }
+        Ok(batches)
+    });
+    let mut cache = BTreeMap::new();
+    for batch in results? {
+        for (key, exports) in batch {
+            cache.insert(key, exports);
+        }
+    }
+    Ok(cache)
 }
 
 /// Format one suite's span metrics as JSON.
@@ -785,12 +873,8 @@ fn suite_json(
 /// Measure standalone unit, property, and combined coverage for one public function.
 fn measure_public_item(
     root: &Path,
-    cov_work: &Path,
-    tools: &LlvmTools,
-    binary: &InstrumentedBinary,
     item: &TargetItem<'_>,
-    cache: &mut BTreeMap<ClientKey, ClientExports>,
-    next_id: &mut usize,
+    cache: &BTreeMap<ClientKey, ClientExports>,
 ) -> Result<(bool, Value)> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
@@ -804,17 +888,9 @@ fn measure_public_item(
         unit_prefix.to_owned(),
         prop_prefix.to_owned(),
     );
-    let exports = ensure_client_exports(
-        cov_work,
-        tools,
-        binary,
-        key,
-        &abs_file,
-        unit_prefix,
-        prop_prefix,
-        cache,
-        next_id,
-    )?;
+    let exports = cache
+        .get(&key)
+        .context("missing cached public client coverage exports")?;
     let (unit_ok, unit_json) =
         suite_json(&exports.unit.0, exports.unit.1.as_ref(), &abs_file, lines);
     let (prop_ok, prop_json) = suite_json(
@@ -865,12 +941,8 @@ fn measure_public_item(
 /// Measure coverage of a private helper strictly through each public client method in its module.
 fn measure_private_item(
     root: &Path,
-    cov_work: &Path,
-    tools: &LlvmTools,
-    binary: &InstrumentedBinary,
     item: &TargetItem<'_>,
-    cache: &mut BTreeMap<ClientKey, ClientExports>,
-    next_id: &mut usize,
+    cache: &BTreeMap<ClientKey, ClientExports>,
 ) -> Result<(bool, Value)> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
@@ -888,17 +960,9 @@ fn measure_private_item(
             unit_prefix.clone(),
             prop_prefix.clone(),
         );
-        let exports = ensure_client_exports(
-            cov_work,
-            tools,
-            binary,
-            key,
-            &abs_file,
-            unit_prefix,
-            prop_prefix,
-            cache,
-            next_id,
-        )?;
+        let exports = cache
+            .get(&key)
+            .context("missing cached private client coverage exports")?;
         let unit_ok = exports
             .unit
             .1
@@ -981,45 +1045,19 @@ pub(crate) fn run(
         }
     }
 
-    let mut cache: BTreeMap<ClientKey, ClientExports> = BTreeMap::new();
-    let mut next_id: usize = 0;
+    let cache = populate_client_cache(root, &cov_work, &tools, &binaries, items)?;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
 
-    // Measure public functions first so their exports are cached for private helpers in the same module.
     for item in items.iter().filter(|candidate| candidate.public) {
-        let key = (item.package, item.target_kind, item.target_name);
-        let binary = binaries
-            .get(&key)
-            .context("missing instrumented binary for coverage item")?;
-        let (passed, row) = measure_public_item(
-            root,
-            &cov_work,
-            &tools,
-            binary,
-            item,
-            &mut cache,
-            &mut next_id,
-        )?;
+        let (passed, row) = measure_public_item(root, item, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);
     }
 
     for item in items.iter().filter(|candidate| !candidate.public) {
-        let key = (item.package, item.target_kind, item.target_name);
-        let binary = binaries
-            .get(&key)
-            .context("missing instrumented binary for coverage item")?;
-        let (passed, row) = measure_private_item(
-            root,
-            &cov_work,
-            &tools,
-            binary,
-            item,
-            &mut cache,
-            &mut next_id,
-        )?;
+        let (passed, row) = measure_private_item(root, item, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);

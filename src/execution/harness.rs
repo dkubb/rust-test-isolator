@@ -331,13 +331,23 @@ fn listing(binary: &Binary) -> Result<BTreeSet<String>> {
     Ok(tests)
 }
 
+/// Strip `r#` raw-identifier prefixes from every `::`-separated path segment.
+fn strip_raw_segments(path: &str) -> String {
+    path.split("::")
+        .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 /// Select exact named test leaves from the Cargo target inventory.
 fn names(list: &BTreeSet<String>, item: &Challenge) -> Result<Names> {
     let matching = |prefixes: &[String]| {
         list.iter()
             .filter(|name| {
+                let normalized = strip_raw_segments(name);
                 prefixes.iter().any(|prefix| {
-                    name.strip_prefix(prefix.trim_end_matches("::"))
+                    normalized
+                        .strip_prefix(prefix.trim_end_matches("::"))
                         .and_then(|span| span.strip_prefix("::"))
                         .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
                 })
