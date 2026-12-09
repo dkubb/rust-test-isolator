@@ -103,36 +103,24 @@ vs::record! {
     }
 }
 
-vs::record! {
-    /// Half-open byte range of a selected function in its source file.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct FunctionSpan {
-        /// First byte of the function.
-        start: usize,
-        /// First byte after the function.
-        end: usize,
-    }
-
-    rule(start, end) {
-        if *start < *end {
-            Ok(())
-        } else {
-            Err(FunctionSpanError::EmptyOrInverted)
-        }
-    }
-
-    verified(Clone, Eq, Ord)
-
-    /// Rejection when a function span does not name at least one byte (`start < end`).
-    #[derive(Clone, Copy)]
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "a function span fails only when start >= end"
-    )]
-    error FunctionSpanError {
-        /// Start offset is greater than or equal to end offset.
-        EmptyOrInverted => "function span must satisfy start < end",
-    }
+/// Half-open byte range of a selected function in its source file.
+#[verin::model]
+#[verin::check(
+    EmptyOrInverted,
+    "function span must satisfy start < end",
+    exec = Self::check_nonempty,
+    spec = Self::spec_nonempty
+)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "span fields stay in (start, end) order for derived Ord and try_new"
+)]
+pub struct FunctionSpan {
+    /// First byte of the function.
+    start: usize,
+    /// First byte after the function.
+    end: usize,
 }
 
 vs::record! {
@@ -188,58 +176,24 @@ vs::record! {
     }
 }
 
-::vstd::prelude::verus! {
-    impl EditSpan {
-        /// Byte offsets of the range, in inclusive-start, exclusive-end order.
-        pub open spec fn bounds(self) -> (vstd::prelude::int, vstd::prelude::int) {
-            vs::Model::model(&self)
-        }
-
-        /// Construct the range only when it names at least one source byte.
-        #[inline]
-        #[must_use]
-        pub fn new(start: usize, end: usize) -> (result: Option<Self>)
-            ensures
-                match result {
-                    Some(span) => span.bounds() == (start as vstd::prelude::int, end as vstd::prelude::int)
-                        && vstd::prelude::SpecOrd::spec_lt(start, end),
-                    None => !vstd::prelude::SpecOrd::spec_lt(start, end),
-                },
-        {
-            Self::try_new(start, end).ok()
-        }
-
-        /// Accept exactly a nonempty edit whose advertised original has the same byte length.
-        #[inline]
-        #[expect(clippy::single_call_fn, reason = "the mutation validator enters a verified byte-range contract here")]
-        pub(crate) fn new_for_original(start: usize, end: usize, width: usize) -> (result: Option<Self>)
-            ensures
-                match result {
-                    Some(span) => span.bounds() == (start as vstd::prelude::int, end as vstd::prelude::int)
-                        && vstd::prelude::SpecOrd::spec_lt(start, end)
-                        && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int,
-                    None => !(vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int),
-                },
-        {
-            if matches!(end.checked_sub(start), Some(actual) if actual == width) {
-                Self::new(start, end)
-            } else {
-                None
-            }
-        }
-
-        /// Return the half-open byte range covered by this edit.
-        #[inline]
-        #[must_use]
-        pub const fn range(self) -> Range<usize> {
-            *self.start()..*self.end()
-        }
-    }
-
+verin::verus! {
     impl FunctionSpan {
+        /// Specification predicate enforcing `start < end`.
+        pub open spec fn spec_nonempty(start: usize, end: usize) -> bool {
+            vstd::prelude::SpecOrd::spec_lt(start, end)
+        }
+
+        /// Enforce `start < end`.
+        const fn check_nonempty(start: &usize, end: &usize) -> (out: bool)
+            ensures
+                out == Self::spec_nonempty(*start, *end),
+        {
+            *start < *end
+        }
+
         /// Byte offsets of the range, in inclusive-start, exclusive-end order.
         pub open spec fn bounds(self) -> (vstd::prelude::int, vstd::prelude::int) {
-            vs::Model::model(&self)
+            (self.spec_start() as vstd::prelude::int, self.spec_end() as vstd::prelude::int)
         }
 
         /// Construct the range only when it names at least one source byte.
@@ -285,6 +239,55 @@ vs::record! {
                 (Some(start), Some(end)) => Self::new(start, end),
                 _ => None,
             }
+        }
+    }
+}
+
+::vstd::prelude::verus! {
+    impl EditSpan {
+        /// Byte offsets of the range, in inclusive-start, exclusive-end order.
+        pub open spec fn bounds(self) -> (vstd::prelude::int, vstd::prelude::int) {
+            vs::Model::model(&self)
+        }
+
+        /// Construct the range only when it names at least one source byte.
+        #[inline]
+        #[must_use]
+        pub fn new(start: usize, end: usize) -> (result: Option<Self>)
+            ensures
+                match result {
+                    Some(span) => span.bounds() == (start as vstd::prelude::int, end as vstd::prelude::int)
+                        && vstd::prelude::SpecOrd::spec_lt(start, end),
+                    None => !vstd::prelude::SpecOrd::spec_lt(start, end),
+                },
+        {
+            Self::try_new(start, end).ok()
+        }
+
+        /// Accept exactly a nonempty edit whose advertised original has the same byte length.
+        #[inline]
+        #[expect(clippy::single_call_fn, reason = "the mutation validator enters a verified byte-range contract here")]
+        pub(crate) fn new_for_original(start: usize, end: usize, width: usize) -> (result: Option<Self>)
+            ensures
+                match result {
+                    Some(span) => span.bounds() == (start as vstd::prelude::int, end as vstd::prelude::int)
+                        && vstd::prelude::SpecOrd::spec_lt(start, end)
+                        && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int,
+                    None => !(vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int),
+                },
+        {
+            if matches!(end.checked_sub(start), Some(actual) if actual == width) {
+                Self::new(start, end)
+            } else {
+                None
+            }
+        }
+
+        /// Return the half-open byte range covered by this edit.
+        #[inline]
+        #[must_use]
+        pub const fn range(self) -> Range<usize> {
+            *self.start()..*self.end()
         }
     }
 
