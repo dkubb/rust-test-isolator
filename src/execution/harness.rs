@@ -138,14 +138,16 @@ enum Mode {
     TestMutant,
 }
 
-vs::closed_set! {
-    /// Independent test suite class executed against each mutant.
-    enum SuiteClass {
-        /// Boundary unit test suite.
-        Unit = "unit",
-        /// Property-based test suite.
-        Property = "property",
-    }
+/// Independent test suite class executed against each mutant.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum SuiteClass {
+    /// Boundary unit test suite.
+    #[verin(wire = "unit")]
+    Unit,
+    /// Property-based test suite.
+    #[verin(wire = "property")]
+    Property,
 }
 
 vs::refinement! {

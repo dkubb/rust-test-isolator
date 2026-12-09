@@ -27,32 +27,28 @@ pub struct Journal {
     identity: events::Identity,
 }
 
-vs::closed_set! {
-    /// The outcome of a completed unit test run against one mutant.
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "completed runs have two possible outcomes"
-    )]
-    pub enum UnitOutcome {
-        /// The suite killed the mutant.
-        Killed = "killed",
-        /// The mutant survived the suite.
-        Survived = "survived",
-    }
+/// The outcome of a completed unit test run against one mutant.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum UnitOutcome {
+    /// The suite killed the mutant.
+    #[verin(wire = "killed")]
+    Killed,
+    /// The mutant survived the suite.
+    #[verin(wire = "survived")]
+    Survived,
 }
 
-vs::closed_set! {
-    /// The outcome of a completed property test run against one mutant.
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "completed runs have two possible outcomes"
-    )]
-    pub enum PropertyOutcome {
-        /// The suite killed the mutant.
-        Killed = "killed",
-        /// The mutant survived the suite.
-        Survived = "survived",
-    }
+/// The outcome of a completed property test run against one mutant.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PropertyOutcome {
+    /// The suite killed the mutant.
+    #[verin(wire = "killed")]
+    Killed,
+    /// The mutant survived the suite.
+    #[verin(wire = "survived")]
+    Survived,
 }
 
 /// Evidence collected against one mutation on one source tree.

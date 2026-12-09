@@ -8,18 +8,20 @@ type MutantIdChar = CharEither<AsciiAlphanumeric, char_literal!('-')>;
 /// Non-empty mutation identifier grammar accepted by the pinned runner.
 type MutantIdRule = And<NonEmpty, EachChar<MutantIdChar>>;
 
-vs::closed_set! {
-    /// Mutation generator campaign supported by RTI.
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "RTI admits exactly the Verus exec and Rust mutation campaigns"
-    )]
-    pub enum MutationCampaign {
-        /// Verus executable mutation campaign.
-        Exec = "exec",
-        /// Ordinary Rust mutation campaign.
-        Rust = "rust",
-    }
+/// Mutation generator campaign supported by RTI.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "MutationCampaign is the established public type name"
+)]
+pub enum MutationCampaign {
+    /// Verus executable mutation campaign.
+    #[verin(wire = "exec")]
+    Exec,
+    /// Ordinary Rust mutation campaign.
+    #[verin(wire = "rust")]
+    Rust,
 }
 
 vs::refinement! {

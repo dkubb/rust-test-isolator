@@ -76,18 +76,22 @@ struct Entry {
     details: Value,
 }
 
-vs::closed_set! {
-    /// Public run status accepted at the journal boundary.
-    enum Status {
-        /// Every obligation closed.
-        Passed = "passed",
-        /// At least one mutant remains open.
-        Survived = "survived",
-        /// Execution stopped without complete evidence.
-        Incomplete = "incomplete",
-        /// The watched source changed during execution.
-        Superseded = "superseded",
-    }
+/// Public run status accepted at the journal boundary.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Status {
+    /// Every obligation closed.
+    #[verin(wire = "passed")]
+    Passed,
+    /// At least one mutant remains open.
+    #[verin(wire = "survived")]
+    Survived,
+    /// Execution stopped without complete evidence.
+    #[verin(wire = "incomplete")]
+    Incomplete,
+    /// The watched source changed during execution.
+    #[verin(wire = "superseded")]
+    Superseded,
 }
 
 ::vstd::prelude::verus! {

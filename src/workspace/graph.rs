@@ -58,28 +58,31 @@ impl ModuleFile {
     }
 }
 
-vs::closed_set! {
-    /// Supported Cargo target kind for mutation and verification scoping.
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "Cargo target kinds admitted by RTI form a closed set"
-    )]
-    pub enum TargetKind {
-        /// Binary crate target.
-        Bin = "bin",
-        /// C-compatible dynamic library target.
-        Cdylib = "cdylib",
-        /// Rust dynamic library target.
-        Dylib = "dylib",
-        /// Default library crate target.
-        Lib = "lib",
-        /// Procedural macro library target.
-        ProcMacro = "proc-macro",
-        /// Rust static archive library target.
-        Rlib = "rlib",
-        /// C-compatible static library target.
-        Staticlib = "staticlib",
-    }
+/// Supported Cargo target kind for mutation and verification scoping.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TargetKind {
+    /// Binary crate target.
+    #[verin(wire = "bin")]
+    Bin,
+    /// C-compatible dynamic library target.
+    #[verin(wire = "cdylib")]
+    Cdylib,
+    /// Rust dynamic library target.
+    #[verin(wire = "dylib")]
+    Dylib,
+    /// Default library crate target.
+    #[verin(wire = "lib")]
+    Lib,
+    /// Procedural macro library target.
+    #[verin(wire = "proc-macro")]
+    ProcMacro,
+    /// Rust static archive library target.
+    #[verin(wire = "rlib")]
+    Rlib,
+    /// C-compatible static library target.
+    #[verin(wire = "staticlib")]
+    Staticlib,
 }
 
 /// A Cargo target that includes the source file, with its crate-relative module path.
