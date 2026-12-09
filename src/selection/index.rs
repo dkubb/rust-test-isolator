@@ -11,8 +11,8 @@ use proc_macro2::Span;
 use quote::ToTokens;
 use verus_syn::visit::{Visit, visit_expr};
 use verus_syn::{
-    Attribute, FnMode, GenericArgument, ImplItem, Item, ItemImpl, Path, PathArguments, Signature,
-    Type, TypePath, Visibility, spanned::Spanned as _,
+    Attribute, FnMode, GenericArgument, ImplItem, Item, ItemImpl, ItemTrait, Path, PathArguments,
+    Signature, TraitItem, Type, TypePath, Visibility, spanned::Spanned as _,
 };
 
 /// Parsed function together with the source and test ownership needed for selection.
@@ -203,6 +203,21 @@ impl Owner {
             self_ty: *item.self_ty,
             trait_path: item.trait_.map(|(_, path, _)| path),
         })
+    }
+
+    /// A trait default method has the trait's nominal path as its owner.
+    fn from_trait(item: &ItemTrait) -> Self {
+        let self_path = Path::from(item.ident.clone());
+        let self_ty = Type::Path(TypePath {
+            qself: None,
+            path: self_path.clone(),
+        });
+        Self {
+            impl_params: BTreeSet::new(),
+            self_path,
+            self_ty,
+            trait_path: None,
+        }
     }
 
     /// Render the source identity from the actual owner syntax.
@@ -498,6 +513,9 @@ impl Index {
                 Item::Impl(item) if !excluded(&item.attrs) => {
                     self.impl_block(module, item, verus, context, source)?;
                 }
+                Item::Trait(item) if !excluded(&item.attrs) => {
+                    self.trait_block(module, item, verus, context, source)?;
+                }
                 Item::Mod(external) if is_test_module(&external) => {
                     return Err(format!(
                         "out-of-line {} module requires cross-file test-owner resolution",
@@ -563,6 +581,58 @@ impl Index {
         let label = key.label();
         if self.suites.insert(key, direct).is_some() {
             return Err(format!("ambiguous test module {label}"));
+        }
+        Ok(())
+    }
+
+    /// Index executable default methods declared inside one `trait` block.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only executable trait default methods are indexed"
+    )]
+    fn trait_block(
+        &mut self,
+        module: &[String],
+        mut item: ItemTrait,
+        verus: bool,
+        context: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        let mut methods = mem::take(&mut item.items)
+            .into_iter()
+            .filter_map(|member| match member {
+                TraitItem::Fn(method)
+                    if method.default.is_some()
+                        && executable(&method.sig)
+                        && !excluded(&method.attrs) =>
+                {
+                    Some(method)
+                }
+                _ => None,
+            })
+            .peekable();
+        if methods.peek().is_none() {
+            return Ok(());
+        }
+        let header = format!("{context} {}", tokens(&item));
+        let owner = Owner::from_trait(&item);
+        for method in methods {
+            let Some(body) = method.default.as_ref() else {
+                continue;
+            };
+            self.function(
+                module,
+                Some(&owner),
+                &method.attrs,
+                &method.sig,
+                body,
+                &item.vis,
+                method.span(),
+                method.to_token_stream(),
+                &header,
+                source,
+                verus,
+            )?;
         }
         Ok(())
     }
