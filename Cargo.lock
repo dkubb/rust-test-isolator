@@ -406,7 +406,6 @@ dependencies = [
  "toml",
  "verin",
  "verus_syn",
- "vs",
  "vstd",
 ]
 
@@ -653,24 +652,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "vs"
-version = "0.0.0"
-source = "git+https://github.com/dkubb/vs.git?rev=2d96a54987b33107fc831cd665300c01be5f364f#2d96a54987b33107fc831cd665300c01be5f364f"
-dependencies = [
- "vs-core",
-]
-
-[[package]]
-name = "vs-core"
-version = "0.0.0"
-source = "git+https://github.com/dkubb/vs.git?rev=2d96a54987b33107fc831cd665300c01be5f364f#2d96a54987b33107fc831cd665300c01be5f364f"
-dependencies = [
- "proptest",
- "serde",
- "vstd",
 ]
 
 [[package]]
