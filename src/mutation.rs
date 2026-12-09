@@ -1,12 +1,6 @@
 //! Mutation identities and their source locations.
 
 use crate::workspace::{SourcePath, TargetKind};
-use vs::{And, AsciiAlphanumeric, CharEither, EachChar, NonEmpty, StringError, char_literal};
-
-/// Character repertoire accepted in mutation identifiers (`[A-Za-z0-9-]`).
-type MutantIdChar = CharEither<AsciiAlphanumeric, char_literal!('-')>;
-/// Non-empty mutation identifier grammar accepted by the pinned runner.
-type MutantIdRule = And<NonEmpty, EachChar<MutantIdChar>>;
 
 /// Mutation generator campaign supported by RTI.
 #[verin::closed_set]
@@ -24,32 +18,10 @@ pub enum MutationCampaign {
     Rust,
 }
 
-vs::refinement! {
-    /// Non-empty ASCII alphanumeric-or-hyphen mutation identifier accepted by the runner.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub MutantId: String, MutantIdRule;
-    impl Display;
-
-    /// Rejection when a mutation identifier is empty or contains an unsupported character.
-    #[derive(Clone, Copy)]
-    #[expect(
-        clippy::exhaustive_enums,
-        reason = "mutation ID rejections are closed over Empty and BadChar"
-    )]
-    error StringError => pub MutantIdError {
-        /// Identifier is empty.
-        StringError::Empty => Empty: "mutation ID must not be empty",
-        /// Identifier contains a character outside `[A-Za-z0-9-]`.
-        StringError::BadChar { offset } => BadChar {
-            /// UTF-8 byte offset of the offending character.
-            offset: usize,
-        }: "mutation ID contains unsupported character at byte offset {offset}",
-        unreachable StringError::ByteLenOutOfRange { .. }
-            | StringError::CharCountOutOfRange { .. }
-            | StringError::BadFirstChar
-            | StringError::BadHexLength { .. },
-    }
-}
+/// Non-empty ASCII alphanumeric-or-hyphen mutation identifier accepted by the runner.
+#[verin::domain(non_empty, each_char(ascii_alphanumeric | '-'))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutantId(String);
 
 /// One substitution advertised by the pinned mutation runner.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
