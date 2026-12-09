@@ -27,7 +27,7 @@ pub(crate) mod graph;
 mod path;
 
 use graph::{normalize_relative, source_targets_from, workspace_relative};
-pub use path::{NormalRelativePath, SourcePath, SourcePathError, SourcePathErrorModel};
+pub use path::{SourcePath, SourcePathError};
 use serde_json::Value;
 use std::{
     fs,
