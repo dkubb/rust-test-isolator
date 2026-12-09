@@ -2,6 +2,7 @@
 
 pub mod artifacts;
 pub mod checkout;
+mod coverage;
 pub mod discovery;
 pub mod driver;
 pub mod equivalent;

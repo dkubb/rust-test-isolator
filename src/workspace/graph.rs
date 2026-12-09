@@ -132,6 +132,111 @@ impl Target {
     }
 }
 
+/// Collect every production source file across all workspace library and binary targets.
+///
+/// # Errors
+///
+/// Rejects unreadable sources and ambiguous or unresolved module declarations.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling driver and selection modules"
+)]
+pub(crate) fn all_production_targets_at<Read>(
+    root: &Path,
+    metadata: &Value,
+    read: &Read,
+) -> Result<Vec<Target>, String>
+where
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+{
+    use std::io::ErrorKind;
+    let canonical = match root.canonicalize() {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let reader = |absolute: &Path| {
+        let relative = absolute
+            .strip_prefix(&canonical)
+            .map_err(|error| error.to_string())?;
+        read(relative)
+    };
+    let packages = metadata
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata packages")?;
+    let members = metadata
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or("invalid Cargo metadata members")?;
+    let mut found = BTreeSet::new();
+    for package in packages {
+        if !members.contains(&package["id"]) {
+            continue;
+        }
+        let targets = package["targets"]
+            .as_array()
+            .ok_or("invalid Cargo metadata targets")?;
+        for target in targets {
+            let kinds = target["kind"]
+                .as_array()
+                .ok_or("invalid Cargo metadata kind")?;
+            let Some(kind) = kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(|raw| TargetKind::parse(raw).ok())
+            else {
+                continue;
+            };
+            let declared = Path::new(field(target, "src_path")?);
+            let raw_relative = declared
+                .strip_prefix(root)
+                .or_else(|_| declared.strip_prefix(&canonical))
+                .map_err(|error| {
+                    format!(
+                        "Cargo target {} is outside the workspace: {error}",
+                        declared.display()
+                    )
+                })?;
+            let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
+                format!(
+                    "Cargo target {} is outside the workspace: {error}",
+                    declared.display()
+                )
+            })?;
+            let source = canonical.join(&relative);
+            let target_directory = source.parent().ok_or("target source has no directory")?;
+            let mut modules = BTreeSet::new();
+            let input = reader(&source)?
+                .ok_or_else(|| format!("missing Cargo source {}", source.display()))?;
+            find_file(
+                &source,
+                target_directory,
+                &[],
+                None,
+                None,
+                &mut Vec::new(),
+                &mut modules,
+                &reader,
+                &input,
+            )?;
+            for (source_file, owner) in modules {
+                if owner.is_none() {
+                    found.insert(Target {
+                        package: field(package, "name")?.to_owned(),
+                        name: field(target, "name")?.to_owned(),
+                        kind,
+                        module: source_file.module.clone(),
+                        owner: None,
+                        source: source_file,
+                    });
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 /// Follow Cargo's module graph using only files in the captured working tree.
 ///
 /// # Errors
@@ -300,7 +405,7 @@ pub(super) fn source_targets_from(
                 &source,
                 target_directory,
                 &[],
-                &wanted,
+                Some(&wanted),
                 None,
                 &mut Vec::new(),
                 &mut modules,
@@ -389,7 +494,7 @@ fn find_file(
     file: &Path,
     directory: &Path,
     module: &[String],
-    wanted: &Path,
+    wanted: Option<&Path>,
     test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
@@ -405,7 +510,7 @@ fn find_file(
     if chain.iter().any(|ancestor| ancestor.file == source.file) {
         return Err(format!("recursive module includes {}", file.display()));
     }
-    if source.file == wanted {
+    if wanted.map_or_else(|| test_owner.is_none(), |expected| source.file == expected) {
         let owner = test_owner.and_then(|index| chain.get(index)).cloned();
         modules.insert((source.clone(), owner));
     }
@@ -499,7 +604,7 @@ fn visit_items(
     directory: &Path,
     attribute_base: &Path,
     module: &[String],
-    wanted: &Path,
+    wanted: Option<&Path>,
     test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
@@ -529,6 +634,9 @@ fn visit_items(
         let Item::Mod(item) = declaration else {
             continue;
         };
+        if wanted.is_none() && item.attrs.iter().any(configured_for_verus_only) {
+            continue;
+        }
         let name = item.ident.unraw().to_string();
         let role = if test_owner.is_none() && is_test_module(&item) {
             chain.len().checked_sub(1)
@@ -624,6 +732,43 @@ fn requires_test(predicate: &CfgPredicate) -> bool {
         return active.peek().is_some() && active.all(requires_test);
     }
     false
+}
+
+/// A condition that cannot hold outside `cargo-verus` (`cfg(verus_keep_ghost)`).
+fn requires_verus_keep_ghost(predicate: &CfgPredicate) -> bool {
+    let CfgPredicate::Meta(meta) = predicate else {
+        return false;
+    };
+    if let Meta::Path(path) = meta.as_ref() {
+        return ident_is(path, "verus_keep_ghost");
+    }
+    let Meta::List(list) = meta.as_ref() else {
+        return false;
+    };
+    let Ok(parts) = list.parse_args_with(|input: ParseStream<'_>| {
+        Punctuated::<CfgPredicate, Token![,]>::parse_terminated_with(input, parse_cfg_predicate)
+    }) else {
+        return false;
+    };
+    if ident_is(&list.path, "all") {
+        return parts.iter().any(requires_verus_keep_ghost);
+    }
+    if ident_is(&list.path, "any") {
+        let mut active = parts
+            .iter()
+            .filter(|part| !matches!(part, CfgPredicate::Bool(false)))
+            .peekable();
+        return active.peek().is_some() && active.all(requires_verus_keep_ghost);
+    }
+    false
+}
+
+/// Whether a module declaration is compiled solely under `cargo-verus`.
+fn configured_for_verus_only(attr: &verus_syn::Attribute) -> bool {
+    ident_is(attr.path(), "cfg")
+        && attr
+            .parse_args_with(parse_cfg_predicate)
+            .is_ok_and(|predicate| requires_verus_keep_ghost(&predicate))
 }
 
 /// A declared Rust test condition applies equally to helpers and to named suite modules.

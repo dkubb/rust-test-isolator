@@ -34,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) use graph::all_production_targets_at;
 pub use graph::{Target, TargetKind, source_targets_at};
 
 /// Reject any symlink component or non-directory parent traversed by a workspace-relative path.

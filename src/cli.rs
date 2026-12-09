@@ -36,11 +36,11 @@ impl Termination for Invocation {
 pub(super) fn invoke(
     args: &[String],
     out: &mut impl io::Write,
-    run: impl FnOnce(super::driver::Request<'_>) -> Value,
+    run: impl FnOnce(super::driver::Request<'_>, super::driver::Options) -> Value,
     oracle: impl FnOnce(&Path, &str, &str) -> Result<()>,
     capture: impl FnOnce() -> Result<String>,
 ) -> Result<ExitCode> {
-    use super::driver::Request;
+    use super::driver::{Options, Request};
 
     #[expect(
         clippy::pattern_type_mismatch,
@@ -61,13 +61,15 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [COMMIT | A..B]\n       rti [--json] --function FILE QUALIFIED_NAME\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--coverage] [--mutate] [COMMIT | A..B]\n       rti [--json] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
     let mut json = false;
+    let mut coverage = false;
+    let mut mutate_flag = false;
     let mut selection = None;
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
@@ -75,6 +77,21 @@ pub(super) fn invoke(
             "--json" => {
                 ensure!(!json, "duplicate --json");
                 json = true;
+            }
+            "--coverage" => {
+                ensure!(!coverage, "duplicate --coverage");
+                coverage = true;
+            }
+            "--mutate" => {
+                ensure!(!mutate_flag, "duplicate --mutate");
+                mutate_flag = true;
+            }
+            "--all-functions" => {
+                ensure!(
+                    selection.is_none(),
+                    "expected rti [--json] [--coverage] [--mutate] [COMMIT | A..B], --function FILE QUALIFIED_NAME, or --all-functions"
+                );
+                selection = Some(Request::AllFunctions);
             }
             "--function" if selection.is_none() => {
                 let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
@@ -92,13 +109,17 @@ pub(super) fn invoke(
                 ensure!(!reference.is_empty(), "empty Git reference");
                 ensure!(
                     !reference.starts_with('-') && selection.is_none(),
-                    "expected rti [--json] [COMMIT | A..B] or --function FILE QUALIFIED_NAME"
+                    "expected rti [--json] [--coverage] [--mutate] [COMMIT | A..B], --function FILE QUALIFIED_NAME, or --all-functions"
                 );
                 selection = Some(Request::Diff(Some(reference)));
             }
         }
     }
-    let report = run(selection.unwrap_or(Request::Diff(None)));
+    let options = Options {
+        coverage,
+        mutate: !coverage || mutate_flag,
+    };
+    let report = run(selection.unwrap_or(Request::Diff(None)), options);
     if json {
         serde_json::to_writer(&mut *out, &report)?;
         writeln!(out)?;
@@ -123,6 +144,27 @@ fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
     )?;
     if let Some(message) = report["error"].as_str() {
         writeln!(out, "{message}")?;
+    }
+    if let Some(rows) = report["coverage"].as_array() {
+        for row in rows {
+            let status = if row["passed"].as_bool() == Some(true) {
+                "covered"
+            } else {
+                "uncovered"
+            };
+            let unit_ok = row.pointer("/unit/covered").and_then(Value::as_bool) == Some(true);
+            let prop_ok = row.pointer("/property/covered").and_then(Value::as_bool) == Some(true);
+            let combined_ok = row["combined_passed"].as_bool() == Some(true);
+            writeln!(
+                out,
+                "coverage {} {} (unit={}, property={}, combined={})",
+                row["function"].as_str().unwrap_or("unknown"),
+                status,
+                unit_ok,
+                prop_ok,
+                combined_ok,
+            )?;
+        }
     }
     if let Some(rows) = report["mutants"].as_array() {
         for row in rows {
@@ -203,6 +245,16 @@ mod test_support {
             );
         }
         for args in [
+            vec!["--all-functions"],
+            vec!["--json", "--all-functions"],
+            vec!["--coverage", "--all-functions"],
+            vec!["--coverage", "--mutate", "--all-functions"],
+        ] {
+            let reply = request(&args, &report);
+            assert_eq!(reply.code.expect("reported survivor"), ExitCode::FAILURE);
+            assert_eq!(reply.selections, [Some("all-functions".to_owned())]);
+        }
+        for args in [
             vec!["--function", "", identity],
             vec!["--function", file, ""],
             vec!["--function", file],
@@ -213,6 +265,11 @@ mod test_support {
             vec!["--function", file, "--help"],
             vec!["HEAD", "--function", file, identity],
             vec!["--function", file, identity, "--function", file, identity],
+            vec!["--all-functions", "--all-functions"],
+            vec!["--all-functions", "HEAD"],
+            vec!["--all-functions", "--function", file, identity],
+            vec!["--coverage", "--coverage", "--all-functions"],
+            vec!["--mutate", "--mutate", "--all-functions"],
         ] {
             let invalid = request(&args, &report);
             let _rejected = invalid.code.expect_err("invalid explicit scope");
@@ -281,8 +338,9 @@ mod test_support {
         let code = invoke(
             &arguments,
             &mut out,
-            |request| {
+            |request, _options| {
                 selections.push(match request {
+                    Request::AllFunctions => Some("all-functions".to_owned()),
                     Request::Diff(reference) => reference.map(str::to_owned),
                     Request::Function { file, identity } => Some(format!("{identity} in {file}")),
                 });

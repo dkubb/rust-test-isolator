@@ -166,6 +166,29 @@ pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<
     introduced_nominal_syntax(parse_file(before)?, parse_file(after)?)
 }
 
+/// Resolve every public production function in one captured working source file.
+pub(crate) fn all_public_functions(
+    root: &Path,
+    path: &Path,
+    target: &Target,
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<Function>, String> {
+    let (canonical, relative) = captured_relative_path(root, path)?;
+    if target.owner().is_some() || target.source().file() != canonical.join(&relative) {
+        return Err(format!(
+            "expected a production source file: {}",
+            path.display()
+        ));
+    }
+    let index = external::parse(target.source(), &canonical, &relative, working)?;
+    index
+        .functions
+        .iter()
+        .filter(|(_, definition)| definition.public)
+        .map(|(identity, definition)| resolve(&relative, identity, definition, &index))
+        .collect()
+}
+
 /// Resolve an exact production identity using only the captured working source.
 pub(crate) fn named_function(
     root: &Path,

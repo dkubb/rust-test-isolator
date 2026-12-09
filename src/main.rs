@@ -53,9 +53,10 @@ fn main() -> cli::Invocation {
     cli::Invocation(cli::invoke(
         &args,
         &mut io::stdout(),
-        |request| {
-            driver::verify(
+        |request, options| {
+            driver::verify_with_options(
                 request,
+                options,
                 checkout::root(),
                 &driver::Verification {
                     inventory: discovery::inventory,

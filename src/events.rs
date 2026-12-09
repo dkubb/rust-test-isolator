@@ -681,11 +681,32 @@ impl Journal {
                 .get("foundation_checks")
                 .ok_or_else(|| invalid("missing foundation checks"))?,
         )?;
-        let mut summary = if rows.is_empty() && checks.is_empty() {
+        let coverage_rows = match fields.get("coverage") {
+            Some(entry) => Some(
+                entry
+                    .as_array()
+                    .ok_or_else(|| invalid("coverage must be an array"))?
+                    .as_slice(),
+            ),
+            None => None,
+        };
+        let has_coverage = coverage_rows.is_some_and(|items| !items.is_empty());
+        let mut summary = if rows.is_empty() && checks.is_empty() && !has_coverage {
             EvidenceSummary::Empty
         } else {
             EvidenceSummary::Closed
         };
+        if let Some(items) = coverage_rows {
+            for item in items {
+                let passed = item
+                    .get("passed")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("coverage row missing boolean passed field"))?;
+                if !passed {
+                    summary = EvidenceSummary::Open;
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut mutants = Vec::with_capacity(rows.len());
         for row in rows {

@@ -23,10 +23,11 @@ extern crate alloc;
 
 use crate::Journal;
 use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
+use crate::coverage::{self, TargetItem};
 use crate::execution::Observation;
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, Target};
-use crate::workspace::TargetKind;
+use crate::workspace::{TargetKind, all_production_targets_at};
 use crate::{contains_edit, foundation};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
@@ -68,6 +69,8 @@ pub struct Verification {
     reason = "each scope has a distinct source of evidence and a defined CLI form"
 )]
 pub enum Request<'request> {
+    /// Every public production function across all workspace library and binary targets.
+    AllFunctions,
     /// Git comparison. With no reference, compare HEAD to the working tree.
     Diff(Option<&'request str>),
     /// An exact production identity in a workspace-relative file.
@@ -77,6 +80,29 @@ pub enum Request<'request> {
         /// Qualified identity reported by RTI, including its module and type where applicable.
         identity: &'request str,
     },
+}
+
+/// Execution phases requested for a foreground run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "foreground execution phases are explicitly chosen by CLI callers"
+)]
+pub struct Options {
+    /// Run isolated per-function LLVM branch coverage for unit and property suites.
+    pub coverage: bool,
+    /// Run mutation verification (enabled by default unless only `--coverage` is passed).
+    pub mutate: bool,
+}
+
+impl Default for Options {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            coverage: false,
+            mutate: true,
+        }
+    }
 }
 
 /// Check selected changes against the captured working tree and return their JSON report.
@@ -92,15 +118,31 @@ pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verif
 /// Verify a Git comparison or an explicitly named function on the actual captured checkout.
 #[inline]
 #[must_use]
+pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+    verify_with_options(request, Options::default(), root, tools)
+}
+
+/// Verify a requested scope with explicit coverage and mutation phase selection.
+#[inline]
+#[must_use]
 #[expect(
     clippy::indexing_slicing,
     reason = "access named keys on a report object created by this run"
 )]
-pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+pub fn verify_with_options(
+    request: Request<'_>,
+    options: Options,
+    root: Result<PathBuf, String>,
+    tools: &Verification,
+) -> Value {
     let mut report = json!({
         "status":"incomplete", "working_tree":null, "scope":[], "mutants":[], "foundation_checks":[]
     });
     match request {
+        Request::AllFunctions => {
+            report["selection"] = json!("all public functions");
+            report["scope_request"] = json!({"kind":"all-functions"});
+        }
         Request::Diff(reference) => {
             report["selection"] = json!(reference.unwrap_or("HEAD versus working source"));
         }
@@ -110,7 +152,7 @@ pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verif
         }
     }
     if let Err(error) = adapter(root)
-        .and_then(|path| foreground(&path.canonicalize()?, request, tools, &mut report))
+        .and_then(|path| foreground(&path.canonicalize()?, request, options, tools, &mut report))
     {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
@@ -288,6 +330,7 @@ fn project_regression_paths(
 fn foreground(
     root: &Path,
     request: Request<'_>,
+    options: Options,
     tools: &Verification,
     report: &mut Value,
 ) -> Result<()> {
@@ -320,7 +363,9 @@ fn foreground(
             "superseded: Cargo targets changed while capturing working source"
         );
         adapter(checkout.check())?;
-        assess(&checkout, &project, request, &dir, &journal, tools, report)
+        assess(
+            &checkout, &project, request, options, &dir, &journal, tools, report,
+        )
     });
     let attested = checkout.finish_attested();
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
@@ -415,6 +460,41 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
         change.path.display()
     );
     Ok(selected)
+}
+
+/// Resolve every public production function across all workspace library and binary targets.
+fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
+    let root = checkout.root();
+    let targets = adapter(all_production_targets_at(root, project, &|path| {
+        checkout.working_file(path)
+    }))?;
+    let mut by_identity = BTreeMap::new();
+    let mut sources = BTreeMap::new();
+    for target in targets {
+        let relative = target.source().file().strip_prefix(root)?.to_owned();
+        let functions = adapter(selection::all_public_functions(
+            root,
+            &relative,
+            &target,
+            &|path| checkout.working_file(path),
+        ))?;
+        if functions.is_empty() {
+            continue;
+        }
+        if let Entry::Vacant(entry) = sources.entry(relative.clone()) {
+            let bytes = adapter(checkout.working_file(&relative))?
+                .with_context(|| format!("{} missing in working source", relative.display()))?;
+            let _source = entry.insert(String::from_utf8(bytes)?);
+        }
+        for function in functions {
+            add_owner(&mut by_identity, &target, function)?;
+        }
+    }
+    Ok(Scope {
+        owners: by_identity.into_values().collect(),
+        declarations: Vec::new(),
+        sources,
+    })
 }
 
 /// Resolve one explicit function and keep its attested bytes for candidate validation.
@@ -737,6 +817,7 @@ fn challenges(
     scope: &Scope,
     candidates: &[Candidate],
     changes: &[Change],
+    allow_zero_mutants: bool,
 ) -> Result<BTreeMap<MutantId, Planned>> {
     let working_files: BTreeMap<_, _> = changes
         .iter()
@@ -797,7 +878,7 @@ fn challenges(
             found = true;
         }
         ensure!(
-            found,
+            found || allow_zero_mutants,
             "zero mutants for selected function {} ({})",
             function.identity,
             function.file.display()
@@ -1078,15 +1159,54 @@ fn nominal_check(
     nominal::qualify(checkout, comparison.left_endpoint(), &names, project)
 }
 
+/// Execute isolated per-function coverage for every owner in `scope`.
+fn run_coverage(
+    checkout: &Checkout,
+    project: &Value,
+    scope: &Scope,
+    dir: &Path,
+    journal: &Journal,
+) -> Result<coverage::Summary> {
+    let items: Vec<TargetItem<'_>> = scope
+        .owners
+        .iter()
+        .map(|owner| {
+            let source = scope.sources.get(&owner.function.file).with_context(|| {
+                format!(
+                    "missing working source for {}",
+                    owner.function.file.display()
+                )
+            })?;
+            Ok(TargetItem {
+                file: owner.function.file.as_path(),
+                identity: owner.function.identity.as_str(),
+                package: owner.target.package.as_str(),
+                property_prefixes: owner.function.property_prefixes.as_slice(),
+                source: source.as_str(),
+                span: owner.function.span,
+                target_kind: owner.target.kind,
+                target_name: owner.target.name.as_str(),
+                unit_prefixes: owner.function.unit_prefixes.as_slice(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    coverage::run(checkout, cargo_target(project)?, dir, &items, journal)
+}
+
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::indexing_slicing,
     reason = "access named keys on a report object created by this run"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestration binds captured checkout, Cargo metadata, request, options, run dir, journal, tools, and report"
+)]
 fn assess(
     checkout: &Checkout,
     project: &Value,
     request: Request<'_>,
+    options: Options,
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
@@ -1095,6 +1215,7 @@ fn assess(
     let root = checkout.root();
     let comparison;
     let (scope, changes, parent) = match request {
+        Request::AllFunctions => (all_functions_scope(checkout, project)?, [].as_slice(), None),
         Request::Diff(reference) => {
             comparison = adapter(checkout.comparison(reference))?;
             (
@@ -1141,8 +1262,21 @@ fn assess(
         report["status"] = json!("passed");
         return Ok(());
     }
+    if options.coverage {
+        let summary = run_coverage(checkout, project, &scope, dir, journal)?;
+        report["coverage"] = json!(summary.rows);
+        if !options.mutate || !summary.all_passed {
+            report["status"] = json!(if summary.all_passed {
+                "passed"
+            } else {
+                "survived"
+            });
+            return Ok(());
+        }
+    }
     let inventory = (tools.inventory)(checkout)?;
-    let mut plan = challenges(&scope, &inventory, changes)?;
+    let allow_zero = matches!(request, Request::AllFunctions);
+    let mut plan = challenges(&scope, &inventory, changes, allow_zero)?;
     if let Some(change) = policy_change {
         include_policy(
             checkout,

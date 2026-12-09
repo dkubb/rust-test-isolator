@@ -390,7 +390,7 @@ impl Index {
         let unexpanded_macro = has_unexpanded_macro(&items);
         for declaration in items {
             match declaration {
-                Item::Fn(function) if executable(&function.sig) && !test_only(&function.attrs) => {
+                Item::Fn(function) if executable(&function.sig) && !excluded(&function.attrs) => {
                     self.function(
                         module,
                         None,
@@ -433,7 +433,7 @@ impl Index {
                         self.suite(module, &name, &[], &format!("{context} {header}"), contents)?;
                         continue;
                     }
-                    if !test_only(&item.attrs) {
+                    if !excluded(&item.attrs) {
                         let mut nested = module.to_vec();
                         nested.push(name);
                         self.items(
@@ -445,12 +445,12 @@ impl Index {
                         )?;
                     }
                 }
-                Item::Impl(mut item) if !test_only(&item.attrs) => {
+                Item::Impl(mut item) if !excluded(&item.attrs) => {
                     let mut methods = mem::take(&mut item.items)
                         .into_iter()
                         .filter_map(|member| match member {
                             ImplItem::Fn(method)
-                                if executable(&method.sig) && !test_only(&method.attrs) =>
+                                if executable(&method.sig) && !excluded(&method.attrs) =>
                             {
                                 Some(method)
                             }
@@ -663,6 +663,27 @@ fn test_only(attrs: &[Attribute]) -> bool {
             .last()
             .is_some_and(|last| last.ident.unraw() == "test")
             || configured_for_tests(attr)
+    })
+}
+
+/// Whether an item is excluded from active `--all-features` production discovery.
+fn excluded(attrs: &[Attribute]) -> bool {
+    test_only(attrs) || inactive_under_all_features(attrs)
+}
+
+/// Items gated by `#[cfg(not(feature = "..."))]` are inactive under `--all-features`.
+fn inactive_under_all_features(attrs: &[Attribute]) -> bool {
+    use verus_syn::Meta;
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr.parse_args::<Meta>().is_ok_and(|meta| match meta {
+                Meta::List(list) if list.path.is_ident("not") => {
+                    list.parse_args::<Meta>().is_ok_and(
+                        |inner| matches!(inner, Meta::NameValue(nv) if nv.path.is_ident("feature")),
+                    )
+                }
+                Meta::List(_) | Meta::NameValue(_) | Meta::Path(_) => false,
+            })
     })
 }
 
