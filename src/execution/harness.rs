@@ -150,12 +150,10 @@ enum SuiteClass {
     Property,
 }
 
-vs::refinement! {
-    /// Non-empty Cargo package specification ID reported by `cargo pkgid`.
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    pub(super) PackageId: String, vs::NonEmpty;
-    impl Display;
-}
+/// Non-empty Cargo package specification ID reported by `cargo pkgid`.
+#[verin::domain(non_empty)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PackageId(String);
 
 /// Ask Cargo which opaque package identity it selected for this exact package specification.
 pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<PackageId> {
