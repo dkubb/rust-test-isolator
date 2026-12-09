@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// Rust compiler error codes that represent direct structural type/operator rejection of a mutant.
-pub(super) const TYPE_REJECTION_CODES: &[&str] =
-    &["E0308", "E0277", "E0599", "E0061", "E0369", "E0600"];
+pub(super) const TYPE_REJECTION_CODES: &[&str] = &[
+    "E0308", "E0277", "E0599", "E0061", "E0369", "E0600", "E0433",
+];
 
 /// Check whether raw compiler stderr reports any supported structural rejection error code.
 pub(super) fn has_type_rejection_line(stderr: &str) -> bool {
@@ -89,13 +90,15 @@ pub(super) fn type_rejection(
         }) else {
             return Ok(None);
         };
-        let attributable = record.pointer("/target/name").and_then(Value::as_str)
+        let same_target = record.pointer("/target/name").and_then(Value::as_str)
             == Some(item.target_name.as_str())
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))
-            && code.is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()));
+        let direct_span_rejection = (code
+            .is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
+            || (code.is_none() && description.starts_with("cannot find macro ")))
             && message
                 .get("spans")
                 .and_then(Value::as_array)
@@ -123,6 +126,8 @@ pub(super) fn type_rejection(
                             && overlaps
                     })
                 });
+        let const_eval_rejection = code == Some("E0080");
+        let attributable = same_target && (direct_span_rejection || const_eval_rejection);
         if !attributable {
             return Ok(None);
         }

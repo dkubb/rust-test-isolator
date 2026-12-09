@@ -6,15 +6,21 @@ use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use anyhow::{Context as _, Result, bail, ensure};
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
+use std::time::Instant;
+
+/// Default per-test timeout (seconds) when evaluating a mutated test executable.
+const DEFAULT_TEST_TIMEOUT_SECS: u64 = 10;
 
 /// Conventional exit status for a libtest assertion failure.
 const FAILED_TEST: i32 = 101;
@@ -426,31 +432,97 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the per-test timeout for mutated test runs.
+fn test_timeout() -> Duration {
+    let secs = env::var("RTI_TEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Run one test subprocess with a wall-clock timeout, draining stdout and stderr without deadlock.
+fn run_with_timeout(command: &mut Command, limit: Duration) -> Result<Option<Output>> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut child_out = child.stdout.take().context("missing child stdout pipe")?;
+    let mut child_err = child.stderr.take().context("missing child stderr pipe")?;
+    let start = Instant::now();
+    let mut status = None;
+    let (out_bytes, err_bytes) = thread::scope(|scope| -> Result<(Vec<u8>, Vec<u8>)> {
+        let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            let _read = child_out.read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let err_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            let _read = child_err.read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        loop {
+            if let Some(exited) = child.try_wait()? {
+                status = Some(exited);
+                break;
+            }
+            if start.elapsed() >= limit {
+                let _killed = child.kill();
+                let _reaped = child.wait();
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stdout = out_handle
+            .join()
+            .map_err(|panic| anyhow::anyhow!("stdout reader panicked: {panic:?}"))??;
+        let stderr = err_handle
+            .join()
+            .map_err(|panic| anyhow::anyhow!("stderr reader panicked: {panic:?}"))??;
+        Ok((stdout, stderr))
+    })?;
+    Ok(status.map(|exit_status| Output {
+        status: exit_status,
+        stdout: out_bytes,
+        stderr: err_bytes,
+    }))
+}
+
 /// Execute exact tests serially within one suite, recording the first failure.
 fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite> {
     use std::io::Write as _;
     let mut log = fs::File::create_new(path)?;
+    let limit = test_timeout();
     let mut suite = Suite {
         tests_run: Vec::new(),
         failure: None,
     };
     for name in names {
-        let output = binary
-            .command()
-            .args([
-                "--exact",
-                name,
-                "--format",
-                "pretty",
-                "--test-threads",
-                "1",
-                "--show-output",
-            ])
-            .output()?;
+        let mut command = binary.command();
+        command.args([
+            "--exact",
+            name,
+            "--format",
+            "pretty",
+            "--test-threads",
+            "1",
+            "--show-output",
+        ]);
+        suite.tests_run.push(name.clone());
+        let Some(output) = run_with_timeout(&mut command, limit)? else {
+            writeln!(
+                log,
+                "[rti] test {name} timed out after {}s",
+                limit.as_secs()
+            )?;
+            suite.failure = Some(format!("{name} (timeout)"));
+            break;
+        };
         let text = String::from_utf8_lossy(&output.stdout);
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
-        suite.tests_run.push(name.clone());
         let exact = |status: &str, summary: &str| {
             result_body(&text, summary).is_some_and(|body| has_result(body, name, status))
         };
