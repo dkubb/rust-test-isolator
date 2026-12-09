@@ -30,6 +30,8 @@ pub(super) struct Definition {
     pub(super) module: Vec<String>,
     /// Identifier reported by mutation tools.
     pub(super) name: String,
+    /// Whether this function is a compiler-only `#[proc_macro*]` entry shim.
+    pub(super) proc_macro: bool,
     /// Whether this function may own named test modules.
     pub(super) public: bool,
     /// Byte range at which the complete declaration appears.
@@ -312,6 +314,7 @@ impl Index {
         &mut self,
         module: &[String],
         owner: Option<&Owner>,
+        attrs: &[Attribute],
         sig: &Signature,
         body: &verus_syn::Block,
         vis: &Visibility,
@@ -362,6 +365,7 @@ impl Index {
                 |associated| associated.contract(&name),
             )?,
             name,
+            proc_macro: proc_macro_entry(attrs),
             span: function_span,
             fingerprint,
             public: super::visibility::owns_tests(vis, module)
@@ -370,6 +374,51 @@ impl Index {
         };
         if self.functions.insert(identity.clone(), value).is_some() {
             return Err(format!("ambiguous source declaration {identity}"));
+        }
+        Ok(())
+    }
+
+    /// Index all active executable methods declared in one `impl` block.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only executable impl methods are indexed"
+    )]
+    fn impl_block(
+        &mut self,
+        module: &[String],
+        mut item: ItemImpl,
+        verus: bool,
+        context: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        let mut methods = mem::take(&mut item.items)
+            .into_iter()
+            .filter_map(|member| match member {
+                ImplItem::Fn(method) if executable(&method.sig) && !excluded(&method.attrs) => {
+                    Some(method)
+                }
+                _ => None,
+            })
+            .peekable();
+        if methods.peek().is_none() {
+            return Ok(());
+        }
+        let header = format!("{context} {}", tokens(&item));
+        let owner = Owner::from_impl(item)?;
+        for function in methods {
+            self.function(
+                module,
+                Some(&owner),
+                &function.attrs,
+                &function.sig,
+                &function.block,
+                &function.vis,
+                function.span(),
+                function.to_token_stream(),
+                &header,
+                source,
+                verus,
+            )?;
         }
         Ok(())
     }
@@ -394,6 +443,7 @@ impl Index {
                     self.function(
                         module,
                         None,
+                        &function.attrs,
                         &function.sig,
                         &function.block,
                         &function.vis,
@@ -445,37 +495,8 @@ impl Index {
                         )?;
                     }
                 }
-                Item::Impl(mut item) if !excluded(&item.attrs) => {
-                    let mut methods = mem::take(&mut item.items)
-                        .into_iter()
-                        .filter_map(|member| match member {
-                            ImplItem::Fn(method)
-                                if executable(&method.sig) && !excluded(&method.attrs) =>
-                            {
-                                Some(method)
-                            }
-                            _ => None,
-                        })
-                        .peekable();
-                    if methods.peek().is_none() {
-                        continue;
-                    }
-                    let header = format!("{context} {}", tokens(&item));
-                    let owner = Owner::from_impl(item)?;
-                    for function in methods {
-                        self.function(
-                            module,
-                            Some(&owner),
-                            &function.sig,
-                            &function.block,
-                            &function.vis,
-                            function.span(),
-                            function.to_token_stream(),
-                            &header,
-                            source,
-                            verus,
-                        )?;
-                    }
+                Item::Impl(item) if !excluded(&item.attrs) => {
+                    self.impl_block(module, item, verus, context, source)?;
                 }
                 Item::Mod(external) if is_test_module(&external) => {
                     return Err(format!(
@@ -669,6 +690,19 @@ fn test_only(attrs: &[Attribute]) -> bool {
 /// Whether an item is excluded from active `--all-features` production discovery.
 fn excluded(attrs: &[Attribute]) -> bool {
     test_only(attrs) || inactive_under_all_features(attrs)
+}
+
+/// Compiler-only procedural macro entry shims cannot execute under `cargo test --lib`.
+fn proc_macro_entry(attrs: &[Attribute]) -> bool {
+    use verus_syn::ext::IdentExt as _;
+    attrs.iter().any(|attr| {
+        attr.path().segments.last().is_some_and(|last| {
+            matches!(
+                last.ident.unraw().to_string().as_str(),
+                "proc_macro" | "proc_macro_attribute" | "proc_macro_derive"
+            )
+        })
+    })
 }
 
 /// Items gated by `#[cfg(not(feature = "..."))]` are inactive under `--all-features`.

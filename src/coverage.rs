@@ -51,6 +51,8 @@ pub(crate) struct TargetItem<'item> {
     pub package: &'item str,
     /// Property test prefixes immediately above test leaf names.
     pub property_prefixes: &'item [String],
+    /// Whether this function is public (must stand alone) or private (covered via >= 1 public client).
+    pub public: bool,
     /// Exact UTF-8 source text of `file`.
     pub source: &'item str,
     /// Byte span of the function declaration inside `source`.
@@ -656,119 +658,198 @@ fn measure_span(export: &Value, abs_file: &Path, start_line: usize, end_line: us
     }
 }
 
-/// Measure one suite class (`unit` or `property`) for one function.
-fn measure_suite(
+/// Cached LLVM export JSON for one public client's isolated unit, property, and combined runs.
+struct ClientExports {
+    /// Combined unit+property LLVM export JSON (if any test ran).
+    combined: Option<Value>,
+    /// Property suite LLVM export JSON and executed test names.
+    property: (Vec<String>, Option<Value>),
+    /// Unit suite LLVM export JSON and executed test names.
+    unit: (Vec<String>, Option<Value>),
+}
+
+/// Cache key identifying one public client's test prefixes within one file and target.
+type ClientKey = (String, TargetKind, String, PathBuf, String, String);
+
+/// Run and cache the unit, property, and combined LLVM exports for one public client prefix pair.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds coverage tools, binary, workspace path, prefixes, work dir, and cache"
+)]
+fn ensure_client_exports<'cache>(
+    cov_work: &Path,
     tools: &LlvmTools,
     binary: &InstrumentedBinary,
+    key: ClientKey,
+    abs_file: &Path,
+    unit_prefix: &str,
+    prop_prefix: &str,
+    cache: &'cache mut BTreeMap<ClientKey, ClientExports>,
+    next_id: &mut usize,
+) -> Result<&'cache ClientExports> {
+    let slot = match cache.entry(key) {
+        Entry::Occupied(entry) => return Ok(entry.into_mut()),
+        Entry::Vacant(vacant) => vacant,
+    };
+    let id = *next_id;
+    *next_id = add_usize(*next_id, 1);
+    let unit_tests = matching_tests(&binary.tests, &[unit_prefix.to_owned()]);
+    let prop_tests = matching_tests(&binary.tests, &[prop_prefix.to_owned()]);
+
+    let unit_raw = cov_work.join(format!("client-{id}.unit.profraw"));
+    let unit_data = cov_work.join(format!("client-{id}.unit.profdata"));
+    let unit_export = if unit_tests.is_empty() {
+        None
+    } else {
+        run_suite_profile(binary, &unit_tests, &unit_raw)?;
+        Some(export_profile_json(
+            tools,
+            &[unit_raw.as_path()],
+            &unit_data,
+            &binary.path,
+            abs_file,
+        )?)
+    };
+
+    let prop_raw = cov_work.join(format!("client-{id}.property.profraw"));
+    let prop_data = cov_work.join(format!("client-{id}.property.profdata"));
+    let prop_export = if prop_tests.is_empty() {
+        None
+    } else {
+        run_suite_profile(binary, &prop_tests, &prop_raw)?;
+        Some(export_profile_json(
+            tools,
+            &[prop_raw.as_path()],
+            &prop_data,
+            &binary.path,
+            abs_file,
+        )?)
+    };
+
+    let mut combined_raws: Vec<&Path> = Vec::new();
+    if unit_export.is_some() {
+        combined_raws.push(unit_raw.as_path());
+    }
+    if prop_export.is_some() {
+        combined_raws.push(prop_raw.as_path());
+    }
+    let combined_export = if combined_raws.is_empty() {
+        None
+    } else {
+        let combined_data = cov_work.join(format!("client-{id}.combined.profdata"));
+        Some(export_profile_json(
+            tools,
+            &combined_raws,
+            &combined_data,
+            &binary.path,
+            abs_file,
+        )?)
+    };
+
+    Ok(slot.insert(ClientExports {
+        combined: combined_export,
+        property: (prop_tests, prop_export),
+        unit: (unit_tests, unit_export),
+    }))
+}
+
+/// Format one suite's span metrics as JSON.
+fn suite_json(
     tests: &[String],
-    profraw: &Path,
-    profdata: &Path,
+    export: Option<&Value>,
     abs_file: &Path,
     lines: (usize, usize),
-) -> Result<(bool, Value, bool)> {
-    if tests.is_empty() {
-        return Ok((
+) -> (bool, Value) {
+    let Some(data) = export else {
+        return (
             false,
             json!({
                 "covered": false,
                 "tests_run": [],
                 "reason": "no matching tests found",
             }),
-            false,
-        ));
-    }
-    run_suite_profile(binary, tests, profraw)?;
-    let export = export_profile_json(tools, &[profraw], profdata, &binary.path, abs_file)?;
-    let metrics = measure_span(&export, abs_file, lines.0, lines.1);
+        );
+    };
+    let metrics = measure_span(data, abs_file, lines.0, lines.1);
     let covered = metrics.is_complete();
-    Ok((
+    (
         covered,
         json!({
             "covered": covered,
             "tests_run": tests,
             "metrics": metrics.to_json(),
         }),
-        true,
-    ))
+    )
 }
 
-/// Measure unit, property, and combined coverage for a single target item.
-fn measure_item(
+/// Measure standalone unit, property, and combined coverage for one public function.
+fn measure_public_item(
     root: &Path,
     cov_work: &Path,
     tools: &LlvmTools,
     binary: &InstrumentedBinary,
-    index: usize,
     item: &TargetItem<'_>,
+    cache: &mut BTreeMap<ClientKey, ClientExports>,
+    next_id: &mut usize,
 ) -> Result<(bool, Value)> {
-    let unit_tests = matching_tests(&binary.tests, item.unit_prefixes);
-    let property_tests = matching_tests(&binary.tests, item.property_prefixes);
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
-
-    let unit_raw = cov_work.join(format!("fn-{index}.unit.profraw"));
-    let unit_data = cov_work.join(format!("fn-{index}.unit.profdata"));
-    let (unit_ok, unit_json, has_unit_raw) = measure_suite(
+    let unit_prefix = item.unit_prefixes.first().map_or("", String::as_str);
+    let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
+    let key = (
+        item.package.to_owned(),
+        item.target_kind,
+        item.target_name.to_owned(),
+        abs_file.clone(),
+        unit_prefix.to_owned(),
+        prop_prefix.to_owned(),
+    );
+    let exports = ensure_client_exports(
+        cov_work,
         tools,
         binary,
-        &unit_tests,
-        &unit_raw,
-        &unit_data,
+        key,
+        &abs_file,
+        unit_prefix,
+        prop_prefix,
+        cache,
+        next_id,
+    )?;
+    let (unit_ok, unit_json) =
+        suite_json(&exports.unit.0, exports.unit.1.as_ref(), &abs_file, lines);
+    let (prop_ok, prop_json) = suite_json(
+        &exports.property.0,
+        exports.property.1.as_ref(),
         &abs_file,
         lines,
-    )?;
-
-    let prop_raw = cov_work.join(format!("fn-{index}.property.profraw"));
-    let prop_data = cov_work.join(format!("fn-{index}.property.profdata"));
-    let (prop_ok, prop_json, has_prop_raw) = measure_suite(
-        tools,
-        binary,
-        &property_tests,
-        &prop_raw,
-        &prop_data,
-        &abs_file,
-        lines,
-    )?;
-
-    let mut combined_raws: Vec<&Path> = Vec::new();
-    if has_unit_raw {
-        combined_raws.push(unit_raw.as_path());
-    }
-    if has_prop_raw {
-        combined_raws.push(prop_raw.as_path());
-    }
-    let (combined_ok, combined_json) = if combined_raws.is_empty() {
-        (
-            false,
-            json!({
-                "covered": false,
-                "reason": "no matching unit or property tests found",
-            }),
-        )
-    } else {
-        let combined_data = cov_work.join(format!("fn-{index}.combined.profdata"));
-        let export = export_profile_json(
-            tools,
-            &combined_raws,
-            &combined_data,
-            &binary.path,
-            &abs_file,
-        )?;
-        let metrics = measure_span(&export, &abs_file, lines.0, lines.1);
-        let covered = metrics.is_complete();
-        (
-            covered,
-            json!({
-                "covered": covered,
-                "metrics": metrics.to_json(),
-            }),
-        )
-    };
-
+    );
+    let (combined_ok, combined_json) = exports.combined.as_ref().map_or_else(
+        || {
+            (
+                false,
+                json!({
+                    "covered": false,
+                    "reason": "no matching unit or property tests found",
+                }),
+            )
+        },
+        |data| {
+            let metrics = measure_span(data, &abs_file, lines.0, lines.1);
+            let covered = metrics.is_complete();
+            (
+                covered,
+                json!({
+                    "covered": covered,
+                    "metrics": metrics.to_json(),
+                }),
+            )
+        },
+    );
     let passed = unit_ok && prop_ok;
     let row = json!({
         "file": item.file,
         "function": item.identity,
+        "visibility": "public",
         "package": item.package,
         "target": item.target_name,
         "span_lines": [lines.0, lines.1],
@@ -777,6 +858,90 @@ fn measure_item(
         "unit": unit_json,
         "property": prop_json,
         "combined": combined_json,
+    });
+    Ok((passed, row))
+}
+
+/// Measure coverage of a private helper strictly through each public client method in its module.
+fn measure_private_item(
+    root: &Path,
+    cov_work: &Path,
+    tools: &LlvmTools,
+    binary: &InstrumentedBinary,
+    item: &TargetItem<'_>,
+    cache: &mut BTreeMap<ClientKey, ClientExports>,
+    next_id: &mut usize,
+) -> Result<(bool, Value)> {
+    let lines = span_lines(item.source, item.span);
+    let abs_file = root.join(item.file);
+    let mut covering_clients = Vec::new();
+    let mut unit_clients = Vec::new();
+    let mut property_clients = Vec::new();
+    let mut combined_clients = Vec::new();
+
+    for (unit_prefix, prop_prefix) in item.unit_prefixes.iter().zip(item.property_prefixes.iter()) {
+        let key = (
+            item.package.to_owned(),
+            item.target_kind,
+            item.target_name.to_owned(),
+            abs_file.clone(),
+            unit_prefix.clone(),
+            prop_prefix.clone(),
+        );
+        let exports = ensure_client_exports(
+            cov_work,
+            tools,
+            binary,
+            key,
+            &abs_file,
+            unit_prefix,
+            prop_prefix,
+            cache,
+            next_id,
+        )?;
+        let unit_ok = exports
+            .unit
+            .1
+            .as_ref()
+            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
+        let prop_ok = exports
+            .property
+            .1
+            .as_ref()
+            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
+        let combined_ok = exports
+            .combined
+            .as_ref()
+            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
+        if unit_ok {
+            unit_clients.push(unit_prefix.clone());
+        }
+        if prop_ok {
+            property_clients.push(prop_prefix.clone());
+        }
+        if unit_ok && prop_ok {
+            covering_clients.push(unit_prefix.clone());
+        }
+        if combined_ok {
+            combined_clients.push(unit_prefix.clone());
+        }
+    }
+
+    let passed = !covering_clients.is_empty();
+    let combined_passed = !combined_clients.is_empty();
+    let row = json!({
+        "file": item.file,
+        "function": item.identity,
+        "visibility": "private",
+        "package": item.package,
+        "target": item.target_name,
+        "span_lines": [lines.0, lines.1],
+        "passed": passed,
+        "combined_passed": combined_passed,
+        "covering_clients": covering_clients,
+        "unit_clients": unit_clients,
+        "property_clients": property_clients,
+        "combined_clients": combined_clients,
     });
     Ok((passed, row))
 }
@@ -816,14 +981,45 @@ pub(crate) fn run(
         }
     }
 
+    let mut cache: BTreeMap<ClientKey, ClientExports> = BTreeMap::new();
+    let mut next_id: usize = 0;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
-    for (index, item) in items.iter().enumerate() {
+
+    // Measure public functions first so their exports are cached for private helpers in the same module.
+    for item in items.iter().filter(|candidate| candidate.public) {
         let key = (item.package, item.target_kind, item.target_name);
         let binary = binaries
             .get(&key)
             .context("missing instrumented binary for coverage item")?;
-        let (passed, row) = measure_item(root, &cov_work, &tools, binary, index, item)?;
+        let (passed, row) = measure_public_item(
+            root,
+            &cov_work,
+            &tools,
+            binary,
+            item,
+            &mut cache,
+            &mut next_id,
+        )?;
+        all_passed &= passed;
+        journal.record("coverage_measured", None, &row)?;
+        rows.push(row);
+    }
+
+    for item in items.iter().filter(|candidate| !candidate.public) {
+        let key = (item.package, item.target_kind, item.target_name);
+        let binary = binaries
+            .get(&key)
+            .context("missing instrumented binary for coverage item")?;
+        let (passed, row) = measure_private_item(
+            root,
+            &cov_work,
+            &tools,
+            binary,
+            item,
+            &mut cache,
+            &mut next_id,
+        )?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);

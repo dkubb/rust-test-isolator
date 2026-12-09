@@ -152,18 +152,23 @@ fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
             } else {
                 "uncovered"
             };
-            let unit_ok = row.pointer("/unit/covered").and_then(Value::as_bool) == Some(true);
-            let prop_ok = row.pointer("/property/covered").and_then(Value::as_bool) == Some(true);
+            let function = row["function"].as_str().unwrap_or("unknown");
             let combined_ok = row["combined_passed"].as_bool() == Some(true);
-            writeln!(
-                out,
-                "coverage {} {} (unit={}, property={}, combined={})",
-                row["function"].as_str().unwrap_or("unknown"),
-                status,
-                unit_ok,
-                prop_ok,
-                combined_ok,
-            )?;
+            if row["visibility"].as_str() == Some("private") {
+                let clients = row["covering_clients"].as_array().map_or(0, Vec::len);
+                writeln!(
+                    out,
+                    "coverage {function} [private] {status} (clients={clients}, combined={combined_ok})",
+                )?;
+            } else {
+                let unit_ok = row.pointer("/unit/covered").and_then(Value::as_bool) == Some(true);
+                let prop_ok =
+                    row.pointer("/property/covered").and_then(Value::as_bool) == Some(true);
+                writeln!(
+                    out,
+                    "coverage {function} {status} (unit={unit_ok}, property={prop_ok}, combined={combined_ok})",
+                )?;
+            }
         }
     }
     if let Some(rows) = report["mutants"].as_array() {

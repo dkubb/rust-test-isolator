@@ -462,7 +462,7 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
     Ok(selected)
 }
 
-/// Resolve every public production function across all workspace library and binary targets.
+/// Resolve every production function (public and private) across all workspace library and binary targets.
 fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     let root = checkout.root();
     let targets = adapter(all_production_targets_at(root, project, &|path| {
@@ -472,7 +472,7 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     let mut sources = BTreeMap::new();
     for target in targets {
         let relative = target.source().file().strip_prefix(root)?.to_owned();
-        let functions = adapter(selection::all_public_functions(
+        let functions = adapter(selection::all_functions_in_source(
             root,
             &relative,
             &target,
@@ -1182,6 +1182,7 @@ fn run_coverage(
                 identity: owner.function.identity.as_str(),
                 package: owner.target.package.as_str(),
                 property_prefixes: owner.function.property_prefixes.as_slice(),
+                public: owner.function.public,
                 source: source.as_str(),
                 span: owner.function.span,
                 target_kind: owner.target.kind,

@@ -48,6 +48,8 @@ pub struct Function {
     pub name: String,
     /// Prefixes immediately above the selected property test names.
     pub property_prefixes: Vec<String>,
+    /// Whether this function is public (owns direct test modules) or private (covered via public clients).
+    pub public: bool,
     /// Half-open UTF-8 byte range in the working source.
     pub span: FunctionSpan,
     /// Prefixes immediately above the selected unit test names.
@@ -166,8 +168,8 @@ pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<
     introduced_nominal_syntax(parse_file(before)?, parse_file(after)?)
 }
 
-/// Resolve every public production function in one captured working source file.
-pub(crate) fn all_public_functions(
+/// Resolve every production function (public and private) in one captured working source file.
+pub(crate) fn all_functions_in_source(
     root: &Path,
     path: &Path,
     target: &Target,
@@ -184,7 +186,7 @@ pub(crate) fn all_public_functions(
     index
         .functions
         .iter()
-        .filter(|(_, definition)| definition.public)
+        .filter(|(_, definition)| !definition.proc_macro)
         .map(|(identity, definition)| resolve(&relative, identity, definition, &index))
         .collect()
 }
@@ -374,7 +376,11 @@ fn resolve(
     let mut unit_prefixes = Vec::new();
     let mut property_prefixes = Vec::new();
     for (id, owner) in &current.functions {
-        if !owner.public || owner.module != function.module || (function.public && id != identity) {
+        if !owner.public
+            || owner.proc_macro
+            || owner.module != function.module
+            || (function.public && id != identity)
+        {
             continue;
         }
         if current.functions.iter().any(|(other_id, other)| {
@@ -397,6 +403,7 @@ fn resolve(
         identity: identity.to_owned(),
         name: function.name.clone(),
         span: function.span,
+        public: function.public,
         unit_prefixes,
         property_prefixes,
         verus: function.verus,
