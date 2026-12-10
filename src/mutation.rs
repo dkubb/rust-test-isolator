@@ -77,9 +77,7 @@ impl Candidate {
     /// Returns an error for a byte interval whose width differs from the original token, an empty interval, or an unchanged replacement.
     #[inline]
     pub fn substitution(&self) -> Result<crate::SourceSubstitution, String> {
-        let Some(span) =
-            crate::EditSpan::new_for_original(self.start, self.end, self.original.len())
-        else {
+        let Ok(span) = crate::EditSpan::try_new(self.start, self.end) else {
             return Err(format!(
                 "invalid byte span {}..{} for {}",
                 self.start, self.end, self.id
@@ -188,6 +186,43 @@ mod test_support {
 #[cfg(test)]
 mod tests {
     mod candidate {
+        mod substitution {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture substitutions must succeed"
+            )]
+            use super::super::super::MutationCampaign;
+            use super::super::super::test_support::candidate;
+
+            #[test]
+            fn builds_validated_substitution_and_maps_span_and_unchanged_errors() {
+                let valid = candidate("S-1", MutationCampaign::Rust, 2, 4, "ab", "cd");
+                let sub = valid.substitution().expect("valid substitution");
+                assert_eq!(sub.span().range(), 2..4);
+                assert_eq!(sub.original(), b"ab");
+                assert_eq!(sub.replacement(), b"cd");
+
+                assert_eq!(
+                    candidate("S-1", MutationCampaign::Rust, 2, 4, "ab", "ab")
+                        .substitution()
+                        .err(),
+                    Some("mutation S-1 leaves source unchanged".to_owned())
+                );
+                assert_eq!(
+                    candidate("S-1", MutationCampaign::Rust, 2, 3, "ab", "cd")
+                        .substitution()
+                        .err(),
+                    Some("invalid byte span 2..3 for S-1".to_owned())
+                );
+                assert_eq!(
+                    candidate("S-1", MutationCampaign::Rust, 4, 4, "", "cd")
+                        .substitution()
+                        .err(),
+                    Some("invalid byte span 4..4 for S-1".to_owned())
+                );
+            }
+        }
+
         mod validate {
             use super::super::super::MutationCampaign;
 
@@ -271,6 +306,57 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod candidate {
+        mod substitution {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid substitutions must succeed"
+            )]
+            use super::super::super::test_support::candidate;
+            use super::super::super::{MutantId, MutationCampaign};
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn preserves_span_and_rejects_unchanged_or_mismatched_spans(
+                    id in any::<MutantId>(),
+                    campaign in any::<MutationCampaign>(),
+                    original in "[a-z]{1,8}",
+                    offset in 0..=u16::MAX,
+                ) {
+                    let start = usize::from(offset);
+                    let Some(end) = start.checked_add(original.len()) else {
+                        return Err(TestCaseError::fail("range overflow"));
+                    };
+                    let changed = format!("{original}!");
+                    let ok = candidate(id.as_inner(), campaign, start, end, &original, &changed)
+                        .substitution()
+                        .expect("valid substitution");
+                    prop_assert_eq!(ok.span().range(), start..end);
+                    prop_assert_eq!(ok.original(), original.as_bytes());
+                    prop_assert_eq!(ok.replacement(), changed.as_bytes());
+
+                    let unchanged = candidate(id.as_inner(), campaign, start, end, &original, &original);
+                    prop_assert_eq!(
+                        unchanged.substitution().err(),
+                        Some(format!("mutation {id} leaves source unchanged"))
+                    );
+                    let empty_span = candidate(id.as_inner(), campaign, start, start, &original, &changed);
+                    prop_assert_eq!(
+                        empty_span.substitution().err(),
+                        Some(format!("invalid byte span {start}..{start} for {id}"))
+                    );
+                    let short_end = end.checked_sub(1).unwrap_or(start);
+                    let bad_width = candidate(id.as_inner(), campaign, start, short_end, &original, &changed);
+                    prop_assert_eq!(
+                        bad_width.substitution().err(),
+                        Some(format!("invalid byte span {start}..{short_end} for {id}"))
+                    );
+                }
+            }
+        }
+
         mod validate {
             use super::super::super::{MutantId, MutationCampaign};
             use proptest::prelude::*;

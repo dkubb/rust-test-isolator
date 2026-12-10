@@ -186,7 +186,12 @@ pub(crate) fn all_functions_in_source(
     index
         .functions
         .iter()
-        .filter(|(_, definition)| !definition.proc_macro)
+        .filter(|(_, definition)| {
+            !(definition.proc_macro
+                || (definition.name == "main"
+                    && definition.module.is_empty()
+                    && !definition.public))
+        })
         .map(|(identity, definition)| resolve(&relative, identity, definition, &index))
         .collect()
 }
@@ -412,6 +417,61 @@ fn resolve(
 
 #[cfg(test)]
 mod tests {
+    mod all_functions_in_source {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture target and source must resolve cleanly"
+        )]
+        use super::super::{all_functions_in_source, source_targets_at};
+        use serde_json::json;
+        use std::path::Path;
+
+        #[test]
+        fn collects_public_and_private_functions_while_skipping_entrypoints_and_non_production() {
+            let root = Path::new("/all_fns");
+            let file = Path::new("src/lib.rs");
+            let test_file = Path::new("src/tests.rs");
+            let source = "#[proc_macro] pub fn shim() {}\nfn main() {}\npub fn alpha() -> u8 { helper() }\nfn helper() -> u8 { 1 }\nmod sub { pub fn entry() {} fn main() {} }\n#[cfg(test)] mod tests;\n";
+            let tests = "mod alpha { #[test] fn ok() {} }\n";
+            let read = |path: &Path| {
+                Ok(if path == file {
+                    Some(source.as_bytes().to_vec())
+                } else if path == test_file {
+                    Some(tests.as_bytes().to_vec())
+                } else {
+                    None
+                })
+            };
+            let metadata = json!({
+                "workspace_members": ["pkg"],
+                "packages": [{
+                    "id": "pkg",
+                    "name": "pkg",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join(file)}]
+                }]
+            });
+            let prod_targets = source_targets_at(root, file, &metadata, &read).expect("prod");
+            let test_targets = source_targets_at(root, test_file, &metadata, &read).expect("tests");
+            let prod = prod_targets.first().expect("one prod target");
+            let test_target = test_targets.first().expect("one test target");
+
+            let selected = all_functions_in_source(root, file, prod, &read).expect("all fns");
+            let names: Vec<&str> = selected.iter().map(|item| item.identity.as_str()).collect();
+            assert_eq!(names, vec!["alpha", "helper", "sub::entry", "sub::main"]);
+
+            let _err1 = all_functions_in_source(root, test_file, test_target, &read)
+                .expect_err("test file must be rejected");
+            let _err2 = all_functions_in_source(root, test_file, prod, &read)
+                .expect_err("mismatched file must be rejected");
+            let _err3 = all_functions_in_source(root, Path::new("../outside.rs"), prod, &read)
+                .expect_err("outside path must be rejected");
+            let bad_read = |_path: &Path| Ok(Some(b"fn broken( {".to_vec()));
+            let _err4 = all_functions_in_source(root, file, prod, &bad_read)
+                .expect_err("invalid syntax must be rejected");
+        }
+    }
+
     mod introduced_nominals {
         use super::super::{BTreeSet, introduced_nominals};
 
@@ -495,6 +555,67 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod all_functions_in_source {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated valid Rust names must resolve cleanly"
+        )]
+        use super::super::{all_functions_in_source, source_targets_at, test_support::cases};
+        use proptest::{prop_assert, prop_assert_eq};
+        use serde_json::json;
+        use std::path::Path;
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn selects_generated_public_and_private_owners(
+                pub_name in "pub_[a-z]{1,6}",
+                priv_name in "priv_[a-z]{1,6}",
+            ) {
+                let root = Path::new("/all_fns_prop");
+                let file = Path::new("src/lib.rs");
+                let test_file = Path::new("src/tests.rs");
+                let source = format!(
+                    "#[proc_macro] pub fn shim() {{}}\nfn main() {{}}\npub fn {pub_name}() -> u8 {{ {priv_name}() }}\nfn {priv_name}() -> u8 {{ 1 }}\nmod sub {{ pub fn entry() {{}} fn main() {{}} }}\n#[cfg(test)] mod tests;\n"
+                );
+                let tests = format!("mod {pub_name} {{ #[test] fn ok() {{}} }}\n");
+                let read = |path: &Path| {
+                    Ok(if path == file {
+                        Some(source.as_bytes().to_vec())
+                    } else if path == test_file {
+                        Some(tests.as_bytes().to_vec())
+                    } else {
+                        None
+                    })
+                };
+                let metadata = json!({
+                    "workspace_members": ["pkg"],
+                    "packages": [{
+                        "id": "pkg",
+                        "name": "pkg",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join(file)}]
+                    }]
+                });
+                let prod_targets = source_targets_at(root, file, &metadata, &read).expect("prod");
+                let test_targets = source_targets_at(root, test_file, &metadata, &read).expect("tests");
+                let prod = prod_targets.first().expect("one prod");
+                let test_target = test_targets.first().expect("one test");
+                let selected = all_functions_in_source(root, file, prod, &read).expect("selected");
+                let mut names: Vec<&str> = selected.iter().map(|item| item.identity.as_str()).collect();
+                names.sort_unstable();
+                let mut expected = vec![pub_name.as_str(), priv_name.as_str(), "sub::entry", "sub::main"];
+                expected.sort_unstable();
+                prop_assert_eq!(names, expected);
+                prop_assert!(all_functions_in_source(root, test_file, test_target, &read).is_err());
+                prop_assert!(all_functions_in_source(root, test_file, prod, &read).is_err());
+                prop_assert!(all_functions_in_source(root, Path::new("../outside.rs"), prod, &read).is_err());
+                let bad_read = |_path: &Path| Ok(Some(b"fn broken( {".to_vec()));
+                prop_assert!(all_functions_in_source(root, file, prod, &bad_read).is_err());
+            }
+        }
+    }
+
     mod introduced_nominals {
         use super::super::{BTreeSet, introduced_nominals, test_support::cases};
         use proptest::{prop_assert, prop_assert_eq};

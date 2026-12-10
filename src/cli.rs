@@ -231,8 +231,31 @@ mod test_support {
     }
 
     pub(super) fn sample(status: &str) -> Value {
-        json!({"status": status, "selection": "fixture", "working_tree": "abc",
-            "error":"diagnostic", "mutants":[{"id":"m","function":"f","outcome":"open","detail":42}],"events":"journal"})
+        json!({
+            "status": status,
+            "selection": "fixture",
+            "working_tree": "abc",
+            "error": "diagnostic",
+            "coverage": [
+                {
+                    "function": "pub_fn",
+                    "visibility": "public",
+                    "passed": true,
+                    "combined_passed": true,
+                    "unit": {"covered": true},
+                    "property": {"covered": true}
+                },
+                {
+                    "function": "priv_fn",
+                    "visibility": "private",
+                    "passed": false,
+                    "combined_passed": false,
+                    "covering_clients": []
+                }
+            ],
+            "mutants": [{"id": "m", "function": "f", "outcome": "open", "detail": 42}],
+            "events": "journal"
+        })
     }
 
     pub(super) fn explicit(file: &str, identity: &str) {
@@ -423,7 +446,7 @@ mod tests {
             assert_eq!(human.selections, [None]);
             assert_eq!(
                 human.output,
-                "RTI passed for fixture (working tree abc)\ndiagnostic\nm f open 42\nEvents: journal\n"
+                "RTI passed for fixture (working tree abc)\ndiagnostic\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] uncovered (clients=0, combined=false)\nm f open 42\nEvents: journal\n"
             );
             assert_eq!(
                 request(&[], &sample("incomplete"))

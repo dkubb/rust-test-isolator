@@ -20,6 +20,7 @@ use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
+use core::iter::repeat_with;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
@@ -104,29 +105,33 @@ struct InstrumentedBinary {
 }
 
 /// Per-axis coverage counts for one function's source span.
-#[derive(Clone, Copy, Debug, Default)]
-struct Metrics {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) struct Metrics {
     /// Branch edges missed (`true` or `false` count equal to zero).
-    branches_missed: usize,
+    pub branches_missed: usize,
     /// Total branch edges (2 per branch region).
-    branches_total: usize,
+    pub branches_total: usize,
     /// Monomorphized function groups missed.
-    functions_missed: usize,
+    pub functions_missed: usize,
     /// Monomorphized function groups observed in span (at least 1).
-    functions_total: usize,
+    pub functions_total: usize,
     /// Executable lines missed.
-    lines_missed: usize,
+    pub lines_missed: usize,
     /// Executable lines observed in span.
-    lines_total: usize,
+    pub lines_total: usize,
     /// Code regions missed.
-    regions_missed: usize,
+    pub regions_missed: usize,
     /// Code regions observed in span.
-    regions_total: usize,
+    pub regions_total: usize,
 }
 
 impl Metrics {
     /// Whether every measured axis has zero misses.
-    const fn is_complete(self) -> bool {
+    pub(crate) const fn is_complete(self) -> bool {
         self.functions_missed == 0
             && self.lines_missed == 0
             && self.regions_missed == 0
@@ -134,7 +139,7 @@ impl Metrics {
     }
 
     /// Render the four coverage axes as JSON.
-    fn to_json(self) -> Value {
+    pub(crate) fn to_json(self) -> Value {
         json!({
             "functions": {"total": self.functions_total, "missed": self.functions_missed},
             "lines": {"total": self.lines_total, "missed": self.lines_missed},
@@ -364,7 +369,11 @@ fn build_instrumented(
 }
 
 /// Strip `r#` raw-identifier prefixes from every `::`-separated path segment.
-fn strip_raw_segments(path: &str) -> String {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) fn strip_raw_segments(path: &str) -> String {
     path.split("::")
         .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
         .collect::<Vec<_>>()
@@ -372,7 +381,11 @@ fn strip_raw_segments(path: &str) -> String {
 }
 
 /// Select exact single-leaf test names matching any prefix.
-fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec<String> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec<String> {
     all.iter()
         .filter(|name| {
             let normalized = strip_raw_segments(name);
@@ -388,7 +401,11 @@ fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec<String> {
 }
 
 /// Convert a UTF-8 byte span into inclusive 1-based `(start_line, end_line)`.
-fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
     let range = span.range();
     let start_prefix = source.get(..range.start).unwrap_or_default();
     let end_offset = range
@@ -396,8 +413,16 @@ fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
         .checked_sub(1)
         .map_or(range.start, |prev| prev.max(range.start));
     let end_prefix = source.get(..end_offset).unwrap_or_default();
-    let start_line = add_usize(start_prefix.matches('\n').count(), 1);
-    let end_line = add_usize(end_prefix.matches('\n').count(), 1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "line counts saturate at usize::MAX"
+    )]
+    let start_line = start_prefix.matches('\n').count().saturating_add(1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "line counts saturate at usize::MAX"
+    )]
+    let end_line = end_prefix.matches('\n').count().saturating_add(1);
     (start_line, end_line)
 }
 
@@ -463,22 +488,6 @@ fn tuple_u64(arr: &[Value], index: usize) -> Option<u64> {
     arr.get(index)?.as_u64()
 }
 
-/// Add two `u64` counts with saturation at `u64::MAX`.
-const fn add_u64(lhs: u64, rhs: u64) -> u64 {
-    match lhs.checked_add(rhs) {
-        Some(sum) => sum,
-        None => u64::MAX,
-    }
-}
-
-/// Add two `usize` counts with saturation at `usize::MAX`.
-const fn add_usize(lhs: usize, rhs: usize) -> usize {
-    match lhs.checked_add(rhs) {
-        Some(sum) => sum,
-        None => usize::MAX,
-    }
-}
-
 /// Collected source-level union of function hits, regions, and branches inside one span.
 #[derive(Default)]
 struct FunctionUnion {
@@ -492,24 +501,88 @@ struct FunctionUnion {
     regions: BTreeMap<(usize, usize, usize, usize), u64>,
 }
 
-/// Accumulate function, region, and branch counts from LLVM JSON `functions` entries.
-fn collect_function_union(
+/// Accumulate branch counts from one matched LLVM JSON `function` entry into matched spans.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LLVM branch counters saturate at u64::MAX"
+)]
+fn collect_function_branches(
+    func: &Value,
+    filenames: &[&str],
+    target_name: &str,
+    spans: &[(usize, usize)],
+    matched: &[bool],
+    unions: &mut [FunctionUnion],
+) {
+    let Some(func_branches) = func.get("branches").and_then(Value::as_array) else {
+        return;
+    };
+    for branch in func_branches {
+        let Some(arr) = branch.as_array() else {
+            continue;
+        };
+        let (
+            Some(ls),
+            Some(cs),
+            Some(le),
+            Some(ce),
+            Some(t_count),
+            Some(f_count),
+            Some(fid),
+            Some(kind),
+        ) = (
+            tuple_usize(arr, 0),
+            tuple_usize(arr, 1),
+            tuple_usize(arr, 2),
+            tuple_usize(arr, 3),
+            tuple_u64(arr, 4),
+            tuple_u64(arr, 5),
+            tuple_usize(arr, 6),
+            tuple_usize(arr, 8),
+        )
+        else {
+            continue;
+        };
+        if kind != 4 || filenames.get(fid).copied() != Some(target_name) {
+            continue;
+        }
+        for ((&(start_line, end_line), &flag), union) in
+            spans.iter().zip(matched.iter()).zip(unions.iter_mut())
+        {
+            if flag && ls >= start_line && le <= end_line {
+                let entry = union.branches.entry((ls, cs, le, ce)).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(t_count);
+                entry.1 = entry.1.saturating_add(f_count);
+            }
+        }
+    }
+}
+
+/// Accumulate function, region, and branch counts from LLVM JSON `functions` entries in one pass.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LLVM region and function counters saturate at integer bounds"
+)]
+fn collect_function_unions(
     data: &Value,
     target_name: &str,
-    start_line: usize,
-    end_line: usize,
-) -> FunctionUnion {
-    let mut union = FunctionUnion::default();
+    spans: &[(usize, usize)],
+) -> Vec<FunctionUnion> {
+    let mut unions: Vec<FunctionUnion> = repeat_with(FunctionUnion::default)
+        .take(spans.len())
+        .collect();
     let Some(functions) = data.get("functions").and_then(Value::as_array) else {
-        return union;
+        return unions;
     };
+    let mut matched = vec![false; spans.len()];
     for func in functions {
         let filenames: Vec<&str> = func
             .get("filenames")
             .and_then(Value::as_array)
             .map(|list| list.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        let mut in_target_span = false;
+        matched.fill(false);
+        let mut any_matched = false;
         if let Some(func_regions) = func.get("regions").and_then(Value::as_array) {
             for region in func_regions {
                 let Some(arr) = region.as_array() else {
@@ -526,76 +599,47 @@ fn collect_function_union(
                 ) else {
                     continue;
                 };
-                if filenames.get(fid).copied() == Some(target_name)
-                    && ls >= start_line
-                    && le <= end_line
+                if filenames.get(fid).copied() != Some(target_name) {
+                    continue;
+                }
+                for ((&(start_line, end_line), flag), union) in
+                    spans.iter().zip(matched.iter_mut()).zip(unions.iter_mut())
                 {
-                    in_target_span = true;
-                    if kind == 0 {
-                        let entry = union.regions.entry((ls, cs, le, ce)).or_insert(0);
-                        *entry = add_u64(*entry, count);
+                    if ls >= start_line && le <= end_line {
+                        *flag = true;
+                        any_matched = true;
+                        if kind == 0 {
+                            let entry = union.regions.entry((ls, cs, le, ce)).or_insert(0);
+                            *entry = entry.saturating_add(count);
+                        }
                     }
                 }
             }
         }
-        if !in_target_span {
+        if !any_matched {
             continue;
         }
-        union.matched_functions = add_usize(union.matched_functions, 1);
         let count = func.get("count").and_then(Value::as_u64).unwrap_or(0);
-        union.function_hits = add_u64(union.function_hits, count);
-        if let Some(func_branches) = func.get("branches").and_then(Value::as_array) {
-            for branch in func_branches {
-                let Some(arr) = branch.as_array() else {
-                    continue;
-                };
-                let (
-                    Some(ls),
-                    Some(cs),
-                    Some(le),
-                    Some(ce),
-                    Some(t_count),
-                    Some(f_count),
-                    Some(fid),
-                    Some(kind),
-                ) = (
-                    tuple_usize(arr, 0),
-                    tuple_usize(arr, 1),
-                    tuple_usize(arr, 2),
-                    tuple_usize(arr, 3),
-                    tuple_u64(arr, 4),
-                    tuple_u64(arr, 5),
-                    tuple_usize(arr, 6),
-                    tuple_usize(arr, 8),
-                )
-                else {
-                    continue;
-                };
-                if kind == 4
-                    && filenames.get(fid).copied() == Some(target_name)
-                    && ls >= start_line
-                    && le <= end_line
-                {
-                    let entry = union.branches.entry((ls, cs, le, ce)).or_insert((0, 0));
-                    entry.0 = add_u64(entry.0, t_count);
-                    entry.1 = add_u64(entry.1, f_count);
-                }
+        for (&flag, union) in matched.iter().zip(unions.iter_mut()) {
+            if flag {
+                union.matched_functions = union.matched_functions.saturating_add(1);
+                union.function_hits = union.function_hits.saturating_add(count);
             }
         }
+        collect_function_branches(func, &filenames, target_name, spans, &matched, &mut unions);
     }
-    union
+    unions
 }
 
-/// Collect maximum per-line execution counts from LLVM file `segments` inside `start_line..=end_line`.
+/// Collect maximum per-line execution counts from LLVM file `segments` for every span in one pass.
 fn collect_line_counts(
     data: &Value,
     target_name: &str,
-    start_line: usize,
-    end_line: usize,
-) -> BTreeMap<usize, u64> {
-    let mut line_counts: BTreeMap<usize, u64> = BTreeMap::new();
+    spans: &[(usize, usize)],
+) -> Vec<BTreeMap<usize, u64>> {
+    let mut maps: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); spans.len()];
     let Some(files) = data.get("files").and_then(Value::as_array) else {
-        return line_counts;
+        return maps;
     };
     for file_entry in files {
         if file_entry.get("filename").and_then(Value::as_str) != Some(target_name) {
@@ -614,145 +658,227 @@ fn collect_line_counts(
                 ) else {
                     continue;
                 };
-                if has_count && !is_gap && line >= start_line && line <= end_line {
-                    let entry = line_counts.entry(line).or_insert(0);
-                    if count > *entry {
-                        *entry = count;
+                if !has_count || is_gap {
+                    continue;
+                }
+                for (&(start_line, end_line), line_counts) in spans.iter().zip(maps.iter_mut()) {
+                    if line >= start_line && line <= end_line {
+                        let entry = line_counts.entry(line).or_insert(0);
+                        if count > *entry {
+                            *entry = count;
+                        }
                     }
                 }
             }
         }
     }
-    line_counts
+    maps
 }
 
-/// Compute source-level-union metrics inside `(start_line..=end_line)` for `abs_file`.
-fn measure_span(export: &Value, abs_file: &Path, start_line: usize, end_line: usize) -> Metrics {
+/// Compute source-level-union metrics for every `(start_line, end_line)` span in `abs_file` in one pass.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) fn measure_spans(
+    export: &Value,
+    abs_file: &Path,
+    spans: &[(usize, usize)],
+) -> Vec<Metrics> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
     let target_name = abs_file.to_string_lossy();
     let Some(data) = export
         .get("data")
         .and_then(Value::as_array)
         .and_then(|rows| rows.first())
     else {
-        return Metrics {
-            functions_total: 1,
-            functions_missed: 1,
-            ..Metrics::default()
-        };
+        return vec![
+            Metrics {
+                functions_total: 1,
+                functions_missed: 1,
+                ..Metrics::default()
+            };
+            spans.len()
+        ];
     };
 
-    let union = collect_function_union(data, target_name.as_ref(), start_line, end_line);
-    let line_counts = collect_line_counts(data, target_name.as_ref(), start_line, end_line);
+    let unions = collect_function_unions(data, target_name.as_ref(), spans);
+    let line_maps = collect_line_counts(data, target_name.as_ref(), spans);
 
-    let (functions_total, functions_missed) = if union.matched_functions == 0 {
-        (1, 1)
-    } else {
-        (1, usize::from(union.function_hits == 0))
-    };
-    let regions_total = union.regions.len();
-    let regions_missed = union.regions.values().filter(|&&count| count == 0).count();
-    let lines_total = line_counts.len();
-    let lines_missed = line_counts.values().filter(|&&count| count == 0).count();
-    let branches_total = add_usize(union.branches.len(), union.branches.len());
-    let branches_missed = union
-        .branches
-        .values()
-        .map(|&(t_count, f_count)| add_usize(usize::from(t_count == 0), usize::from(f_count == 0)))
-        .sum();
+    unions
+        .into_iter()
+        .zip(line_maps)
+        .map(|(union, line_counts)| {
+            let (functions_total, functions_missed) = if union.matched_functions == 0 {
+                (1, 1)
+            } else {
+                (1, usize::from(union.function_hits == 0))
+            };
+            let regions_total = union.regions.len();
+            let regions_missed = union.regions.values().filter(|&&count| count == 0).count();
+            let lines_total = line_counts.len();
+            let lines_missed = line_counts.values().filter(|&&count| count == 0).count();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "branch counts saturate at usize::MAX"
+            )]
+            let branches_total = union.branches.len().saturating_add(union.branches.len());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "branch miss counts saturate at usize::MAX"
+            )]
+            let branches_missed = union
+                .branches
+                .values()
+                .map(|&(t_count, f_count)| {
+                    usize::from(t_count == 0).saturating_add(usize::from(f_count == 0))
+                })
+                .sum();
 
-    Metrics {
-        branches_missed,
-        branches_total,
-        functions_missed,
-        functions_total,
-        lines_missed,
-        lines_total,
-        regions_missed,
-        regions_total,
-    }
+            Metrics {
+                branches_missed,
+                branches_total,
+                functions_missed,
+                functions_total,
+                lines_missed,
+                lines_total,
+                regions_missed,
+                regions_total,
+            }
+        })
+        .collect()
 }
 
-/// Cached LLVM export JSON for one public client's isolated unit, property, and combined runs.
-struct ClientExports {
-    /// Combined unit+property LLVM export JSON (if any test ran).
-    combined: Option<Value>,
-    /// Property suite LLVM export JSON and executed test names.
-    property: (Vec<String>, Option<Value>),
-    /// Unit suite LLVM export JSON and executed test names.
-    unit: (Vec<String>, Option<Value>),
+/// Cached per-span metrics for one public client's isolated unit, property, and combined runs.
+struct ClientMetrics {
+    /// Combined unit+property metrics indexed by file span slot (if any test ran).
+    combined: Option<Vec<Metrics>>,
+    /// Property suite metrics indexed by file span slot and executed test names.
+    property: (Vec<String>, Option<Vec<Metrics>>),
+    /// Unit suite metrics indexed by file span slot and executed test names.
+    unit: (Vec<String>, Option<Vec<Metrics>>),
 }
 
 /// Cache key identifying one public client's test prefixes within one file and target.
 type ClientKey = (String, TargetKind, String, PathBuf, String, String);
 
-/// Measure unit, property, and combined LLVM exports for one public client prefix pair.
-fn measure_client_exports(
+/// Measure unit, property, and combined metrics for one public client and release intermediate files.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker binds workspace paths, LLVM tools, binary metadata, span table, and client prefixes"
+)]
+fn measure_client(
     cov_work: &Path,
     tools: &LlvmTools,
     binary: &InstrumentedBinary,
     id: usize,
     abs_file: &Path,
+    spans: &[(usize, usize)],
     unit_prefix: &str,
     prop_prefix: &str,
-) -> Result<ClientExports> {
+) -> Result<ClientMetrics> {
     let unit_tests = matching_tests(&binary.tests, &[unit_prefix.to_owned()]);
     let prop_tests = matching_tests(&binary.tests, &[prop_prefix.to_owned()]);
 
     let unit_raw = cov_work.join(format!("client-{id}.unit.profraw"));
     let unit_data = cov_work.join(format!("client-{id}.unit.profdata"));
-    let unit_export = if unit_tests.is_empty() {
+    let unit_metrics = if unit_tests.is_empty() {
         None
     } else {
         run_suite_profile(binary, &unit_tests, &unit_raw)?;
-        Some(export_profile_json(
+        let export = export_profile_json(
             tools,
             &[unit_raw.as_path()],
             &unit_data,
             &binary.path,
             abs_file,
-        )?)
+        )?;
+        let _removed = fs::remove_file(&unit_data);
+        Some(measure_spans(&export, abs_file, spans))
     };
 
     let prop_raw = cov_work.join(format!("client-{id}.property.profraw"));
     let prop_data = cov_work.join(format!("client-{id}.property.profdata"));
-    let prop_export = if prop_tests.is_empty() {
+    let prop_metrics = if prop_tests.is_empty() {
         None
     } else {
         run_suite_profile(binary, &prop_tests, &prop_raw)?;
-        Some(export_profile_json(
+        let export = export_profile_json(
             tools,
             &[prop_raw.as_path()],
             &prop_data,
             &binary.path,
             abs_file,
-        )?)
+        )?;
+        let _removed = fs::remove_file(&prop_data);
+        Some(measure_spans(&export, abs_file, spans))
     };
 
     let mut combined_raws: Vec<&Path> = Vec::new();
-    if unit_export.is_some() {
+    if unit_metrics.is_some() {
         combined_raws.push(unit_raw.as_path());
     }
-    if prop_export.is_some() {
+    if prop_metrics.is_some() {
         combined_raws.push(prop_raw.as_path());
     }
-    let combined_export = if combined_raws.is_empty() {
+    let combined_metrics = if combined_raws.is_empty() {
         None
     } else {
         let combined_data = cov_work.join(format!("client-{id}.combined.profdata"));
-        Some(export_profile_json(
+        let export = export_profile_json(
             tools,
             &combined_raws,
             &combined_data,
             &binary.path,
             abs_file,
-        )?)
+        )?;
+        let _removed = fs::remove_file(&combined_data);
+        Some(measure_spans(&export, abs_file, spans))
     };
 
-    Ok(ClientExports {
-        combined: combined_export,
-        property: (prop_tests, prop_export),
-        unit: (unit_tests, unit_export),
+    let _removed_unit = fs::remove_file(&unit_raw);
+    let _removed_prop = fs::remove_file(&prop_raw);
+
+    Ok(ClientMetrics {
+        combined: combined_metrics,
+        property: (prop_tests, prop_metrics),
+        unit: (unit_tests, unit_metrics),
     })
+}
+
+/// Deduplicated span table per absolute source file and each item's slot index.
+struct FileSpanIndex {
+    /// Per-file list of unique `(start_line, end_line)` spans.
+    by_file: BTreeMap<PathBuf, Vec<(usize, usize)>>,
+    /// For each `TargetItem` index, its slot inside `by_file[&abs_file]`.
+    item_slots: Vec<usize>,
+}
+
+/// Index unique line spans per absolute source file for every selected `TargetItem`.
+fn index_file_spans(root: &Path, items: &[TargetItem<'_>]) -> FileSpanIndex {
+    let mut by_file: BTreeMap<PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut slot_lookup: BTreeMap<(PathBuf, (usize, usize)), usize> = BTreeMap::new();
+    let mut item_slots = Vec::with_capacity(items.len());
+    for item in items {
+        let abs_file = root.join(item.file);
+        let span = span_lines(item.source, item.span);
+        let slot = match slot_lookup.entry((abs_file.clone(), span)) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let list = by_file.entry(abs_file).or_default();
+                let next_slot = list.len();
+                list.push(span);
+                *entry.insert(next_slot)
+            }
+        };
+        item_slots.push(slot);
+    }
+    FileSpanIndex {
+        by_file,
+        item_slots,
+    }
 }
 
 /// Collect and execute all unique public-client coverage measurements in parallel.
@@ -761,8 +887,9 @@ fn populate_client_cache(
     cov_work: &Path,
     tools: &LlvmTools,
     binaries: &BTreeMap<(&str, TargetKind, &str), InstrumentedBinary>,
+    span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
-) -> Result<BTreeMap<ClientKey, ClientExports>> {
+) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
     let mut seen = BTreeSet::new();
     let mut jobs: Vec<ClientKey> = Vec::new();
     for item in items {
@@ -801,10 +928,10 @@ fn populate_client_cache(
         .map_or(1, NonZeroUsize::get)
         .min(jobs.len().max(1));
     let cursor = AtomicUsize::new(0);
-    let results: Result<Vec<Vec<(ClientKey, ClientExports)>>> = thread::scope(|scope| {
+    let results: Result<Vec<Vec<(ClientKey, ClientMetrics)>>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            handles.push(scope.spawn(|| -> Result<Vec<(ClientKey, ClientExports)>> {
+            handles.push(scope.spawn(|| -> Result<Vec<(ClientKey, ClientMetrics)>> {
                 let mut local = Vec::new();
                 loop {
                     let index = cursor.fetch_add(1, Ordering::Relaxed);
@@ -815,10 +942,14 @@ fn populate_client_cache(
                     let binary = binaries
                         .get(&bin_key)
                         .context("missing instrumented binary for coverage client")?;
-                    let exports = measure_client_exports(
-                        cov_work, tools, binary, index, &key.3, &key.4, &key.5,
+                    let spans = span_index
+                        .by_file
+                        .get(&key.3)
+                        .map_or(&[][..], Vec::as_slice);
+                    let metrics = measure_client(
+                        cov_work, tools, binary, index, &key.3, spans, &key.4, &key.5,
                     )?;
-                    local.push((key.clone(), exports));
+                    local.push((key.clone(), metrics));
                 }
                 Ok(local)
             }));
@@ -834,21 +965,16 @@ fn populate_client_cache(
     });
     let mut cache = BTreeMap::new();
     for batch in results? {
-        for (key, exports) in batch {
-            cache.insert(key, exports);
+        for (key, metrics) in batch {
+            cache.insert(key, metrics);
         }
     }
     Ok(cache)
 }
 
 /// Format one suite's span metrics as JSON.
-fn suite_json(
-    tests: &[String],
-    export: Option<&Value>,
-    abs_file: &Path,
-    lines: (usize, usize),
-) -> (bool, Value) {
-    let Some(data) = export else {
+fn suite_json(tests: &[String], metrics: Option<Metrics>) -> (bool, Value) {
+    let Some(measured) = metrics else {
         return (
             false,
             json!({
@@ -858,14 +984,13 @@ fn suite_json(
             }),
         );
     };
-    let metrics = measure_span(data, abs_file, lines.0, lines.1);
-    let covered = metrics.is_complete();
+    let covered = measured.is_complete();
     (
         covered,
         json!({
             "covered": covered,
             "tests_run": tests,
-            "metrics": metrics.to_json(),
+            "metrics": measured.to_json(),
         }),
     )
 }
@@ -874,7 +999,8 @@ fn suite_json(
 fn measure_public_item(
     root: &Path,
     item: &TargetItem<'_>,
-    cache: &BTreeMap<ClientKey, ClientExports>,
+    slot: usize,
+    cache: &BTreeMap<ClientKey, ClientMetrics>,
 ) -> Result<(bool, Value)> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
@@ -884,22 +1010,30 @@ fn measure_public_item(
         item.package.to_owned(),
         item.target_kind,
         item.target_name.to_owned(),
-        abs_file.clone(),
+        abs_file,
         unit_prefix.to_owned(),
         prop_prefix.to_owned(),
     );
-    let exports = cache
+    let client = cache
         .get(&key)
-        .context("missing cached public client coverage exports")?;
-    let (unit_ok, unit_json) =
-        suite_json(&exports.unit.0, exports.unit.1.as_ref(), &abs_file, lines);
-    let (prop_ok, prop_json) = suite_json(
-        &exports.property.0,
-        exports.property.1.as_ref(),
-        &abs_file,
-        lines,
-    );
-    let (combined_ok, combined_json) = exports.combined.as_ref().map_or_else(
+        .context("missing cached public client coverage metrics")?;
+    let unit_metric = client
+        .unit
+        .1
+        .as_ref()
+        .and_then(|rows| rows.get(slot).copied());
+    let prop_metric = client
+        .property
+        .1
+        .as_ref()
+        .and_then(|rows| rows.get(slot).copied());
+    let combined_metric = client
+        .combined
+        .as_ref()
+        .and_then(|rows| rows.get(slot).copied());
+    let (unit_ok, unit_json) = suite_json(&client.unit.0, unit_metric);
+    let (prop_ok, prop_json) = suite_json(&client.property.0, prop_metric);
+    let (combined_ok, combined_json) = combined_metric.map_or_else(
         || {
             (
                 false,
@@ -909,14 +1043,13 @@ fn measure_public_item(
                 }),
             )
         },
-        |data| {
-            let metrics = measure_span(data, &abs_file, lines.0, lines.1);
-            let covered = metrics.is_complete();
+        |measured| {
+            let covered = measured.is_complete();
             (
                 covered,
                 json!({
                     "covered": covered,
-                    "metrics": metrics.to_json(),
+                    "metrics": measured.to_json(),
                 }),
             )
         },
@@ -942,7 +1075,8 @@ fn measure_public_item(
 fn measure_private_item(
     root: &Path,
     item: &TargetItem<'_>,
-    cache: &BTreeMap<ClientKey, ClientExports>,
+    slot: usize,
+    cache: &BTreeMap<ClientKey, ClientMetrics>,
 ) -> Result<(bool, Value)> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
@@ -960,23 +1094,26 @@ fn measure_private_item(
             unit_prefix.clone(),
             prop_prefix.clone(),
         );
-        let exports = cache
+        let client = cache
             .get(&key)
-            .context("missing cached private client coverage exports")?;
-        let unit_ok = exports
+            .context("missing cached private client coverage metrics")?;
+        let unit_ok = client
             .unit
             .1
             .as_ref()
-            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
-        let prop_ok = exports
+            .and_then(|rows| rows.get(slot))
+            .is_some_and(|measured| measured.is_complete());
+        let prop_ok = client
             .property
             .1
             .as_ref()
-            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
-        let combined_ok = exports
+            .and_then(|rows| rows.get(slot))
+            .is_some_and(|measured| measured.is_complete());
+        let combined_ok = client
             .combined
             .as_ref()
-            .is_some_and(|data| measure_span(data, &abs_file, lines.0, lines.1).is_complete());
+            .and_then(|rows| rows.get(slot))
+            .is_some_and(|measured| measured.is_complete());
         if unit_ok {
             unit_clients.push(unit_prefix.clone());
         }
@@ -1045,23 +1182,646 @@ pub(crate) fn run(
         }
     }
 
-    let cache = populate_client_cache(root, &cov_work, &tools, &binaries, items)?;
+    let span_index = index_file_spans(root, items);
+    let cache = populate_client_cache(root, &cov_work, &tools, &binaries, &span_index, items)?;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
 
-    for item in items.iter().filter(|candidate| candidate.public) {
-        let (passed, row) = measure_public_item(root, item, &cache)?;
+    for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
+        if !item.public {
+            continue;
+        }
+        let (passed, row) = measure_public_item(root, item, slot, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);
     }
 
-    for item in items.iter().filter(|candidate| !candidate.public) {
-        let (passed, row) = measure_private_item(root, item, &cache)?;
+    for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
+        if item.public {
+            continue;
+        }
+        let (passed, row) = measure_private_item(root, item, slot, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);
     }
 
     Ok(Summary { all_passed, rows })
+}
+
+#[cfg(test)]
+mod test_support {
+    //! Fixtures and deterministic oracles for isolated coverage unit and property tests.
+    #![expect(
+        clippy::expect_used,
+        reason = "test fixtures panic immediately on unexpected setup errors"
+    )]
+    #![expect(
+        clippy::unwrap_used,
+        reason = "test fixtures unwrap valid synthetic values"
+    )]
+    #![expect(
+        clippy::indexing_slicing,
+        reason = "test assertions verify exact output length before indexing"
+    )]
+    #![expect(
+        clippy::disallowed_methods,
+        reason = "synthetic fixture line counts saturate cleanly"
+    )]
+
+    use super::{TargetItem, run};
+    use crate::checkout::{Checkout, git_command};
+    use crate::workspace::TargetKind;
+    use crate::{FunctionSpan, Journal};
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    /// Build a synthetic LLVM JSON coverage payload exercising regions, branches, lines, and noise.
+    pub(super) fn sample_export(
+        file: &str,
+        fn_count: u64,
+        reg_count: u64,
+        true_count: u64,
+        false_count: u64,
+        line_count: u64,
+    ) -> Value {
+        json!({
+            "data": [{
+                "functions": [
+                    {
+                        "filenames": [file, "/other.rs"],
+                        "count": fn_count,
+                        "regions": [
+                            "not_an_array",
+                            [1, 1],
+                            [2, 1, 4, 2, reg_count, 0, 0, 0],
+                            [2, 1, 4, 2, 0, 0, 0, 1],
+                            [2, 1, 4, 2, 0, 1, 0, 0],
+                            [20, 1, 22, 2, 5, 0, 0, 0]
+                        ],
+                        "branches": [
+                            "not_an_array",
+                            [2, 1],
+                            [3, 5, 3, 12, true_count, false_count, 0, 0, 4],
+                            [3, 5, 3, 12, 0, 0, 0, 0, 0],
+                            [3, 5, 3, 12, 0, 0, 1, 0, 4]
+                        ]
+                    },
+                    {
+                        "filenames": ["/other.rs"],
+                        "count": 9,
+                        "regions": [[2, 1, 4, 2, 9, 0, 0, 0]]
+                    }
+                ],
+                "files": [
+                    {
+                        "filename": "/other.rs",
+                        "segments": [[2, 1, 9, true, true, false]]
+                    },
+                    {
+                        "filename": file,
+                        "segments": [
+                            "not_an_array",
+                            [2, 1],
+                            [2, 1, 0, false, false, false],
+                            [2, 1, 0, true, false, true],
+                            [2, 1, line_count, true, true, false],
+                            [2, 5, line_count.saturating_add(1), true, true, false],
+                            [3, 1, line_count, true, true, false],
+                            [25, 1, 9, true, true, false]
+                        ]
+                    }
+                ]
+            }]
+        })
+    }
+
+    /// Build a minimal committed Cargo crate with a public function, a private helper,
+    /// an untested public function, and optional failing/missing branches.
+    pub(super) fn check_end_to_end(include_branch_value: i32) {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"cov_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            root.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"cov_fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.lock");
+        let source = format!(
+            "fn helper(x: i32) -> i32 {{\n    if x > 0 {{ x }} else {{ 0 }}\n}}\n\n\
+pub fn covered(x: i32) -> i32 {{\n    helper(x)\n}}\n\n\
+pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
+#[cfg(test)]\nmod tests {{\n    mod covered {{\n        #[test]\n        fn covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(0), 0);\n        }}\n    }}\n}}\n\n\
+#[cfg(test)]\nmod proptests {{\n    mod covered {{\n        #[test]\n        fn prop_covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(-1), 0);\n        }}\n    }}\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &source).expect("src/lib.rs");
+
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            let status = git_command(root).args(args).status().expect("git init");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
+        let helper_start = source.find("fn helper").unwrap();
+        let helper_end = source.find("\n\npub fn covered").unwrap();
+        let covered_start = source.find("pub fn covered").unwrap();
+        let covered_end = source.find("\n\npub fn uncovered").unwrap();
+        let uncovered_start = source.find("pub fn uncovered").unwrap();
+        let uncovered_end = source.find("\n\n#[cfg(test)]").unwrap();
+
+        let unit_prefixes = vec!["tests::covered::".to_owned()];
+        let prop_prefixes = vec!["proptests::covered::".to_owned()];
+        let missing_unit = vec!["tests::uncovered::".to_owned()];
+        let missing_prop = vec!["proptests::uncovered::".to_owned()];
+
+        let items = vec![
+            TargetItem {
+                file: Path::new("src/lib.rs"),
+                identity: "covered",
+                package: "cov_fixture",
+                property_prefixes: &prop_prefixes,
+                public: true,
+                source: &source,
+                span: FunctionSpan::new(covered_start, covered_end).unwrap(),
+                target_kind: TargetKind::Lib,
+                target_name: "cov_fixture",
+                unit_prefixes: &unit_prefixes,
+            },
+            TargetItem {
+                file: Path::new("src/lib.rs"),
+                identity: "uncovered",
+                package: "cov_fixture",
+                property_prefixes: &missing_prop,
+                public: true,
+                source: &source,
+                span: FunctionSpan::new(uncovered_start, uncovered_end).unwrap(),
+                target_kind: TargetKind::Lib,
+                target_name: "cov_fixture",
+                unit_prefixes: &missing_unit,
+            },
+            TargetItem {
+                file: Path::new("src/lib.rs"),
+                identity: "helper",
+                package: "cov_fixture",
+                property_prefixes: &prop_prefixes,
+                public: false,
+                source: &source,
+                span: FunctionSpan::new(helper_start, helper_end).unwrap(),
+                target_kind: TargetKind::Lib,
+                target_name: "cov_fixture",
+                unit_prefixes: &unit_prefixes,
+            },
+        ];
+
+        let run_dir = root.join("target/rti/run-test");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let summary =
+            run(&checkout, &root.join("target"), &run_dir, &items, &journal).expect("coverage run");
+
+        assert!(!summary.all_passed);
+        assert_eq!(summary.rows.len(), 3);
+        assert_eq!(summary.rows[0]["function"], "covered");
+        assert_eq!(summary.rows[0]["passed"], true);
+        assert_eq!(summary.rows[1]["function"], "uncovered");
+        assert_eq!(summary.rows[1]["passed"], false);
+        assert_eq!(summary.rows[2]["function"], "helper");
+        assert_eq!(summary.rows[2]["passed"], true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for isolated coverage calculation and execution.
+
+    mod metrics {
+        //! Unit tests for `Metrics` completeness and JSON serialization.
+        use super::super::Metrics;
+        use serde_json::json;
+
+        mod is_complete {
+            use super::Metrics;
+
+            #[test]
+            fn complete_iff_all_missed_counts_are_zero() {
+                let clean = Metrics {
+                    branches_missed: 0,
+                    branches_total: 4,
+                    functions_missed: 0,
+                    functions_total: 1,
+                    lines_missed: 0,
+                    lines_total: 3,
+                    regions_missed: 0,
+                    regions_total: 5,
+                };
+                assert!(clean.is_complete());
+                assert!(
+                    !Metrics {
+                        functions_missed: 1,
+                        ..clean
+                    }
+                    .is_complete()
+                );
+                assert!(
+                    !Metrics {
+                        lines_missed: 1,
+                        ..clean
+                    }
+                    .is_complete()
+                );
+                assert!(
+                    !Metrics {
+                        regions_missed: 1,
+                        ..clean
+                    }
+                    .is_complete()
+                );
+                assert!(
+                    !Metrics {
+                        branches_missed: 1,
+                        ..clean
+                    }
+                    .is_complete()
+                );
+            }
+        }
+
+        mod to_json {
+            use super::{Metrics, json};
+
+            #[test]
+            fn renders_all_four_axes() {
+                let metrics = Metrics {
+                    branches_missed: 1,
+                    branches_total: 2,
+                    functions_missed: 0,
+                    functions_total: 1,
+                    lines_missed: 2,
+                    lines_total: 4,
+                    regions_missed: 3,
+                    regions_total: 6,
+                };
+                let one: usize = 1;
+                let zero: usize = 0;
+                let four: usize = 4;
+                let two: usize = 2;
+                let six: usize = 6;
+                let three: usize = 3;
+                assert_eq!(
+                    metrics.to_json(),
+                    json!({
+                        "functions": {"total": one, "missed": zero},
+                        "lines": {"total": four, "missed": two},
+                        "regions": {"total": six, "missed": three},
+                        "branches": {"total": two, "missed": one},
+                    })
+                );
+            }
+        }
+    }
+
+    mod strip_raw_segments {
+        use super::super::strip_raw_segments;
+
+        #[test]
+        fn strips_raw_prefixes_per_segment() {
+            assert_eq!(
+                strip_raw_segments("a::r#type::r#fn::leaf"),
+                "a::type::fn::leaf"
+            );
+            assert_eq!(strip_raw_segments("plain::path"), "plain::path");
+            assert_eq!(strip_raw_segments(""), "");
+        }
+    }
+
+    mod matching_tests {
+        use super::super::{BTreeSet, matching_tests};
+
+        #[test]
+        fn selects_direct_leaf_children_and_normalizes_raw_identifiers() {
+            let all: BTreeSet<String> = [
+                "m::tests::r#type::leaf_a",
+                "m::tests::r#type::nested::deep",
+                "m::tests::other::leaf_b",
+                "m::tests::type::",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let prefixes = vec!["m::tests::type::".to_owned()];
+            assert_eq!(
+                matching_tests(&all, &prefixes),
+                vec!["m::tests::r#type::leaf_a".to_owned()]
+            );
+        }
+    }
+
+    mod span_lines {
+        #![expect(clippy::expect_used, reason = "fixed test spans are valid")]
+        use super::super::span_lines;
+        use crate::FunctionSpan;
+
+        #[test]
+        fn computes_inclusive_one_based_line_numbers() {
+            let src = "line1\nline2\nline3\n";
+            let span = FunctionSpan::new(6, 17).expect("span");
+            assert_eq!(span_lines(src, span), (2, 3));
+            let single = FunctionSpan::new(0, 1).expect("single");
+            assert_eq!(span_lines(src, single), (1, 1));
+        }
+    }
+
+    mod measure_spans {
+        #![expect(
+            clippy::indexing_slicing,
+            reason = "test assertions verify exact output length before indexing"
+        )]
+        use super::super::test_support::sample_export;
+        use super::super::{Metrics, measure_spans};
+        use serde_json::json;
+        use std::path::Path;
+
+        #[test]
+        fn measures_multiple_spans_and_handles_missing_sections() {
+            assert_eq!(
+                measure_spans(&json!({}), Path::new("/a.rs"), &[]),
+                Vec::new()
+            );
+            let missing_data = measure_spans(&json!({}), Path::new("/a.rs"), &[(1, 3)]);
+            assert_eq!(missing_data.len(), 1);
+            assert!(!missing_data[0].is_complete());
+
+            let no_arrays = measure_spans(&json!({"data": [{}]}), Path::new("/a.rs"), &[(1, 3)]);
+            assert_eq!(no_arrays[0].functions_missed, 1);
+
+            let export = sample_export("/a.rs", 2, 2, 1, 1, 2);
+            let measured =
+                measure_spans(&export, Path::new("/a.rs"), &[(2, 4), (20, 22), (30, 35)]);
+            assert_eq!(measured.len(), 3);
+            assert_eq!(
+                measured[0],
+                Metrics {
+                    branches_missed: 0,
+                    branches_total: 2,
+                    functions_missed: 0,
+                    functions_total: 1,
+                    lines_missed: 0,
+                    lines_total: 2,
+                    regions_missed: 0,
+                    regions_total: 1,
+                }
+            );
+            assert!(measured[0].is_complete());
+            assert_eq!(measured[1].functions_missed, 0);
+            assert_eq!(measured[2].functions_missed, 1);
+
+            let missed = sample_export("/a.rs", 0, 0, 1, 0, 0);
+            let measured_missed = measure_spans(&missed, Path::new("/a.rs"), &[(2, 4)]);
+            assert_eq!(measured_missed[0].functions_missed, 1);
+            assert_eq!(measured_missed[0].regions_missed, 1);
+            assert_eq!(measured_missed[0].branches_missed, 1);
+            assert_eq!(measured_missed[0].lines_missed, 1);
+        }
+    }
+
+    mod run {
+        use super::super::test_support::check_end_to_end;
+
+        #[test]
+        fn measures_public_private_and_uncovered_functions() {
+            check_end_to_end(7);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    //! Property tests for isolated coverage calculation and execution.
+    #![expect(
+        clippy::unseparated_literal_suffix,
+        reason = "proptest strategies use compact numeric range bounds"
+    )]
+
+    mod metrics {
+        //! Property tests for `Metrics`.
+        use super::super::Metrics;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        mod is_complete {
+            #![expect(
+                clippy::disallowed_methods,
+                reason = "synthetic totals stay bounded above missed counts"
+            )]
+            use super::{Config, Metrics, proptest};
+
+            proptest! {
+                #![proptest_config(Config::with_cases(64))]
+                #[test]
+                fn matches_zero_miss_conjunction(
+                    fm in 0usize..3,
+                    lm in 0usize..3,
+                    rm in 0usize..3,
+                    bm in 0usize..3,
+                ) {
+                    let metrics = Metrics {
+                        branches_missed: bm,
+                        branches_total: bm.saturating_add(2),
+                        functions_missed: fm,
+                        functions_total: 1,
+                        lines_missed: lm,
+                        lines_total: lm.saturating_add(2),
+                        regions_missed: rm,
+                        regions_total: rm.saturating_add(2),
+                    };
+                    assert_eq!(metrics.is_complete(), fm == 0 && lm == 0 && rm == 0 && bm == 0);
+                }
+            }
+        }
+
+        mod to_json {
+            #![expect(
+                clippy::indexing_slicing,
+                reason = "JSON object keys are verified against emitted schema"
+            )]
+            use super::{Config, Metrics, proptest};
+
+            proptest! {
+                #![proptest_config(Config::with_cases(64))]
+                #[test]
+                fn preserves_all_counts(
+                    ft in 0usize..10,
+                    fm in 0usize..10,
+                    lt in 0usize..10,
+                    lm in 0usize..10,
+                    rt in 0usize..10,
+                    rm in 0usize..10,
+                    bt in 0usize..10,
+                    bm in 0usize..10,
+                ) {
+                    let metrics = Metrics {
+                        branches_missed: bm,
+                        branches_total: bt,
+                        functions_missed: fm,
+                        functions_total: ft,
+                        lines_missed: lm,
+                        lines_total: lt,
+                        regions_missed: rm,
+                        regions_total: rt,
+                    };
+                    let value = metrics.to_json();
+                    assert_eq!(value["functions"]["total"], ft);
+                    assert_eq!(value["functions"]["missed"], fm);
+                    assert_eq!(value["lines"]["total"], lt);
+                    assert_eq!(value["lines"]["missed"], lm);
+                    assert_eq!(value["regions"]["total"], rt);
+                    assert_eq!(value["regions"]["missed"], rm);
+                    assert_eq!(value["branches"]["total"], bt);
+                    assert_eq!(value["branches"]["missed"], bm);
+                }
+            }
+        }
+    }
+
+    mod strip_raw_segments {
+        use super::super::strip_raw_segments;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(64))]
+            #[test]
+            fn idempotent_and_removes_segment_prefixes(
+                first in "[a-z_]{1,8}",
+                second in "[a-z_]{1,8}",
+                raw_first in any::<bool>(),
+                raw_second in any::<bool>(),
+            ) {
+                let seg_a = if raw_first { format!("r#{first}") } else { first.clone() };
+                let seg_b = if raw_second { format!("r#{second}") } else { second.clone() };
+                let input = format!("{seg_a}::{seg_b}");
+                let expected = format!("{first}::{second}");
+                let stripped = strip_raw_segments(&input);
+                assert_eq!(stripped, expected);
+                assert_eq!(strip_raw_segments(&stripped), stripped);
+            }
+        }
+    }
+
+    mod matching_tests {
+        use super::super::{BTreeSet, matching_tests};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(64))]
+            #[test]
+            fn selects_only_single_leaf_descendants(
+                module in "[a-z]{1,6}",
+                leaf in "[a-z]{1,6}",
+                other in "[a-z]{1,6}",
+                raw in any::<bool>(),
+            ) {
+                let seg = if raw { format!("r#{module}") } else { module.clone() };
+                let direct = format!("tests::{seg}::{leaf}");
+                let nested = format!("tests::{seg}::sub::{leaf}");
+                let sibling = format!("tests::other_{other}::{leaf}");
+                let empty_leaf = format!("tests::{seg}::");
+                let all: BTreeSet<String> = [direct.clone(), nested, sibling, empty_leaf]
+                    .into_iter()
+                    .collect();
+                let prefixes = vec![format!("tests::{module}::")];
+                assert_eq!(matching_tests(&all, &prefixes), vec![direct]);
+            }
+        }
+    }
+
+    mod span_lines {
+        #![expect(
+            clippy::expect_used,
+            reason = "non-empty lines yield a valid byte span"
+        )]
+        use super::super::span_lines;
+        use crate::FunctionSpan;
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(64))]
+            #[test]
+            fn monotonic_within_line_count(lines in prop_vec("[a-z]{1,8}", 1..8)) {
+                let source = format!("{}\n", lines.join("\n"));
+                let len = source.len();
+                let span = FunctionSpan::new(0, len).expect("full span");
+                let (start, end) = span_lines(&source, span);
+                assert_eq!(start, 1);
+                assert_eq!(end, lines.len());
+            }
+        }
+    }
+
+    mod measure_spans {
+        #![expect(
+            clippy::indexing_slicing,
+            reason = "test asserts single-element output before indexing"
+        )]
+        use super::super::measure_spans;
+        use super::super::test_support::sample_export;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+        use std::path::Path;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(64))]
+            #[test]
+            fn completeness_matches_positive_counts(
+                fn_c in 0u64..3,
+                reg_c in 0u64..3,
+                t_c in 0u64..3,
+                f_c in 0u64..3,
+                line_c in 0u64..3,
+            ) {
+                assert_eq!(measure_spans(&json!({}), Path::new("/p.rs"), &[]), Vec::new());
+                let missing = measure_spans(&json!({}), Path::new("/p.rs"), &[(1, 2)]);
+                assert_eq!(missing.len(), 1);
+                assert!(!missing[0].is_complete());
+                let export = sample_export("/p.rs", fn_c, reg_c, t_c, f_c, line_c);
+                let out = measure_spans(&export, Path::new("/p.rs"), &[(2, 4), (30, 35)]);
+                assert_eq!(out.len(), 2);
+                let expected = fn_c > 0 && reg_c > 0 && t_c > 0 && f_c > 0 && line_c > 0;
+                assert_eq!(out[0].is_complete(), expected);
+                assert!(!out[1].is_complete());
+            }
+        }
+    }
+
+    mod run {
+        use super::super::test_support::check_end_to_end;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(1))]
+            #[test]
+            fn verifies_generated_branch_witness(value in 1i32..100i32) {
+                check_end_to_end(value);
+            }
+        }
+    }
 }

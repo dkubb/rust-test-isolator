@@ -1306,6 +1306,68 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
+    mod options {
+        mod default {
+            use super::super::super::Options;
+
+            #[test]
+            fn defaults_to_mutation_only() {
+                assert_eq!(
+                    Options::default(),
+                    Options {
+                        coverage: false,
+                        mutate: true,
+                    }
+                );
+            }
+        }
+    }
+    mod verify_with_options {
+        #![expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on report objects"
+        )]
+        use super::super::{Options, Request, Verification, verify_with_options};
+
+        #[test]
+        fn tags_all_functions_and_diff_and_function_requests() {
+            let tools = Verification {
+                inventory: |_| Ok(Vec::new()),
+                foundation: |_, _| Ok(Vec::new()),
+                evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unused")),
+            };
+            let all_rep = verify_with_options(
+                Request::AllFunctions,
+                Options {
+                    coverage: true,
+                    mutate: false,
+                },
+                Err("missing repo".to_owned()),
+                &tools,
+            );
+            assert_eq!(all_rep["status"], "incomplete");
+            assert_eq!(all_rep["scope_request"]["kind"], "all-functions");
+
+            let diff_rep = verify_with_options(
+                Request::Diff(Some("HEAD")),
+                Options::default(),
+                Err("missing repo".to_owned()),
+                &tools,
+            );
+            assert_eq!(diff_rep["selection"], "HEAD");
+
+            let fn_rep = verify_with_options(
+                Request::Function {
+                    file: "src/lib.rs",
+                    identity: "demo",
+                },
+                Options::default(),
+                Err("missing repo".to_owned()),
+                &tools,
+            );
+            assert_eq!(fn_rep["scope_request"]["kind"], "function");
+        }
+    }
     mod verify {
         use anyhow::Result;
         #[test]
@@ -1424,6 +1486,60 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod options {
+        mod default {
+            use super::super::super::Options;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 8, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn always_disables_coverage_and_enables_mutate(_seed in any::<u8>()) {
+                    let defaults = Options::default();
+                    prop_assert!(!defaults.coverage);
+                    prop_assert!(defaults.mutate);
+                }
+            }
+        }
+    }
+    mod verify_with_options {
+        #![expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on report objects"
+        )]
+        use super::super::{Options, Request, Verification, verify_with_options};
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 8, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+            #[test]
+            fn records_scope_request_metadata_across_modes(
+                name in "fn_[a-z]{1,6}",
+                coverage in any::<bool>(),
+                mutate in any::<bool>(),
+            ) {
+                let tools = Verification {
+                    inventory: |_| Ok(Vec::new()),
+                    foundation: |_, _| Ok(Vec::new()),
+                    evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unused")),
+                };
+                let opts = Options { coverage, mutate };
+                let all_rep = verify_with_options(Request::AllFunctions, opts, Err("no repo".to_owned()), &tools);
+                prop_assert_eq!(&all_rep["scope_request"]["kind"], "all-functions");
+                let diff_rep = verify_with_options(Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
+                prop_assert_eq!(&diff_rep["selection"], name.as_str());
+                let fn_rep = verify_with_options(
+                    Request::Function { file: "src/lib.rs", identity: &name },
+                    opts,
+                    Err("no repo".to_owned()),
+                    &tools,
+                );
+                prop_assert_eq!(&fn_rep["scope_request"]["function"], name.as_str());
+            }
+        }
+    }
     mod verify {
         use proptest::prelude::*;
         use proptest::test_runner::FileFailurePersistence;
