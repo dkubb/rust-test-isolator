@@ -30,12 +30,12 @@ rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-verin = { git = "https://github.com/dkubb/verin.git", rev = "f2e9a9fbbb4ea566dabf5e72ee725d03f6c40f26", default-features = false, features = ["serde", "verus"] }
+verin = { git = "https://github.com/dkubb/verin.git", rev = "3616c2bf829e1c6d82732db979a847f5808b2b48", default-features = false, features = ["serde", "verus"] }
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-verin = { git = "https://github.com/dkubb/verin.git", rev = "f2e9a9fbbb4ea566dabf5e72ee725d03f6c40f26", default-features = false, features = ["proptest"] }
+verin = { git = "https://github.com/dkubb/verin.git", rev = "3616c2bf829e1c6d82732db979a847f5808b2b48", default-features = false, features = ["proptest"] }
 
 [workspace]
 
