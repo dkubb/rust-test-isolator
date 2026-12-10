@@ -1155,7 +1155,6 @@ fn measure_private_item(
 pub(crate) fn run(
     checkout: &Checkout,
     cargo_target: &Path,
-    run_dir: &Path,
     items: &[TargetItem<'_>],
     journal: &Journal,
 ) -> Result<Summary> {
@@ -1163,8 +1162,7 @@ pub(crate) fn run(
     let tools = resolve_llvm_tools(root)?;
     let cov_target = cargo_target.join("rti/coverage-target");
     fs::create_dir_all(&cov_target)?;
-    let cov_work = run_dir.join("coverage");
-    fs::create_dir_all(&cov_work)?;
+    let cov_work = tempfile::tempdir()?;
 
     let mut binaries: BTreeMap<(&str, TargetKind, &str), InstrumentedBinary> = BTreeMap::new();
     for item in items {
@@ -1183,7 +1181,8 @@ pub(crate) fn run(
     }
 
     let span_index = index_file_spans(root, items);
-    let cache = populate_client_cache(root, &cov_work, &tools, &binaries, &span_index, items)?;
+    let cache =
+        populate_client_cache(root, cov_work.path(), &tools, &binaries, &span_index, items)?;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
 
@@ -1390,8 +1389,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_dir = root.join("target/rti/run-test");
         fs::create_dir_all(&run_dir).expect("run dir");
         let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
-        let summary =
-            run(&checkout, &root.join("target"), &run_dir, &items, &journal).expect("coverage run");
+        let summary = run(&checkout, &root.join("target"), &items, &journal).expect("coverage run");
 
         assert!(!summary.all_passed);
         assert_eq!(summary.rows.len(), 3);

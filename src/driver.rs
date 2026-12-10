@@ -1164,7 +1164,6 @@ fn run_coverage(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
-    dir: &Path,
     journal: &Journal,
 ) -> Result<coverage::Summary> {
     let items: Vec<TargetItem<'_>> = scope
@@ -1191,7 +1190,7 @@ fn run_coverage(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    coverage::run(checkout, cargo_target(project)?, dir, &items, journal)
+    coverage::run(checkout, cargo_target(project)?, &items, journal)
 }
 
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
@@ -1264,7 +1263,7 @@ fn assess(
         return Ok(());
     }
     if options.coverage {
-        let summary = run_coverage(checkout, project, &scope, dir, journal)?;
+        let summary = run_coverage(checkout, project, &scope, journal)?;
         report["coverage"] = json!(summary.rows);
         if !options.mutate || !summary.all_passed {
             report["status"] = json!(if summary.all_passed {
