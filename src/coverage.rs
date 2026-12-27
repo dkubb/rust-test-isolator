@@ -153,6 +153,43 @@ impl Metrics {
     }
 }
 
+/// Extract human-readable compiler diagnostics from a failed `--message-format=json` Cargo build,
+/// omitting raw `compiler-artifact` and build-lifecycle JSON lines.
+fn build_diagnostic(output: &Output) -> String {
+    let mut parts = Vec::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{')
+            && let Ok(record) = serde_json::from_str::<Value>(trimmed)
+        {
+            if record.get("reason").and_then(Value::as_str) == Some("compiler-message")
+                && let Some(rendered) = record.pointer("/message/rendered").and_then(Value::as_str)
+            {
+                let text = rendered.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
+            continue;
+        }
+        parts.push(trimmed.to_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_trimmed = stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        parts.push(stderr_trimmed.to_owned());
+    }
+    if parts.is_empty() {
+        diagnostic(output)
+    } else {
+        parts.join("\n")
+    }
+}
+
 /// Format child stdout and stderr concisely on command failure.
 fn diagnostic(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -330,7 +367,7 @@ fn build_instrumented(
         .run(&mut command, &[])
         .map_err(anyhow::Error::msg)?;
     if !output.status.success() {
-        let detail = diagnostic(&output);
+        let detail = build_diagnostic(&output);
         let hint = if detail.contains("rust-version") || detail.contains("requires rustc") {
             format!(
                 " (coverage toolchain `{}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)",

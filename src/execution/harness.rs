@@ -287,6 +287,32 @@ fn prepare_build_command<'target>(
     (command, target_name, expected_kind)
 }
 
+/// Extract human-readable compiler diagnostics from a failed Cargo JSON build,
+/// omitting raw `compiler-artifact` and build-lifecycle JSON records.
+fn build_diagnostic(output: &Output, records: &[Value]) -> String {
+    let mut parts = Vec::new();
+    for record in records {
+        if record.get("reason").and_then(Value::as_str) == Some("compiler-message")
+            && let Some(rendered) = record.pointer("/message/rendered").and_then(Value::as_str)
+        {
+            let text = rendered.trim();
+            if !text.is_empty() {
+                parts.push(text.to_owned());
+            }
+        }
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_trimmed = stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        parts.push(stderr_trimmed.to_owned());
+    }
+    if parts.is_empty() {
+        diagnostic(output)
+    } else {
+        parts.join("\n")
+    }
+}
+
 /// Build the selected Cargo target and attribute supported type errors.
 fn build(
     root: &Path,
@@ -305,7 +331,7 @@ fn build(
         let failure = || {
             anyhow::anyhow!(
                 "building {target_name} tests failed: {}",
-                diagnostic(&output)
+                build_diagnostic(&output, &records)
             )
         };
         let (Mode::TestMutant, Some(_)) = (mode, output.status.code()) else {
