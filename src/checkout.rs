@@ -251,6 +251,8 @@ fn target_directory(root: &Path, configured: &Path) -> Result<PathBuf, String> {
 struct InputPaths {
     /// Canonical Git working directory.
     root: PathBuf,
+    /// Nested Cargo package target directories (`<pkg>/target`) for packages with a manifest.
+    nested_targets: BTreeSet<PathBuf>,
     /// Exact regression paths belonging to selected Cargo packages.
     seeds: BTreeSet<PathBuf>,
 }
@@ -258,7 +260,10 @@ struct InputPaths {
 impl InputPaths {
     /// Recognize permitted output and Git metadata paths.
     fn optional(&self, path: &Path) -> bool {
-        path.starts_with(".git") || path.starts_with("target") || self.seeds.contains(path)
+        path.starts_with(".git")
+            || path.starts_with("target")
+            || self.nested_targets.iter().any(|dir| path.starts_with(dir))
+            || self.seeds.contains(path)
     }
 
     /// Validate paths before any directory becomes exempt from supervision.
@@ -341,8 +346,10 @@ impl InputPaths {
                 ));
             }
         }
+        let nested_targets = git::nested_target_dirs(&root)?;
         Ok(Self {
             root,
+            nested_targets,
             seeds: seeds.iter().cloned().collect(),
         })
     }

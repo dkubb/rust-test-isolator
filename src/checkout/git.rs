@@ -335,6 +335,28 @@ fn text(command: &mut Command) -> Result<String, String> {
     Ok(value)
 }
 
+/// Discover nested Cargo package target directories (`<pkg>/target`) from tracked or untracked manifests.
+pub(super) fn nested_target_dirs(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let listed = output(git(root).args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        ":(glob)**/Cargo.toml",
+    ]))?;
+    let mut dirs = BTreeSet::new();
+    for manifest in paths(&listed) {
+        if let Some(parent) = manifest.parent().filter(|dir| !dir.as_os_str().is_empty())
+            && !parent.starts_with("target")
+        {
+            dirs.insert(parent.join("target"));
+        }
+    }
+    Ok(dirs)
+}
+
 /// Preserve the native bytes of the reported Git working-directory path.
 pub(super) fn root(from: &Path) -> Result<PathBuf, String> {
     let mut bytes = output(git(from).args(["rev-parse", "--show-toplevel"]))?;

@@ -109,12 +109,16 @@ impl Watch {
             .map_err(error)?;
         let (tx, events) = mpsc::channel();
         let target = paths.root.join("target");
+        let nested_targets: Vec<PathBuf> = paths
+            .nested_targets
+            .iter()
+            .map(|dir| paths.root.join(dir))
+            .collect();
         let marker_dir = markers.path().to_path_buf();
         let mut watcher = notify::recommended_watcher(move |received: notify::Result<Event>| {
-            if received
-                .as_ref()
-                .is_ok_and(|event| Self::skip_target_data(event, &target, &marker_dir))
-            {
+            if received.as_ref().is_ok_and(|event| {
+                Self::skip_target_data(event, &target, &nested_targets, &marker_dir)
+            }) {
                 return;
             }
             drop(tx.send(received));
@@ -146,14 +150,19 @@ impl Watch {
     }
 
     /// Drop target-directory data writes before queueing them unless they touch marker state.
-    fn skip_target_data(event: &Event, target: &Path, marker_dir: &Path) -> bool {
+    fn skip_target_data(
+        event: &Event,
+        target: &Path,
+        nested_targets: &[PathBuf],
+        marker_dir: &Path,
+    ) -> bool {
         !event.need_rescan()
             && matches!(event.kind, EventKind::Modify(ModifyKind::Data(_)))
             && !event.paths.is_empty()
-            && event
-                .paths
-                .iter()
-                .all(|path| path.starts_with(target) && !path.starts_with(marker_dir))
+            && event.paths.iter().all(|path| {
+                (path.starts_with(target) || nested_targets.iter().any(|dir| path.starts_with(dir)))
+                    && !path.starts_with(marker_dir)
+            })
     }
 
     /// Read the identity of a real directory at the specified path.
@@ -652,12 +661,22 @@ mod test_support {
                 .is_some()
         );
         let target = fixture.paths.root.join("target");
+        let nested_target = fixture.paths.root.join("xtask/target");
+        let nested_targets = [nested_target.clone()];
         let marker_dir = target.join("watch-marker");
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
         let artifact = target.join("debug").join(name);
+        let nested_artifact = nested_target.join("debug").join(name);
         assert!(Watch::skip_target_data(
             &Event::new(data).add_path(artifact.clone()),
             &target,
+            &nested_targets,
+            &marker_dir,
+        ));
+        assert!(Watch::skip_target_data(
+            &Event::new(data).add_path(nested_artifact),
+            &target,
+            &nested_targets,
             &marker_dir,
         ));
         assert!(!Watch::skip_target_data(
@@ -665,28 +684,48 @@ mod test_support {
                 .add_path(artifact.clone())
                 .set_flag(Flag::Rescan),
             &target,
+            &nested_targets,
             &marker_dir,
         ));
         assert!(!Watch::skip_target_data(
             &Event::new(EventKind::Create(CreateKind::File)).add_path(artifact),
             &target,
+            &nested_targets,
             &marker_dir,
         ));
         assert!(!Watch::skip_target_data(
             &Event::new(data),
             &target,
+            &nested_targets,
             &marker_dir,
         ));
         assert!(!Watch::skip_target_data(
             &Event::new(data).add_path(fixture.paths.root.join(name)),
             &target,
+            &nested_targets,
             &marker_dir,
         ));
         assert!(!Watch::skip_target_data(
             &Event::new(data).add_path(marker_dir.join(name)),
             &target,
+            &nested_targets,
             &marker_dir,
         ));
+
+        // Nested Cargo package target/ (backed by xtask/Cargo.toml) is optional, while
+        // a non-package src/target/ directory stays supervised.
+        fixture.write(
+            "xtask/Cargo.toml",
+            b"[package]\nname='xtask'\nversion='0.0.0'\n",
+        );
+        let refreshed = super::super::InputPaths::resolve(
+            &fixture.paths.root,
+            &fixture.paths.root.join("target"),
+            &[],
+        )
+        .expect("resolved nested package target");
+        assert!(refreshed.optional(Path::new(&format!("xtask/target/debug/{name}"))));
+        assert!(!refreshed.optional(Path::new(&format!("src/target/{name}.rs"))));
     }
     /// A fence must consume native events until its own marker arrives.
     pub(super) fn barrier(name: &str) {
