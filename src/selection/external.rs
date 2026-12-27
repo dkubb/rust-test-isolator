@@ -260,11 +260,10 @@ mod test_support {
         clippy::expect_used,
         reason = "report which test-module fixture failed"
     )]
+    extern crate alloc;
     use super::parse;
-    use crate::{
-        selection::{alloc::collections::BTreeMap, source_targets_at},
-        workspace::graph::ModuleFile,
-    };
+    use crate::{selection::source_targets_at, workspace::graph::ModuleFile};
+    use alloc::collections::BTreeMap;
     use serde_json::json;
     use std::path::{Path, PathBuf};
 

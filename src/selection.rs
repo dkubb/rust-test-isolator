@@ -1186,8 +1186,10 @@ mod test_support {
         before: &super::alloc::collections::BTreeMap<super::PathBuf, String>,
         after: &super::alloc::collections::BTreeMap<super::PathBuf, String>,
     ) {
-        use super::{PathBuf, alloc::collections::BTreeMap, resolve_edit_at, select_source};
+        extern crate alloc;
+        use super::{PathBuf, resolve_edit_at, select_source};
         use crate::selection::source_targets_at;
+        use alloc::collections::BTreeMap;
         use serde_json::json;
         use std::fs;
         let file = Path::new("src/lib.rs");

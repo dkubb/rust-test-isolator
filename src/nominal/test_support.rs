@@ -502,7 +502,8 @@ pub(super) fn proxy(word: &str) {
                 .split(' ')
                 .map(OsString::from),
         );
-        expand_verus(Path::new(&bundle), args).expect("successful exec replaces the process");
+        let _status =
+            expand_verus(Path::new(&bundle), args).expect("successful exec replaces the process");
         return;
     }
     let temp = tempfile::tempdir().expect("bundle");

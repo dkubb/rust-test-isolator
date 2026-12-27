@@ -579,8 +579,7 @@ fn collect_function_unions(
         let filenames: Vec<&str> = func
             .get("filenames")
             .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+            .map_or_default(|list| list.iter().filter_map(Value::as_str).collect());
         matched.fill(false);
         let mut any_matched = false;
         if let Some(func_regions) = func.get("regions").and_then(Value::as_array) {

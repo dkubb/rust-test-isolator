@@ -43,7 +43,7 @@ A selected private helper uses the named suites of the public functions in its m
 
 RTI requires a Unix host. The qualification runs for this prototype use macOS on Apple silicon.
 
-Use the toolchain in `rust-toolchain.toml`. Install Verus `0.2026.11.02.8bf68ee` and put the release directory containing `cargo-verus` and `verus` on your path. RTI uses `cargo-mutants` to discover ordinary Rust substitutions. The pinned Verus runner applies each selected mutation in place and calls RTI for verification. Install the versions used for qualification.
+Use the toolchain in `rust-toolchain.toml`. Install Verus `0.2026.12.06.d8ac11a` and put the release directory containing `cargo-verus` and `verus` on your path. RTI uses `cargo-mutants` to discover ordinary Rust substitutions. The pinned Verus runner applies each selected mutation in place and calls RTI for verification. Install the versions used for qualification.
 
 ```sh
 cargo install --locked --version 27.1.0 cargo-mutants

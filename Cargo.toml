@@ -2,7 +2,7 @@
 name = "rust-test-isolator"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 description = "Library prototype for Rust Test Isolator."
 authors = ["Dan Kubb <github@dan.kubb.ca>"]
 license = "LicenseRef-Private"
@@ -23,7 +23,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit-mut"] }
 toml = "0.8"
-verus_syn = { version = "=0.0.0-2026-11-01-0251", features = ["full", "visit", "visit-mut"] }
+verus_syn = { version = "=0.0.0-2026-12-06-0432", features = ["full", "visit", "visit-mut"] }
 ctrlc = { version = "3", features = ["termination"] }
 notify = "8.2"
 rustix = { version = "1", features = ["process"] }
@@ -31,7 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 verin = { git = "https://github.com/dkubb/verin.git", rev = "3616c2bf829e1c6d82732db979a847f5808b2b48", default-features = false, features = ["serde", "verus"] }
-vstd = "=0.0.0-2026-11-01-0251"
+vstd = "=0.0.0-2026-12-06-0432"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
