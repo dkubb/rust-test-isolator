@@ -304,13 +304,17 @@ pub(super) fn call_locations(name: &str, padding: &str) {
     // Inserting lines above an unchanged function that uses calls and location-independent
     // macros (such as `matches!`, `format!`, or `Token!`) must not falsely select it.
     let before_shifted = format!(
-        "pub fn top() -> u8 {{ 1 }}\n\
+        "//! Original file doc.\n\
+         pub fn top() -> u8 {{ 1 }}\n\
          fn untouched(x: u8) -> bool {{ if !(x == 0) {{ let _ = {name}(x + 1); }} return !(matches!(x, 1..=9)); }}\n\
+         /// Original test module doc.\n\
          #[cfg(test)] mod tests {{ mod untouched {{ #[test] fn legacy() {{}} }} }}\n"
     );
     let after_shifted = format!(
-        "pub fn top() -> u8 {{\n    // added lines above\n    2\n}}\n\
+        "//! Updated file doc.\n\
+         pub fn top() -> u8 {{\n    // added lines above\n    2\n}}\n\
          fn untouched(x: u8) -> bool {{ if !(x == 0) {{ let _ = {name}(x + 1); }} return !(matches!(x, 1..=9)); }}\n\
+         /// Updated test module doc.\n\
          #[cfg(test)] mod tests {{ mod untouched {{ #[test] fn legacy() {{}} }} }}\n"
     );
     let scoped = changed_functions(file, &[], &before_shifted, &after_shifted, &after_shifted)

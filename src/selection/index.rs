@@ -510,6 +510,7 @@ impl Index {
         if methods.peek().is_none() {
             return Ok(());
         }
+        item.attrs.retain(|attr| !is_plain_doc_attr(attr));
         let header = format!("{context} {}", tokens(&item));
         let owner = Owner::from_impl(item)?;
         for function in methods {
@@ -585,6 +586,7 @@ impl Index {
                     let name = item.ident.to_string();
                     let (_, body) = item.content.as_mut().ok_or("missing module body")?;
                     let contents = mem::take(body);
+                    item.attrs.retain(|attr| !is_plain_doc_attr(attr));
                     let header = tokens(&item);
                     if is_test_module(&item) {
                         self.suite(module, &name, &[], &format!("{context} {header}"), contents)?;
@@ -706,6 +708,7 @@ impl Index {
         if methods.peek().is_none() {
             return Ok(());
         }
+        item.attrs.retain(|attr| !is_plain_doc_attr(attr));
         let header = format!("{context} {}", tokens(&item));
         let owner = Owner::from_trait(&item);
         for method in methods {
@@ -863,9 +866,29 @@ where
     value.to_token_stream().to_string()
 }
 
-/// Render attributes in source order.
+/// Return whether an attribute is a plain string doc comment (`//! ...` or `/// ...`).
+fn is_plain_doc_attr(attr: &Attribute) -> bool {
+    matches!(
+        &attr.meta,
+        verus_syn::Meta::NameValue(named)
+            if named.path.is_ident("doc")
+                && matches!(
+                    &named.value,
+                    verus_syn::Expr::Lit(literal)
+                        if literal.attrs.is_empty()
+                            && matches!(literal.lit, verus_syn::Lit::Str(_))
+                )
+    )
+}
+
+/// Render non-doc attributes in source order.
 fn attr_tokens(attrs: &[Attribute]) -> String {
-    attrs.iter().map(tokens).collect::<Vec<_>>().join(" ")
+    attrs
+        .iter()
+        .filter(|attr| !is_plain_doc_attr(attr))
+        .map(tokens)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Project a Rust path into lexical test-module names, omitting path-resolution keywords.
