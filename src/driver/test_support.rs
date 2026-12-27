@@ -357,6 +357,10 @@ fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
         row["id"] == "selected"
             && row["function"] == name
             && row["file"] == "src/lib.rs"
+            && row["line"].as_u64() == Some(1)
+            && row["column"].as_u64().is_some_and(|col| col > 1)
+            && row["original"] == ">"
+            && row["replacement"] == ">="
             && row["closed"] == closed
             && row["outcome"] == "suites"
     );

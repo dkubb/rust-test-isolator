@@ -184,6 +184,52 @@ pub(super) fn invoke(
     })
 }
 
+/// Format one mutant report row, highlighting surviving mutants with file, line, column, suites, and diff.
+fn write_mutant_row(out: &mut impl io::Write, row: &Value) -> io::Result<()> {
+    if row.get("closed").and_then(Value::as_bool) == Some(false)
+        && let (Some(original), Some(replacement)) = (
+            row.get("original").and_then(Value::as_str),
+            row.get("replacement").and_then(Value::as_str),
+        )
+    {
+        let file = row["file"].as_str().unwrap_or("unknown");
+        let location = match (
+            row.get("line").and_then(Value::as_u64),
+            row.get("column").and_then(Value::as_u64),
+        ) {
+            (Some(line), Some(column)) => format!("{file}:{line}:{column}"),
+            _ => file.to_owned(),
+        };
+        let suites = match (
+            row.get("unit").and_then(Value::as_str),
+            row.get("property").and_then(Value::as_str),
+        ) {
+            (Some("survived"), Some("survived")) => "unit/property",
+            (Some("survived"), _) => "unit",
+            (_, Some("survived")) => "property",
+            _ => row["outcome"].as_str().unwrap_or("open"),
+        };
+        return writeln!(
+            out,
+            "SURVIVED {location} [{suites}] {} {}: {original} => {replacement}",
+            row["id"].as_str().unwrap_or("unknown"),
+            row["function"].as_str().unwrap_or("unknown"),
+        );
+    }
+    write!(
+        out,
+        "{} {} {} ",
+        row["id"].as_str().unwrap_or("unknown"),
+        row["function"].as_str().unwrap_or("unknown"),
+        row["outcome"].as_str().unwrap_or("unknown"),
+    )?;
+    if let Some(message) = row["detail"].as_str() {
+        writeln!(out, "{message}")
+    } else {
+        writeln!(out, "{}", row["detail"])
+    }
+}
+
 /// Show the caller the selected source, survivors, and full event log.
 fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io::Result<()> {
     writeln!(
@@ -245,18 +291,7 @@ fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io:
     }
     if let Some(rows) = report["mutants"].as_array() {
         for row in rows {
-            write!(
-                out,
-                "{} {} {} ",
-                row["id"].as_str().unwrap_or("unknown"),
-                row["function"].as_str().unwrap_or("unknown"),
-                row["outcome"].as_str().unwrap_or("unknown"),
-            )?;
-            if let Some(message) = row["detail"].as_str() {
-                writeln!(out, "{message}")?;
-            } else {
-                writeln!(out, "{}", row["detail"])?;
-            }
+            write_mutant_row(out, row)?;
         }
     }
     if let Some(path) = report["events"].as_str() {
@@ -542,6 +577,32 @@ mod tests {
                 request(&["--verbose"], &with_skipped)
                     .output
                     .contains("skipped tests/integration/a.rs (non-production Cargo target)\n")
+            );
+
+            let mut survived = sample("survived");
+            let line: u64 = 12;
+            let column: u64 = 9;
+            let _replaced = survived.as_object_mut().expect("report object").insert(
+                "mutants".to_owned(),
+                serde_json::json!([{
+                    "id": "m-1",
+                    "file": "src/lib.rs",
+                    "line": line,
+                    "column": column,
+                    "function": "pkg::check",
+                    "original": ">",
+                    "replacement": ">=",
+                    "outcome": "suites",
+                    "unit": "killed",
+                    "property": "survived",
+                    "closed": false,
+                    "detail": {}
+                }]),
+            );
+            assert!(
+                request(&[], &survived)
+                    .output
+                    .contains("SURVIVED src/lib.rs:12:9 [property] m-1 pkg::check: > => >=\n")
             );
             assert_eq!(
                 request(&[], &sample("incomplete"))

@@ -1144,14 +1144,57 @@ vstd::prelude::verus! {
     }
 }
 
-/// Publish only observations attributable to a mutation in this run.
+/// Compute 1-based `(line, column)` for a UTF-8 byte offset within `source`.
+fn byte_offset_location(source: &str, offset: usize) -> Option<(usize, usize)> {
+    let prefix = source.get(..offset)?;
+    let line = prefix.matches('\n').count().checked_add(1)?;
+    let line_tail = prefix.rsplit('\n').next().unwrap_or(prefix);
+    let column = line_tail.chars().count().checked_add(1)?;
+    Some((line, column))
+}
+
+/// Build the JSON report row for one corroborated mutant observation.
 #[expect(
     clippy::indexing_slicing,
-    reason = "JSON object access is checked at the boundary"
+    reason = "JSON object keys are created and assigned on this row"
 )]
+fn format_mutant_row(
+    item: &Planned,
+    observation: &Observation,
+    sources: &BTreeMap<PathBuf, String>,
+) -> Value {
+    let (outcome, suites) = observation.evidence.report_labels();
+    let candidate = &item.challenge.candidate;
+    let mut row = json!({
+        "id": observation.id,
+        "file": candidate.file,
+        "function": item.function,
+        "original": candidate.original,
+        "replacement": candidate.replacement,
+        "outcome": outcome,
+        "closed": observation.evidence.closed(),
+        "evidence": observation.evidence,
+        "detail": observation.detail,
+    });
+    if let Some((line, column)) = sources
+        .get(candidate.file.as_path())
+        .and_then(|text| byte_offset_location(text, candidate.start))
+    {
+        row["line"] = json!(line);
+        row["column"] = json!(column);
+    }
+    if let Some((unit, property)) = suites {
+        row["unit"] = json!(unit);
+        row["property"] = json!(property);
+    }
+    row
+}
+
+/// Publish only observations attributable to a mutation in this run.
 fn results(
     pending: BTreeMap<MutantId, Planned>,
     observations: Vec<Observation>,
+    sources: &BTreeMap<PathBuf, String>,
     completion: Result<()>,
     report: &mut Value,
 ) -> Result<()> {
@@ -1212,14 +1255,8 @@ fn results(
                 }
             }
         }
-        let (outcome, suites) = observation.evidence.report_labels();
-        let mut row = json!({"id":id,"file":item.challenge.candidate.file,"function":item.function,"outcome":outcome,"closed":observation.evidence.closed(),"evidence":observation.evidence,"detail":observation.detail});
-        if let Some((unit, property)) = suites {
-            row["unit"] = json!(unit);
-            row["property"] = json!(property);
-        }
         closed &= observation.evidence.closed();
-        rows.push(row);
+        rows.push(format_mutant_row(&item, &observation, sources));
     }
     if !unconfirmed_claims.is_empty() {
         let unconfirmed: Vec<&str> = unconfirmed_claims
@@ -1367,6 +1404,16 @@ fn run_mutations(
         return Ok(());
     }
     let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
+    let mut sources = scope.sources.clone();
+    for item in &selected {
+        let file = item.candidate.file.as_path();
+        if let Entry::Vacant(entry) = sources.entry(file.to_owned())
+            && let Some(bytes) = adapter(checkout.working_file(file))?
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let _inserted = entry.insert(text);
+        }
+    }
     let mut observations = Vec::new();
     let completion = (tools.evaluate)(
         checkout,
@@ -1375,7 +1422,7 @@ fn run_mutations(
         &selected,
         &mut observations,
     );
-    results(plan, observations, completion, report)
+    results(plan, observations, &sources, completion, report)
 }
 
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
