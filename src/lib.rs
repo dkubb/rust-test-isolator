@@ -126,7 +126,7 @@ pub struct FunctionSpan {
     exec = Self::check_width,
     spec = Self::spec_width
 )]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "substitution fields stay in (span, original, replacement) order for try_new"
