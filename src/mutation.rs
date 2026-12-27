@@ -74,6 +74,7 @@ pub struct Challenge {
     /// Fully qualified unit test module prefixes.
     pub unit_prefixes: Vec<String>,
     /// Whether the owning Cargo package enables Verus verification.
+    #[serde(default)]
     pub verus_verified: bool,
 }
 
