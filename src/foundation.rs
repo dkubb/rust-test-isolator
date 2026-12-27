@@ -97,27 +97,92 @@ struct WrapperBindings {
 }
 
 impl WrapperBindings {
-    /// Update import and crate-shadow state from one `use` item.
-    fn observe_use(&mut self, import: &verus_syn::ItemUse) {
-        let named = import.tree.to_token_stream().to_string();
-        if matches!(
-            named.as_str(),
-            "vstd :: prelude :: verus" | "vstd :: prelude :: *"
-        ) {
-            if import.attrs.is_empty() {
-                self.bare_import = self.bare_import.observe_vstd();
+    /// Walk a `use` tree recursively so grouped imports resolve `verin::verus` and `vstd::prelude::verus`.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow each part of the parsed Rust import tree"
+    )]
+    fn observe_tree(
+        &mut self,
+        tree: &verus_syn::UseTree,
+        prefix: &mut Vec<String>,
+        unconditional: bool,
+    ) {
+        use verus_syn::{UseTree, ext::IdentExt as _};
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(path.ident.unraw().to_string());
+                self.observe_tree(&path.tree, prefix, unconditional);
+                let _popped = prefix.pop();
             }
-        } else if matches!(named.as_str(), "verin :: verus" | "verin :: *") {
-            if import.attrs.is_empty() {
-                self.bare_import = self.bare_import.observe_verin();
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.observe_tree(item, prefix, unconditional);
+                }
             }
-        } else {
-            self.vstd_shadow |= imports_name(&import.tree, "vstd", false);
-            self.verin_shadow |= imports_name(&import.tree, "verin", false);
-            if imports_name(&import.tree, "verus", false) {
-                self.bare_import = BareVerusImport::Shadowed;
+            UseTree::Name(import) => {
+                let leaf = import.ident.unraw().to_string();
+                let bound = if leaf == "self" {
+                    prefix.last().map(String::as_str)
+                } else {
+                    Some(leaf.as_str())
+                };
+                let segments: Vec<&str> = prefix.iter().map(String::as_str).collect();
+                match (segments.as_slice(), leaf.as_str()) {
+                    (["vstd", "prelude"], "verus") => {
+                        if unconditional {
+                            self.bare_import = self.bare_import.observe_vstd();
+                        }
+                    }
+                    (["verin"], "verus") => {
+                        if unconditional {
+                            self.bare_import = self.bare_import.observe_verin();
+                        }
+                    }
+                    _ => {
+                        self.vstd_shadow |= bound == Some("vstd");
+                        self.verin_shadow |= bound == Some("verin");
+                        if bound == Some("verus") {
+                            self.bare_import = BareVerusImport::Shadowed;
+                        }
+                    }
+                }
+            }
+            UseTree::Rename(import) => {
+                let alias = import.rename.unraw().to_string();
+                self.vstd_shadow |= alias == "vstd";
+                self.verin_shadow |= alias == "verin";
+                if alias == "verus" {
+                    self.bare_import = BareVerusImport::Shadowed;
+                }
+            }
+            UseTree::Glob(_) => {
+                let segments: Vec<&str> = prefix.iter().map(String::as_str).collect();
+                match segments.as_slice() {
+                    ["vstd", "prelude"] => {
+                        if unconditional {
+                            self.bare_import = self.bare_import.observe_vstd();
+                        }
+                    }
+                    ["verin"] => {
+                        if unconditional {
+                            self.bare_import = self.bare_import.observe_verin();
+                        }
+                    }
+                    _ => {
+                        self.vstd_shadow = true;
+                        self.verin_shadow = true;
+                        self.bare_import = BareVerusImport::Shadowed;
+                    }
+                }
             }
         }
+    }
+
+    /// Update import and crate-shadow state from one `use` item.
+    fn observe_use(&mut self, import: &verus_syn::ItemUse) {
+        let mut prefix = Vec::new();
+        self.observe_tree(&import.tree, &mut prefix, import.attrs.is_empty());
     }
 }
 
@@ -566,26 +631,6 @@ pub(crate) fn is_known_verus_wrapper_path(path: &verus_syn::Path) -> bool {
             | "verin :: verus"
             | ":: verin :: verus"
     )
-}
-
-/// Determine whether an imported name (or an unknown glob) can hide the expected crate.
-#[expect(
-    clippy::pattern_type_mismatch,
-    reason = "borrow each part of the parsed Rust import tree"
-)]
-fn imports_name(tree: &verus_syn::UseTree, name: &str, parent_matches: bool) -> bool {
-    use verus_syn::{UseTree, ext::IdentExt as _};
-    match tree {
-        UseTree::Path(path) => imports_name(&path.tree, name, path.ident.unraw() == name),
-        UseTree::Name(import) if import.ident == "self" => parent_matches,
-        UseTree::Name(import) => import.ident.unraw() == name,
-        UseTree::Rename(import) => import.rename.unraw() == name,
-        UseTree::Glob(_) => true,
-        UseTree::Group(group) => group
-            .items
-            .iter()
-            .any(|item| imports_name(item, name, parent_matches)),
-    }
 }
 
 /// A bare name needs an explicit Verus import in this module and a known macro origin.
@@ -3445,6 +3490,10 @@ mod test_support {
     }
 
     /// Run both declaration qualification and direct syntax resolution against real parsed items.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "table-driven import and shadow matrix for Verus wrapper resolution"
+    )]
     pub(super) fn macro_origin(name: &str) {
         nested_macro_origins(name);
         for (context, call, bound) in [
@@ -3454,8 +3503,17 @@ mod test_support {
             ("", "::verin::verus", true),
             ("use vstd::prelude::verus;", "verus", true),
             ("use vstd::prelude::*;", "verus", true),
+            ("use vstd::prelude::{verus, Seq};", "verus", true),
             ("use verin::verus;", "verus", true),
             ("use verin::*;", "verus", true),
+            ("use verin::{verus, closed_set};", "verus", true),
+            ("use ::verin::{verus, closed_set};", "verus", true),
+            (
+                "use vstd::prelude::{verus, Seq}; use verin::{verus, closed_set};",
+                "verus",
+                false,
+            ),
+            ("use other::{verus, Foo};", "verus", false),
             (
                 "use vstd::prelude::verus; use verin::verus;",
                 "verus",
