@@ -96,6 +96,47 @@ mod configured_for_tests {
     }
 }
 
+mod configured_inactive_on_host {
+    #![expect(
+        clippy::expect_used,
+        reason = "fixture cfg attributes must parse cleanly"
+    )]
+    use super::super::configured_inactive_on_host;
+    use std::env::consts::OS;
+    use verus_syn::{Attribute, parse::Parser as _};
+
+    #[test]
+    fn evaluates_host_platform_predicates_and_leaves_unknowns_active() {
+        let inactive = |src: &str| {
+            let attr = Attribute::parse_outer
+                .parse_str(src)
+                .expect("valid attribute")
+                .pop()
+                .expect("one attribute");
+            configured_inactive_on_host(&attr)
+        };
+        let other_os = if OS == "linux" { "macos" } else { "linux" };
+        assert!(!inactive(&format!("#[cfg(target_os = \"{OS}\")]")));
+        assert!(inactive(&format!("#[cfg(target_os = \"{other_os}\")]")));
+        assert!(!inactive(&format!(
+            "#[cfg(not(target_os = \"{other_os}\"))]"
+        )));
+        assert!(inactive(&format!("#[cfg(not(target_os = \"{OS}\"))]")));
+        assert_eq!(inactive("#[cfg(unix)]"), !cfg!(unix));
+        assert_eq!(inactive("#[cfg(not(unix))]"), cfg!(unix));
+        assert_eq!(inactive("#[cfg(windows)]"), !cfg!(windows));
+        assert!(inactive("#[cfg(false)]"));
+        assert!(!inactive("#[cfg(true)]"));
+        assert!(inactive(&format!(
+            "#[cfg(all(feature = \"x\", target_os = \"{other_os}\"))]"
+        )));
+        assert!(!inactive("#[cfg(any(feature = \"x\", false))]"));
+        assert!(inactive("#[cfg(any(false, false))]"));
+        assert!(!inactive("#[cfg(feature = \"custom\")]"));
+        assert!(!inactive("#[allow(dead_code)]"));
+    }
+}
+
 mod explicit_module_path {
     #[test]
     fn extracts_literal_paths_and_rejects_ambiguous_or_conditional_ones() {

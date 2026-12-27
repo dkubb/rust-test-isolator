@@ -4,7 +4,7 @@ use super::alloc::collections::{BTreeMap, BTreeSet};
 use crate::FunctionSpan;
 use crate::foundation::is_verus_wrapper;
 use crate::parser::parse_file;
-use crate::workspace::graph::{configured_for_tests, is_test_module};
+use crate::workspace::graph::{configured_for_tests, configured_inactive_on_host, is_test_module};
 use core::{fmt::Write as _, mem};
 
 use proc_macro2::Span;
@@ -757,9 +757,11 @@ fn test_only(attrs: &[Attribute]) -> bool {
     })
 }
 
-/// Whether an item is excluded from active `--all-features` production discovery.
+/// Whether an item is excluded from active `--all-features` host production discovery.
 fn excluded(attrs: &[Attribute]) -> bool {
-    test_only(attrs) || inactive_under_all_features(attrs)
+    test_only(attrs)
+        || inactive_under_all_features(attrs)
+        || attrs.iter().any(configured_inactive_on_host)
 }
 
 /// Compiler-only procedural macro entry shims cannot execute under `cargo test --lib`.
@@ -836,20 +838,20 @@ fn residual(items: Vec<Item>) -> Result<Vec<Item>, String> {
     let mut remaining = Vec::new();
     for mut item in items {
         match &mut item {
-            Item::Fn(function) if executable(&function.sig) && !test_only(&function.attrs) => {
+            Item::Fn(function) if executable(&function.sig) && !excluded(&function.attrs) => {
                 continue;
             }
-            Item::Impl(block) if !test_only(&block.attrs) => {
+            Item::Impl(block) if !excluded(&block.attrs) => {
                 let had_members = !block.items.is_empty();
                 block.items.retain(
-                    |member| !matches!(member, ImplItem::Fn(method) if executable(&method.sig) && !test_only(&method.attrs)),
+                    |member| !matches!(member, ImplItem::Fn(method) if executable(&method.sig) && !excluded(&method.attrs)),
                 );
                 if had_members && block.trait_.is_some() && covered_impl_header(block) {
                     continue;
                 }
             }
             Item::Mod(module) if is_test_module(module) => continue,
-            Item::Mod(module) if !test_only(&module.attrs) => {
+            Item::Mod(module) if !excluded(&module.attrs) => {
                 use verus_syn::ext::IdentExt as _;
                 let original = module.ident.unraw();
                 if module

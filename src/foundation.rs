@@ -849,7 +849,7 @@ pub(crate) fn is_verus_wrapper(wrapper: &verus_syn::ItemMacro) -> bool {
     reason = "read test attributes without moving the nominal item before processing it"
 )]
 fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
-    use crate::workspace::graph::configured_for_tests;
+    use crate::workspace::graph::{configured_for_tests, configured_inactive_on_host};
     use verus_syn::Fields;
     use verus_syn::ext::IdentExt as _;
     let mut remaining = vec![(Vec::new(), root.items)];
@@ -863,7 +863,10 @@ fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
                 Item::Macro(wrapper) => &wrapper.attrs,
                 _ => continue,
             };
-            if attributes.iter().any(configured_for_tests) {
+            if attributes
+                .iter()
+                .any(|attr| configured_for_tests(attr) || configured_inactive_on_host(attr))
+            {
                 continue;
             }
             if let Some(wrapper) = verus_macro(&item) {

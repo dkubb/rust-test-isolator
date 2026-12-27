@@ -103,6 +103,42 @@ mod configured_for_tests {
     }
 }
 
+mod configured_inactive_on_host {
+    #![expect(
+        clippy::expect_used,
+        reason = "generated cfg attribute strings are valid Rust syntax"
+    )]
+    use super::super::configured_inactive_on_host;
+    use super::super::test_support::cases;
+    use proptest::prop_assert;
+    use verus_syn::{Attribute, parse::Parser as _};
+
+    proptest::proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn marks_non_host_target_os_inactive_and_unknown_features_active(
+            feature in "feat_[a-z]{1,8}",
+            fake_os in "plan9_[a-z]{1,6}",
+        ) {
+            let parse = |src: &str| {
+                Attribute::parse_outer
+                    .parse_str(src)
+                    .expect("valid attribute")
+                    .pop()
+                    .expect("one attribute")
+            };
+            let os_attr = format!("#[cfg(target_os = \"{fake_os}\")]");
+            let not_os_attr = format!("#[cfg(not(target_os = \"{fake_os}\"))]");
+            let all_attr = format!("#[cfg(all(feature = \"{feature}\", target_os = \"{fake_os}\"))]");
+            let feat_attr = format!("#[cfg(feature = \"{feature}\")]");
+            prop_assert!(configured_inactive_on_host(&parse(&os_attr)));
+            prop_assert!(!configured_inactive_on_host(&parse(&not_os_attr)));
+            prop_assert!(configured_inactive_on_host(&parse(&all_attr)));
+            prop_assert!(!configured_inactive_on_host(&parse(&feat_attr)));
+        }
+    }
+}
+
 mod explicit_module_path {
     use super::super::test_support::{cases, explicit_path_cases};
 

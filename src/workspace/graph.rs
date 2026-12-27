@@ -15,6 +15,33 @@ use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Pu
 use super::alloc::collections::BTreeSet;
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
+/// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CfgTruth {
+    /// Predicate evaluates to `false` on the host target.
+    False,
+    /// Predicate evaluates to `true` on the host target.
+    True,
+    /// Predicate depends on features or custom cfgs not resolved to a host constant.
+    Unknown,
+}
+
+impl CfgTruth {
+    /// Convert a known host Boolean into its three-valued truth constant.
+    const fn from_bool(value: bool) -> Self {
+        if value { Self::True } else { Self::False }
+    }
+
+    /// Negate a three-valued predicate (`not(...)`).
+    const fn invert(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// A `cfg(...)` predicate, including Rust 1.88+ Boolean literals.
 enum CfgPredicate {
     /// Boolean literal `true` or `false`.
@@ -782,7 +809,12 @@ fn visit_items(
         let Item::Mod(item) = declaration else {
             continue;
         };
-        if wanted.is_none() && item.attrs.iter().any(configured_for_verus_only) {
+        if wanted.is_none()
+            && item
+                .attrs
+                .iter()
+                .any(|attr| configured_for_verus_only(attr) || configured_inactive_on_host(attr))
+        {
             continue;
         }
         let name = item.ident.unraw().to_string();
@@ -917,6 +949,110 @@ fn configured_for_verus_only(attr: &verus_syn::Attribute) -> bool {
         && attr
             .parse_args_with(parse_cfg_predicate)
             .is_ok_and(|predicate| requires_verus_keep_ghost(&predicate))
+}
+
+/// Evaluate a `#[cfg(...)]` predicate against the current host compilation target.
+fn eval_host_cfg(predicate: &CfgPredicate) -> CfgTruth {
+    use std::env::consts::{ARCH, FAMILY, OS};
+    let meta = match predicate {
+        CfgPredicate::Bool(value) => return CfgTruth::from_bool(*value),
+        CfgPredicate::Meta(meta) => meta.as_ref(),
+    };
+    match meta {
+        Meta::Path(path) => {
+            if ident_is(path, "unix") {
+                CfgTruth::from_bool(cfg!(unix))
+            } else if ident_is(path, "windows") {
+                CfgTruth::from_bool(cfg!(windows))
+            } else {
+                CfgTruth::Unknown
+            }
+        }
+        Meta::NameValue(pair) => {
+            let Expr::Lit(lit) = &pair.value else {
+                return CfgTruth::Unknown;
+            };
+            let Lit::Str(value) = &lit.lit else {
+                return CfgTruth::Unknown;
+            };
+            let expected = value.value();
+            if ident_is(&pair.path, "target_os") {
+                CfgTruth::from_bool(expected == OS)
+            } else if ident_is(&pair.path, "target_arch") {
+                CfgTruth::from_bool(expected == ARCH)
+            } else if ident_is(&pair.path, "target_family") {
+                CfgTruth::from_bool(expected == FAMILY)
+            } else if ident_is(&pair.path, "target_pointer_width") {
+                let host_width = if cfg!(target_pointer_width = "64") {
+                    "64"
+                } else if cfg!(target_pointer_width = "32") {
+                    "32"
+                } else {
+                    "16"
+                };
+                CfgTruth::from_bool(expected == host_width)
+            } else if ident_is(&pair.path, "target_endian") {
+                let host_endian = if cfg!(target_endian = "little") {
+                    "little"
+                } else {
+                    "big"
+                };
+                CfgTruth::from_bool(expected == host_endian)
+            } else {
+                CfgTruth::Unknown
+            }
+        }
+        Meta::List(list) => {
+            if ident_is(&list.path, "not") {
+                return list
+                    .parse_args_with(parse_cfg_predicate)
+                    .map_or(CfgTruth::Unknown, |inner| eval_host_cfg(&inner).invert());
+            }
+            let Ok(parts) = list.parse_args_with(|input: ParseStream<'_>| {
+                Punctuated::<CfgPredicate, Token![,]>::parse_terminated_with(
+                    input,
+                    parse_cfg_predicate,
+                )
+            }) else {
+                return CfgTruth::Unknown;
+            };
+            if ident_is(&list.path, "all") {
+                let mut result = CfgTruth::True;
+                for part in &parts {
+                    match eval_host_cfg(part) {
+                        CfgTruth::False => return CfgTruth::False,
+                        CfgTruth::Unknown => result = CfgTruth::Unknown,
+                        CfgTruth::True => {}
+                    }
+                }
+                return result;
+            }
+            if ident_is(&list.path, "any") {
+                let mut result = CfgTruth::False;
+                for part in &parts {
+                    match eval_host_cfg(part) {
+                        CfgTruth::True => return CfgTruth::True,
+                        CfgTruth::Unknown => result = CfgTruth::Unknown,
+                        CfgTruth::False => {}
+                    }
+                }
+                return result;
+            }
+            CfgTruth::Unknown
+        }
+    }
+}
+
+/// Whether an item's `#[cfg(...)]` predicate is provably false on the current host target.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with selection and foundation modules"
+)]
+pub(crate) fn configured_inactive_on_host(attr: &verus_syn::Attribute) -> bool {
+    ident_is(attr.path(), "cfg")
+        && attr
+            .parse_args_with(parse_cfg_predicate)
+            .is_ok_and(|predicate| eval_host_cfg(&predicate) == CfgTruth::False)
 }
 
 /// A declared Rust test condition applies equally to helpers and to named suite modules.

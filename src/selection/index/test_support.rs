@@ -669,4 +669,20 @@ fn keyword_and_wrapper_rules(owner: &str) {
             "{qualified_src}"
         );
     }
+
+    // Mutually exclusive host-platform cfg declarations must not collide as ambiguous.
+    let dual_platform = format!(
+        "#[cfg(unix)] pub fn {owner}_platform() -> u8 {{ 1 }}\n\
+         #[cfg(not(unix))] pub fn {owner}_platform() -> u8 {{ 2 }}\n\
+         #[cfg(target_os = \"linux\")] pub fn {owner}_os() -> u8 {{ 1 }}\n\
+         #[cfg(not(target_os = \"linux\"))] pub fn {owner}_os() -> u8 {{ 2 }}\n"
+    );
+    let platform_idx =
+        Index::parse(&[], &dual_platform).expect("dual-platform cfg declarations resolve cleanly");
+    assert!(
+        platform_idx
+            .functions
+            .contains_key(&format!("{owner}_platform"))
+    );
+    assert!(platform_idx.functions.contains_key(&format!("{owner}_os")));
 }
