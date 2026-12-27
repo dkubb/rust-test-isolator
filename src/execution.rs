@@ -401,6 +401,7 @@ fn oracle_with(
         .chain(selected.iter().copied().filter(|_| candidate.is_none()))
     {
         if item.candidate.campaign == MutationCampaign::Exec
+            && item.verus_verified
             && targets.insert((&item.target_kind, &item.target_name))
         {
             let scope =

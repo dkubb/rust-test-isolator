@@ -446,6 +446,7 @@ mod test_support {
             target_name: "subject".into(),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),
+            verus_verified: true,
         }
     }
 

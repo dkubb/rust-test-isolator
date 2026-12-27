@@ -256,7 +256,8 @@ mod test_support {
     /// Check each diagnostic dimension across both forms of workspace-relative filenames.
     #[expect(
         clippy::indexing_slicing,
-        reason = "the diagnostic fixtures contain a primary span at index zero"
+        clippy::too_many_lines,
+        reason = "the diagnostic fixtures contain a primary span at index zero and exercise all diagnostic dimensions together"
     )]
     pub(super) fn check(start: u16, length: u8) {
         let root = Path::new("/fixture");
@@ -279,6 +280,7 @@ mod test_support {
             target_name: "member".into(),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),
+            verus_verified: false,
         };
         let record = json!({"reason":"compiler-message","manifest_path":"/fixture/member/Cargo.toml",
             "package_id":"member","target":{"name":"member","kind":["lib"]},"message":{"level":"error","code":{"code":"E0308"},"message":"type mismatch",

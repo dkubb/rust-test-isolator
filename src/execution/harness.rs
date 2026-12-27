@@ -831,6 +831,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
             target_kind: super::TargetKind::Cdylib,
             unit_prefixes: vec![format!("tests::{owner}::")],
             property_prefixes: vec![format!("proptests::{owner}::")],
+            verus_verified: false,
         };
         let program = root.join("cargo");
         let binary = package.join("libtest");

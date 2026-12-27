@@ -396,6 +396,15 @@ fn source<'source>(path: &Path, bytes: Option<&'source [u8]>) -> Result<Option<&
         .with_context(|| format!("{} contains invalid UTF-8", path.display()))
 }
 
+/// Check whether a workspace member package enables Verus verification in Cargo metadata.
+fn package_verifies(project: &Value, package_name: &str) -> Result<bool> {
+    let package = adapter(workspace_member_packages(project))?
+        .into_iter()
+        .find(|package| package["name"].as_str() == Some(package_name))
+        .context("missing Verus owner package")?;
+    adapter(foundation::verifier_enabled(package))
+}
+
 /// Ghost declarations require both a local Verus owner and an actual package verification.
 fn verifies_functions(
     project: &Value,
@@ -409,11 +418,7 @@ fn verifies_functions(
     {
         return Ok(false);
     }
-    let package = adapter(workspace_member_packages(project))?
-        .into_iter()
-        .find(|package| package["name"].as_str() == Some(target.package.as_str()))
-        .context("missing Verus owner package")?;
-    adapter(foundation::verifier_enabled(package))
+    package_verifies(project, &target.package)
 }
 
 /// Functions and declarations selected by the diff, with each owner's captured source.
@@ -780,13 +785,14 @@ fn add_owner(
 
 impl Owner {
     /// Compile the suites for this candidate with the selected Cargo target.
-    fn challenge(&self, candidate: &Candidate) -> Challenge {
+    fn challenge(&self, candidate: &Candidate, verus_verified: bool) -> Challenge {
         Challenge {
             candidate: candidate.clone(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
             unit_prefixes: self.function.unit_prefixes.clone(),
             property_prefixes: self.function.property_prefixes.clone(),
+            verus_verified,
         }
     }
 
@@ -813,6 +819,7 @@ struct Planned {
 /// Attach each native mutation to its unique changed function in the actual checkout.
 fn challenges(
     scope: &Scope,
+    project: &Value,
     candidates: &[Candidate],
     changes: &[Change],
     allow_zero_mutants: bool,
@@ -848,6 +855,7 @@ fn challenges(
     let mut plan = BTreeMap::new();
     for owner in &scope.owners {
         let function = &owner.function;
+        let verus_verified = function.verus && package_verifies(project, &owner.target.package)?;
         let campaign = if function.verus {
             MutationCampaign::Exec
         } else {
@@ -864,7 +872,7 @@ fn challenges(
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
-                challenge: owner.challenge(candidate),
+                challenge: owner.challenge(candidate, verus_verified),
                 function: function.identity.clone(),
                 requires_lint: false,
             };
@@ -963,13 +971,15 @@ fn include_policy(
             }
             Entry::Vacant(entry) => {
                 let owner = policy_owner(checkout, project, candidate)?;
+                let verus_verified =
+                    owner.function.verus && package_verifies(project, &owner.target.package)?;
                 let description = owner.describe();
                 let functions = scope.as_array_mut().context("invalid scope")?;
                 if !functions.contains(&description) {
                     functions.push(description);
                 }
                 entry.insert(Planned {
-                    challenge: owner.challenge(candidate),
+                    challenge: owner.challenge(candidate, verus_verified),
                     function: owner.function.identity,
                     requires_lint: claim.expects_lint,
                 });
@@ -1274,7 +1284,7 @@ fn assess(
     }
     let inventory = (tools.inventory)(checkout)?;
     let allow_zero = matches!(request, Request::AllFunctions);
-    let mut plan = challenges(&scope, &inventory, changes, allow_zero)?;
+    let mut plan = challenges(&scope, project, &inventory, changes, allow_zero)?;
     if let Some(change) = policy_change {
         include_policy(
             checkout,

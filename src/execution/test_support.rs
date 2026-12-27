@@ -322,7 +322,13 @@ pub(super) fn callback(name: &str) {
     let mut proof = item.clone();
     proof.candidate.id = MutantId::try_new("VM-proof".to_owned()).expect("valid fixture mutant ID");
     proof.candidate.campaign = MutationCampaign::Exec;
-    campaign.selected = vec![proof, item];
+    proof.verus_verified = true;
+    let mut unverified_exec = item.clone();
+    unverified_exec.candidate.id =
+        MutantId::try_new("VM-plain-verin".to_owned()).expect("valid fixture mutant ID");
+    unverified_exec.candidate.campaign = MutationCampaign::Exec;
+    unverified_exec.verus_verified = false;
+    campaign.selected = vec![proof, unverified_exec, item];
     fs::write(
         folder.join("campaign.json"),
         serde_json::to_vec(&campaign).expect("JSON"),
@@ -337,6 +343,7 @@ pub(super) fn callback(name: &str) {
     }
     for (phase, key, tool) in [
         ("mutant", "VM-proof", "verifier"),
+        ("mutant", "VM-plain-verin", "cargo"),
         ("baseline", "demo", "verifier"),
         ("auto", "demo", "cargo"),
     ] {

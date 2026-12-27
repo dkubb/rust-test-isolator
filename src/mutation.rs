@@ -67,6 +67,8 @@ pub struct Challenge {
     pub target_name: String,
     /// Fully qualified unit test module prefixes.
     pub unit_prefixes: Vec<String>,
+    /// Whether the owning Cargo package enables Verus verification.
+    pub verus_verified: bool,
 }
 
 impl Candidate {

@@ -81,6 +81,7 @@ pub(crate) fn challenge(name: &str) -> Challenge {
         target_kind: TargetKind::Lib,
         unit_prefixes: Vec::new(),
         property_prefixes: Vec::new(),
+        verus_verified: false,
     }
 }
 
