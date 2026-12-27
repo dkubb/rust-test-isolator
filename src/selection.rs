@@ -197,7 +197,8 @@ pub(crate) fn all_functions_in_source(
 }
 
 /// Collapse whitespace around non-word punctuation so `Type < R >::f` matches `Type<R>::f`,
-/// while preserving a space before `as` in `<Type<T> as Trait>` spellings.
+/// while preserving spacing around `as` in `<Type<T> as Trait>`, `<[T; N] as Trait>`, and
+/// `<Foo as ::core::fmt::Display>` spellings.
 fn normalize_identity(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
@@ -210,14 +211,15 @@ fn normalize_identity(raw: &str) -> String {
         }
         let is_word = ch.is_alphanumeric() || ch == '_';
         let prev_word = prev_char.is_some_and(|prev| prev.is_alphanumeric() || prev == '_');
-        let starts_as_keyword = prev_char == Some('>')
+        let starts_as_keyword = matches!(prev_char, Some('>' | ']' | ')'))
             && ch == 'a'
             && index.checked_add(1).and_then(|pos| chars.get(pos)) == Some(&'s')
             && index
                 .checked_add(2)
                 .and_then(|pos| chars.get(pos))
                 .is_some_and(|after| after.is_whitespace());
-        if pending_space && ((prev_word && is_word) || starts_as_keyword) {
+        let after_as_keyword = ch == ':' && out.ends_with(" as");
+        if pending_space && ((prev_word && is_word) || starts_as_keyword || after_as_keyword) {
             out.push(' ');
         }
         pending_space = false;
@@ -290,7 +292,7 @@ pub(crate) fn named_function(
         many => {
             let names = many
                 .iter()
-                .map(|&(key, _)| key.as_str())
+                .map(|&(key, _)| normalize_identity(key))
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(format!(
@@ -329,7 +331,7 @@ pub(crate) fn named_function(
         many => {
             let names = many
                 .iter()
-                .map(|&(key, _)| key.as_str())
+                .map(|&(key, _)| normalize_identity(key))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(format!(
@@ -976,6 +978,16 @@ mod test_support {
                 "plan_runner::platform::<PlanDirLockGuard < '_ > as Drop>::drop"
             ),
             "plan_runner::platform::<PlanDirLockGuard<'_> as Drop>::drop"
+        );
+        assert_eq!(
+            super::normalize_identity(
+                "serde::<[T ; N] as DeserializeLabeled < 'de >>::deserialize"
+            ),
+            "serde::<[T;N] as DeserializeLabeled<'de>>::deserialize"
+        );
+        assert_eq!(
+            super::normalize_identity("serde::<(A , B) as ::core::fmt::Display>::fmt"),
+            "serde::<(A,B) as ::core::fmt::Display>::fmt"
         );
         let missing = named_function(&root, child, parser, "parser::missing", &generic_source)
             .expect_err("unknown function reports available candidates");
