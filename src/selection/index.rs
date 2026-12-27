@@ -438,27 +438,32 @@ impl Index {
             .get(range)
             .ok_or_else(|| format!("invalid source range for {identity}"))?;
         let text = syntax.to_string();
-        let uses_macro = text.contains('!') && invokes_macro(syntax);
+        let (uses_macro, uses_location_macro) = if text.contains('!') {
+            classify_macros(syntax)
+        } else {
+            (false, false)
+        };
         let mut calls = CallSites::default();
         calls.visit_signature(sig);
         calls.visit_block(body);
-        // Rust can dispatch a trait method at a source span determined during type checking.
         let preserve_source = uses_macro || calls.implicit;
         let spelling = if preserve_source { raw } else { &text };
         let mut fingerprint = format!("{context} {spelling}");
-        if preserve_source {
+        let fn_start = span.start();
+        if uses_location_macro {
+            write!(fingerprint, " {}:{}", fn_start.line, fn_start.column)
+                .map_err(|error| error.to_string())?;
+        }
+        // Record call positions relative to the enclosing function so edits earlier in the file
+        // do not falsely select unchanged functions below them while intra-function edits still do.
+        for site in calls.positions {
             write!(
                 fingerprint,
-                " {}:{}",
-                span.start().line,
-                span.start().column
+                " call@{}:{}",
+                site.line.abs_diff(fn_start.line),
+                site.column
             )
             .map_err(|error| error.to_string())?;
-        }
-        // A callee can observe its caller's source position with #[track_caller].
-        for site in calls.positions {
-            write!(fingerprint, " call@{}:{}", site.line, site.column)
-                .map_err(|error| error.to_string())?;
         }
         let value = Definition {
             module: module.to_vec(),
@@ -756,29 +761,71 @@ impl<'ast> Visit<'ast> for CallSites {
     }
 }
 
-/// A function-like macro may inspect its invocation's source spelling or location.
+/// Pure macros whose expansion does not depend on the enclosing file line or column.
+fn is_location_independent_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "Token"
+            | "cfg"
+            | "concat"
+            | "env"
+            | "format"
+            | "format_args"
+            | "format_ident"
+            | "include_bytes"
+            | "include_str"
+            | "matches"
+            | "option_env"
+            | "parse_quote"
+            | "parse_quote_spanned"
+            | "quote"
+            | "quote_spanned"
+            | "stringify"
+            | "vec"
+            | "write"
+            | "writeln"
+    )
+}
+
+/// Classify whether a token stream invokes any macro and whether any macro may inspect file line/column.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "only macro invocation tokens require a match"
 )]
-fn invokes_macro(stream: proc_macro2::TokenStream) -> bool {
+fn classify_macros(stream: proc_macro2::TokenStream) -> (bool, bool) {
     use proc_macro2::TokenTree;
+    let mut any_macro = false;
+    let mut location_macro = false;
     let mut tokens = stream.into_iter().peekable();
     while let Some(token) = tokens.next() {
         match token {
-            TokenTree::Group(group) if invokes_macro(group.stream()) => return true,
-            TokenTree::Ident(_)
+            TokenTree::Group(group) => {
+                let (nested_any, nested_loc) = classify_macros(group.stream());
+                any_macro |= nested_any;
+                location_macro |= nested_loc;
+            }
+            TokenTree::Ident(ident)
                 if tokens
                     .next_if(|next| matches!(next, TokenTree::Punct(mark) if mark.as_char() == '!'))
                     .is_some()
                     && matches!(tokens.peek(), Some(TokenTree::Group(_))) =>
             {
-                return true;
+                any_macro = true;
+                if !is_location_independent_macro(&ident.to_string()) {
+                    location_macro = true;
+                }
+                if let Some(TokenTree::Group(group)) = tokens.next() {
+                    let (_, nested_loc) = classify_macros(group.stream());
+                    location_macro |= nested_loc;
+                }
             }
             _ => {}
         }
+        if any_macro && location_macro {
+            break;
+        }
     }
-    false
+    (any_macro, location_macro)
 }
 
 /// Produce a token-level representation retaining identifier and literal values.

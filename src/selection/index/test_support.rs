@@ -300,6 +300,30 @@ pub(super) fn call_locations(name: &str, padding: &str) {
     let stable = changed_functions(file, &[], literal, &moved, &moved).expect("literal result");
     let empty: [Function; 0] = [];
     assert_eq!(stable.functions, empty);
+
+    // Inserting lines above an unchanged function that uses calls and location-independent
+    // macros (such as `matches!`, `format!`, or `Token!`) must not falsely select it.
+    let before_shifted = format!(
+        "pub fn top() -> u8 {{ 1 }}\n\
+         fn untouched(x: u8) -> bool {{ let _ = {name}(x + 1); matches!(x, 1..=9) }}\n\
+         #[cfg(test)] mod tests {{ mod untouched {{ #[test] fn legacy() {{}} }} }}\n"
+    );
+    let after_shifted = format!(
+        "pub fn top() -> u8 {{\n    // added lines above\n    2\n}}\n\
+         fn untouched(x: u8) -> bool {{ let _ = {name}(x + 1); matches!(x, 1..=9) }}\n\
+         #[cfg(test)] mod tests {{ mod untouched {{ #[test] fn legacy() {{}} }} }}\n"
+    );
+    let scoped = changed_functions(file, &[], &before_shifted, &after_shifted, &after_shifted)
+        .expect("untouched private helper with legacy test module is not falsely selected");
+    assert_eq!(scoped.functions.len(), 1);
+    assert_eq!(
+        scoped
+            .functions
+            .first()
+            .expect("only modified top")
+            .identity,
+        "top"
+    );
 }
 
 /// Changing macro locations or enclosing attributes changes the selection fingerprint.
