@@ -424,11 +424,15 @@ fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)
 /// Compare indexed revisions and project selected identities onto the working source.
 fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Selection, String> {
     let mut selected = BTreeSet::new();
-    for name in old.functions.keys() {
+    let mut deleted_private: Vec<(&str, &[String])> = Vec::new();
+    for (name, definition) in &old.functions {
         if !new.functions.contains_key(name) {
-            return Err(format!(
-                "deleted or renamed function {name} has no executable postimage"
-            ));
+            if definition.public {
+                return Err(format!(
+                    "deleted or renamed function {name} has no executable postimage"
+                ));
+            }
+            deleted_private.push((name.as_str(), definition.module.as_slice()));
         }
     }
     for (name, function) in &new.functions {
@@ -477,6 +481,27 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
             ));
         }
         selected.extend(owners.map(|(name, _)| name.clone()));
+    }
+    for (name, module) in deleted_private {
+        let module_has_selected = selected.iter().any(|identity| {
+            new.functions
+                .get(identity)
+                .is_some_and(|definition| definition.module.as_slice() == module)
+        });
+        if module_has_selected {
+            continue;
+        }
+        let mut public_owners = new
+            .functions
+            .iter()
+            .filter(|(_, definition)| definition.public && definition.module.as_slice() == module)
+            .peekable();
+        if public_owners.peek().is_none() {
+            return Err(format!(
+                "deleted or renamed function {name} has no executable postimage"
+            ));
+        }
+        selected.extend(public_owners.map(|(owner, _)| owner.clone()));
     }
     let all_functions_selected =
         complete_scope(selected.len(), new.functions.len(), current.functions.len());
@@ -1510,6 +1535,35 @@ mod test_support {
         );
     }
 
+    /// Exercise private helper renames, dead-helper deletions, and sole-function deletions.
+    fn private_helper_lifecycle(baseline: &str, old: u16) {
+        let compare = |before: &str, after: &str, current: &str| {
+            changed_functions(Path::new("src/input.rs"), &[], before, after, current)
+        };
+        let renamed = baseline.replace("fn helper()", "fn helper_renamed()");
+        let renamed_scope =
+            compare(baseline, &renamed, &renamed).expect("private helper rename is selectable");
+        assert_eq!(renamed_scope.functions.len(), 1);
+        assert_eq!(
+            renamed_scope
+                .functions
+                .first()
+                .expect("renamed private helper")
+                .identity,
+            "inner::helper_renamed"
+        );
+        let removed = baseline.replace(&format!("fn helper()->u16{{{old}}}"), "");
+        let removed_scope = compare(baseline, &removed, &removed)
+            .expect("dead private helper removal widens to module public owners");
+        assert_eq!(removed_scope.functions.len(), 2);
+        let private_only = format!("fn helper()->u16{{{old}}}");
+        assert!(
+            compare(&private_only, "", "")
+                .expect_err("deleting sole private function has no executable postimage")
+                .contains("has no executable postimage")
+        );
+    }
+
     /// Check the expected scope, target and types of edits for independent generated names.
     pub(super) fn check_selection(first: &str, second: &str, old: u16, new: u16) {
         let code = |value, helper, variant: &str| {
@@ -1560,6 +1614,7 @@ mod test_support {
         );
         assert!(compare(&baseline, "", "").is_err());
         assert!(compare(&baseline, &changed, "").is_err());
+        private_helper_lifecycle(&baseline, old);
         for class in ["tests", "proptests"] {
             let private = format!(
                 "pub fn {first}() {{}} fn helper()->u16{{{old}}} #[cfg(test)] mod {class} {{mod helper {{}}}}"
