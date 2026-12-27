@@ -1,17 +1,30 @@
 # Rust Test Isolator
 
-RTI checks whether the added or modified Rust functions in a Git diff can detect mutations. Run the command from the checkout you are editing. It uses that checkout and Cargo's build cache, applies one mutation at a time, then restores the original bytes. Finish editing before starting RTI.
+RTI checks whether the added or modified Rust functions in a Git diff achieve isolated per-function coverage and detect mutations. It works on plain Rust workspaces, non-Verus `verin::verus!` crates, and Verus-verified crates alike. Run the command from the checkout you are editing. Mutation testing reuses that checkout and Cargo's build cache, applies one mutation at a time, then restores the original bytes. Finish editing before starting RTI.
 
 ```sh
 rti
 rti --json HEAD
 rti --json main..feature
-rti --json --function src/parser.rs parser::Parser::parse
+rti --json main..
+rti --coverage --mutate --function src/parser.rs parser::Parser::parse
+rti --coverage --all-functions --jobs 4 --fail-fast
 ```
 
-With no revision or named function, RTI compares HEAD with the current working source. A commit selects its changes since its parent. An explicit range selects the difference between its two endpoints. In every case, the `working_tree` field identifies the on-disk source RTI exercised, including uncommitted edits. To certify an exact commit, run from its checkout and compare this field with `git rev-parse 'HEAD^{tree}'`.
+With no revision or named function, RTI compares `HEAD` with the current working source. A commit selects its changes since its parent. `A..B` compares two commits, and `A..` compares `A` against the captured working tree. In every case, the `working_tree` field identifies the on-disk source RTI exercised, including uncommitted edits. To certify an exact commit, run from its checkout and compare this field with `git rev-parse 'HEAD^{tree}'`.
 
-Before editing a function, use `--function FILE QUALIFIED_NAME` to run its existing mutation checks even on a clean checkout. Supply the workspace-relative production file and the exact identity shown in RTI’s scope. The report records the explicit request in `scope_request` and the tested tree in `working_tree`. Exit 1 preserves a completed report with surviving mutants so you can revisit the evidence after a test backfill.
+Diff-scoped runs automatically skip integration tests, examples, benchmarks, build scripts, ineligible Cargo targets, standalone non-workspace packages (such as `xtask/`), and auxiliary non-Rust files, recording them in `skipped` (printed with `--verbose`) while still rejecting orphan Rust files inside `src/` and weakened `clippy.toml` rules.
+
+Before editing a function, use `--function FILE QUALIFIED_NAME` to run its coverage or mutation checks even on a clean checkout. Generic whitespace is normalized automatically (for example `policy::SchedulerPolicy<R>::capacity` or unambiguous `policy::SchedulerPolicy::capacity`). Use `--all-functions` to audit every public and private production function across testable workspace targets. Pass `--coverage` for isolated 4-axis LLVM branch coverage (functions, lines, regions, branches), `--mutate` for mutation testing, or both (`--coverage --mutate`) to gate mutation behind coverage.
+
+### Test Layout
+
+RTI enforces isolated unit and property suites for every public production function:
+
+- Inline or out-of-line `#[cfg(test)] mod tests` and `#[cfg(test)] mod proptests` under each production module (`<mod>::tests::<owner>::*` and `<mod>::proptests::<owner>::*`).
+- Standalone external black-box `[[test]]` targets named `unit` and `property` (for example `tests/unit/main.rs` + `tests/unit/<mod>.rs` and `tests/property/main.rs` + `tests/property/<mod>.rs`), matching either `<mod>::tests::<owner>::*` / `<mod>::proptests::<owner>::*` or `<mod>::<owner>::*` with zero `#[cfg(test)]` mounts in `src/`.
+
+A selected private helper uses the named suites of the public functions in its module. A test module named directly for a private helper is an error.
 
 When adding a nominal type to an existing Rust file, RTI checks whether the new name could change the meaning of the parent source. If the parent uses macros or another source of generated names, capture its compiler evidence in the clean parent checkout **before editing**, then supply the printed receipt when checking the change in the same repository. Compiler capture currently supports one package with one library target. Use the same checkout and shell environment for both commands. RTI keeps a combined environment fingerprint in that worktree’s private Git directory. The evidence covers the observed expansion of deterministic macros. Macros that read clocks, randomness, or undeclared external files require independent evidence.
 
@@ -25,33 +38,36 @@ The mutation runner reuses Cargo’s target directory under the checkout. If Car
 
 ### Reading a run
 
-RTI checks the original before challenging it. A mutation can close when a Rust type rejects it or Verus rejects a proof obligation. For a mutation that reaches tests, RTI builds its selected test target once. It runs the named boundary unit suite and property suite independently and concurrently. Each stops after its first attributable failure, and both must kill that mutation. A reviewed equivalence claim in `.rti-equivalents.toml` can also close through its named lint. Adding or editing a claim requires that lint to reject the substitution. RTI rejects the claim if a baseline-passing test fails on the mutant. If the mutant is rejected before tests or the named lint does not reject it, RTI reports an incomplete run. Removing a claim makes RTI reassess the same mutation.
+RTI checks the original before challenging it. A mutation can close when a Rust type rejects it or (for packages with `package.metadata.verus.verify = true`) Verus rejects a proof obligation. For a mutation that reaches tests, RTI builds its selected test target once. It runs the named boundary unit suite and property suite independently and concurrently with `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` so mutant failures never pollute the working tree. Each stops after its first attributable failure, and both must kill that mutation. Surviving mutants report resolved `file:line:column`, failing suite(s), ID, function, and `original => replacement` in both human summaries and JSON output. Trivial functions that yield zero viable mutation sites are recorded explicitly in `zero_mutant_functions` rather than failing the run.
+
+A reviewed equivalence claim in `.rti-equivalents.toml` can also close through its named lint. Adding or editing a claim requires that lint to reject the substitution. RTI rejects the claim if a baseline-passing test fails on the mutant. If the mutant is rejected before tests or the named lint does not reject it, RTI reports an incomplete run. Removing a claim makes RTI reassess the same mutation.
+
+Coverage runs use `nightly-2026-12-09` by default (override with `RTI_COVERAGE_TOOLCHAIN`) and default `PROPTEST_RNG_SEED=0` when unset for deterministic 4-axis branch coverage grading.
 
 RTI confirms a compiler type error against the selected source file. If compiler path remapping hides that file, or the error points inside a macro expansion, RTI can report the run incomplete.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Every selected mutation closed, or the selected declarations passed their applicable project checks. |
-| 1 | RTI completed the check and at least one mutation survived. The report identifies which evidence is missing for each survivor. |
-| 2 | The request was invalid, a required check remained incomplete, or an unexpected write superseded the run. The diagnostic gives the reason. |
+| 0 | Every selected coverage and mutation obligation closed, or the selected declarations/skipped diff passed. |
+| 1 | RTI completed the check and at least one function remained uncovered or at least one mutation survived. |
+| 2 | The request was invalid, a required check remained incomplete, or an unexpected write superseded the run. |
 
-The JSON report records function scope, working tree, per-mutant outcomes and the path to the JSON Lines event log under the checkout’s `target/rti/`, even when Cargo builds elsewhere. A tool failure can leave individually confirmed results in an incomplete run. An unexpected source edit supersedes the run. RTI preserves conflicting edits and reports any recovery record requiring inspection.
-
-A selected private helper uses the named suites of the public functions in its module. A test module named directly for a private helper is an error. An empty diff and a selected function with zero generated mutants also return an error.
+The JSON report records function scope, working tree, optional coverage rows, per-mutant outcomes with source locations, skipped files, zero-mutant functions, and the path to the JSON Lines event log under the checkout’s `target/rti/`, even when Cargo builds elsewhere. An unexpected source edit supersedes the run; RTI preserves conflicting edits and reports any recovery record requiring inspection.
 
 ### Building RTI
 
-RTI requires a Unix host. The qualification runs for this prototype use macOS on Apple silicon.
+RTI requires a Unix host. The qualification runs use macOS on Apple silicon.
 
-Use the toolchain in `rust-toolchain.toml`. Install Verus `0.2026.12.06.d8ac11a` and put the release directory containing `cargo-verus` and `verus` on your path. RTI uses `cargo-mutants` to discover ordinary Rust substitutions. The pinned Verus runner applies each selected mutation in place and calls RTI for verification. Install the versions used for qualification.
+Use the toolchain in `rust-toolchain.toml` (`1.100.1`). Install Verus `0.2026.12.06.d8ac11a` and put the release directory containing `cargo-verus` and `verus` on your path when verifying Verus crates. RTI uses `cargo-mutants` to discover ordinary Rust substitutions and the pinned `cargo-verus-mutants` runner to apply mutations in place. For `--coverage`, install the pinned nightly toolchain and `llvm-tools-preview`.
 
 ```sh
+rustup toolchain install nightly-2026-12-09 --component llvm-tools-preview
 cargo install --locked --version 27.1.0 cargo-mutants
 cargo install --locked --git https://github.com/dkubb/verus-mutants \
   --rev df4cddc0361e04a41eb5a7467206c3bccfdc2551 cargo-verus-mutants
 ```
 
-Run `cargo install --locked --path .` from the RTI repository to put `rti` on your Cargo binary path. The command looks up `cargo-verus-mutants` on your path. Set `RTI_MUTANTS` to its absolute executable path to select a particular installation.
+Run `cargo install --locked --path .` from the RTI repository to put `rti` on your Cargo binary path. The command looks up `cargo-verus-mutants` on your path (validated during preflight before coverage). Set `RTI_MUTANTS` to its absolute executable path to select a particular installation.
 
 Run the development checks with the following commands.
 
@@ -60,6 +76,6 @@ cargo build --locked --bin rti
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-targets
-cargo doc --locked --workspace --no-deps
-cargo verus build --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items
+cargo-verus verify --lib
 ```
