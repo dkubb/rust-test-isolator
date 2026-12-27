@@ -70,12 +70,24 @@ pub(super) struct Index {
     pub(super) suites: BTreeMap<SuiteKey, String>,
 }
 
+/// Unwrapped impl target used to derive canonical test-namespace components.
+enum SelfTarget {
+    /// Fixed-size array `[T; N]`.
+    Array(Box<Type>),
+    /// Nominal path `Foo<...>` (possibly behind `&` / `&mut`).
+    Path(Path),
+    /// Dynamically sized slice `[T]`.
+    Slice(Box<Type>),
+    /// Tuple `(A, B, ...)` or unit `()`.
+    Tuple(Vec<Type>),
+}
+
 /// The actual syntax supplying an associated method's identity and test namespace.
 struct Owner {
     /// Type parameter identifiers declared on the enclosing impl header.
     impl_params: BTreeSet<String>,
-    /// The unwrapped nominal path of `self_ty` used for test-namespace projection.
-    self_path: Path,
+    /// The unwrapped target of `self_ty` used for test-namespace projection.
+    self_target: SelfTarget,
     /// The exact target type written after for, or after impl for an inherent method.
     self_ty: Type,
     /// The implemented trait, absent for inherent methods.
@@ -103,7 +115,7 @@ impl SuiteKey {
 }
 
 impl Owner {
-    /// Extract namespace components from a trait carrier type, unwrapping references and slices.
+    /// Extract namespace components from a trait carrier type, supporting paths, references, slices, arrays, and tuples.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "unsupported type syntax has no test owner"
@@ -112,7 +124,24 @@ impl Owner {
         match ty {
             Type::Path(carrier) if carrier.qself.is_none() => Some(path_components(&carrier.path)),
             Type::Reference(reference) => Self::carrier_components(&reference.elem),
+            Type::Group(group) => Self::carrier_components(&group.elem),
+            Type::Paren(paren) => Self::carrier_components(&paren.elem),
             Type::Slice(slice) => Self::carrier_components(&slice.elem),
+            Type::Array(array) => {
+                let mut parts = vec!["array".to_owned()];
+                parts.extend(Self::carrier_components(&array.elem)?);
+                Some(parts)
+            }
+            Type::Tuple(tuple) => {
+                if tuple.elems.is_empty() {
+                    return Some(vec!["unit".to_owned()]);
+                }
+                let mut parts = vec![format!("tuple_{}", tuple.elems.len())];
+                for elem in &tuple.elems {
+                    parts.extend(Self::carrier_components(elem)?);
+                }
+                Some(parts)
+            }
             _ => None,
         }
     }
@@ -123,19 +152,7 @@ impl Owner {
         reason = "unsupported type syntax has no test owner"
     )]
     fn contract(&self, name: &str) -> Result<Vec<String>, String> {
-        let mut contract = path_components(&self.self_path);
-        for segment in &self.self_path.segments {
-            if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                for argument in &args.args {
-                    if let GenericArgument::Type(specialization) = argument {
-                        contract.extend(Self::specialization_components(
-                            specialization,
-                            &self.impl_params,
-                        )?);
-                    }
-                }
-            }
-        }
+        let mut contract = self.self_contract_components()?;
         let Some(path) = &self.trait_path else {
             contract.push(name.to_owned());
             return Ok(contract);
@@ -156,8 +173,9 @@ impl Owner {
                             GenericArgument::Type(carrier) => {
                                 let Some(parts) = Self::carrier_components(carrier) else {
                                     return Err(format!(
-                                        "unsupported trait carrier {}",
-                                        tokens(argument)
+                                        "unsupported trait carrier {} at line {}",
+                                        tokens(argument),
+                                        argument.span().start().line
                                     ));
                                 };
                                 contract.extend(parts);
@@ -165,28 +183,36 @@ impl Owner {
                             GenericArgument::Lifetime(_) => {}
                             _ => {
                                 return Err(format!(
-                                    "unsupported trait carrier {}",
-                                    tokens(argument)
+                                    "unsupported trait carrier {} at line {}",
+                                    tokens(argument),
+                                    argument.span().start().line
                                 ));
                             }
                         }
                     }
                 }
                 PathArguments::Parenthesized(_) => {
-                    return Err(format!("unsupported trait owner {}", tokens(path)));
+                    return Err(format!(
+                        "unsupported trait owner {} at line {}",
+                        tokens(path),
+                        path.span().start().line
+                    ));
                 }
             }
         }
         Ok(contract)
     }
 
-    /// An impl method always has a nominal owner, including inherent and reference impls.
+    /// An impl method has a canonical owner for nominal paths, references, arrays, slices, and tuples.
     fn from_impl(item: ItemImpl) -> Result<Self, String> {
         use verus_syn::{GenericParam, ext::IdentExt as _};
-        let Some(unwrapped) = Self::unwrap_self_path(&item.self_ty) else {
-            return Err(format!("unsupported impl owner {}", tokens(&item.self_ty)));
+        let Some(self_target) = Self::unwrap_self_target(&item.self_ty) else {
+            return Err(format!(
+                "unsupported impl owner {} at line {}",
+                tokens(&item.self_ty),
+                item.self_ty.span().start().line
+            ));
         };
-        let self_path = unwrapped.path.clone();
         let impl_params = item
             .generics
             .params
@@ -199,7 +225,7 @@ impl Owner {
             .collect();
         Ok(Self {
             impl_params,
-            self_path,
+            self_target,
             self_ty: *item.self_ty,
             trait_path: item.trait_.map(|(_, path, _)| path),
         })
@@ -214,7 +240,7 @@ impl Owner {
         });
         Self {
             impl_params: BTreeSet::new(),
-            self_path,
+            self_target: SelfTarget::Path(self_path),
             self_ty,
             trait_path: None,
         }
@@ -226,6 +252,48 @@ impl Owner {
         match &self.trait_path {
             Some(path) => format!("<{self_type} as {}>", tokens(path)),
             None => self_type,
+        }
+    }
+
+    /// Project the owner-type prefix of a test contract before trait and method names.
+    fn self_contract_components(&self) -> Result<Vec<String>, String> {
+        match &self.self_target {
+            SelfTarget::Path(path) => {
+                let mut contract = path_components(path);
+                for segment in &path.segments {
+                    if let PathArguments::AngleBracketed(args) = &segment.arguments {
+                        for argument in &args.args {
+                            if let GenericArgument::Type(specialization) = argument {
+                                contract.extend(Self::specialization_components(
+                                    specialization,
+                                    &self.impl_params,
+                                )?);
+                            }
+                        }
+                    }
+                }
+                Ok(contract)
+            }
+            SelfTarget::Array(elem) => {
+                let mut contract = vec!["array".to_owned()];
+                contract.extend(Self::specialization_components(elem, &self.impl_params)?);
+                Ok(contract)
+            }
+            SelfTarget::Slice(elem) => {
+                let mut contract = vec!["slice".to_owned()];
+                contract.extend(Self::specialization_components(elem, &self.impl_params)?);
+                Ok(contract)
+            }
+            SelfTarget::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Ok(vec!["unit".to_owned()]);
+                }
+                let mut contract = vec![format!("tuple_{}", elems.len())];
+                for elem in elems {
+                    contract.extend(Self::specialization_components(elem, &self.impl_params)?);
+                }
+                Ok(contract)
+            }
         }
     }
 
@@ -263,27 +331,46 @@ impl Owner {
             Type::Reference(reference) => {
                 Self::specialization_components(&reference.elem, impl_params)
             }
+            Type::Group(group) => Self::specialization_components(&group.elem, impl_params),
+            Type::Paren(paren) => Self::specialization_components(&paren.elem, impl_params),
+            Type::Array(array) => {
+                let mut parts = vec!["array".to_owned()];
+                parts.extend(Self::specialization_components(&array.elem, impl_params)?);
+                Ok(parts)
+            }
             Type::Slice(slice) => Self::specialization_components(&slice.elem, impl_params),
             Type::Tuple(tuple) => {
+                if tuple.elems.is_empty() {
+                    return Ok(vec!["unit".to_owned()]);
+                }
                 let mut parts = Vec::new();
                 for element in &tuple.elems {
                     parts.extend(Self::specialization_components(element, impl_params)?);
                 }
                 Ok(parts)
             }
-            _ => Err(format!("unsupported impl specialization {}", tokens(ty))),
+            _ => Err(format!(
+                "unsupported impl specialization {} at line {}",
+                tokens(ty),
+                ty.span().start().line
+            )),
         }
     }
 
-    /// Unwrap reference indirection on an impl target to its nominal path.
+    /// Unwrap reference indirection on an impl target to its canonical owner target.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "unsupported impl target syntax has no test owner"
     )]
-    fn unwrap_self_path(ty: &Type) -> Option<&TypePath> {
+    fn unwrap_self_target(ty: &Type) -> Option<SelfTarget> {
         match ty {
-            Type::Path(path) if path.qself.is_none() => Some(path),
-            Type::Reference(reference) => Self::unwrap_self_path(&reference.elem),
+            Type::Path(path) if path.qself.is_none() => Some(SelfTarget::Path(path.path.clone())),
+            Type::Reference(reference) => Self::unwrap_self_target(&reference.elem),
+            Type::Group(group) => Self::unwrap_self_target(&group.elem),
+            Type::Paren(paren) => Self::unwrap_self_target(&paren.elem),
+            Type::Array(array) => Some(SelfTarget::Array(array.elem.clone())),
+            Type::Slice(slice) => Some(SelfTarget::Slice(slice.elem.clone())),
+            Type::Tuple(tuple) => Some(SelfTarget::Tuple(tuple.elems.iter().cloned().collect())),
             _ => None,
         }
     }

@@ -54,6 +54,7 @@ pub(super) fn parse(
         ));
     }
     Index::from_source(owner.module(), source, syntax)
+        .map_err(|error| format!("{}: {error}", file.display()))
 }
 
 /// Read the captured working bytes and rooted regular files for a policy edit.

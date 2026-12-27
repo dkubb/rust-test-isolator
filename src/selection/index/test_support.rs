@@ -404,7 +404,7 @@ fn trait_and_proof_owners(owner: &str) {
             format!(
                 "impl From<(u8, u8)> for {owner} {{ fn from(_: (u8, u8)) -> Self {{ Self }} }}"
             ),
-            false,
+            true,
         ),
         (
             format!("unsafe impl External for {owner} {{ fn check(&self) {{}} }}"),
@@ -480,35 +480,79 @@ fn trait_and_proof_owners(owner: &str) {
     assert!(!ghost.declarations.contains("fn checked"));
 }
 
-/// Accept borrowed impl targets while rejecting non-path and qualified targets.
+/// Accept borrowed, array, slice, unit, and tuple impl targets while rejecting qualified targets.
 fn reference_impl_owners(owner: &str) {
     let borrowed = Index::parse(
         &[],
         &format!(
             "impl<'map, K, V> IntoIterator for &'map {owner}<K, V> {{ fn into_iter(self) {{}} }}
-             impl<T> DescribeOpaque for &mut {owner}<T> {{ fn describe(&self) {{}} }}"
+             impl<T> DescribeOpaque for &mut {owner}<T> {{ fn describe(&self) {{}} }}
+             impl<T, const N: usize> DeserializeLabeled for [T; N] {{ fn deserialize_labeled() {{}} }}
+             impl<T> SliceTrait for [T] {{ fn inspect(&self) {{}} }}
+             impl UnitTrait for () {{ fn unit_op(&self) {{}} }}
+             impl External for ({owner}, {owner}) {{ fn f() {{}} }}
+             impl<T> core::ops::Index<()> for {owner}<T> {{ fn index(&self, _: ()) {{}} }}"
         ),
     )
-    .expect("reference impl owners");
+    .expect("reference, array, slice, unit, and tuple impl owners");
     assert!(borrowed.functions.contains_key(&format!(
         "<& 'map {owner} < K , V > as IntoIterator>::into_iter"
     )));
     assert!(borrowed.functions.contains_key(&format!(
         "<& mut {owner} < T > as DescribeOpaque>::describe"
     )));
-    assert!(
-        Index::parse(
-            &[],
-            &format!("impl External for ({owner}, {owner}) {{ fn f() {{}} }}")
-        )
-        .is_err()
+    assert_eq!(
+        borrowed
+            .functions
+            .get("<[T ; N] as DeserializeLabeled>::deserialize_labeled")
+            .expect("array impl")
+            .prefix("tests"),
+        "tests::array::deserialize_labeled::"
+    );
+    assert_eq!(
+        borrowed
+            .functions
+            .get("<[T] as SliceTrait>::inspect")
+            .expect("slice impl")
+            .prefix("tests"),
+        "tests::slice::slice_trait::inspect::"
+    );
+    assert_eq!(
+        borrowed
+            .functions
+            .get("<() as UnitTrait>::unit_op")
+            .expect("unit impl")
+            .prefix("tests"),
+        "tests::unit::unit_trait::unit_op::"
+    );
+    assert_eq!(
+        borrowed
+            .functions
+            .get(&format!("<({owner} , {owner}) as External>::f"))
+            .expect("tuple impl")
+            .contract
+            .first()
+            .map(String::as_str),
+        Some("tuple_2")
     );
     assert!(
-        Index::parse(
-            &[],
-            &format!("impl External for <{owner} as Trait>::Type {{ fn f() {{}} }}")
-        )
-        .is_err()
+        borrowed
+            .functions
+            .get(&format!(
+                "<{owner} < T > as core :: ops :: Index < () >>::index"
+            ))
+            .expect("unit trait carrier")
+            .prefix("tests")
+            .ends_with("::core::ops::index::unit::")
+    );
+    let qualified_err = Index::parse(
+        &[],
+        &format!("impl External for <{owner} as Trait>::Type {{ fn f() {{}} }}"),
+    )
+    .expect_err("qualified impl target must fail closed");
+    assert!(
+        qualified_err.contains("unsupported impl owner") && qualified_err.contains("at line 1"),
+        "{qualified_err}"
     );
 }
 
