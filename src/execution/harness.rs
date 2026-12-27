@@ -214,16 +214,36 @@ fn run_build(
     Ok((output, records))
 }
 
-/// Build the selected Cargo target and attribute supported type errors.
-fn build(
+/// Merge inherited Cargo rustflags with additional flags using `CARGO_ENCODED_RUSTFLAGS` (`0x1f`) framing.
+fn encoded_rustflags(extra: &[&str]) -> OsString {
+    const SEP: &str = "\x1f";
+    let mut parts: Vec<String> = env::var("CARGO_ENCODED_RUSTFLAGS").map_or_else(
+        |_missing| {
+            env::var("RUSTFLAGS").map_or_else(
+                |_unset| Vec::new(),
+                |plain| plain.split_whitespace().map(str::to_owned).collect(),
+            )
+        },
+        |encoded| {
+            if encoded.is_empty() {
+                Vec::new()
+            } else {
+                encoded.split(SEP).map(str::to_owned).collect()
+            }
+        },
+    );
+    parts.extend(extra.iter().map(|flag| (*flag).to_owned()));
+    OsString::from(parts.join(SEP))
+}
+
+/// Configure Cargo arguments and lint-capping flags for one production or external test target build.
+fn prepare_build_command<'target>(
     root: &Path,
     cargo: &Path,
-    item: &Challenge,
-    target: BuildTarget<'_>,
+    package: &str,
+    target: BuildTarget<'target>,
     mode: Mode,
-    journal: &Journal,
-) -> Result<Build> {
-    const SUCCESS_STATUS: i32 = 0;
+) -> (Command, &'target str, &'static str) {
     let mut command = Command::new(cargo);
     command.current_dir(root);
     match mode {
@@ -234,7 +254,7 @@ fn build(
         "--locked",
         "--all-features",
         "-p",
-        &item.candidate.package,
+        package,
         "--message-format=json",
     ]);
     let (target_name, expected_kind) = match target {
@@ -252,8 +272,33 @@ fn build(
         }
     };
     if !matches!(mode, Mode::StrictOriginal) {
-        command.args(["--", "--cap-lints", "allow"]);
+        if matches!(target, BuildTarget::ExternalTest(_)) {
+            // Flags after `--` only reach the external `[[test]]` crate, not the mutated library
+            // dependency; pass `--cap-lints allow` via `CARGO_ENCODED_RUSTFLAGS` so workspace
+            // `[lints.rust]` (such as `unused = "deny"`) does not reject mutated library code.
+            command.env_remove("RUSTFLAGS").env(
+                "CARGO_ENCODED_RUSTFLAGS",
+                encoded_rustflags(&["--cap-lints", "allow"]),
+            );
+        } else {
+            command.args(["--", "--cap-lints", "allow"]);
+        }
     }
+    (command, target_name, expected_kind)
+}
+
+/// Build the selected Cargo target and attribute supported type errors.
+fn build(
+    root: &Path,
+    cargo: &Path,
+    item: &Challenge,
+    target: BuildTarget<'_>,
+    mode: Mode,
+    journal: &Journal,
+) -> Result<Build> {
+    const SUCCESS_STATUS: i32 = 0;
+    let (mut command, target_name, expected_kind) =
+        prepare_build_command(root, cargo, &item.candidate.package, target, mode);
     let id = matches!(mode, Mode::TestMutant).then_some(item.candidate.id.as_inner().as_str());
     let (output, records) = run_build(&mut command, journal, id)?;
     if !output.status.success() {
@@ -270,7 +315,18 @@ fn build(
         if type_rejection(root, item, &records, selected_package)?.is_some() {
             // Remapped diagnostic names can alias a different workspace file. Require
             // the same edit to fail under the compiler's physical diagnostic paths.
-            command.arg("--remap-path-scope=macro,coverage,debuginfo,object");
+            if matches!(target, BuildTarget::ExternalTest(_)) {
+                command.env(
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    encoded_rustflags(&[
+                        "--cap-lints",
+                        "allow",
+                        "--remap-path-scope=macro,coverage,debuginfo,object",
+                    ]),
+                );
+            } else {
+                command.arg("--remap-path-scope=macro,coverage,debuginfo,object");
+            }
             let (physical, diagnostics) = run_build(&mut command, journal, id)?;
             let confirmed = match physical.status.code() {
                 None | Some(SUCCESS_STATUS) => None,
@@ -1492,7 +1548,7 @@ cat artifacts
         fs::create_dir_all(root.join("tests/property")).expect("tests/property");
         fs::write(
             root.join("Cargo.toml"),
-            "[package]\nname = \"ext_mut\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"ext_mut\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lints.rust]\nunused = \"deny\"\n",
         )
         .expect("Cargo.toml");
         fs::write(
@@ -1520,8 +1576,8 @@ cat artifacts
         git(&root, &["init", "-q"]);
         git(&root, &["add", "."]);
         let tree = GitTreeId::try_new(git(&root, &["write-tree"])).expect("tree ID");
-        let start = original_src.find('>').expect("operator");
-        let end = start.checked_add(1).expect("operator end");
+        let start = original_src.find("x > 0").expect("expression");
+        let end = start.checked_add("x > 0".len()).expect("expression end");
         let item = Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("ext-1".to_owned()).expect("mutant ID"),
@@ -1531,8 +1587,8 @@ cat artifacts
                 function: Some("ops::is_pos".into()),
                 start,
                 end,
-                original: ">".into(),
-                replacement: ">=".into(),
+                original: "x > 0".into(),
+                replacement: "true".into(),
             },
             external_property_target: Some("property".into()),
             external_unit_target: Some("unit".into()),
@@ -1554,10 +1610,11 @@ cat artifacts
         let cargo = Path::new("cargo");
         check(cargo, &campaign, &[&item], None, &journal).expect("external baseline");
 
-        // Apply mutant (`>` => `>=`) and confirm both external suites kill it independently.
+        // Apply mutant (`x > 0` => `true`), which leaves `x` unused under `[lints.rust] unused = "deny"`,
+        // and confirm both external suites still compile and kill the mutant independently.
         fs::write(
             root.join("src/ops.rs"),
-            "pub fn is_pos(x: i32) -> bool { x >= 0 }\n",
+            "pub fn is_pos(x: i32) -> bool { true }\n",
         )
         .expect("mutated source");
         check(cargo, &campaign, &[&item], Some(&item), &journal).expect("external mutant check");
