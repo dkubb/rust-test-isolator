@@ -589,8 +589,8 @@ fn is_unclaimed_target_error(message: &str) -> bool {
 /// Classify a changed non-Rust file as a foundation declaration or a skippable auxiliary file.
 fn classify_non_rust_change(
     path: &Path,
-    before: Option<&str>,
-    after: Option<&str>,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
     declarations: &mut Vec<PathBuf>,
     skipped: &mut Vec<SkippedFile>,
 ) -> Result<()> {
@@ -598,7 +598,18 @@ fn classify_non_rust_change(
         path.to_str(),
         Some("clippy.toml" | "Cargo.lock" | "rust-toolchain.toml")
     );
-    match foundation::classify(path, before, after) {
+    let (Ok(before_text), Ok(after_text)) = (source(path, before), source(path, after)) else {
+        if strict_config || foundation::classify(path, None, Some("")).is_ok() {
+            let _before = source(path, before)?;
+            let _after = source(path, after)?;
+        }
+        skipped.push(SkippedFile {
+            path: path.to_owned(),
+            reason: "auxiliary non-Rust file",
+        });
+        return Ok(());
+    };
+    match foundation::classify(path, before_text, after_text) {
         Ok(()) => declarations.push(path.to_owned()),
         Err(error) if strict_config => return adapter(Err(error)),
         Err(_) => skipped.push(SkippedFile {
@@ -670,10 +681,14 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             }
             continue;
         }
-        let before = source(&change.path, change.before.as_deref())?;
         if path.extension().is_none_or(|ext| ext != "rs") {
-            let after = source(path, change.after.as_deref())?;
-            classify_non_rust_change(path, before, after, &mut declarations, &mut skipped)?;
+            classify_non_rust_change(
+                path,
+                change.before.as_deref(),
+                change.after.as_deref(),
+                &mut declarations,
+                &mut skipped,
+            )?;
             continue;
         }
         let target = match resolve_rust_target(root, path, comparison, project, &mut skipped) {
@@ -684,6 +699,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
                 return Err(target_error);
             }
         };
+        let before = source(&change.path, change.before.as_deref())?;
         let after = checked_rust_source(change)?;
         let result = adapter(selection::select_source(
             root,

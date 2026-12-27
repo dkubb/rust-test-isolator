@@ -1506,6 +1506,7 @@ pub(super) fn skips_non_production_diff_files() -> Result<()> {
         "pub struct DriftedNonProd;\n#[test] fn end_to_end_v2() {}\n",
     )?;
     fs::write(root.join("docs/notes.md"), "# Updated Notes\n")?;
+    fs::write(root.join("tests/fixtures/binary.bin"), b"\x89PNG\xff")?;
     let historical_with_non_prod_drift = run(Some("HEAD"), Ok(root.clone()), &tools);
     ensure!(
         historical_with_non_prod_drift["status"] == "passed"
@@ -1520,7 +1521,7 @@ pub(super) fn skips_non_production_diff_files() -> Result<()> {
             && non_prod_only["scope"] == json!([])
             && non_prod_only["skipped"]
                 .as_array()
-                .is_some_and(|rows| rows.len() == 2),
+                .is_some_and(|rows| rows.len() == 3),
         "{non_prod_only}"
     );
 
