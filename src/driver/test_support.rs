@@ -1535,3 +1535,56 @@ pub(super) fn skips_non_production_diff_files() -> Result<()> {
     );
     Ok(())
 }
+
+/// Record explicit zero-mutant evidence and pass cleanly when a selected trivial function has no mutants.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn zero_mutant_function() -> Result<()> {
+    use super::{Request, verify};
+
+    let tools = Verification {
+        inventory: |_| Ok(Vec::new()),
+        foundation: |_, _| Err("unexpected declaration verification".into()),
+        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected empty evaluation")),
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn noop() {}\n")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let report = verify(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "noop",
+        },
+        Ok(root),
+        &tools,
+    );
+    ensure!(
+        report["status"] == "passed"
+            && report["mutants"] == json!([])
+            && report["zero_mutant_functions"]
+                == json!([{
+                    "function": "noop",
+                    "file": "src/lib.rs",
+                    "reason": "no viable mutation sites",
+                }]),
+        "{report}"
+    );
+    let journal = Path::new(report["events"].as_str().context("missing event path")?)
+        .parent()
+        .context("missing journal root")?;
+    ensure!(Journal::replay(journal)? == Some(report));
+    Ok(())
+}

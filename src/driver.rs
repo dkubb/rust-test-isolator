@@ -181,6 +181,7 @@ fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
         if let Some(fields) = report.as_object_mut() {
             let _removed_coverage = fields.remove("coverage");
             let _removed_skipped = fields.remove("skipped");
+            let _removed_zero_mutants = fields.remove("zero_mutant_functions");
         }
     }
     report["status"] = json!(if superseded {
@@ -912,14 +913,21 @@ struct Planned {
     requires_lint: bool,
 }
 
+/// Planned mutations alongside selected functions that yielded no viable mutation sites.
+struct MutationPlan {
+    /// Selected mutations keyed by candidate ID.
+    plan: BTreeMap<MutantId, Planned>,
+    /// Selected functions whose spans yielded zero viable mutation sites.
+    zero_mutants: Vec<Value>,
+}
+
 /// Attach each native mutation to its unique changed function in the actual checkout.
 fn challenges(
     scope: &Scope,
     project: &Value,
     candidates: &[Candidate],
     changes: &[Change],
-    allow_zero_mutants: bool,
-) -> Result<BTreeMap<MutantId, Planned>> {
+) -> Result<MutationPlan> {
     let working_files: BTreeMap<_, _> = changes
         .iter()
         .map(|change| (change.path.as_path(), change.working.as_deref()))
@@ -949,6 +957,7 @@ fn challenges(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut plan = BTreeMap::new();
+    let mut zero_mutants = Vec::new();
     for owner in &scope.owners {
         let function = &owner.function;
         let verus_verified = function.verus && package_verifies(project, &owner.target.package)?;
@@ -979,14 +988,15 @@ fn challenges(
             );
             found = true;
         }
-        ensure!(
-            found || allow_zero_mutants,
-            "zero mutants for selected function {} ({})",
-            function.identity,
-            function.file.display()
-        );
+        if !found {
+            zero_mutants.push(json!({
+                "function": function.identity,
+                "file": function.file,
+                "reason": "no viable mutation sites",
+            }));
+        }
     }
-    Ok(plan)
+    Ok(MutationPlan { plan, zero_mutants })
 }
 
 /// Resolve a mutation explicitly selected by a change to the equivalence policy.
@@ -1297,6 +1307,62 @@ fn run_coverage(
     coverage::run(checkout, cargo_target(project)?, &items, journal)
 }
 
+/// Plan and evaluate mutations for the resolved scope, handling zero-mutant functions cleanly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mutation orchestration binds checkout, metadata, scope, policy change, run dir, journal, tools, and report"
+)]
+fn run_mutations(
+    checkout: &Checkout,
+    project: &Value,
+    scope: &Scope,
+    changes: &[Change],
+    policy_change: Option<&Change>,
+    dir: &Path,
+    journal: &Journal,
+    tools: &Verification,
+    report: &mut Value,
+) -> Result<()> {
+    let inventory = (tools.inventory)(checkout)?;
+    let MutationPlan {
+        mut plan,
+        zero_mutants,
+    } = challenges(scope, project, &inventory, changes)?;
+    if !zero_mutants.is_empty() {
+        report["zero_mutant_functions"] = json!(zero_mutants);
+        journal.record(
+            "zero_mutant_functions",
+            None,
+            &report["zero_mutant_functions"],
+        )?;
+    }
+    if let Some(change) = policy_change {
+        include_policy(
+            checkout,
+            change,
+            project,
+            &inventory,
+            &mut plan,
+            &mut report["scope"],
+            journal,
+        )?;
+    }
+    if plan.is_empty() {
+        report["status"] = json!("passed");
+        return Ok(());
+    }
+    let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
+    let mut observations = Vec::new();
+    let completion = (tools.evaluate)(
+        checkout,
+        cargo_target(project)?,
+        dir,
+        &selected,
+        &mut observations,
+    );
+    results(plan, observations, completion, report)
+}
+
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::indexing_slicing,
@@ -1383,30 +1449,17 @@ fn assess(
             return Ok(());
         }
     }
-    let inventory = (tools.inventory)(checkout)?;
-    let allow_zero = matches!(request, Request::AllFunctions);
-    let mut plan = challenges(&scope, project, &inventory, changes, allow_zero)?;
-    if let Some(change) = policy_change {
-        include_policy(
-            checkout,
-            change,
-            project,
-            &inventory,
-            &mut plan,
-            &mut report["scope"],
-            journal,
-        )?;
-    }
-    let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
-    let mut observations = Vec::new();
-    let completion = (tools.evaluate)(
+    run_mutations(
         checkout,
-        cargo_target(project)?,
+        project,
+        &scope,
+        changes,
+        policy_change,
         dir,
-        &selected,
-        &mut observations,
-    );
-    results(plan, observations, completion, report)
+        journal,
+        tools,
+        report,
+    )
 }
 
 #[cfg(test)]
@@ -1646,6 +1699,11 @@ mod tests {
         #[test]
         fn skips_non_production_diff_files_and_rejects_src_orphans() -> Result<()> {
             test_support::skips_non_production_diff_files()
+        }
+
+        #[test]
+        fn passes_with_explicit_evidence_when_selected_function_has_zero_mutants() -> Result<()> {
+            test_support::zero_mutant_function()
         }
 
         #[test]

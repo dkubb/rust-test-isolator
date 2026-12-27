@@ -171,6 +171,17 @@ fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
             }
         }
     }
+    if let Some(rows) = report["zero_mutant_functions"].as_array() {
+        for row in rows {
+            writeln!(
+                out,
+                "zero-mutants {} ({}): {}",
+                row["function"].as_str().unwrap_or("unknown"),
+                row["file"].as_str().unwrap_or("unknown"),
+                row["reason"].as_str().unwrap_or("no viable mutation sites"),
+            )?;
+        }
+    }
     if let Some(rows) = report["mutants"].as_array() {
         for row in rows {
             write!(

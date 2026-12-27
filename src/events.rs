@@ -415,6 +415,40 @@ fn has_valid_skipped(fields: &serde_json::Map<String, Value>) -> io::Result<bool
     Ok(!items.is_empty())
 }
 
+/// Validate optional `zero_mutant_functions` entries and report whether any are present.
+#[expect(
+    clippy::single_call_fn,
+    reason = "isolate optional zero-mutant validation from report checking"
+)]
+fn has_valid_zero_mutants(fields: &serde_json::Map<String, Value>) -> io::Result<bool> {
+    let Some(entry) = fields.get("zero_mutant_functions") else {
+        return Ok(false);
+    };
+    let items = entry
+        .as_array()
+        .ok_or_else(|| invalid("zero_mutant_functions must be an array"))?;
+    for item in items {
+        if item
+            .get("function")
+            .and_then(Value::as_str)
+            .is_none_or(|name| name.trim().is_empty())
+            || item
+                .get("file")
+                .and_then(Value::as_str)
+                .is_none_or(|file| file.trim().is_empty())
+            || item
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(invalid(
+                "zero_mutant_functions entry requires nonblank function, file, and reason",
+            ));
+        }
+    }
+    Ok(!items.is_empty())
+}
+
 /// Validate the source-independent check names shared by receipts and terminal reports.
 fn foundation_checks(value: &Value) -> io::Result<&[Value]> {
     let checks = value
@@ -720,7 +754,13 @@ impl Journal {
         };
         let has_coverage = coverage_rows.is_some_and(|items| !items.is_empty());
         let has_skipped = has_valid_skipped(fields)?;
-        let mut summary = if rows.is_empty() && checks.is_empty() && !has_coverage && !has_skipped {
+        let has_zero_mutants = has_valid_zero_mutants(fields)?;
+        let mut summary = if rows.is_empty()
+            && checks.is_empty()
+            && !has_coverage
+            && !has_skipped
+            && !has_zero_mutants
+        {
             EvidenceSummary::Empty
         } else {
             EvidenceSummary::Closed
