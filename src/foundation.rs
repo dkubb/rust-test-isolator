@@ -222,7 +222,17 @@ impl<'ast> Visit<'ast> for Declaration {
     }
 
     fn visit_type_array(&mut self, i: &'ast verus_syn::TypeArray) {
-        self.unsupported |= !matches!(&i.len, Expr::Lit(length) if length.attrs.is_empty() && matches!(&length.lit, Lit::Int(_)));
+        let valid_length = matches!(
+            &i.len,
+            Expr::Lit(length) if length.attrs.is_empty() && matches!(&length.lit, Lit::Int(_))
+        ) || matches!(
+            &i.len,
+            Expr::Path(path)
+                if path.attrs.is_empty()
+                    && path.qself.is_none()
+                    && path.path.get_ident().is_some()
+        );
+        self.unsupported |= !valid_length;
         self.visit_type(&i.elem);
     }
 }
@@ -4204,7 +4214,11 @@ mod tests {
             let eligible = |text| {
                 covered_impl_header(&verus_syn::parse_str(text).expect("valid source header"))
             };
-            for header in ["impl Value {}", "impl Contract for Value {}"] {
+            for header in [
+                "impl Value {}",
+                "impl Contract for Value {}",
+                "impl<T, const N: usize> Contract for [T; N] {}",
+            ] {
                 assert!(eligible(header), "{header}");
             }
             for header in [
@@ -4215,6 +4229,7 @@ mod tests {
                 "default impl Value {}",
                 "#[cfg(any())] impl Value {}",
                 "impl Value<{input()}> {}",
+                "impl<T> Contract for [T; input()] {}",
             ] {
                 assert!(!eligible(header), "{header}");
             }
@@ -4452,12 +4467,15 @@ mod proptests {
                 let allowed = |text: &str| super::super::covered_impl_header(&verus_syn::parse_str(text).expect("valid generated header"));
                 let plain = format!("impl {name} {{}}");
                 let positive = format!("impl Contract for {name} {{}}");
+                let const_array = format!("impl<const N: usize> Contract for [{name}; N] {{}}");
                 prop_assert!(allowed(&plain));
                 prop_assert!(allowed(&positive));
+                prop_assert!(allowed(&const_array));
                 for forbidden in [format!("impl {name} {{ const N:u8=1; }}"),
                     format!("unsafe impl Contract for {name} {{}}"), format!("impl !Contract for {name} {{}}"),
                     format!("default impl {name} {{}}"), format!("const impl {name} {{}}"),
-                    format!("#[custom] impl {name} {{}}"), format!("impl {name}<{{call()}}> {{}}")]{
+                    format!("#[custom] impl {name} {{}}"), format!("impl {name}<{{call()}}> {{}}"),
+                    format!("impl Contract for [{name}; call()] {{}}")]{
                     prop_assert!(!allowed(&forbidden), "{}", forbidden);
                 }
             }
