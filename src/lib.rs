@@ -194,6 +194,10 @@ verin::verus! {
         }
 
         /// Enforce `start < end`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
         const fn check_nonempty(start: &usize, end: &usize) -> (out: bool)
             ensures
                 out == Self::spec_nonempty(*start, *end),
@@ -220,24 +224,6 @@ verin::verus! {
             Self::try_new(start, end).ok()
         }
 
-        /// Accept exactly a nonempty edit whose advertised original has the same byte length.
-        #[inline]
-        pub(crate) fn new_for_original(start: usize, end: usize, width: usize) -> (result: Option<Self>)
-            ensures
-                match result {
-                    Some(span) => span.bounds() == (start as vstd::prelude::int, end as vstd::prelude::int)
-                        && vstd::prelude::SpecOrd::spec_lt(start, end)
-                        && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int,
-                    None => !(vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecSub::spec_sub(end as vstd::prelude::int, start as vstd::prelude::int) == width as vstd::prelude::int),
-                },
-        {
-            if matches!(end.checked_sub(start), Some(actual) if actual == width) {
-                Self::new(start, end)
-            } else {
-                None
-            }
-        }
-
         /// Return the half-open byte range covered by this edit.
         #[inline]
         #[must_use]
@@ -253,6 +239,10 @@ verin::verus! {
         }
 
         /// Enforce `start < end`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
         const fn check_nonempty(start: &usize, end: &usize) -> (out: bool)
             ensures
                 out == Self::spec_nonempty(*start, *end),
