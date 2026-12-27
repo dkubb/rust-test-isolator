@@ -30,8 +30,9 @@ use crate::selection::{self, Function, Target};
 use crate::workspace::{
     TargetKind, all_production_targets_at,
     graph::{
-        is_non_workspace_manifest, non_production_rust_reason, normalize_relative,
-        testable_target_sources, workspace_member_packages, workspace_relative,
+        ExternalTestTargets, external_test_targets, is_non_workspace_manifest,
+        non_production_rust_reason, normalize_relative, testable_target_sources,
+        workspace_member_packages, workspace_relative,
     },
 };
 use crate::{contains_edit, foundation};
@@ -1325,6 +1326,16 @@ fn run_coverage(
     options: Options,
     journal: &Journal,
 ) -> Result<coverage::Summary> {
+    let mut external_by_package: BTreeMap<&str, ExternalTestTargets> = BTreeMap::new();
+    for owner in &scope.owners {
+        if owner.target.kind != TargetKind::Bin {
+            let pkg = owner.target.package.as_str();
+            if let Entry::Vacant(entry) = external_by_package.entry(pkg) {
+                let targets = adapter(external_test_targets(project, pkg))?;
+                let _inserted = entry.insert(targets);
+            }
+        }
+    }
     let items: Vec<TargetItem<'_>> = scope
         .owners
         .iter()
@@ -1335,7 +1346,12 @@ fn run_coverage(
                     owner.function.file.display()
                 )
             })?;
+            let external = (owner.target.kind != TargetKind::Bin)
+                .then(|| external_by_package.get(owner.target.package.as_str()))
+                .flatten();
             Ok(TargetItem {
+                external_property_target: external.and_then(|ext| ext.property.as_deref()),
+                external_unit_target: external.and_then(|ext| ext.unit.as_deref()),
                 file: owner.function.file.as_path(),
                 identity: owner.function.identity.as_str(),
                 package: owner.target.package.as_str(),

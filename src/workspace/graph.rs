@@ -61,6 +61,19 @@ enum TargetEligibility {
     TestsDisabled,
 }
 
+/// Optional external `[[test]]` unit and property targets declared by a library package.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared across driver, coverage, and mutation harness modules"
+)]
+pub(crate) struct ExternalTestTargets {
+    /// Active `[[test]]` target named `"property"` (for example `tests/property.rs`).
+    pub property: Option<String>,
+    /// Active `[[test]]` target named `"unit"` (for example `tests/unit.rs`).
+    pub unit: Option<String>,
+}
+
 /// Physical source and its logical module path from a particular target root.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[expect(
@@ -597,6 +610,87 @@ where
     }
 
     Ok(None)
+}
+
+/// Discover active external `[[test]]` `"unit"` and `"property"` targets for a workspace package.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver target resolution"
+)]
+pub(crate) fn external_test_targets(
+    metadata: &Value,
+    package_name: &str,
+) -> Result<ExternalTestTargets, String> {
+    let mut found = ExternalTestTargets::default();
+    let Some(package) = workspace_member_packages(metadata)?
+        .into_iter()
+        .find(|pkg| pkg.get("name").and_then(Value::as_str) == Some(package_name))
+    else {
+        return Ok(found);
+    };
+    let default_features = default_package_features(package)?;
+    let targets = package["targets"]
+        .as_array()
+        .ok_or("invalid Cargo metadata targets")?;
+    for target in targets {
+        let is_integration_test = target["kind"]
+            .as_array()
+            .ok_or("invalid Cargo metadata kind")?
+            .iter()
+            .any(|kind| kind.as_str() == Some("test"));
+        if !is_integration_test {
+            continue;
+        }
+        if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
+            continue;
+        }
+        let name = field(target, "name")?;
+        if name == "unit" {
+            found.unit = Some(name.to_owned());
+        } else if name == "property" {
+            found.property = Some(name.to_owned());
+        } else {
+            // Other integration test targets are not RTI unit/property suites.
+        }
+    }
+    Ok(found)
+}
+
+/// Expand inline `<mod>::<suite>::<owner>::` prefixes to also match `<mod>::<owner>::` in external `[[test]]` binaries.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared between coverage and mutation harness test matching"
+)]
+pub(crate) fn external_suite_prefixes(prefixes: &[String], suite_segment: &str) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for prefix in prefixes {
+        if !expanded.contains(prefix) {
+            expanded.push(prefix.clone());
+        }
+        let segments: Vec<&str> = prefix
+            .trim_end_matches("::")
+            .split("::")
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if let Some(pos) = segments
+            .iter()
+            .position(|&segment| segment == suite_segment)
+        {
+            let mut stripped = Vec::with_capacity(segments.len());
+            for (index, &segment) in segments.iter().enumerate() {
+                if index != pos {
+                    stripped.push(segment);
+                }
+            }
+            if !stripped.is_empty() {
+                let candidate = format!("{}::", stripped.join("::"));
+                if !expanded.contains(&candidate) {
+                    expanded.push(candidate);
+                }
+            }
+        }
+    }
+    expanded
 }
 
 /// Return normalized workspace-relative root paths of testable library and binary targets in `package`.

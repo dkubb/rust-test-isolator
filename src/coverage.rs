@@ -16,7 +16,7 @@
 extern crate alloc;
 
 use crate::checkout::Checkout;
-use crate::workspace::TargetKind;
+use crate::workspace::{TargetKind, graph::external_suite_prefixes};
 use crate::{FunctionSpan, Journal};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
@@ -47,6 +47,10 @@ const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
     reason = "shared with the sibling driver module"
 )]
 pub(crate) struct TargetItem<'item> {
+    /// Optional external `[[test]]` target supplying black-box property tests.
+    pub external_property_target: Option<&'item str>,
+    /// Optional external `[[test]]` target supplying black-box unit tests.
+    pub external_unit_target: Option<&'item str>,
     /// Workspace-relative source file.
     pub file: &'item Path,
     /// Full source-level identity.
@@ -272,14 +276,22 @@ fn list_instrumented_tests(
     Ok(tests)
 }
 
+/// Which Cargo test target produces an instrumented executable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BinarySpec<'spec> {
+    /// Standalone external `[[test]]` binary (for example `tests/unit.rs` or `tests/property.rs`).
+    ExternalTest(&'spec str),
+    /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
+    Production(TargetKind, &'spec str),
+}
+
 /// Compile one Cargo test target with LLVM source-based branch coverage enabled.
 fn build_instrumented(
     checkout: &Checkout,
     cov_target: &Path,
     tools: &LlvmTools,
     package: &str,
-    target_kind: TargetKind,
-    target_name: &str,
+    spec: BinarySpec<'_>,
 ) -> Result<InstrumentedBinary> {
     let root = checkout.root();
     let mut command = Command::new("cargo");
@@ -300,19 +312,20 @@ fn build_instrumented(
             "--package",
             package,
         ]);
-    match target_kind {
-        TargetKind::Bin => {
-            command.args(["--bin", target_name]);
+    let (target_name, expected_kind) = match spec {
+        BinarySpec::ExternalTest(test_name) => {
+            command.args(["--test", test_name]);
+            (test_name, "test")
         }
-        TargetKind::Cdylib
-        | TargetKind::Dylib
-        | TargetKind::Lib
-        | TargetKind::ProcMacro
-        | TargetKind::Rlib
-        | TargetKind::Staticlib => {
+        BinarySpec::Production(TargetKind::Bin, name) => {
+            command.args(["--bin", name]);
+            (name, TargetKind::Bin.as_str())
+        }
+        BinarySpec::Production(kind, name) => {
             command.arg("--lib");
+            (name, kind.as_str())
         }
-    }
+    };
     let output = checkout
         .run(&mut command, &[])
         .map_err(anyhow::Error::msg)?;
@@ -341,7 +354,7 @@ fn build_instrumented(
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == target_kind.as_str()))
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind))
             && record.get("executable").and_then(Value::as_str).is_some()
     });
     let artifact = artifacts.next().with_context(|| {
@@ -461,7 +474,7 @@ fn export_profile_json(
     tools: &LlvmTools,
     profraws: &[&Path],
     profdata: &Path,
-    binary: &Path,
+    binaries: &[&Path],
     abs_file: &Path,
 ) -> Result<Value> {
     let mut merge = Command::new(&tools.profdata);
@@ -476,12 +489,19 @@ fn export_profile_json(
         "llvm-profdata merge failed: {}",
         diagnostic(&merge_out)
     );
-    let export_out = Command::new(&tools.cov)
+    let (primary, extras) = binaries
+        .split_first()
+        .context("missing instrumented binary for llvm-cov export")?;
+    let mut export = Command::new(&tools.cov);
+    export
         .args(["export", "--format=text", "--instr-profile"])
         .arg(profdata)
-        .arg(binary)
-        .arg(abs_file)
-        .output()?;
+        .arg(primary);
+    for extra in extras {
+        export.arg("--object").arg(extra);
+    }
+    export.arg(abs_file);
+    let export_out = export.output()?;
     ensure!(
         export_out.status.success(),
         "llvm-cov export failed for {}: {}",
@@ -795,6 +815,27 @@ impl ClientMetrics {
 /// Cache key identifying one public client's test prefixes within one file and target.
 type ClientKey = (String, TargetKind, String, PathBuf, String, String);
 
+/// Resolve which binary and test names own one suite (`tests` or `proptests`) for a client.
+fn resolve_suite_binary<'bin>(
+    production: &'bin InstrumentedBinary,
+    external: Option<&'bin InstrumentedBinary>,
+    prefix: &str,
+    suite_segment: &str,
+) -> (&'bin InstrumentedBinary, Vec<String>) {
+    let inline_tests = matching_tests(&production.tests, &[prefix.to_owned()]);
+    if !inline_tests.is_empty() {
+        return (production, inline_tests);
+    }
+    if let Some(ext_binary) = external {
+        let prefixes = external_suite_prefixes(&[prefix.to_owned()], suite_segment);
+        let ext_tests = matching_tests(&ext_binary.tests, &prefixes);
+        if !ext_tests.is_empty() {
+            return (ext_binary, ext_tests);
+        }
+    }
+    (production, Vec::new())
+}
+
 /// Measure unit, property, and combined metrics for one public client and release intermediate files.
 #[expect(
     clippy::too_many_arguments,
@@ -804,26 +845,30 @@ fn measure_client(
     cov_work: &Path,
     tools: &LlvmTools,
     binary: &InstrumentedBinary,
+    external_unit: Option<&InstrumentedBinary>,
+    external_property: Option<&InstrumentedBinary>,
     id: usize,
     abs_file: &Path,
     spans: &[(usize, usize)],
     unit_prefix: &str,
     prop_prefix: &str,
 ) -> Result<ClientMetrics> {
-    let unit_tests = matching_tests(&binary.tests, &[unit_prefix.to_owned()]);
-    let prop_tests = matching_tests(&binary.tests, &[prop_prefix.to_owned()]);
+    let (unit_binary, unit_tests) =
+        resolve_suite_binary(binary, external_unit, unit_prefix, "tests");
+    let (prop_binary, prop_tests) =
+        resolve_suite_binary(binary, external_property, prop_prefix, "proptests");
 
     let unit_raw = cov_work.join(format!("client-{id}.unit.profraw"));
     let unit_data = cov_work.join(format!("client-{id}.unit.profdata"));
     let unit_metrics = if unit_tests.is_empty() {
         None
     } else {
-        run_suite_profile(binary, &unit_tests, &unit_raw)?;
+        run_suite_profile(unit_binary, &unit_tests, &unit_raw)?;
         let export = export_profile_json(
             tools,
             &[unit_raw.as_path()],
             &unit_data,
-            &binary.path,
+            &[unit_binary.path.as_path()],
             abs_file,
         )?;
         let _removed = fs::remove_file(&unit_data);
@@ -835,12 +880,12 @@ fn measure_client(
     let prop_metrics = if prop_tests.is_empty() {
         None
     } else {
-        run_suite_profile(binary, &prop_tests, &prop_raw)?;
+        run_suite_profile(prop_binary, &prop_tests, &prop_raw)?;
         let export = export_profile_json(
             tools,
             &[prop_raw.as_path()],
             &prop_data,
-            &binary.path,
+            &[prop_binary.path.as_path()],
             abs_file,
         )?;
         let _removed = fs::remove_file(&prop_data);
@@ -848,11 +893,16 @@ fn measure_client(
     };
 
     let mut combined_raws: Vec<&Path> = Vec::new();
+    let mut combined_bins: Vec<&Path> = Vec::new();
     if unit_metrics.is_some() {
         combined_raws.push(unit_raw.as_path());
+        combined_bins.push(unit_binary.path.as_path());
     }
     if prop_metrics.is_some() {
         combined_raws.push(prop_raw.as_path());
+        if !combined_bins.contains(&prop_binary.path.as_path()) {
+            combined_bins.push(prop_binary.path.as_path());
+        }
     }
     let combined_metrics = if combined_raws.is_empty() {
         None
@@ -862,7 +912,7 @@ fn measure_client(
             tools,
             &combined_raws,
             &combined_data,
-            &binary.path,
+            &combined_bins,
             abs_file,
         )?;
         let _removed = fs::remove_file(&combined_data);
@@ -912,23 +962,26 @@ fn index_file_spans(root: &Path, items: &[TargetItem<'_>]) -> FileSpanIndex {
     }
 }
 
-/// Collect and execute all unique public-client coverage measurements in parallel.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "worker scheduler binds workspace paths, tools, binaries, spans, items, jobs, and fail-fast"
-)]
-fn populate_client_cache(
+/// Scheduled coverage work item for one unique public client.
+struct ClientJob {
+    /// Optional external `[[test]]` target name for property tests.
+    external_property: Option<String>,
+    /// Optional external `[[test]]` target name for unit tests.
+    external_unit: Option<String>,
+    /// Cache key identifying this client.
+    key: ClientKey,
+    /// Span slot for public fail-fast checking.
+    public_slot: Option<usize>,
+}
+
+/// Deduplicate all public-client coverage jobs across selected items.
+fn collect_client_jobs(
     root: &Path,
-    cov_work: &Path,
-    tools: &LlvmTools,
-    binaries: &BTreeMap<(&str, TargetKind, &str), InstrumentedBinary>,
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
-    max_workers: Option<NonZeroUsize>,
-    fail_fast: bool,
-) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
+) -> Vec<ClientJob> {
     let mut seen = BTreeSet::new();
-    let mut jobs: Vec<(ClientKey, Option<usize>)> = Vec::new();
+    let mut jobs: Vec<ClientJob> = Vec::new();
     for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
         let abs_file = root.join(item.file);
         if item.public {
@@ -941,7 +994,12 @@ fn populate_client_cache(
                 item.property_prefixes.first().cloned().unwrap_or_default(),
             );
             if seen.insert(key.clone()) {
-                jobs.push((key, Some(slot)));
+                jobs.push(ClientJob {
+                    external_property: item.external_property_target.map(str::to_owned),
+                    external_unit: item.external_unit_target.map(str::to_owned),
+                    key,
+                    public_slot: Some(slot),
+                });
             }
         } else {
             for (unit_prefix, prop_prefix) in
@@ -956,11 +1014,35 @@ fn populate_client_cache(
                     prop_prefix.clone(),
                 );
                 if seen.insert(key.clone()) {
-                    jobs.push((key, None));
+                    jobs.push(ClientJob {
+                        external_property: item.external_property_target.map(str::to_owned),
+                        external_unit: item.external_unit_target.map(str::to_owned),
+                        key,
+                        public_slot: None,
+                    });
                 }
             }
         }
     }
+    jobs
+}
+
+/// Collect and execute all unique public-client coverage measurements in parallel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker scheduler binds workspace paths, tools, binaries, spans, items, jobs, and fail-fast"
+)]
+fn populate_client_cache(
+    root: &Path,
+    cov_work: &Path,
+    tools: &LlvmTools,
+    binaries: &BTreeMap<(&str, BinarySpec<'_>), InstrumentedBinary>,
+    span_index: &FileSpanIndex,
+    items: &[TargetItem<'_>],
+    max_workers: Option<NonZeroUsize>,
+    fail_fast: bool,
+) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
+    let jobs = collect_client_jobs(root, span_index, items);
     let workers = max_workers
         .map_or_else(
             || thread::available_parallelism().map_or(1, NonZeroUsize::get),
@@ -979,23 +1061,41 @@ fn populate_client_cache(
                         break;
                     }
                     let index = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = jobs.get(index) else {
+                    let Some(job) = jobs.get(index) else {
                         break;
                     };
-                    let key = &entry.0;
-                    let bin_key = (key.0.as_str(), key.1, key.2.as_str());
+                    let key = &job.key;
+                    let bin_key = (
+                        key.0.as_str(),
+                        BinarySpec::Production(key.1, key.2.as_str()),
+                    );
                     let binary = binaries
                         .get(&bin_key)
                         .context("missing instrumented binary for coverage client")?;
+                    let external_unit = job.external_unit.as_deref().and_then(|name| {
+                        binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                    });
+                    let external_property = job.external_property.as_deref().and_then(|name| {
+                        binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                    });
                     let spans = span_index
                         .by_file
                         .get(&key.3)
                         .map_or(&[][..], Vec::as_slice);
                     let metrics = measure_client(
-                        cov_work, tools, binary, index, &key.3, spans, &key.4, &key.5,
+                        cov_work,
+                        tools,
+                        binary,
+                        external_unit,
+                        external_property,
+                        index,
+                        &key.3,
+                        spans,
+                        &key.4,
+                        &key.5,
                     )?;
                     if fail_fast
-                        && let Some(slot) = entry.1
+                        && let Some(slot) = job.public_slot
                         && !metrics.slot_covered(slot)
                     {
                         stopped.store(true, Ordering::Relaxed);
@@ -1217,19 +1317,27 @@ pub(crate) fn run(
     fs::create_dir_all(&cov_target)?;
     let cov_work = tempfile::tempdir()?;
 
-    let mut binaries: BTreeMap<(&str, TargetKind, &str), InstrumentedBinary> = BTreeMap::new();
+    let mut binaries: BTreeMap<(&str, BinarySpec<'_>), InstrumentedBinary> = BTreeMap::new();
     for item in items {
-        let key = (item.package, item.target_kind, item.target_name);
-        if let Entry::Vacant(entry) = binaries.entry(key) {
-            let built = build_instrumented(
-                checkout,
-                &cov_target,
-                &tools,
-                item.package,
-                item.target_kind,
-                item.target_name,
-            )?;
+        let prod_key = (
+            item.package,
+            BinarySpec::Production(item.target_kind, item.target_name),
+        );
+        if let Entry::Vacant(entry) = binaries.entry(prod_key) {
+            let built =
+                build_instrumented(checkout, &cov_target, &tools, item.package, prod_key.1)?;
             entry.insert(built);
+        }
+        for ext_name in [item.external_unit_target, item.external_property_target]
+            .into_iter()
+            .flatten()
+        {
+            let ext_key = (item.package, BinarySpec::ExternalTest(ext_name));
+            if let Entry::Vacant(entry) = binaries.entry(ext_key) {
+                let built =
+                    build_instrumented(checkout, &cov_target, &tools, item.package, ext_key.1)?;
+                entry.insert(built);
+            }
         }
     }
 
@@ -1377,6 +1485,10 @@ mod test_support {
 
     /// Build a minimal committed Cargo crate with a public function, a private helper,
     /// an untested public function, and optional failing/missing branches.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture sets up a real Git + Cargo crate and verifies three coverage items"
+    )]
     pub(super) fn check_end_to_end(include_branch_value: i32) {
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path();
@@ -1426,6 +1538,8 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let items = vec![
             TargetItem {
+                external_property_target: None,
+                external_unit_target: None,
                 file: Path::new("src/lib.rs"),
                 identity: "covered",
                 package: "cov_fixture",
@@ -1438,6 +1552,8 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 unit_prefixes: &unit_prefixes,
             },
             TargetItem {
+                external_property_target: None,
+                external_unit_target: None,
                 file: Path::new("src/lib.rs"),
                 identity: "uncovered",
                 package: "cov_fixture",
@@ -1450,6 +1566,8 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 unit_prefixes: &missing_unit,
             },
             TargetItem {
+                external_property_target: None,
+                external_unit_target: None,
                 file: Path::new("src/lib.rs"),
                 identity: "helper",
                 package: "cov_fixture",
@@ -1484,6 +1602,91 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         assert_eq!(summary.rows[1]["passed"], false);
         assert_eq!(summary.rows[2]["function"], "helper");
         assert_eq!(summary.rows[2]["passed"], true);
+    }
+
+    /// Build a library crate with zero `#[cfg(test)]` in `src/` and standalone external
+    /// `tests/unit.rs` + `tests/property.rs` binaries, verifying full 4-axis coverage.
+    pub(super) fn check_external_blackbox_targets() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::create_dir_all(root.join("tests/unit")).expect("tests/unit dir");
+        fs::create_dir_all(root.join("tests/property")).expect("tests/property dir");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"ext_cov\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            root.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"ext_cov\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.lock");
+        fs::write(root.join("src/lib.rs"), "pub mod ops;\n").expect("src/lib.rs");
+        let ops_source = "pub fn clamp_pos(x: i32) -> i32 {\n    if x > 0 { x } else { 0 }\n}\n";
+        fs::write(root.join("src/ops.rs"), ops_source).expect("src/ops.rs");
+        fs::write(root.join("tests/unit/main.rs"), "mod ops;\n").expect("tests/unit/main.rs");
+        fs::write(
+            root.join("tests/unit/ops.rs"),
+            "mod clamp_pos {\n    #[test]\n    fn covers_both() {\n        assert_eq!(ext_cov::ops::clamp_pos(3), 3);\n        assert_eq!(ext_cov::ops::clamp_pos(0), 0);\n    }\n}\n",
+        )
+        .expect("tests/unit/ops.rs");
+        fs::write(root.join("tests/property/main.rs"), "mod ops;\n")
+            .expect("tests/property/main.rs");
+        fs::write(
+            root.join("tests/property/ops.rs"),
+            "mod clamp_pos {\n    #[test]\n    fn prop_covers_both() {\n        assert_eq!(ext_cov::ops::clamp_pos(5), 5);\n        assert_eq!(ext_cov::ops::clamp_pos(-2), 0);\n    }\n}\n",
+        )
+        .expect("tests/property/ops.rs");
+
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            let status = git_command(root).args(args).status().expect("git init");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
+        let unit_prefixes = vec!["ops::tests::clamp_pos::".to_owned()];
+        let prop_prefixes = vec!["ops::proptests::clamp_pos::".to_owned()];
+        let items = vec![TargetItem {
+            external_property_target: Some("property"),
+            external_unit_target: Some("unit"),
+            file: Path::new("src/ops.rs"),
+            identity: "ops::clamp_pos",
+            package: "ext_cov",
+            property_prefixes: &prop_prefixes,
+            public: true,
+            source: ops_source,
+            span: FunctionSpan::new(0, ops_source.len()).unwrap(),
+            target_kind: TargetKind::Lib,
+            target_name: "ext_cov",
+            unit_prefixes: &unit_prefixes,
+        }];
+
+        let run_dir = root.join("target/rti/run-ext");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let summary = run(
+            &checkout,
+            &root.join("target"),
+            &items,
+            None,
+            false,
+            &journal,
+        )
+        .expect("external coverage run");
+
+        assert!(summary.all_passed, "{summary:?}");
+        assert_eq!(summary.rows.len(), 1);
+        assert_eq!(summary.rows[0]["passed"], true);
+        assert_eq!(summary.rows[0]["combined_passed"], true);
+        assert_eq!(summary.rows[0]["unit"]["covered"], true);
+        assert_eq!(summary.rows[0]["property"]["covered"], true);
     }
 }
 
@@ -1682,11 +1885,16 @@ mod tests {
     }
 
     mod run {
-        use super::super::test_support::check_end_to_end;
+        use super::super::test_support::{check_end_to_end, check_external_blackbox_targets};
 
         #[test]
         fn measures_public_private_and_uncovered_functions() {
             check_end_to_end(7);
+        }
+
+        #[test]
+        fn measures_external_blackbox_unit_and_property_test_targets() {
+            check_external_blackbox_targets();
         }
     }
 }
