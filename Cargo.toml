@@ -22,7 +22,7 @@ anyhow = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "visit-mut"] }
-toml = "0.8"
+toml = "1.2"
 verus_syn = { version = "=0.0.0-2026-12-06-0432", features = ["full", "visit", "visit-mut"] }
 ctrlc = { version = "3", features = ["termination"] }
 notify = "8.2"
