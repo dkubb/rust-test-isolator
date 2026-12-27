@@ -2108,11 +2108,13 @@ where
             .ok_or("Cargo metadata omitted package name")?;
         cargo(
             root,
-            &["verus", "build", "--locked", "-p", name],
+            &["verus", "build", "--locked", "--all-features", "-p", name],
             Some(&target),
             &mut run,
         )?;
-        checks.push(format!("cargo verus build --locked -p {name}"));
+        checks.push(format!(
+            "cargo verus build --locked --all-features -p {name}"
+        ));
     }
     Ok(checks)
 }
@@ -2423,7 +2425,7 @@ mod test_support {
                 "cargo clippy --locked --workspace --all-targets --all-features --message-format=json-render-diagnostics -- -D warnings",
             ),
             String::from("cargo doc --locked --workspace --no-deps"),
-            format!("cargo verus build --locked -p {name}"),
+            format!("cargo verus build --locked --all-features -p {name}"),
         ];
         for (admitted, expected) in [(None, phases.as_slice()), (Some(&project), &phases[1..])] {
             for stop in 0..=expected.len() {
