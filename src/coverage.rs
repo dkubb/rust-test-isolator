@@ -32,7 +32,7 @@ use std::process::{Command, Output};
 use std::thread;
 
 /// Default nightly toolchain providing LLVM branch coverage instrumentation.
-const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-09-03";
+const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 /// Platform environment variable controlling dynamic library lookup for test executables.
 #[cfg(target_os = "macos")]
 const DYNAMIC_LIBRARY_PATH: &str = "DYLD_FALLBACK_LIBRARY_PATH";
