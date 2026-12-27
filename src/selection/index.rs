@@ -793,18 +793,11 @@ fn inactive_under_all_features(attrs: &[Attribute]) -> bool {
 
 /// Detect whether this module invokes a non-Verus macro that prevents binding bare `verus!`.
 fn has_unexpanded_macro(items: &[Item]) -> bool {
+    use crate::foundation::is_known_verus_wrapper_path;
     items.iter().any(|item| {
         matches!(
             item,
-            Item::Macro(mac)
-                if mac.ident.is_none()
-                    && !matches!(
-                        tokens(&mac.mac.path).as_str(),
-                        "verus"
-                            | "r#verus"
-                            | "vstd :: prelude :: verus"
-                            | ":: vstd :: prelude :: verus"
-                    )
+            Item::Macro(mac) if mac.ident.is_none() && !is_known_verus_wrapper_path(&mac.mac.path)
         )
     })
 }
@@ -814,22 +807,20 @@ fn check_unbound_verus_wrapper(
     item: &verus_syn::ItemMacro,
     unexpanded_macro: bool,
 ) -> Result<(), String> {
+    use crate::foundation::is_known_verus_wrapper_path;
     if !item.attrs.is_empty() || item.ident.is_some() {
         return Ok(());
     }
-    let path = tokens(&item.mac.path);
-    if !matches!(
-        path.as_str(),
-        "verus" | "r#verus" | "vstd :: prelude :: verus"
-    ) {
+    if !is_known_verus_wrapper_path(&item.mac.path) {
         return Ok(());
     }
+    let path = tokens(&item.mac.path);
     if let Err(error) = verus_syn::parse2::<verus_syn::File>(item.mac.tokens.clone()) {
         return Err(format!("Verus macro parse failed: {error}"));
     }
     if unexpanded_macro {
         return Err(format!(
-            "unbound Verus wrapper `{path}` alongside an unexpanded macro; qualify as `::vstd::prelude::verus!`"
+            "unbound Verus wrapper `{path}` alongside an unexpanded macro; qualify as `::vstd::prelude::verus!` or `::verin::verus!`"
         ));
     }
     Ok(())

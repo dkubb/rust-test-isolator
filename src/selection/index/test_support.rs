@@ -632,8 +632,10 @@ fn keyword_and_wrapper_rules(owner: &str) {
 
     for bad_wrapper in [
         "use vstd::prelude::*; foreign!(); verus! { pub fn f() {} }",
+        "use verin::verus; foreign!(); verus! { pub fn f() {} }",
         "use vstd::prelude::*; foreign!(); r#verus! { pub fn f() {} }",
         "foreign!(); vstd::prelude::verus! { pub fn f() {} }",
+        "foreign!(); verin::verus! { pub fn f() {} }",
     ] {
         let error = Index::parse(&[], bad_wrapper).expect_err("unbound Verus wrapper must fail");
         assert!(error.contains("unbound Verus wrapper"), "{error}");
@@ -649,10 +651,22 @@ fn keyword_and_wrapper_rules(owner: &str) {
     )
     .expect("safe local macro_rules! does not block bare verus!");
     assert!(local_safe.functions.contains_key("visible"));
-    let qualified = Index::parse(
+    let verin_indexed = Index::parse(
         &[],
-        "foreign!(); ::vstd::prelude::verus! { pub fn visible() {} }",
+        "verin::verus! { pub open spec fn s() -> bool { true } pub fn visible() {} }",
     )
-    .expect("absolute Verus wrapper alongside macro");
-    assert!(qualified.functions.contains_key("visible"));
+    .expect("verin::verus! indexes executable functions and skips spec functions");
+    assert!(verin_indexed.functions.contains_key("visible"));
+    assert!(!verin_indexed.functions.contains_key("s"));
+    for qualified_src in [
+        "foreign!(); ::vstd::prelude::verus! { pub fn visible() {} }",
+        "foreign!(); ::verin::verus! { pub fn visible() {} }",
+    ] {
+        let qualified =
+            Index::parse(&[], qualified_src).expect("absolute Verus wrapper alongside macro");
+        assert!(
+            qualified.functions.contains_key("visible"),
+            "{qualified_src}"
+        );
+    }
 }

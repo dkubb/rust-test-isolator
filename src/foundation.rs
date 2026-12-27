@@ -19,6 +19,19 @@ use verus_syn::{
     Attribute, Expr, File, Item, Lit, Meta, Token, punctuated::Punctuated, visit::Visit,
 };
 
+/// Imported origin of bare `verus!` in the current module scope.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BareVerusImport {
+    /// No recognized `verus!` import is active.
+    None,
+    /// Bare `verus!` is shadowed or ambiguously imported from both `vstd` and `verin`.
+    Shadowed,
+    /// Unambiguously imported from `verin`.
+    Verin,
+    /// Unambiguously imported from `vstd::prelude`.
+    Vstd,
+}
+
 /// A nominal type may also occupy the value namespace through its constructor.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NominalNamespace {
@@ -70,6 +83,60 @@ struct Routing<'source> {
     routed: &'source [&'source Path],
     /// Whether the selected source belongs to the package that will actually run Verus.
     verified: bool,
+}
+
+/// Module-level import and shadow state for `vstd::prelude::verus!` and `verin::verus!`.
+#[derive(Clone, Copy)]
+struct WrapperBindings {
+    /// Resolved origin (or shadow state) of bare `verus!` in this module.
+    bare_import: BareVerusImport,
+    /// Whether `verin` may be shadowed in the module namespace.
+    verin_shadow: bool,
+    /// Whether `vstd` may be shadowed in the module namespace.
+    vstd_shadow: bool,
+}
+
+impl WrapperBindings {
+    /// Update import and crate-shadow state from one `use` item.
+    fn observe_use(&mut self, import: &verus_syn::ItemUse) {
+        let named = import.tree.to_token_stream().to_string();
+        if matches!(
+            named.as_str(),
+            "vstd :: prelude :: verus" | "vstd :: prelude :: *"
+        ) {
+            if import.attrs.is_empty() {
+                self.bare_import = self.bare_import.observe_vstd();
+            }
+        } else if matches!(named.as_str(), "verin :: verus" | "verin :: *") {
+            if import.attrs.is_empty() {
+                self.bare_import = self.bare_import.observe_verin();
+            }
+        } else {
+            self.vstd_shadow |= imports_name(&import.tree, "vstd", false);
+            self.verin_shadow |= imports_name(&import.tree, "verin", false);
+            if imports_name(&import.tree, "verus", false) {
+                self.bare_import = BareVerusImport::Shadowed;
+            }
+        }
+    }
+}
+
+impl BareVerusImport {
+    /// Record an explicit `verin::verus` or `verin::*` import.
+    const fn observe_verin(self) -> Self {
+        match self {
+            Self::None | Self::Verin => Self::Verin,
+            Self::Vstd | Self::Shadowed => Self::Shadowed,
+        }
+    }
+
+    /// Record an explicit `vstd::prelude::verus` or `vstd::prelude::*` import.
+    const fn observe_vstd(self) -> Self {
+        match self {
+            Self::None | Self::Vstd => Self::Vstd,
+            Self::Verin | Self::Shadowed => Self::Shadowed,
+        }
+    }
 }
 
 #[expect(
@@ -484,7 +551,21 @@ fn proxy(declaration: &Item) -> bool {
 /// Unknown macro expansion and explicit shadowing leave an unqualified invocation opaque.
 #[inline]
 pub(crate) fn bind_verus_wrappers(items: &mut [Item]) {
-    bind_wrappers(items, false);
+    bind_wrappers(items, (false, false, false));
+}
+
+/// Recognized Verus macro wrapper path before or after canonical crate binding.
+#[inline]
+pub(crate) fn is_known_verus_wrapper_path(path: &verus_syn::Path) -> bool {
+    matches!(
+        path.to_token_stream().to_string().as_str(),
+        "verus"
+            | "r#verus"
+            | "vstd :: prelude :: verus"
+            | ":: vstd :: prelude :: verus"
+            | "verin :: verus"
+            | ":: verin :: verus"
+    )
 }
 
 /// Determine whether an imported name (or an unknown glob) can hide the expected crate.
@@ -513,27 +594,38 @@ fn imports_name(tree: &verus_syn::UseTree, name: &str, parent_matches: bool) -> 
     clippy::pattern_type_mismatch,
     reason = "only module namespace and macro bindings affect wrapper resolution"
 )]
-fn bind_wrappers(items: &mut [Item], parent_shadow: bool) {
+fn bind_wrappers(items: &mut [Item], parent_shadow: (bool, bool, bool)) {
     use verus_syn::ext::IdentExt as _;
-    let (imported, shadow, crate_shadow) = wrapper_bindings(items, parent_shadow);
+    let bindings = wrapper_bindings(items, parent_shadow);
+    let macro_shadow = bindings.bare_import == BareVerusImport::Shadowed;
+    let child_shadow = (
+        macro_shadow,
+        macro_shadow || bindings.vstd_shadow,
+        macro_shadow || bindings.verin_shadow,
+    );
     for item in items {
         match item {
             Item::Mod(module) => {
                 if let Some((_, nested)) = &mut module.content {
-                    bind_wrappers(nested, shadow || crate_shadow);
+                    bind_wrappers(nested, child_shadow);
                 }
             }
-            Item::Macro(wrapper)
-                if !crate_shadow && wrapper.attrs.is_empty() && wrapper.ident.is_none() =>
-            {
+            Item::Macro(wrapper) if wrapper.attrs.is_empty() && wrapper.ident.is_none() => {
                 let path = &wrapper.mac.path;
-                let imported_bare = match (imported, shadow) {
-                    (true, false) => path.get_ident().is_some_and(|name| name.unraw() == "verus"),
-                    _ => false,
-                };
-                if path.to_token_stream().to_string() == "vstd :: prelude :: verus" || imported_bare
-                {
+                let spelling = path.to_token_stream().to_string();
+                let bare = path.get_ident().is_some_and(|name| name.unraw() == "verus");
+                let bind_vstd = !bindings.vstd_shadow
+                    && (spelling == "vstd :: prelude :: verus"
+                        || (bare && bindings.bare_import == BareVerusImport::Vstd));
+                let bind_verin = !bindings.verin_shadow
+                    && (spelling == "verin :: verus"
+                        || (bare && bindings.bare_import == BareVerusImport::Verin));
+                if bind_vstd {
                     wrapper.mac.path = verus_syn::parse_quote!(::vstd::prelude::verus);
+                } else if bind_verin {
+                    wrapper.mac.path = verus_syn::parse_quote!(::verin::verus);
+                } else {
+                    // Leave shadowed or unrecognized macros unbound so selection fails closed.
                 }
             }
             _ => {}
@@ -620,109 +712,120 @@ fn macro_can_shadow(
     false
 }
 
+/// Check whether a local `macro_rules!` invocation is provably free of namespace shadowing.
+fn is_safe_local_macro(
+    mac: &verus_syn::ItemMacro,
+    local_macros: &BTreeMap<String, proc_macro2::TokenStream>,
+) -> bool {
+    use verus_syn::ext::IdentExt as _;
+    mac.mac
+        .path
+        .get_ident()
+        .map(|ident| ident.unraw().to_string())
+        .and_then(|name| {
+            let body = local_macros.get(&name)?;
+            let mut visited = BTreeSet::from([name]);
+            Some(
+                !macro_can_shadow(body, local_macros, &mut visited)
+                    && !macro_can_shadow(&mac.mac.tokens, local_macros, &mut visited),
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Inspect possible crate or textual macro bindings introduced at this exact module level.
 #[expect(
     clippy::wildcard_enum_match_arm,
     clippy::pattern_type_mismatch,
     reason = "only module or macro bindings affect the Verus path"
 )]
-fn wrapper_bindings(items: &[Item], parent_shadow: bool) -> (bool, bool, bool) {
+fn wrapper_bindings(items: &[Item], parent_shadow: (bool, bool, bool)) -> WrapperBindings {
     use verus_syn::ext::IdentExt as _;
     let local_macros = local_macro_definitions(items);
-    let mut imported = false;
-    let mut shadow = parent_shadow;
-    let mut crate_shadow = parent_shadow;
+    let mut state = WrapperBindings {
+        bare_import: if parent_shadow.0 {
+            BareVerusImport::Shadowed
+        } else {
+            BareVerusImport::None
+        },
+        verin_shadow: parent_shadow.2,
+        vstd_shadow: parent_shadow.1,
+    };
     let mut bare = false;
+    let has_macro_attr = |attrs: &[Attribute]| {
+        attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr"))
+    };
     for item in items {
         match item {
-            Item::Use(import) => {
-                let named = import.tree.to_token_stream().to_string();
-                if matches!(
-                    named.as_str(),
-                    "vstd :: prelude :: verus" | "vstd :: prelude :: *"
-                ) {
-                    imported |= import.attrs.is_empty();
-                } else {
-                    crate_shadow |= imports_name(&import.tree, "vstd", false);
-                    shadow |= imports_name(&import.tree, "verus", false);
+            Item::Use(import) => state.observe_use(import),
+            Item::Mod(module) => {
+                state.vstd_shadow |= module.ident.unraw() == "vstd";
+                state.verin_shadow |= module.ident.unraw() == "verin";
+                if has_macro_attr(&module.attrs) {
+                    state.bare_import = BareVerusImport::Shadowed;
                 }
             }
-            Item::Mod(module) => {
-                crate_shadow |= module.ident.unraw() == "vstd";
-                shadow |= module.attrs.iter().any(|attr| {
-                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
-                });
-            }
             Item::ExternCrate(external) => {
-                crate_shadow |= external
+                state.vstd_shadow |= external
                     .rename
                     .as_ref()
                     .is_some_and(|(_, name)| name.unraw() == "vstd");
-                shadow |= external.attrs.iter().any(|attr| {
-                    attr.path().is_ident("macro_use") || attr.path().is_ident("cfg_attr")
-                });
+                state.verin_shadow |= external
+                    .rename
+                    .as_ref()
+                    .is_some_and(|(_, name)| name.unraw() == "verin");
+                if has_macro_attr(&external.attrs) {
+                    state.bare_import = BareVerusImport::Shadowed;
+                }
             }
             Item::Macro(mac) if mac.ident.is_some() => {
-                shadow |= mac
+                if mac
                     .ident
                     .as_ref()
-                    .is_some_and(|name| name.unraw() == "verus");
+                    .is_some_and(|name| name.unraw() == "verus")
+                {
+                    state.bare_import = BareVerusImport::Shadowed;
+                }
             }
             Item::Macro(mac) => {
-                let path = mac.mac.path.to_token_stream().to_string();
                 bare |= mac
                     .mac
                     .path
                     .get_ident()
                     .is_some_and(|name| name.unraw() == "verus");
-                let parsed = matches!(
-                    path.as_str(),
-                    "verus"
-                        | "r#verus"
-                        | "vstd :: prelude :: verus"
-                        | ":: vstd :: prelude :: verus"
-                )
-                .then(|| verus_syn::parse2::<File>(mac.mac.tokens.clone()))
-                .and_then(Result::ok);
+                let parsed = is_known_verus_wrapper_path(&mac.mac.path)
+                    .then(|| verus_syn::parse2::<File>(mac.mac.tokens.clone()))
+                    .and_then(Result::ok);
                 if let Some(body) = parsed {
-                    let (_, inner_macro, inner_crate) = wrapper_bindings(&body.items, false);
-                    shadow |= inner_macro;
-                    crate_shadow |= inner_crate;
-                } else {
-                    let safe_local = mac
-                        .mac
-                        .path
-                        .get_ident()
-                        .map(|ident| ident.unraw().to_string())
-                        .and_then(|name| {
-                            let body = local_macros.get(&name)?;
-                            let mut visited = BTreeSet::from([name]);
-                            Some(
-                                !macro_can_shadow(body, &local_macros, &mut visited)
-                                    && !macro_can_shadow(
-                                        &mac.mac.tokens,
-                                        &local_macros,
-                                        &mut visited,
-                                    ),
-                            )
-                        })
-                        .unwrap_or(false);
-                    if !safe_local {
-                        // The expansion may introduce both a macro and a Rust type-namespace binding.
-                        shadow = true;
-                        crate_shadow = true;
+                    let inner = wrapper_bindings(&body.items, (false, false, false));
+                    if inner.bare_import == BareVerusImport::Shadowed {
+                        state.bare_import = BareVerusImport::Shadowed;
                     }
+                    state.vstd_shadow |= inner.vstd_shadow;
+                    state.verin_shadow |= inner.verin_shadow;
+                } else if !is_safe_local_macro(mac, &local_macros) {
+                    // The expansion may introduce both a macro and a Rust type-namespace binding.
+                    state.bare_import = BareVerusImport::Shadowed;
+                    state.vstd_shadow = true;
+                    state.verin_shadow = true;
+                } else {
+                    // Safe local macro expansion cannot shadow `vstd`, `verin`, or `verus`.
                 }
             }
             _ => {}
         }
     }
-    // An opaque bare `verus!` may itself emit a module or an import named `vstd`.
-    (
-        imported,
-        shadow,
-        crate_shadow || (bare && (!imported || shadow)),
-    )
+    let opaque_bare = bare
+        && matches!(
+            state.bare_import,
+            BareVerusImport::None | BareVerusImport::Shadowed
+        );
+    // An opaque bare `verus!` may itself emit a module or an import named `vstd` or `verin`.
+    state.verin_shadow |= opaque_bare;
+    state.vstd_shadow |= opaque_bare;
+    state
 }
 
 /// Both declaration qualification and executable selection use the same resolved wrapper.
@@ -730,7 +833,10 @@ fn wrapper_bindings(items: &[Item], parent_shadow: bool) -> (bool, bool, bool) {
 pub(crate) fn is_verus_wrapper(wrapper: &verus_syn::ItemMacro) -> bool {
     wrapper.attrs.is_empty()
         && wrapper.ident.is_none()
-        && wrapper.mac.path.to_token_stream().to_string() == ":: vstd :: prelude :: verus"
+        && matches!(
+            wrapper.mac.path.to_token_stream().to_string().as_str(),
+            ":: vstd :: prelude :: verus" | ":: verin :: verus"
+        )
 }
 
 /// Collect scoped nominal bindings from a Rust module and its transparent Verus wrappers.
@@ -3339,10 +3445,31 @@ mod test_support {
         for (context, call, bound) in [
             ("", "vstd::prelude::verus", true),
             ("", "::vstd::prelude::verus", true),
+            ("", "verin::verus", true),
+            ("", "::verin::verus", true),
             ("use vstd::prelude::verus;", "verus", true),
             ("use vstd::prelude::*;", "verus", true),
+            ("use verin::verus;", "verus", true),
+            ("use verin::*;", "verus", true),
+            (
+                "use vstd::prelude::verus; use verin::verus;",
+                "verus",
+                false,
+            ),
             ("", "verus", false),
             ("", "other::verus", false),
+            ("mod verin {}", "verin::verus", false),
+            ("mod verin {}", "vstd::prelude::verus", true),
+            ("mod vstd {}", "verin::verus", true),
+            ("use other::verin;", "verin::verus", false),
+            ("extern crate other as r#verin;", "verin::verus", false),
+            ("foreign!();", "verin::verus", false),
+            ("foreign!();", "::verin::verus", true),
+            (
+                "verin::verus! { use other::r#verin; }",
+                "verin::verus",
+                false,
+            ),
             (
                 "use vstd::prelude::verus; macro_rules! verus { () => {} }",
                 "verus",
