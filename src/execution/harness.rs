@@ -2,7 +2,10 @@
 
 use super::compiler::type_rejection;
 use super::{Campaign, Challenge, diagnostic, receipt};
-use crate::workspace::{TargetKind, graph::external_suite_prefixes};
+use crate::coverage::{
+    bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
+};
+use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -73,32 +76,57 @@ struct Binary {
     package: PathBuf,
     /// Dynamic-library search path matching Cargo's test runtime environment.
     library_path: OsString,
+    /// Cargo package, build-script, and binary executable environment variables.
+    cargo_env: Vec<(String, String)>,
 }
 
 impl Binary {
-    /// Resolve Cargo's dynamic-library search path for a freshly built test executable.
-    fn new(root: &Path, path: PathBuf, package: PathBuf) -> Result<Self> {
+    /// Resolve Cargo's dynamic-library search path and runtime environment for a freshly built test executable.
+    fn new(
+        root: &Path,
+        path: PathBuf,
+        manifest_path: &Path,
+        package_name: &str,
+        package_id: Option<&str>,
+        records: &[Value],
+    ) -> Result<Self> {
+        let package = manifest_path
+            .parent()
+            .context("manifest has no parent")?
+            .to_owned();
+        let target_dir =
+            env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+        let linked_paths = build_script_linked_paths(records, &target_dir);
         let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
         let library_path = dynamic_library_path(
             root,
             &path,
             &rustc,
+            &linked_paths,
             env::var_os(DYNAMIC_LIBRARY_PATH).as_deref(),
         )?;
+        let mut cargo_env = package_cargo_env(None, package_name, manifest_path, &package);
+        cargo_env.extend(build_script_env(records, package_id));
+        cargo_env.extend(bin_exe_env(records, package_id));
         Ok(Self {
             path,
             package,
             library_path,
+            cargo_env,
         })
     }
 
-    /// Create a child process with Cargo's package-relative working directory and library path.
+    /// Create a child process with Cargo's package-relative working directory and runtime environment.
     fn command(&self) -> Command {
         let mut command = Command::new(&self.path);
         command
             .current_dir(&self.package)
             .env(DYNAMIC_LIBRARY_PATH, &self.library_path)
-            .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
+            .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
+            .env_remove("RUST_TEST_NOCAPTURE");
+        for entry in &self.cargo_env {
+            command.env(&entry.0, &entry.1);
+        }
         command
     }
 }
@@ -108,6 +136,7 @@ fn dynamic_library_path(
     root: &Path,
     binary: &Path,
     rustc: &OsStr,
+    extra_linked_paths: &[PathBuf],
     existing: Option<&OsStr>,
 ) -> Result<OsString> {
     let output = Command::new(rustc)
@@ -132,7 +161,11 @@ fn dynamic_library_path(
     let mut paths = Vec::new();
     if let Some(deps) = binary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         paths.push(deps.to_path_buf());
+        if let Some(profile_dir) = deps.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            paths.push(profile_dir.to_path_buf());
+        }
     }
+    paths.extend(extra_linked_paths.iter().cloned());
     paths.push(PathBuf::from(target_libdir));
     paths.push(Path::new(sysroot).join("lib"));
     if let Some(inherited) = existing {
@@ -392,16 +425,21 @@ fn build(
             .and_then(Value::as_str)
             .context("invalid Cargo executable")?,
     );
-    let package = Path::new(
+    let manifest_path = Path::new(
         artifact
             .get("manifest_path")
             .and_then(Value::as_str)
             .context("missing artifact manifest")?,
-    )
-    .parent()
-    .context("manifest has no parent")?
-    .to_owned();
-    Ok(Build::Ready(Binary::new(root, path, package)?))
+    );
+    let package_id = artifact.get("package_id").and_then(Value::as_str);
+    Ok(Build::Ready(Binary::new(
+        root,
+        path,
+        manifest_path,
+        &item.candidate.package,
+        package_id,
+        &records,
+    )?))
 }
 
 /// List an artifact once, even if many selected functions share the same target.
@@ -459,13 +497,21 @@ fn matching_names(list: &BTreeSet<String>, prefixes: &[String]) -> BTreeSet<Stri
 }
 
 /// Separate libtest's final count summary from its output, which may include sample transcripts.
-fn result_body<'output>(text: &'output str, expected: &str) -> Option<&'output str> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the execution facade"
+)]
+pub(crate) fn result_body<'output>(text: &'output str, expected: &str) -> Option<&'output str> {
     let (body, summary) = text.trim_end().rsplit_once('\n')?;
     summary.starts_with(expected).then_some(body)
 }
 
 /// Read the concluding list of names, or the result rows when there is no list.
-fn has_result(body: &str, name: &str, status: &str) -> bool {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the execution facade"
+)]
+pub(crate) fn has_result(body: &str, name: &str, status: &str) -> bool {
     let footer = body
         .trim_end()
         .rsplit_once("\n\n")
@@ -655,9 +701,23 @@ fn resolve_mutant_suite(
     external_target: Option<&str>,
     journal: &Journal,
 ) -> Result<SuiteBuild> {
-    let (prefixes, suite_segment) = match suite_class {
-        SuiteClass::Unit => (item.unit_prefixes.as_slice(), "tests"),
-        SuiteClass::Property => (item.property_prefixes.as_slice(), "proptests"),
+    let (prefixes, ext_prefixes) = match suite_class {
+        SuiteClass::Unit => (
+            item.unit_prefixes.as_slice(),
+            if item.external_unit_prefixes.is_empty() {
+                item.unit_prefixes.as_slice()
+            } else {
+                item.external_unit_prefixes.as_slice()
+            },
+        ),
+        SuiteClass::Property => (
+            item.property_prefixes.as_slice(),
+            if item.external_property_prefixes.is_empty() {
+                item.property_prefixes.as_slice()
+            } else {
+                item.external_property_prefixes.as_slice()
+            },
+        ),
     };
     let Some(ext_name) = external_target else {
         return Ok(SuiteBuild::Ready(None, matching_names(prod_list, prefixes)));
@@ -675,10 +735,9 @@ fn resolve_mutant_suite(
         Build::Rejected(reason) => return Ok(SuiteBuild::Rejected(reason)),
     };
     let ext_list = listing(&ext_binary)?;
-    let expanded = external_suite_prefixes(prefixes, suite_segment);
     Ok(SuiteBuild::Ready(
         Some(ext_binary),
-        matching_names(&ext_list, &expanded),
+        matching_names(&ext_list, ext_prefixes),
     ))
 }
 
@@ -921,7 +980,7 @@ fn resolve_baseline_suite(
     prod_strict: &BTreeSet<String>,
     prod_capped: &BTreeSet<String>,
     prefixes: &[String],
-    suite_segment: &str,
+    external_prefixes: &[String],
     external_target: Option<&str>,
     externals: &mut BTreeMap<String, ExternalBaseline>,
     prod_all: &mut BTreeSet<String>,
@@ -939,9 +998,13 @@ fn resolve_baseline_suite(
     }
     if let Some(ext_name) = external_target {
         let entry = ensure_external_baseline(externals, cargo, campaign, item, ext_name, journal)?;
-        let expanded = external_suite_prefixes(prefixes, suite_segment);
-        let ext_capped = matching_names(&entry.capped_names, &expanded);
-        let ext_strict = matching_names(&entry.strict_names, &expanded);
+        let ext_slice = if external_prefixes.is_empty() {
+            prefixes
+        } else {
+            external_prefixes
+        };
+        let ext_capped = matching_names(&entry.capped_names, ext_slice);
+        let ext_strict = matching_names(&entry.strict_names, ext_slice);
         ensure!(
             ext_capped == ext_strict,
             "root lint cap changed the original external test inventory"
@@ -1007,7 +1070,7 @@ fn baseline_target_group(
             &strict_names,
             &capped_names,
             &item.unit_prefixes,
-            "tests",
+            &item.external_unit_prefixes,
             item.external_unit_target.as_deref(),
             &mut externals,
             &mut all,
@@ -1020,7 +1083,7 @@ fn baseline_target_group(
             &strict_names,
             &capped_names,
             &item.property_prefixes,
-            "proptests",
+            &item.external_property_prefixes,
             item.external_property_target.as_deref(),
             &mut externals,
             &mut all,
@@ -1204,7 +1267,9 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 original: "a".into(),
                 replacement: "b".into(),
             },
+            external_property_prefixes: Vec::new(),
             external_property_target: None,
+            external_unit_prefixes: Vec::new(),
             external_unit_target: None,
             target_name: "chosen".into(),
             target_kind: super::TargetKind::Cdylib,
@@ -1509,6 +1574,7 @@ cat artifacts
             dir.path(),
             &binary,
             rustc.as_os_str(),
+            &[],
             Some(inherited.as_os_str()),
         )
         .expect("dynamic library path");
@@ -1516,6 +1582,7 @@ cat artifacts
             split_paths(&joined).collect::<Vec<_>>(),
             vec![
                 dir.path().join("deps"),
+                dir.path().to_path_buf(),
                 target_libdir.clone(),
                 sysroot.join("lib"),
                 inherited
@@ -1525,17 +1592,26 @@ cat artifacts
             path: binary.clone(),
             package: dir.path().to_path_buf(),
             library_path: joined.clone(),
+            cargo_env: Vec::new(),
         };
         let command = configured.command();
         assert_eq!(command.get_current_dir(), Some(dir.path()));
         assert!(command.get_envs().any(|(key, value)| {
             key == OsStr::new(super::DYNAMIC_LIBRARY_PATH) && value == Some(joined.as_os_str())
         }));
-        let resolved = super::Binary::new(dir.path(), binary.clone(), dir.path().to_path_buf())
-            .expect("binary with host rustc library paths");
+        let manifest_path = dir.path().join("Cargo.toml");
+        let resolved = super::Binary::new(
+            dir.path(),
+            binary.clone(),
+            &manifest_path,
+            "demo",
+            None,
+            &[],
+        )
+        .expect("binary with host rustc library paths");
         assert!(split_paths(&resolved.library_path).any(|entry| entry == dir.path().join("deps")));
         let bare =
-            super::dynamic_library_path(dir.path(), Path::new(stem), rustc.as_os_str(), None)
+            super::dynamic_library_path(dir.path(), Path::new(stem), rustc.as_os_str(), &[], None)
                 .expect("bare binary path");
         assert_eq!(
             split_paths(&bare).collect::<Vec<_>>(),
@@ -1543,17 +1619,18 @@ cat artifacts
         );
         executable(&rustc, "#!/bin/sh\nset -eu\nprintf '\\n/sysroot\\n'\n");
         let empty_libdir =
-            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), None)
+            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), &[], None)
                 .expect_err("empty target-libdir must fail");
         assert!(empty_libdir.to_string().contains("empty target-libdir"));
         executable(&rustc, "#!/bin/sh\nset -eu\nprintf '/target-lib\\n\\n'\n");
         let empty_sysroot =
-            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), None)
+            super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), &[], None)
                 .expect_err("empty sysroot must fail");
         assert!(empty_sysroot.to_string().contains("empty sysroot"));
         executable(&rustc, "#!/bin/sh\necho bad >&2\nexit 1\n");
-        let failed = super::dynamic_library_path(dir.path(), &binary, OsStr::new(&rustc), None)
-            .expect_err("nonzero rustc exit must fail");
+        let failed =
+            super::dynamic_library_path(dir.path(), &binary, OsStr::new(&rustc), &[], None)
+                .expect_err("nonzero rustc exit must fail");
         assert!(
             failed
                 .to_string()
@@ -1616,7 +1693,12 @@ cat artifacts
                 original: "x > 0".into(),
                 replacement: "true".into(),
             },
+            external_property_prefixes: vec![
+                "ops::proptests::is_pos::".into(),
+                "ops::is_pos::".into(),
+            ],
             external_property_target: Some("property".into()),
+            external_unit_prefixes: vec!["ops::tests::is_pos::".into(), "ops::is_pos::".into()],
             external_unit_target: Some("unit".into()),
             target_kind: super::TargetKind::Lib,
             target_name: "ext_mut".into(),

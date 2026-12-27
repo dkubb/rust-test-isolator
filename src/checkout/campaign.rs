@@ -446,6 +446,15 @@ struct Campaign<'source> {
     journal: Option<crate::Journal>,
 }
 
+/// Outcome of supervising a child process against the watcher, lifecycle socket, and optional deadline.
+#[derive(Debug)]
+enum SuperviseOutcome {
+    /// Child process exited before any deadline elapsed.
+    Exited,
+    /// Optional execution deadline elapsed before the child exited.
+    TimedOut,
+}
+
 impl Campaign<'_> {
     /// Validate one transition before acknowledging it to the runner.
     fn observe(&mut self, phase: &str, id: &str) -> Result<(), String> {
@@ -540,7 +549,19 @@ impl Campaign<'_> {
     }
 
     /// Continuously process filesystem events and source lifecycle callbacks.
-    fn supervise(&mut self, listener: &UnixListener, child: &Child) -> Result<(), String> {
+    fn supervise(
+        &mut self,
+        listener: &UnixListener,
+        child: &Child,
+        budget: Option<TimeoutBudget>,
+        progress_file: Option<&fs::File>,
+    ) -> Result<SuperviseOutcome, String> {
+        let now = Instant::now();
+        let hard_deadline = budget.and_then(|limit| now.checked_add(limit.hard));
+        let mut idle_deadline = budget.and_then(|limit| now.checked_add(limit.idle));
+        let mut last_bytes = progress_file
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |meta| meta.len());
         loop {
             self.checkout
                 .watch
@@ -551,7 +572,20 @@ impl Campaign<'_> {
                 Err(err) => return Err(error(err)),
             }
             if exited(child)? {
-                return Ok(());
+                return Ok(SuperviseOutcome::Exited);
+            }
+            if let (Some(limit), Some(file)) = (budget, progress_file)
+                && let Ok(meta) = file.metadata()
+                && meta.len() > last_bytes
+            {
+                last_bytes = meta.len();
+                idle_deadline = Instant::now().checked_add(limit.idle);
+            }
+            let current = Instant::now();
+            if hard_deadline.is_some_and(|limit| current >= limit)
+                || idle_deadline.is_some_and(|limit| current >= limit)
+            {
+                return Ok(SuperviseOutcome::TimedOut);
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -682,12 +716,124 @@ fn recover_after_failure(
     )
 }
 
-/// Execute on the watched checkout and require restoration of every requested ID.
+/// Outcome of a supervised command with a bounded timeout budget.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the checkout facade"
+)]
+pub(crate) enum TimedOutput {
+    /// Command exited before its timeout elapsed.
+    Exited(Output),
+    /// Timeout elapsed; contains any partial output captured before reaping.
+    TimedOut(Output),
+}
+
+/// Idle and hard wall-clock timeout budget for a supervised command.
+#[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the checkout facade"
+)]
+pub(crate) struct TimeoutBudget {
+    /// Maximum total wall-clock duration regardless of output progress.
+    pub hard: Duration,
+    /// Maximum idle duration without new stdout output before timing out.
+    pub idle: Duration,
+}
+
+/// Run a command while supervising its declared in-place mutations without a timeout.
 pub(super) fn run(
     checkout: &Checkout,
     command: &mut Command,
     edits: &[Edit],
 ) -> Result<Output, String> {
+    match run_inner(checkout, command, edits, None)? {
+        TimedOutput::Exited(output) => Ok(output),
+        TimedOutput::TimedOut(_) => Err("unexpected timeout without deadline".to_owned()),
+    }
+}
+
+/// Run a non-mutating command under checkout supervision with an idle and hard timeout budget.
+pub(super) fn run_with_timeout(
+    checkout: &Checkout,
+    command: &mut Command,
+    budget: TimeoutBudget,
+) -> Result<TimedOutput, String> {
+    run_inner(checkout, command, &[], Some(budget))
+}
+
+/// Run a non-mutating command in its own process group with interrupt polling and idle/hard timeouts.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the checkout facade"
+)]
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    budget: TimeoutBudget,
+) -> Result<TimedOutput, String> {
+    command.env_remove("RTI_PARENT_EVIDENCE");
+    let stdout = tempfile::tempfile().map_err(error)?;
+    let error_file = tempfile::tempfile().map_err(error)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout.try_clone().map_err(error)?))
+        .stderr(Stdio::from(error_file.try_clone().map_err(error)?));
+    let mut child = command.process_group(0).spawn().map_err(error)?;
+    let now = Instant::now();
+    let hard_deadline = now.checked_add(budget.hard);
+    let mut idle_deadline = now.checked_add(budget.idle);
+    let mut last_bytes: u64 = 0;
+    let outcome = loop {
+        if let Err(err) = interruption() {
+            break Err(err);
+        }
+        if exited(&child)? {
+            break Ok(SuperviseOutcome::Exited);
+        }
+        if let Ok(meta) = stdout.metadata()
+            && meta.len() > last_bytes
+        {
+            last_bytes = meta.len();
+            idle_deadline = Instant::now().checked_add(budget.idle);
+        }
+        let current = Instant::now();
+        if hard_deadline.is_some_and(|limit| current >= limit)
+            || idle_deadline.is_some_and(|limit| current >= limit)
+        {
+            break Ok(SuperviseOutcome::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if !matches!(outcome, Ok(SuperviseOutcome::Exited)) {
+        stop(&child);
+    }
+    let status = reap(&mut child)?;
+    match outcome {
+        Err(err) => Err(err),
+        Ok(SuperviseOutcome::TimedOut) => Ok(TimedOutput::TimedOut(Output {
+            status,
+            stdout: bytes(stdout)?,
+            stderr: bytes(error_file)?,
+        })),
+        Ok(SuperviseOutcome::Exited) => Ok(TimedOutput::Exited(Output {
+            status,
+            stdout: bytes(stdout)?,
+            stderr: bytes(error_file)?,
+        })),
+    }
+}
+
+/// Supervise a spawned command with optional declared edits and optional timeout budget.
+#[expect(
+    clippy::too_many_lines,
+    reason = "process setup, supervision, reaping, and lifecycle verification form one atomic boundary"
+)]
+fn run_inner(
+    checkout: &Checkout,
+    command: &mut Command,
+    edits: &[Edit],
+    budget: Option<TimeoutBudget>,
+) -> Result<TimedOutput, String> {
     command.env_remove("RTI_PARENT_EVIDENCE");
     checkout.watch.boundary(None)?;
     let journal = command
@@ -716,6 +862,7 @@ pub(super) fn run(
     let stdout = tempfile::tempfile().map_err(error)?;
     let error_file = tempfile::tempfile().map_err(error)?;
     command
+        .stdin(Stdio::null())
         .stdout(Stdio::from(stdout.try_clone().map_err(error)?))
         .stderr(Stdio::from(error_file.try_clone().map_err(error)?));
     if !edits.is_empty() {
@@ -733,24 +880,38 @@ pub(super) fn run(
         active: None,
         journal,
     };
-    let completed = campaign.supervise(&listener, &child);
+    let completed = campaign.supervise(&listener, &child, budget, Some(&stdout));
     drop(listener);
-    if completed.is_err() {
+    if !matches!(completed, Ok(SuperviseOutcome::Exited)) {
         stop(&child);
     }
     let reaped = reap(&mut child);
-    if let Err(err) = completed {
-        let diagnostic = match &reaped {
-            Ok(_) => err,
-            Err(cleanup) => format!("{err}; process cleanup failed: {cleanup}"),
-        };
-        let failure = recover_after_failure(
-            checkout,
-            campaign.active.as_ref(),
-            reaped.is_ok(),
-            &diagnostic,
-        );
-        return checkout.watch.remember(Err(failure));
+    match completed {
+        Err(err) => {
+            let diagnostic = match &reaped {
+                Ok(_) => err,
+                Err(cleanup) => format!("{err}; process cleanup failed: {cleanup}"),
+            };
+            let failure = recover_after_failure(
+                checkout,
+                campaign.active.as_ref(),
+                reaped.is_ok(),
+                &diagnostic,
+            );
+            return checkout.watch.remember(Err(failure));
+        }
+        Ok(SuperviseOutcome::TimedOut) => {
+            let status = checkout.watch.remember(reaped)?;
+            let stderr = checkout.watch.remember(bytes(error_file))?;
+            let output = bytes(stdout);
+            checkout.watch.boundary(None)?;
+            return Ok(TimedOutput::TimedOut(Output {
+                status,
+                stdout: checkout.watch.remember(output)?,
+                stderr,
+            }));
+        }
+        Ok(SuperviseOutcome::Exited) => {}
     }
     let status = checkout.watch.remember(reaped)?;
     let stderr = checkout.watch.remember(bytes(error_file))?;
@@ -777,11 +938,11 @@ pub(super) fn run(
     }
     let output = bytes(stdout);
     checkout.watch.boundary(None)?;
-    Ok(Output {
+    Ok(TimedOutput::Exited(Output {
         status,
         stdout: checkout.watch.remember(output)?,
         stderr,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1092,14 +1253,14 @@ pub(super) mod test_support {
         let ordinary_file = fs::File::open(checkout.root().join("Cargo.toml")).expect("manifest");
         let invalid = UnixListener::from(OwnedFd::from(ordinary_file));
         let expected = invalid.accept().expect_err("file is not a socket");
-        let error = campaign.supervise(&invalid, &child);
+        let error = campaign.supervise(&invalid, &child, None, None);
         let folder = tempfile::tempdir_in("/tmp").expect("short socket directory");
         let listener = UnixListener::bind(folder.path().join(name)).expect("socket");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         campaign
-            .supervise(&listener, &child)
+            .supervise(&listener, &child, None, None)
             .expect("finished campaign");
         // Independent OS observation after the supervisor has noticed completion.
         let reserved = waitid(WaitId::Pid(pid), options);

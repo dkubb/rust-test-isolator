@@ -38,7 +38,7 @@ mod watch;
 use crate::SourceSubstitution;
 use crate::mutation::MutantId;
 use crate::workspace::SourcePath;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Display};
 use std::fs;
 use std::io::ErrorKind;
@@ -46,6 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
+pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
 pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.
@@ -549,6 +550,16 @@ impl Checkout {
         self.blobs.close();
         campaign::run(self, command, edits)
     }
+
+    /// Run a non-mutating command under checkout supervision with idle and hard timeout limits.
+    pub(crate) fn run_with_timeout(
+        &self,
+        command: &mut Command,
+        budget: TimeoutBudget,
+    ) -> Result<TimedOutput, String> {
+        self.blobs.close();
+        campaign::run_with_timeout(self, command, budget)
+    }
 }
 
 /// Confirm that each source rustc named for this baseline exists in the Git input tree.
@@ -576,7 +587,215 @@ pub(crate) fn validate_rustc_inputs(
     depfile: &Path,
     output: &Path,
 ) -> Result<(), String> {
-    // rustc uses the physical output path literally on the left, even when it contains spaces.
+    let _blobs = validate_rustc_inputs_with_out_dirs(root, tree, depfile, output, &[])?;
+    Ok(())
+}
+
+/// Split a single-line Cargo dep-info prerequisite list on unescaped spaces.
+fn split_dep_names(names: &str) -> Vec<String> {
+    use core::mem;
+
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = names.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if next == ' ' {
+                    current.push(' ');
+                } else {
+                    current.push('\\');
+                    current.push(next);
+                }
+            } else {
+                current.push('\\');
+            }
+        } else if ch == ' ' {
+            if !current.is_empty() {
+                parts.push(mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+/// Maximum symlink expansions permitted while resolving a single checkout input path.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolve `path` component-by-component, verifying every symlink encountered inside `root`
+/// (outside `.git`) against `tree` (`120000` mode + exact link target) before expanding it.
+///
+/// When `follow_final` is `false`, symlinks in all parent components are validated and expanded,
+/// and a final symlink component is validated in place without being expanded (allowing tracked
+/// dangling or self-referential symlinks to be attested safely).
+fn resolve_checked_path(
+    root: &Path,
+    tree: &GitTreeId,
+    path: &Path,
+    follow_final: bool,
+) -> Result<PathBuf, String> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    enum Step {
+        CurDir,
+        Normal(OsString),
+        ParentDir,
+        Prefix(OsString),
+        RootDir,
+    }
+
+    let push_front_path = |queue: &mut VecDeque<Step>, source: &Path| {
+        for step in source
+            .components()
+            .map(|comp| match comp {
+                Component::RootDir => Step::RootDir,
+                Component::Prefix(prefix) => Step::Prefix(prefix.as_os_str().to_os_string()),
+                Component::CurDir => Step::CurDir,
+                Component::ParentDir => Step::ParentDir,
+                Component::Normal(part) => Step::Normal(part.to_os_string()),
+            })
+            .rev()
+        {
+            queue.push_front(step);
+        }
+    };
+
+    let git_dir = root.join(".git");
+    let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
+    let blobs = git::BlobStore::default();
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        root.to_path_buf()
+    };
+    let mut queue: VecDeque<Step> = VecDeque::new();
+    push_front_path(&mut queue, path);
+    let mut hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::RootDir => cur = PathBuf::from("/"),
+            Step::Prefix(prefix) => cur = PathBuf::from(prefix),
+            Step::CurDir => {}
+            Step::ParentDir => {
+                let _popped = cur.pop();
+            }
+            Step::Normal(part) => {
+                cur.push(&part);
+                let meta = fs::symlink_metadata(&cur).map_err(error)?;
+                if meta.file_type().is_symlink() {
+                    if cur.starts_with(root) && !cur.starts_with(&git_dir) {
+                        let rel = cur.strip_prefix(root).map_err(error)?;
+                        if !snapshot.symlink_input_matches(&blobs, rel)? {
+                            return Err(format!(
+                                "test input traverses an uncaptured symlink: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    if follow_final || !queue.is_empty() {
+                        hops = hops.wrapping_add(1);
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "test input exceeded symlink depth limit: {}",
+                                path.display()
+                            ));
+                        }
+                        let target = fs::read_link(&cur).map_err(error)?;
+                        if target.is_absolute() {
+                            cur = PathBuf::new();
+                        } else {
+                            let _popped = cur.pop();
+                        }
+                        push_front_path(&mut queue, &target);
+                    }
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Validate a symlink entry inside `root` against `tree` (`120000` mode + exact link target),
+/// validating every symlink in its ancestor chain and (when non-dangling) its full expansion chain.
+pub(crate) fn validate_checkout_symlink(
+    root: &Path,
+    tree: &GitTreeId,
+    symlink_path: &Path,
+) -> Result<(String, String), String> {
+    let resolved_link = resolve_checked_path(root, tree, symlink_path, false)?;
+    let rel_symlink = resolved_link.strip_prefix(root).map_err(|err| {
+        format!(
+            "test input traverses a symlink outside checkout {}: {err}",
+            symlink_path.display()
+        )
+    })?;
+    if fs::metadata(symlink_path).is_ok() {
+        let _expanded = resolve_checked_path(root, tree, symlink_path, true)?;
+    }
+    let target = fs::read_link(&resolved_link).map_err(error)?;
+    Ok((
+        rel_symlink.to_string_lossy().into_owned(),
+        target.to_string_lossy().into_owned(),
+    ))
+}
+
+/// Validate a single file inside the checkout against `tree` and return its verified Git blob OID.
+///
+/// Every symlink traversed along `file` (including multi-hop chains behind tracked symlinks) inside
+/// `root` must itself be captured in `tree` with its exact link target; uncaptured symlinks fail closed.
+pub(crate) fn validate_checkout_file(
+    root: &Path,
+    tree: &GitTreeId,
+    file: &Path,
+) -> Result<(String, String), String> {
+    let resolved = resolve_checked_path(root, tree, file, true)?;
+    let canonical = resolved.canonicalize().map_err(error)?;
+    let relative = canonical.strip_prefix(root).map_err(|err| {
+        format!(
+            "test input {} is outside the captured checkout: {err}",
+            file.display()
+        )
+    })?;
+    let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
+    let blobs = git::BlobStore::default();
+    let mut checked_dirs = HashSet::new();
+    let Some(oid) = snapshot.regular_input_blob(&blobs, relative, &mut checked_dirs)? else {
+        return Err(format!(
+            "test input {} is absent from or differs from the captured working tree {tree}",
+            file.display()
+        ));
+    };
+    Ok((relative.to_string_lossy().into_owned(), oid))
+}
+
+/// Compute the deterministic Git blob OID of an on-disk regular file (used for artifact output verification).
+pub(crate) fn hash_file(root: &Path, file: &Path) -> Result<String, String> {
+    git::hash_object(root, file)
+}
+
+/// Compute deterministic Git blob OIDs for multiple regular files in one batched Git invocation.
+pub(crate) fn hash_files(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+    git::hash_objects_batch(root, files)
+}
+
+/// Validate a compiler dep-info rule against the captured Git tree and attested build-script
+/// `OUT_DIR` directories, returning the verified input path -> Git blob OID map.
+pub(crate) fn validate_rustc_inputs_with_out_dirs(
+    root: &Path,
+    tree: &GitTreeId,
+    depfile: &Path,
+    output: &Path,
+    allowed_out_dirs: &[PathBuf],
+) -> Result<BTreeMap<String, String>, String> {
+    // rustc and Cargo use the physical output path literally on the left, even when it contains spaces.
     let artifact = output.to_str().ok_or("non-UTF8 test artifact path")?;
     let data = fs::read_to_string(depfile)
         .map_err(|err| format!("reading dep-info {}: {err}", depfile.display()))?;
@@ -590,24 +809,49 @@ pub(crate) fn validate_rustc_inputs(
     if rules.next().is_some() {
         return Err(format!("ambiguous rustc dependency rule for {artifact}"));
     }
-    // Each prerequisite also has an empty rule. Checking the round trip keeps an
-    // unexpected Make escaping or continuation from silently dropping a source.
-    let inputs: Vec<_> = data
+    // Each prerequisite emitted by rustc also has an empty rule. Cargo's top-level binary `.d`
+    // file emits a single `<bin>: <inputs>` line without empty rules.
+    let empty_rules: Vec<_> = data
         .lines()
         .filter(|line| !line.starts_with("# env-dep:"))
         .filter_map(|line| line.strip_suffix(':'))
         .collect();
-    if inputs.join(" ") != names {
+    let nonblank_lines = data.lines().filter(|line| !line.trim().is_empty()).count();
+    let inputs: Vec<String> = if empty_rules.is_empty() && nonblank_lines == 1 {
+        split_dep_names(names)
+    } else if empty_rules.join(" ") == names {
+        empty_rules
+            .into_iter()
+            .map(|entry| entry.replace("\\ ", " "))
+            .collect()
+    } else {
         return Err(format!(
             "unsupported rustc dependency listing for {artifact}"
         ));
-    }
+    };
     let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
     let blobs = git::BlobStore::default();
     let mut checked_dirs = HashSet::new();
+    let mut verified = BTreeMap::new();
     for input in inputs {
-        let file = root.join(input.replace("\\ ", " "));
+        let file = root.join(input);
         let canonical = file.canonicalize().map_err(error)?;
+        if let Some(out_dir) = allowed_out_dirs
+            .iter()
+            .find(|dir| canonical.starts_with(dir))
+        {
+            for ancestor in file.ancestors().take_while(|ancestor| *ancestor != out_dir) {
+                if fs::symlink_metadata(ancestor).map_err(error)?.is_symlink() {
+                    return Err(format!(
+                        "generated test input traverses a symlink: {}",
+                        ancestor.display()
+                    ));
+                }
+            }
+            let oid = git::hash_object(root, &canonical)?;
+            let _prev = verified.insert(canonical.to_string_lossy().into_owned(), oid);
+            continue;
+        }
         let relative = canonical.strip_prefix(root).map_err(|err| {
             format!(
                 "test input {} is outside the captured checkout: {err}",
@@ -624,14 +868,15 @@ pub(crate) fn validate_rustc_inputs(
                 ));
             }
         }
-        if !snapshot.same_regular_input(&blobs, relative, &mut checked_dirs)? {
+        let Some(oid) = snapshot.regular_input_blob(&blobs, relative, &mut checked_dirs)? else {
             return Err(format!(
                 "test input {} is absent from or differs from the captured working tree {tree}",
                 file.display()
             ));
-        }
+        };
+        let _prev = verified.insert(relative.to_string_lossy().into_owned(), oid);
     }
-    Ok(())
+    Ok(verified)
 }
 
 #[cfg(test)]

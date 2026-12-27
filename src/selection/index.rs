@@ -95,6 +95,13 @@ struct Owner {
 }
 
 impl Definition {
+    /// Render the exact external `[[test]]` shorthand (`<module>::<contract>::`) without separator ambiguity.
+    pub(super) fn external_shorthand(&self) -> String {
+        let mut path = self.module.clone();
+        path.extend(self.contract.iter().cloned());
+        format!("{}::", path.join("::"))
+    }
+
     /// Render the namespace immediately above this owner's concrete test names.
     pub(super) fn prefix(&self, suite: &str) -> String {
         let mut path = self.module.clone();

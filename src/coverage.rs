@@ -15,14 +15,22 @@
 
 extern crate alloc;
 
-use crate::checkout::Checkout;
-use crate::workspace::{TargetKind, graph::external_suite_prefixes};
+use crate::artifacts::{self, validate_cached_targets};
+use crate::checkout::{
+    Checkout, TimedOutput, TimeoutBudget, hash_file, hash_files, run_bounded,
+    validate_checkout_file, validate_checkout_symlink, validate_rustc_inputs_with_out_dirs,
+};
+use crate::execution::{has_result, result_body};
+use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
+use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
 use core::iter::repeat_with;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::time::Duration;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -30,6 +38,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
+use std::time::UNIX_EPOCH;
 
 /// Default nightly toolchain providing LLVM branch coverage instrumentation.
 const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
@@ -47,6 +56,8 @@ const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
     reason = "shared with the sibling driver module"
 )]
 pub(crate) struct TargetItem<'item> {
+    /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
+    pub external_prefixes: &'item [String],
     /// Optional external `[[test]]` target supplying black-box property tests.
     pub external_property_target: Option<&'item str>,
     /// Optional external `[[test]]` target supplying black-box unit tests.
@@ -86,6 +97,19 @@ pub(crate) struct Summary {
     pub rows: Vec<Value>,
 }
 
+/// Summary of an aggregate test-only run (`--no-coverage --no-mutate`).
+#[derive(Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling driver module"
+)]
+pub(crate) struct TestSummary {
+    /// Whether every selected function had matching unit and property tests and all tests passed.
+    pub passed: bool,
+    /// Aggregate JSON summary recorded in the run report and event journal.
+    pub report: Value,
+}
+
 /// Resolved nightly LLVM coverage binaries.
 struct LlvmTools {
     /// Path to `llvm-cov`.
@@ -96,16 +120,25 @@ struct LlvmTools {
     toolchain: OsString,
 }
 
-/// Compiled instrumented test executable and its runtime environment.
+/// Default per-test timeout budget (in seconds) for supervised aggregate test batches.
+const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
+/// Maximum wall-clock timeout cap (in seconds) for a single aggregate test batch.
+const MAX_BATCH_TIMEOUT_SECS: u64 = 3600;
+/// Maximum cumulative byte size of `--exact` test filter arguments per subprocess invocation.
+const MAX_ARG_BYTES: usize = 0x0001_0000;
+
+/// Compiled test executable and its runtime environment.
 struct InstrumentedBinary {
+    /// Exact test names indexed by normalized parent module prefix (`mod::tests::owner`).
+    by_prefix: BTreeMap<String, Vec<String>>,
+    /// Cargo package and build-script runtime environment variables (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, `cargo:rustc-env`).
+    cargo_env: Vec<(String, String)>,
     /// Dynamic-library search path matching Cargo's test runner.
     library_path: OsString,
-    /// Owning package directory used as child working directory.
+    /// Owning package directory used as child working directory and `CARGO_MANIFEST_DIR`.
     package_dir: PathBuf,
-    /// Absolute path to the instrumented test binary.
+    /// Absolute path to the compiled test binary.
     path: PathBuf,
-    /// Exact test names reported by `--list --format terse`.
-    tests: BTreeSet<String>,
 }
 
 /// Per-axis coverage counts for one function's source span.
@@ -249,16 +282,782 @@ fn resolve_llvm_tools(root: &Path) -> Result<LlvmTools> {
     })
 }
 
-/// Build the dynamic-library search path for an instrumented test executable.
-fn dynamic_library_path(root: &Path, binary: &Path, toolchain: &OsStr) -> Result<OsString> {
-    let output = Command::new("rustc")
+/// Strip a recognized Cargo `rustc-link-search` kind prefix (`native=`, `dependency=`, etc.).
+fn strip_link_search_kind(raw: &str) -> &str {
+    for prefix in ["dependency=", "crate=", "native=", "framework=", "all="] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    raw
+}
+
+/// Extract target-local native library search paths emitted by `build-script-executed` Cargo records.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the mutation execution harness"
+)]
+pub(crate) fn build_script_linked_paths(records: &[Value], target_dir: &Path) -> Vec<PathBuf> {
+    let Ok(canonical_target) = target_dir.canonicalize() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for record in records {
+        if record.get("reason").and_then(Value::as_str) != Some("build-script-executed") {
+            continue;
+        }
+        let Some(linked) = record.get("linked_paths").and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in linked {
+            let Some(raw) = entry.as_str() else {
+                continue;
+            };
+            let trimmed = strip_link_search_kind(raw);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(canonical) = Path::new(trimmed).canonicalize()
+                && canonical.starts_with(&canonical_target)
+                && !paths.contains(&canonical)
+            {
+                paths.push(canonical);
+            }
+        }
+    }
+    paths
+}
+
+/// Extract `cargo:rustc-env` pairs emitted by `build-script-executed` records for one package ID.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the mutation execution harness"
+)]
+pub(crate) fn build_script_env(
+    records: &[Value],
+    package_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(expected_id) = package_id else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    for record in records {
+        if record.get("reason").and_then(Value::as_str) != Some("build-script-executed")
+            || record.get("package_id").and_then(Value::as_str) != Some(expected_id)
+        {
+            continue;
+        }
+        let Some(pairs) = record.get("env").and_then(Value::as_array) else {
+            continue;
+        };
+        for pair in pairs {
+            if let Some(items) = pair.as_array()
+                && let (Some(key), Some(val)) = (
+                    items.first().and_then(Value::as_str),
+                    items.get(1).and_then(Value::as_str),
+                )
+            {
+                vars.push((key.to_owned(), val.to_owned()));
+            }
+        }
+    }
+    vars
+}
+
+/// Extract `CARGO_BIN_EXE_<name>` environment variables for compiled non-test binaries of a package.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the mutation execution harness"
+)]
+pub(crate) fn bin_exe_env(records: &[Value], package_id: Option<&str>) -> Vec<(String, String)> {
+    let Some(expected_id) = package_id else {
+        return Vec::new();
+    };
+    let mut vars = Vec::new();
+    for record in records {
+        if record.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
+            || record.get("package_id").and_then(Value::as_str) != Some(expected_id)
+            || record.pointer("/profile/test").and_then(Value::as_bool) != Some(false)
+        {
+            continue;
+        }
+        let is_bin = record
+            .pointer("/target/kind")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"));
+        if is_bin
+            && let (Some(name), Some(exe)) = (
+                record.pointer("/target/name").and_then(Value::as_str),
+                record.get("executable").and_then(Value::as_str),
+            )
+        {
+            vars.push((format!("CARGO_BIN_EXE_{name}"), exe.to_owned()));
+        }
+    }
+    vars
+}
+
+/// Push SemVer-compliant `CARGO_PKG_VERSION*` environment variables (stripping `+build` metadata).
+fn push_semver_env(vars: &mut Vec<(String, String)>, version: &str) {
+    vars.push(("CARGO_PKG_VERSION".to_owned(), version.to_owned()));
+    let without_build = version.split_once('+').map_or(version, |(head, _)| head);
+    let (core_ver, pre) = without_build
+        .split_once('-')
+        .map_or((without_build, ""), |(base, rest)| (base, rest));
+    let mut parts = core_ver.split('.');
+    vars.push((
+        "CARGO_PKG_VERSION_MAJOR".to_owned(),
+        parts.next().unwrap_or_default().to_owned(),
+    ));
+    vars.push((
+        "CARGO_PKG_VERSION_MINOR".to_owned(),
+        parts.next().unwrap_or_default().to_owned(),
+    ));
+    vars.push((
+        "CARGO_PKG_VERSION_PATCH".to_owned(),
+        parts.next().unwrap_or_default().to_owned(),
+    ));
+    vars.push(("CARGO_PKG_VERSION_PRE".to_owned(), pre.to_owned()));
+}
+
+/// Locate the `[workspace.package]` table from this manifest or the nearest ancestor workspace `Cargo.toml`.
+fn workspace_package_table(manifest_path: &Path) -> Option<toml::Table> {
+    let mut dir = manifest_path.parent();
+    while let Some(current) = dir {
+        let candidate = current.join("Cargo.toml");
+        if let Ok(raw) = fs::read_to_string(&candidate)
+            && let Ok(doc) = toml::from_str::<toml::Value>(&raw)
+            && let Some(pkg) = doc
+                .get("workspace")
+                .and_then(|ws| ws.get("package"))
+                .and_then(toml::Value::as_table)
+        {
+            return Some(pkg.clone());
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Resolve one manifest `[package]` field, following `{ workspace = true }` into `[workspace.package]`.
+fn resolve_manifest_field<'val>(
+    pkg: &'val toml::Table,
+    workspace_pkg: Option<&'val toml::Table>,
+    field: &str,
+) -> Option<&'val toml::Value> {
+    let entry = pkg.get(field)?;
+    if entry
+        .as_table()
+        .and_then(|tbl| tbl.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+    {
+        return workspace_pkg?.get(field);
+    }
+    Some(entry)
+}
+
+/// Populate `CARGO_PKG_*` variables directly from a package's `Cargo.toml` when Cargo metadata is absent,
+/// resolving `{ workspace = true }` inheritance from the enclosing `[workspace.package]`.
+fn push_manifest_pkg_env(vars: &mut Vec<(String, String)>, manifest_path: &Path) {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let Some(pkg) = doc.get("package").and_then(toml::Value::as_table) else {
+        return;
+    };
+    let workspace_pkg = workspace_package_table(manifest_path);
+    if let Some(version) =
+        resolve_manifest_field(pkg, workspace_pkg.as_ref(), "version").and_then(toml::Value::as_str)
+    {
+        push_semver_env(vars, version);
+    }
+    if let Some(authors) = resolve_manifest_field(pkg, workspace_pkg.as_ref(), "authors")
+        .and_then(toml::Value::as_array)
+    {
+        let joined = authors
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect::<Vec<_>>()
+            .join(":");
+        vars.push(("CARGO_PKG_AUTHORS".to_owned(), joined));
+    }
+    for (field, env_key) in [
+        ("description", "CARGO_PKG_DESCRIPTION"),
+        ("homepage", "CARGO_PKG_HOMEPAGE"),
+        ("repository", "CARGO_PKG_REPOSITORY"),
+        ("license", "CARGO_PKG_LICENSE"),
+        ("license-file", "CARGO_PKG_LICENSE_FILE"),
+        ("readme", "CARGO_PKG_README"),
+        ("rust-version", "CARGO_PKG_RUST_VERSION"),
+    ] {
+        let value = resolve_manifest_field(pkg, workspace_pkg.as_ref(), field)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        vars.push((env_key.to_owned(), value));
+    }
+}
+
+/// Build Cargo's standard package runtime environment variables (`CARGO`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_*`).
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the mutation execution harness"
+)]
+pub(crate) fn package_cargo_env(
+    project: Option<&Value>,
+    package: &str,
+    manifest_path: &Path,
+    package_dir: &Path,
+) -> Vec<(String, String)> {
+    let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut vars = vec![
+        ("CARGO".to_owned(), cargo_bin),
+        (
+            "CARGO_MANIFEST_DIR".to_owned(),
+            package_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "CARGO_MANIFEST_PATH".to_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+        ),
+        ("CARGO_PKG_NAME".to_owned(), package.to_owned()),
+    ];
+    let Some(packages) = project
+        .and_then(|meta| meta.get("packages"))
+        .and_then(Value::as_array)
+    else {
+        push_manifest_pkg_env(&mut vars, manifest_path);
+        return vars;
+    };
+    let manifest_str = manifest_path.to_str();
+    let matched_pkg = packages
+        .iter()
+        .find(|entry| {
+            manifest_str.is_some_and(|manifest| {
+                entry.get("manifest_path").and_then(Value::as_str) == Some(manifest)
+            })
+        })
+        .or_else(|| {
+            packages
+                .iter()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(package))
+        });
+    let Some(pkg) = matched_pkg else {
+        push_manifest_pkg_env(&mut vars, manifest_path);
+        return vars;
+    };
+    if let Some(version) = pkg.get("version").and_then(Value::as_str) {
+        push_semver_env(&mut vars, version);
+    }
+    if let Some(authors) = pkg.get("authors").and_then(Value::as_array) {
+        let joined = authors
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(":");
+        vars.push(("CARGO_PKG_AUTHORS".to_owned(), joined));
+    }
+    for (field, env_key) in [
+        ("description", "CARGO_PKG_DESCRIPTION"),
+        ("homepage", "CARGO_PKG_HOMEPAGE"),
+        ("repository", "CARGO_PKG_REPOSITORY"),
+        ("license", "CARGO_PKG_LICENSE"),
+        ("license_file", "CARGO_PKG_LICENSE_FILE"),
+        ("readme", "CARGO_PKG_README"),
+        ("rust_version", "CARGO_PKG_RUST_VERSION"),
+    ] {
+        let value = pkg
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        vars.push((env_key.to_owned(), value));
+    }
+    vars
+}
+
+/// Apply Cargo's package/build-script runtime environment and disable inherited capture overrides.
+fn apply_test_runtime_env(
+    command: &mut Command,
+    package_dir: &Path,
+    library_path: &OsStr,
+    cargo_env: &[(String, String)],
+) {
+    command
+        .current_dir(package_dir)
+        .env(DYNAMIC_LIBRARY_PATH, library_path)
+        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
+        .env_remove("RUST_TEST_NOCAPTURE");
+    for entry in cargo_env {
+        command.env(&entry.0, &entry.1);
+    }
+}
+
+/// Per-artifact verified input and output digests stored in `<effective_target>/.rti-verified-artifacts.json`.
+#[derive(Debug, Deserialize, Serialize)]
+struct VerifiedArtifactEntry {
+    /// Verified input path -> Git blob OID mapping observed when the artifact was built.
+    inputs: BTreeMap<String, String>,
+    /// Modification timestamp (nanoseconds since UNIX epoch) of the dep-info file.
+    mtime_nanos: u128,
+    /// Compiled artifact output path -> Git blob OID mapping observed when built.
+    #[serde(default)]
+    outputs: BTreeMap<String, String>,
+}
+
+/// Persistent table binding compiled local artifacts inside `effective_target` to verified input blobs.
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct VerifiedArtifactCache {
+    /// Entries keyed by canonical dep-info file path.
+    entries: BTreeMap<String, VerifiedArtifactEntry>,
+}
+
+/// Read the modification timestamp (nanoseconds since UNIX epoch) of `path`.
+fn file_mtime_nanos(path: &Path) -> Result<u128> {
+    let modified = fs::metadata(path)
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .modified()
+        .with_context(|| format!("reading mtime for {}", path.display()))?;
+    Ok(modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos())
+}
+
+/// Read the `invoked.timestamp` modification time for a build-script `out_dir`, if present.
+fn build_script_invoked_mtime(out_dir: &Path) -> Option<u128> {
+    let build_dir = out_dir.parent()?;
+    for candidate in [
+        build_dir.join("run").join("invoked.timestamp"),
+        build_dir.join("invoked.timestamp"),
+        build_dir.join("run").join("stdout"),
+        build_dir.join("output"),
+    ] {
+        if let Ok(nanos) = file_mtime_nanos(&candidate) {
+            return Some(nanos);
+        }
+    }
+    None
+}
+
+/// Pre-build snapshot for one cached build-script `out_dir`.
+struct PreOutDirState {
+    /// `invoked.timestamp` modification time observed before invoking Cargo.
+    invoked_mtime: Option<u128>,
+    /// Whether the on-disk files in `out_dir` already disagreed with RTI's cached stamp before Cargo ran.
+    tampered_before_build: bool,
+}
+
+/// Snapshot pre-build `invoked.timestamp` values and detect pre-build `$OUT_DIR` tampering
+/// for every cached build-script `out_dir` entry.
+fn snapshot_cached_out_dir_state(
+    root: &Path,
+    effective_target: &Path,
+) -> Result<BTreeMap<PathBuf, PreOutDirState>> {
+    let cache_path = effective_target.join(".rti-verified-artifacts.json");
+    let cache: VerifiedArtifactCache = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut states = BTreeMap::new();
+    for (key, entry) in &cache.entries {
+        if let Some(raw_dir) = key.strip_prefix("out_dir:") {
+            let dir = PathBuf::from(raw_dir);
+            let invoked_mtime = build_script_invoked_mtime(&dir);
+            let tampered_before_build = if dir.is_dir() {
+                let current_files = hash_dir_files(root, &dir)?;
+                current_files != entry.inputs || invoked_mtime != Some(entry.mtime_nanos)
+            } else {
+                false
+            };
+            states.insert(
+                dir,
+                PreOutDirState {
+                    invoked_mtime,
+                    tampered_before_build,
+                },
+            );
+        }
+    }
+    Ok(states)
+}
+
+/// Hash every regular file inside `dir` keyed by its path relative to `dir` using one batched Git call.
+fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut files = Vec::new();
+    let mut rels = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if !meta.file_type().is_symlink() {
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                files.push(path);
+                rels.push(rel);
+            } else {
+                // Skip symlinks inside generated output dirs.
+            }
+        }
+    }
+    let oids = hash_files(root, &files).map_err(anyhow::Error::msg)?;
+    Ok(rels.into_iter().zip(oids).collect())
+}
+
+/// Append all files inside `dir` (within `canonical_target`) into `stale` for cache invalidation.
+fn push_stale_tree(dir: &Path, canonical_target: &Path, stale: &mut Vec<PathBuf>) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if let Ok(canon) = path.canonicalize()
+                && canon.starts_with(canonical_target)
+            {
+                stale.push(canon);
+            } else {
+                // Never delete paths outside the Cargo target directory.
+            }
+        }
+    }
+}
+
+/// Mark one local artifact, its companion outputs, and any Cargo per-unit fingerprint files stale.
+fn push_stale_local_artifact(
+    local: &artifacts::LocalArtifact,
+    canonical_target: &Path,
+    stale: &mut Vec<PathBuf>,
+) {
+    if let Ok(canon) = local.depfile.canonicalize()
+        && canon.starts_with(canonical_target)
+    {
+        stale.push(canon);
+    }
+    if let Some(parent) = local.depfile.parent()
+        && parent.file_name().is_some_and(|name| name == "out")
+        && let Some(unit_dir) = parent.parent()
+    {
+        push_stale_tree(&unit_dir.join("fingerprint"), canonical_target, stale);
+    }
+    for file in local.filenames.iter().chain(&local.extra_outputs) {
+        if let Ok(canon) = file.canonicalize()
+            && canon.starts_with(canonical_target)
+        {
+            stale.push(canon);
+        }
+    }
+}
+
+/// Attest every declared `cargo:rerun-if-changed` entry against the captured Git tree or batch-hash
+/// allowed external paths (`$OUT_DIR`, `.git`, outside checkout) into a deterministic input map.
+fn collect_rerun_blobs(
+    checkout: &Checkout,
+    canonical_checkout: &Path,
+    git_dir: &Path,
+    allowed_out_dirs: &[PathBuf],
+    rerun_inputs: &[PathBuf],
+) -> Result<BTreeMap<String, String>> {
+    let root = checkout.root();
+    let mut blobs = BTreeMap::new();
+    let mut ext_rerun_paths = Vec::new();
+    for rerun_path in rerun_inputs {
+        let Ok(link_meta) = fs::symlink_metadata(rerun_path) else {
+            let _missing_prev = blobs.insert(
+                format!("rerun-missing:{}", rerun_path.display()),
+                String::from("missing"),
+            );
+            continue;
+        };
+        if link_meta.file_type().is_symlink() {
+            let resolved_link = rerun_path
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .zip(rerun_path.file_name())
+                .map_or_else(|| rerun_path.clone(), |(parent, name)| parent.join(name));
+            let link_in_working_tree = resolved_link.starts_with(canonical_checkout)
+                && !resolved_link.starts_with(git_dir)
+                && !allowed_out_dirs
+                    .iter()
+                    .any(|dir| resolved_link.starts_with(dir));
+            if link_in_working_tree {
+                let (rel_link, link_target) =
+                    validate_checkout_symlink(root, checkout.tree(), rerun_path)
+                        .map_err(anyhow::Error::msg)?;
+                let _link_prev = blobs.insert(format!("rerun-link:{rel_link}"), link_target);
+            } else if let Ok(target) = fs::read_link(rerun_path) {
+                let _ext_link_prev = blobs.insert(
+                    format!("rerun-ext-link:{}", resolved_link.display()),
+                    target.to_string_lossy().into_owned(),
+                );
+            } else {
+                // Unreadable external symlink target falls through to metadata resolution below.
+            }
+            let Ok(target_meta) = fs::metadata(rerun_path) else {
+                // Dangling symlink already attested via `validate_checkout_symlink` / `rerun-ext-link`.
+                continue;
+            };
+            if target_meta.is_dir() {
+                // Directory symlinks are walked separately; the link entry itself is already attested.
+                continue;
+            }
+        }
+        let canon = rerun_path.canonicalize().with_context(|| {
+            format!(
+                "cannot resolve rerun-if-changed input {}",
+                rerun_path.display()
+            )
+        })?;
+        let allow_external_hash = allowed_out_dirs.iter().any(|dir| canon.starts_with(dir))
+            || canon.starts_with(git_dir)
+            || !canon.starts_with(canonical_checkout);
+        if allow_external_hash {
+            ext_rerun_paths.push(canon);
+        } else {
+            let (rel, oid) = validate_checkout_file(root, checkout.tree(), rerun_path)
+                .map_err(anyhow::Error::msg)?;
+            let _tree_prev = blobs.insert(format!("rerun:{rel}"), oid);
+        }
+    }
+    if !ext_rerun_paths.is_empty() {
+        let oids = hash_files(root, &ext_rerun_paths).map_err(anyhow::Error::msg)?;
+        for (canon, oid) in ext_rerun_paths.into_iter().zip(oids) {
+            let _ext_prev = blobs.insert(format!("rerun-ext:{}", canon.display()), oid);
+        }
+    }
+    Ok(blobs)
+}
+
+/// Validate all local Cargo artifacts against `checkout.tree()` and `$OUT_DIR`, returning any
+/// cached (`fresh: true`) artifact files whose on-disk inputs or outputs no longer match RTI's verified stamp.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates build-script OUT_DIR integrity, rerun inputs, and per-artifact input/output stamps atomically"
+)]
+fn validate_local_artifacts(
+    checkout: &Checkout,
+    effective_target: &Path,
+    records: &[Value],
+    pre_out_states: &BTreeMap<PathBuf, PreOutDirState>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let root = checkout.root();
+    let canonical_checkout = root.canonicalize()?;
+    let git_dir = canonical_checkout.join(".git");
+    let canonical_target = effective_target.canonicalize()?;
+    let locals = artifacts::local_artifacts(root, records).map_err(anyhow::Error::msg)?;
+    if locals.iter().any(|local| local.depfile_missing) {
+        let mut stale = Vec::new();
+        for local in &locals {
+            if local.depfile_missing {
+                push_stale_local_artifact(local, &canonical_target, &mut stale);
+            }
+        }
+        return Ok((Vec::new(), stale));
+    }
+    validate_cached_targets(root, records).map_err(anyhow::Error::msg)?;
+    let allowed_out_dirs = artifacts::build_script_out_dirs(root, effective_target, records)
+        .map_err(anyhow::Error::msg)?;
+    let rerun_inputs = artifacts::build_script_rerun_inputs(root, effective_target, records)
+        .map_err(anyhow::Error::msg)?;
+    let extra_rerun_blobs = collect_rerun_blobs(
+        checkout,
+        &canonical_checkout,
+        &git_dir,
+        &allowed_out_dirs,
+        &rerun_inputs,
+    )?;
+    let cache_path = effective_target.join(".rti-verified-artifacts.json");
+    let mut cache: VerifiedArtifactCache = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut stale = Vec::new();
+    let mut cache_updated = false;
+
+    // Verify that generated `$OUT_DIR` files were produced by an attested build-script run and
+    // have not been tampered with before or after their producer ran.
+    let any_fresh_build_script = locals.iter().any(|local| {
+        local.fresh
+            && local.filenames.iter().any(|path| {
+                path.file_stem().is_some_and(|stem| {
+                    stem == "build-script-build" || stem == "build_script_build"
+                })
+            })
+    });
+    let mut tampered_out_dir = false;
+    for out_dir in &allowed_out_dirs {
+        let out_key = format!("out_dir:{}", out_dir.display());
+        let cur_mtime = build_script_invoked_mtime(out_dir).unwrap_or(0);
+        let cur_files = hash_dir_files(root, out_dir)?;
+        let pre_state = pre_out_states.get(out_dir);
+        let pre_tampered = pre_state.is_some_and(|state| state.tampered_before_build);
+        if let Some(entry) = cache.entries.get(&out_key) {
+            let producer_did_not_rerun = pre_state
+                .and_then(|state| state.invoked_mtime)
+                .is_some_and(|prev| prev == cur_mtime);
+            if pre_tampered
+                || (producer_did_not_rerun
+                    && (entry.mtime_nanos != cur_mtime || entry.inputs != cur_files))
+            {
+                tampered_out_dir = true;
+                if let Some(build_dir) = out_dir.parent() {
+                    push_stale_tree(
+                        &build_dir.join("fingerprint"),
+                        &canonical_target,
+                        &mut stale,
+                    );
+                    push_stale_tree(&build_dir.join("run"), &canonical_target, &mut stale);
+                    push_stale_tree(out_dir, &canonical_target, &mut stale);
+                    let legacy_out = build_dir.join("output");
+                    if let Ok(canon) = legacy_out.canonicalize()
+                        && canon.starts_with(&canonical_target)
+                    {
+                        stale.push(canon);
+                    }
+                }
+                let _evicted = cache.entries.remove(&out_key);
+                cache_updated = true;
+            } else if !producer_did_not_rerun {
+                cache.entries.insert(
+                    out_key,
+                    VerifiedArtifactEntry {
+                        inputs: cur_files,
+                        mtime_nanos: cur_mtime,
+                        outputs: BTreeMap::new(),
+                    },
+                );
+                cache_updated = true;
+            } else {
+                // Producer did not rerun and OUT_DIR contents still match the verified stamp.
+            }
+        } else if any_fresh_build_script {
+            tampered_out_dir = true;
+            if let Some(build_dir) = out_dir.parent() {
+                push_stale_tree(
+                    &build_dir.join("fingerprint"),
+                    &canonical_target,
+                    &mut stale,
+                );
+                push_stale_tree(&build_dir.join("run"), &canonical_target, &mut stale);
+                push_stale_tree(out_dir, &canonical_target, &mut stale);
+                let legacy_out = build_dir.join("output");
+                if let Ok(canon) = legacy_out.canonicalize()
+                    && canon.starts_with(&canonical_target)
+                {
+                    stale.push(canon);
+                }
+            }
+        } else {
+            cache.entries.insert(
+                out_key,
+                VerifiedArtifactEntry {
+                    inputs: cur_files,
+                    mtime_nanos: cur_mtime,
+                    outputs: BTreeMap::new(),
+                },
+            );
+            cache_updated = true;
+        }
+    }
+
+    for local in &locals {
+        if local.depfile_missing || tampered_out_dir {
+            push_stale_local_artifact(local, &canonical_target, &mut stale);
+            continue;
+        }
+        let mut inputs = validate_rustc_inputs_with_out_dirs(
+            root,
+            checkout.tree(),
+            &local.depfile,
+            &local.rule_target,
+            &allowed_out_dirs,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let (manifest_rel, manifest_oid) =
+            validate_checkout_file(root, checkout.tree(), &local.manifest_path)
+                .map_err(anyhow::Error::msg)?;
+        let _manifest_prev = inputs.insert(format!("manifest:{manifest_rel}"), manifest_oid);
+        for (rerun_key, rerun_oid) in &extra_rerun_blobs {
+            let _rerun_prev = inputs.insert(rerun_key.clone(), rerun_oid.clone());
+        }
+        let mut outputs = BTreeMap::new();
+        for file in local.filenames.iter().chain(&local.extra_outputs) {
+            if file.is_file() {
+                let oid = hash_file(root, file).map_err(anyhow::Error::msg)?;
+                let _out_prev = outputs.insert(file.to_string_lossy().into_owned(), oid);
+            }
+        }
+        let mtime_nanos = file_mtime_nanos(&local.depfile)?;
+        let key = local.depfile.to_string_lossy().into_owned();
+        if local.fresh {
+            let matched = cache.entries.get(&key).is_some_and(|entry| {
+                entry.mtime_nanos == mtime_nanos
+                    && entry.inputs == inputs
+                    && entry.outputs == outputs
+            });
+            if !matched {
+                push_stale_local_artifact(local, &canonical_target, &mut stale);
+            }
+        } else {
+            cache.entries.insert(
+                key,
+                VerifiedArtifactEntry {
+                    inputs,
+                    mtime_nanos,
+                    outputs,
+                },
+            );
+            cache_updated = true;
+        }
+    }
+    // Always persist newly verified non-fresh entries so a retry of stale siblings keeps their stamps.
+    if (cache_updated || stale.is_empty())
+        && let Ok(encoded) = serde_json::to_vec(&cache)
+    {
+        let _written = fs::write(&cache_path, encoded);
+    }
+    Ok((allowed_out_dirs, stale))
+}
+
+/// Build the dynamic-library search path for a compiled test executable.
+fn dynamic_library_path(
+    root: &Path,
+    binary: &Path,
+    toolchain: Option<&OsStr>,
+    extra_linked_paths: &[PathBuf],
+) -> Result<OsString> {
+    let mut command = Command::new("rustc");
+    command
         .current_dir(root)
-        .env("RUSTUP_TOOLCHAIN", toolchain)
-        .args(["--print", "target-libdir", "--print", "sysroot"])
-        .output()?;
+        .args(["--print", "target-libdir", "--print", "sysroot"]);
+    if let Some(channel) = toolchain {
+        command.env("RUSTUP_TOOLCHAIN", channel);
+    }
+    let output = command.output()?;
     ensure!(
         output.status.success(),
-        "rustc could not report coverage library directories: {}",
+        "rustc could not report test library directories: {}",
         diagnostic(&output)
     );
     let text = String::from_utf8(output.stdout)?;
@@ -274,7 +1073,11 @@ fn dynamic_library_path(root: &Path, binary: &Path, toolchain: &OsStr) -> Result
     let mut paths = Vec::new();
     if let Some(deps) = binary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         paths.push(deps.to_path_buf());
+        if let Some(profile_dir) = deps.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            paths.push(profile_dir.to_path_buf());
+        }
     }
+    paths.extend(extra_linked_paths.iter().cloned());
     paths.push(PathBuf::from(target_libdir));
     paths.push(Path::new(sysroot).join("lib"));
     if let Some(existing) = env::var_os(DYNAMIC_LIBRARY_PATH) {
@@ -283,31 +1086,117 @@ fn dynamic_library_path(root: &Path, binary: &Path, toolchain: &OsStr) -> Result
     Ok(env::join_paths(paths)?)
 }
 
-/// List all test names inside an instrumented test executable.
+/// Index exact test names by normalized parent module prefix for O(1) suite lookup.
+fn index_tests_by_prefix(tests: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in tests {
+        let normalized = strip_raw_segments(name);
+        if let Some((parent, leaf)) = normalized.rsplit_once("::")
+            && !parent.is_empty()
+            && !leaf.is_empty()
+        {
+            by_prefix
+                .entry(parent.to_owned())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+    by_prefix
+}
+
+/// Confirm a libtest terse name is a valid `::`-separated Rust identifier path (including
+/// Unicode UAX #31 identifiers, raw identifiers, and edition-2015 keywords such as `try`).
+fn is_valid_test_path(name: &str) -> bool {
+    use syn::ext::IdentExt as _;
+    use syn::parse::Parser as _;
+
+    !name.is_empty()
+        && name.split("::").all(|segment| {
+            syn::parse_str::<syn::Ident>(segment).is_ok()
+                || syn::Ident::parse_any.parse_str(segment).is_ok()
+        })
+}
+
+/// List all test names inside a compiled test executable under bounded checkout supervision.
 fn list_instrumented_tests(
+    checkout: &Checkout,
     binary_path: &Path,
     package_dir: &Path,
     library_path: &OsStr,
+    cargo_env: &[(String, String)],
     target_name: &str,
 ) -> Result<BTreeSet<String>> {
-    let list_out = Command::new(binary_path)
-        .current_dir(package_dir)
-        .env(DYNAMIC_LIBRARY_PATH, library_path)
+    let budget = batch_budget(1);
+    let mut sentinel = Command::new(binary_path);
+    apply_test_runtime_env(&mut sentinel, package_dir, library_path, cargo_env);
+    sentinel
         .env("LLVM_PROFILE_FILE", "/dev/null")
-        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
-        .args(["--list", "--format", "terse"])
-        .output()?;
+        .args(["--list", "--format", "terse", "--exact", "::"]);
+    let sentinel_out = match checkout
+        .run_with_timeout(&mut sentinel, budget)
+        .map_err(anyhow::Error::msg)?
+    {
+        TimedOutput::Exited(output) => output,
+        TimedOutput::TimedOut(output) => {
+            anyhow::bail!(
+                "test listing sentinel timed out after {}s for {target_name}: {}",
+                budget.idle.as_secs(),
+                diagnostic(&output)
+            );
+        }
+    };
+    ensure!(
+        sentinel_out.status.success(),
+        "test listing sentinel failed for {target_name}: {}",
+        diagnostic(&sentinel_out)
+    );
+    ensure!(
+        sentinel_out.stdout.is_empty(),
+        "test binary emitted unexpected stdout during startup for {target_name}: {}",
+        String::from_utf8_lossy(&sentinel_out.stdout)
+    );
+
+    let mut command = Command::new(binary_path);
+    apply_test_runtime_env(&mut command, package_dir, library_path, cargo_env);
+    command
+        .env("LLVM_PROFILE_FILE", "/dev/null")
+        .args(["--list", "--format", "terse"]);
+    let list_out = match checkout
+        .run_with_timeout(&mut command, budget)
+        .map_err(anyhow::Error::msg)?
+    {
+        TimedOutput::Exited(output) => output,
+        TimedOutput::TimedOut(output) => {
+            anyhow::bail!(
+                "test listing timed out after {}s for {target_name}: {}",
+                budget.idle.as_secs(),
+                diagnostic(&output)
+            );
+        }
+    };
     ensure!(
         list_out.status.success(),
-        "instrumented test listing failed for {target_name}: {}",
+        "test listing failed for {target_name}: {}",
         diagnostic(&list_out)
     );
     let mut tests = BTreeSet::new();
     for row in String::from_utf8(list_out.stdout)?.lines() {
-        if let Some((name, "test")) = row.rsplit_once(": ")
-            && !name.is_empty()
-        {
-            tests.insert(name.to_owned());
+        let (name, kind) = row
+            .rsplit_once(": ")
+            .with_context(|| format!("unrecognized test listing row for {target_name}: {row}"))?;
+        ensure!(
+            is_valid_test_path(name),
+            "malformed test name in listing for {target_name}: {name}"
+        );
+        match kind {
+            "test" => ensure!(
+                tests.insert(name.to_owned()),
+                "duplicate test name in listing for {target_name}: {name}"
+            ),
+            "benchmark" => {}
+            other => {
+                anyhow::bail!("unexpected test listing kind `{other}` for {target_name}: {row}")
+            }
         }
     }
     Ok(tests)
@@ -322,34 +1211,39 @@ enum BinarySpec<'spec> {
     Production(TargetKind, &'spec str),
 }
 
-/// Compile one Cargo test target with LLVM source-based branch coverage enabled.
-fn build_instrumented(
+/// Execute one `cargo test --no-run --locked` build pinned to `effective_target` and return JSON records.
+fn run_cargo_test_build(
     checkout: &Checkout,
-    cov_target: &Path,
-    tools: &LlvmTools,
+    effective_target: &Path,
+    instrumentation: Option<&LlvmTools>,
     package: &str,
     spec: BinarySpec<'_>,
-) -> Result<InstrumentedBinary> {
+) -> Result<(Vec<Value>, String, &'static str)> {
     let root = checkout.root();
     let mut command = Command::new("cargo");
     command
         .current_dir(root)
-        .env("RUSTUP_TOOLCHAIN", &tools.toolchain)
-        .env("CARGO_TARGET_DIR", cov_target)
-        .env("LLVM_PROFILE_FILE", "/dev/null")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env(
-            "RUSTFLAGS",
-            "-C instrument-coverage -Z coverage-options=branch",
-        )
+        .env("CARGO_TARGET_DIR", effective_target)
+        .env("CARGO_BUILD_BUILD_DIR", effective_target)
         .args([
             "test",
             "--no-run",
+            "--locked",
             "--all-features",
             "--message-format=json-render-diagnostics",
             "--package",
             package,
         ]);
+    if let Some(tools) = instrumentation {
+        command
+            .env("RUSTUP_TOOLCHAIN", &tools.toolchain)
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env(
+                "RUSTFLAGS",
+                "-C instrument-coverage -Z coverage-options=branch",
+            );
+    }
     let (target_name, expected_kind) = match spec {
         BinarySpec::ExternalTest(test_name) => {
             command.args(["--test", test_name]);
@@ -369,15 +1263,21 @@ fn build_instrumented(
         .map_err(anyhow::Error::msg)?;
     if !output.status.success() {
         let detail = build_diagnostic(&output);
-        let hint = if detail.contains("rust-version") || detail.contains("requires rustc") {
-            format!(
-                " (coverage toolchain `{}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)",
-                tools.toolchain.to_string_lossy()
-            )
-        } else {
-            String::new()
+        let hint = match instrumentation {
+            Some(tools) if detail.contains("rust-version") || detail.contains("requires rustc") => {
+                format!(
+                    " (coverage toolchain `{}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)",
+                    tools.toolchain.to_string_lossy()
+                )
+            }
+            Some(_) | None => String::new(),
         };
-        anyhow::bail!("instrumented build failed for {package}/{target_name}{hint}: {detail}");
+        let label = if instrumentation.is_some() {
+            "instrumented build"
+        } else {
+            "test build"
+        };
+        anyhow::bail!("{label} failed for {package}/{target_name}{hint}: {detail}");
     }
     let stdout = String::from_utf8(output.stdout)?;
     let records: Vec<Value> = stdout
@@ -385,46 +1285,155 @@ fn build_instrumented(
         .filter(|row| row.starts_with('{'))
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .collect();
+    Ok((records, target_name.to_owned(), expected_kind))
+}
+
+/// Compile one Cargo test target, optionally with LLVM source-based branch coverage enabled.
+fn build_test_binary(
+    checkout: &Checkout,
+    effective_target: &Path,
+    project: Option<&Value>,
+    instrumentation: Option<&LlvmTools>,
+    package: &str,
+    spec: BinarySpec<'_>,
+) -> Result<InstrumentedBinary> {
+    let root = checkout.root();
+    let pre_out_states = snapshot_cached_out_dir_state(root, effective_target)?;
+    let (mut records, target_name, expected_kind) =
+        run_cargo_test_build(checkout, effective_target, instrumentation, package, spec)?;
+    let (mut allowed_out_dirs, stale) =
+        validate_local_artifacts(checkout, effective_target, &records, &pre_out_states)?;
+    if !stale.is_empty() {
+        for path in stale {
+            let _removed = fs::remove_file(path);
+        }
+        let retry_pre_states = snapshot_cached_out_dir_state(root, effective_target)?;
+        let (rebuilt, _, _) =
+            run_cargo_test_build(checkout, effective_target, instrumentation, package, spec)?;
+        records = rebuilt;
+        let (rebuilt_out_dirs, remaining_stale) =
+            validate_local_artifacts(checkout, effective_target, &records, &retry_pre_states)?;
+        ensure!(
+            remaining_stale.is_empty(),
+            "cached local Cargo artifact could not be refreshed for {package}/{target_name}"
+        );
+        allowed_out_dirs = rebuilt_out_dirs;
+    }
     let mut artifacts = records.iter().filter(|record| {
         record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
             && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
-            && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name)
+            && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name.as_str())
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
                 .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind))
             && record.get("executable").and_then(Value::as_str).is_some()
     });
-    let artifact = artifacts.next().with_context(|| {
-        format!("Cargo did not emit instrumented test binary for {target_name}")
-    })?;
+    let artifact = artifacts
+        .next()
+        .with_context(|| format!("Cargo did not emit test binary for {target_name}"))?;
     ensure!(
         artifacts.next().is_none(),
-        "ambiguous instrumented test artifact for {target_name}"
+        "ambiguous test artifact for {target_name}"
     );
     let path = PathBuf::from(
         artifact
             .get("executable")
             .and_then(Value::as_str)
-            .context("invalid instrumented executable path")?,
+            .context("invalid test executable path")?,
     );
-    let package_dir = Path::new(
+    let _verified = validate_rustc_inputs_with_out_dirs(
+        root,
+        checkout.tree(),
+        &path.with_added_extension("d"),
+        &path,
+        &allowed_out_dirs,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let manifest_path = Path::new(
         artifact
             .get("manifest_path")
             .and_then(Value::as_str)
             .context("missing artifact manifest_path")?,
-    )
-    .parent()
-    .context("manifest_path has no parent")?
-    .to_owned();
-    let library_path = dynamic_library_path(root, &path, &tools.toolchain)?;
-    let tests = list_instrumented_tests(&path, &package_dir, &library_path, target_name)?;
+    );
+    let package_dir = manifest_path
+        .parent()
+        .context("manifest_path has no parent")?
+        .to_owned();
+    let pkg_id = artifact.get("package_id").and_then(Value::as_str);
+    let mut cargo_env = package_cargo_env(project, package, manifest_path, &package_dir);
+    cargo_env.extend(build_script_env(&records, pkg_id));
+    cargo_env.extend(bin_exe_env(&records, pkg_id));
+    let linked_paths = build_script_linked_paths(&records, effective_target);
+    let library_path = dynamic_library_path(
+        root,
+        &path,
+        instrumentation.map(|tools| tools.toolchain.as_os_str()),
+        &linked_paths,
+    )?;
+    let tests = list_instrumented_tests(
+        checkout,
+        &path,
+        &package_dir,
+        &library_path,
+        &cargo_env,
+        &target_name,
+    )?;
+    let by_prefix = index_tests_by_prefix(&tests);
     Ok(InstrumentedBinary {
+        by_prefix,
+        cargo_env,
         library_path,
         package_dir,
         path,
-        tests,
     })
+}
+
+/// Build every distinct production and external `[[test]]` binary required by `items`.
+fn build_target_binaries<'item>(
+    checkout: &Checkout,
+    effective_target: &Path,
+    project: Option<&Value>,
+    instrumentation: Option<&LlvmTools>,
+    items: &[TargetItem<'item>],
+) -> Result<BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>> {
+    let mut binaries: BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary> =
+        BTreeMap::new();
+    for item in items {
+        let prod_key = (
+            item.package,
+            BinarySpec::Production(item.target_kind, item.target_name),
+        );
+        if let Entry::Vacant(entry) = binaries.entry(prod_key) {
+            let built = build_test_binary(
+                checkout,
+                effective_target,
+                project,
+                instrumentation,
+                item.package,
+                prod_key.1,
+            )?;
+            entry.insert(built);
+        }
+        for ext_name in [item.external_unit_target, item.external_property_target]
+            .into_iter()
+            .flatten()
+        {
+            let ext_key = (item.package, BinarySpec::ExternalTest(ext_name));
+            if let Entry::Vacant(entry) = binaries.entry(ext_key) {
+                let built = build_test_binary(
+                    checkout,
+                    effective_target,
+                    project,
+                    instrumentation,
+                    item.package,
+                    ext_key.1,
+                )?;
+                entry.insert(built);
+            }
+        }
+    }
+    Ok(binaries)
 }
 
 /// Strip `r#` raw-identifier prefixes from every `::`-separated path segment.
@@ -440,6 +1449,7 @@ pub(crate) fn strip_raw_segments(path: &str) -> String {
 }
 
 /// Select exact single-leaf test names matching any prefix.
+#[cfg(test)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "exposed within the crate for unit and property verification"
@@ -488,17 +1498,30 @@ pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
 /// Run exact test names against an instrumented binary and write a `.profraw` file.
 fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Path) -> Result<()> {
     let mut command = Command::new(&binary.path);
+    apply_test_runtime_env(
+        &mut command,
+        &binary.package_dir,
+        &binary.library_path,
+        &binary.cargo_env,
+    );
     command
-        .current_dir(&binary.package_dir)
-        .env(DYNAMIC_LIBRARY_PATH, &binary.library_path)
         .env("LLVM_PROFILE_FILE", profraw)
-        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
         .args(["--exact", "--test-threads=1"])
         .args(tests);
     if env::var_os("PROPTEST_RNG_SEED").is_none() {
         command.env("PROPTEST_RNG_SEED", "0");
     }
-    let output = command.output()?;
+    let budget = batch_budget(tests.len());
+    let output = match run_bounded(&mut command, budget).map_err(anyhow::Error::msg)? {
+        TimedOutput::Exited(output) => output,
+        TimedOutput::TimedOut(output) => {
+            anyhow::bail!(
+                "coverage test execution timed out after {}s ({tests:?}): {}",
+                budget.idle.as_secs(),
+                diagnostic(&output)
+            );
+        }
+    };
     ensure!(
         output.status.success(),
         "coverage test execution failed ({tests:?}): {}",
@@ -821,14 +1844,298 @@ pub(crate) fn measure_spans(
         .collect()
 }
 
+/// Collect symbols in `abs_file` whose LLVM regions all collapsed onto a single line
+/// (typical of proc-macros that emit call-site spans instead of preserving token spans).
+fn collect_collapsed_macro_symbols(export: &Value, abs_file: &Path) -> Vec<(String, usize)> {
+    let target_name = abs_file.to_string_lossy();
+    let Some(functions) = export
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(|data| data.get("functions"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut collapsed = Vec::new();
+    for func in functions {
+        let Some(name) = func.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let filenames: Vec<&str> = func
+            .get("filenames")
+            .and_then(Value::as_array)
+            .map_or_default(|list| list.iter().filter_map(Value::as_str).collect());
+        let Some(regions) = func.get("regions").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut single_line: Option<usize> = None;
+        let mut multi_line = false;
+        for region in regions {
+            let Some(arr) = region.as_array() else {
+                continue;
+            };
+            let (Some(ls), Some(le), Some(fid)) = (
+                tuple_usize(arr, 0),
+                tuple_usize(arr, 2),
+                tuple_usize(arr, 5),
+            ) else {
+                continue;
+            };
+            if filenames.get(fid).copied() != Some(target_name.as_ref()) {
+                continue;
+            }
+            if ls != le {
+                multi_line = true;
+                break;
+            }
+            if let Some(prev) = single_line {
+                if prev != ls {
+                    multi_line = true;
+                    break;
+                }
+            } else {
+                single_line = Some(ls);
+            }
+        }
+        if !multi_line && let Some(line) = single_line {
+            collapsed.push((name.to_owned(), line));
+        }
+    }
+    collapsed
+}
+
+/// Extract identifier segments from a Rust v0 (`_R...`), legacy (`_ZN...`), or demangled symbol.
+fn symbol_identifier_segments(symbol: &str) -> Vec<&str> {
+    let bytes = symbol.as_bytes();
+    if symbol.starts_with("_ZN") || symbol.starts_with("__ZN") {
+        let mut segments = Vec::new();
+        let mut idx: usize = if symbol.starts_with("__ZN") { 4 } else { 3 };
+        while idx < bytes.len() {
+            let mut len: Option<usize> = Some(0);
+            while let Some(&digit) = bytes.get(idx).filter(|byte| byte.is_ascii_digit()) {
+                len = len
+                    .and_then(|acc| acc.checked_mul(10))
+                    .and_then(|acc| acc.checked_add(usize::from(digit.wrapping_sub(b'0'))));
+                idx = idx.wrapping_add(1);
+            }
+            if let Some(seg_len) = len.filter(|&val| val > 0)
+                && let Some(end) = idx.checked_add(seg_len).filter(|&pos| pos <= bytes.len())
+                && let Some(seg) = symbol.get(idx..end)
+            {
+                segments.push(seg);
+                idx = end;
+            } else {
+                break;
+            }
+        }
+        if segments.last().is_some_and(|seg| {
+            seg.len() == 17
+                && seg.starts_with('h')
+                && seg
+                    .as_bytes()
+                    .get(1..)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        }) {
+            let _popped = segments.pop();
+        }
+        return segments;
+    }
+    if symbol.starts_with("_R") {
+        let mut segments = Vec::new();
+        let mut idx: usize = 2;
+        while idx < bytes.len() {
+            let Some(&cur) = bytes.get(idx) else {
+                break;
+            };
+            // Skip v0 disambiguator (`s<base62>_`), backref (`B<base62>_`), and lifetime (`L<base62>_`) tags.
+            if matches!(cur, b's' | b'B' | b'L') {
+                let mut scan = idx.wrapping_add(1);
+                while bytes.get(scan).is_some_and(u8::is_ascii_alphanumeric) {
+                    scan = scan.wrapping_add(1);
+                }
+                if bytes.get(scan) == Some(&b'_') {
+                    idx = scan.wrapping_add(1);
+                    continue;
+                }
+            }
+            if cur.is_ascii_digit() {
+                let mut len: Option<usize> = Some(0);
+                while let Some(&digit) = bytes.get(idx).filter(|byte| byte.is_ascii_digit()) {
+                    len = len
+                        .and_then(|acc| acc.checked_mul(10))
+                        .and_then(|acc| acc.checked_add(usize::from(digit.wrapping_sub(b'0'))));
+                    idx = idx.wrapping_add(1);
+                }
+                if let Some(seg_len) = len.filter(|&val| val > 0)
+                    && let Some(end) = idx.checked_add(seg_len).filter(|&pos| pos <= bytes.len())
+                    && let Some(seg) = symbol.get(idx..end)
+                {
+                    let first_ok = seg
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_');
+                    if first_ok {
+                        segments.push(seg);
+                        idx = end;
+                    }
+                }
+            } else {
+                idx = idx.wrapping_add(1);
+            }
+        }
+        return segments;
+    }
+    symbol
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|seg| !seg.is_empty())
+        .collect()
+}
+
+/// Split `text` on top-level `::` separators outside `<...>` generic brackets.
+fn split_top_level_path(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth: usize = 0;
+    let mut start: usize = 0;
+    let mut idx: usize = 0;
+    while idx < bytes.len() {
+        match bytes.get(idx).copied() {
+            Some(b'<') => depth = depth.wrapping_add(1),
+            Some(b'>') => {
+                if depth > 0 {
+                    depth = depth.wrapping_sub(1);
+                }
+            }
+            Some(b':') if depth == 0 && bytes.get(idx.wrapping_add(1)) == Some(&b':') => {
+                if let Some(piece) = text.get(start..idx)
+                    && !piece.is_empty()
+                {
+                    parts.push(piece.trim());
+                }
+                idx = idx.wrapping_add(2);
+                start = idx;
+                continue;
+            }
+            _ => {}
+        }
+        idx = idx.wrapping_add(1);
+    }
+    if let Some(tail) = text.get(start..)
+        && !tail.is_empty()
+    {
+        parts.push(tail.trim());
+    }
+    parts
+}
+
+/// Extract the terminal base identifier from a type or path expression, ignoring generic `<...>` arguments.
+fn base_path_ident(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim().trim_start_matches('&');
+    let without_generics = trimmed
+        .split_once('<')
+        .map_or(trimmed, |(head, _)| head)
+        .trim();
+    without_generics
+        .rsplit("::")
+        .next()
+        .map(|seg| seg.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_'))
+        .filter(|seg| !seg.is_empty())
+}
+
+/// Whether a Rust v0 mangled symbol denotes an inherent (`M`) or trait (`X`) impl item.
+fn is_v0_impl_symbol(symbol: &str) -> bool {
+    symbol.starts_with("_RNvM")
+        || symbol.starts_with("_RNvX")
+        || symbol.starts_with("_RINvM")
+        || symbol.starts_with("_RINvX")
+}
+
+/// Detect whether `symbol` matches the qualified owner and function name of `identity`.
+fn symbol_matches_identity(symbol: &str, identity: &str) -> bool {
+    let parts = split_top_level_path(identity);
+    let Some((&raw_fn, owner_parts)) = parts.split_last() else {
+        return false;
+    };
+    let Some(local_name) = base_path_ident(raw_fn) else {
+        return false;
+    };
+    let segments = symbol_identifier_segments(symbol);
+    if segments.last().copied() != Some(local_name) {
+        return false;
+    }
+    let prefix = segments
+        .get(..segments.len().wrapping_sub(1))
+        .unwrap_or(&[]);
+    let Some(&parent) = owner_parts.last() else {
+        return !is_v0_impl_symbol(symbol);
+    };
+    if let Some(inner) = parent
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        && let Some((self_ty, trait_ty)) = inner.split_once(" as ")
+    {
+        let self_ok = base_path_ident(self_ty).is_none_or(|ident| prefix.contains(&ident));
+        let trait_ok = base_path_ident(trait_ty).is_none_or(|ident| prefix.contains(&ident));
+        return self_ok && trait_ok;
+    }
+    let Some(owner_ident) = base_path_ident(parent) else {
+        return !is_v0_impl_symbol(symbol);
+    };
+    let is_type_owner = owner_ident.chars().next().is_some_and(char::is_uppercase);
+    if !is_type_owner && is_v0_impl_symbol(symbol) {
+        return false;
+    }
+    prefix.contains(&owner_ident)
+}
+
+/// Fail closed when a selected function has zero mapped spans in `[start, end]` while LLVM
+/// mapped a matching symbol in the same file to a single collapsed proc-macro line outside `[start, end]`.
+fn check_proc_macro_span_collapse(
+    item: &TargetItem<'_>,
+    lines: (usize, usize),
+    metric: Option<Metrics>,
+    collapsed: &[(String, usize)],
+) -> Result<()> {
+    let Some(measured) = metric else {
+        return Ok(());
+    };
+    if !(measured.functions_missed == 1
+        && measured.functions_total == 1
+        && measured.lines_total == 0
+        && measured.regions_total == 0)
+    {
+        return Ok(());
+    }
+    let span_range = lines.0..=lines.1;
+    if let Some(entry) = collapsed.iter().find(|entry| {
+        !span_range.contains(&entry.1) && symbol_matches_identity(&entry.0, item.identity)
+    }) {
+        anyhow::bail!(
+            "proc-macro span collapse prevented line/branch coverage attribution for {} in {}:{}-{} (LLVM mapped `{}` to collapsed line {}; upgrade the proc-macro crate such as verin to preserve token spans)",
+            item.identity,
+            item.file.display(),
+            lines.0,
+            lines.1,
+            entry.0,
+            entry.1
+        );
+    }
+    Ok(())
+}
+
 /// Cached per-span metrics for one public client's isolated unit, property, and combined runs.
 struct ClientMetrics {
     /// Combined unit+property metrics indexed by file span slot (if any test ran).
     combined: Option<Vec<Metrics>>,
     /// Property suite metrics indexed by file span slot and executed test names.
     property: (Vec<String>, Option<Vec<Metrics>>),
+    /// Collapsed single-line symbols observed in the property suite LLVM export.
+    property_collapsed: Vec<(String, usize)>,
     /// Unit suite metrics indexed by file span slot and executed test names.
     unit: (Vec<String>, Option<Vec<Metrics>>),
+    /// Collapsed single-line symbols observed in the unit suite LLVM export.
+    unit_collapsed: Vec<(String, usize)>,
 }
 
 impl ClientMetrics {
@@ -851,27 +2158,76 @@ impl ClientMetrics {
 }
 
 /// Cache key identifying one public client's test prefixes within one file and target.
-type ClientKey = (String, TargetKind, String, PathBuf, String, String);
+type ClientKey = (String, TargetKind, String, PathBuf, String, String, String);
+
+/// Return accepted external binary prefixes for one owner: always its canonical prefix, plus
+/// its exact `<module>::<owner>::` shorthand when not disallowed by per-target collisions or an incomplete target inventory.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the driver when constructing mutation challenges"
+)]
+pub(crate) fn allowed_external_prefixes(
+    canonical: &str,
+    shorthand: &str,
+    collisions: Option<&TargetExternalCollisions>,
+    is_unit: bool,
+) -> Result<Vec<String>> {
+    if let Some(entry) = collisions {
+        ensure!(
+            !entry.ambiguous_canonicals.contains(canonical),
+            "ambiguous test prefix `{canonical}` shared by multiple public owners"
+        );
+        for module in &entry.incomplete_modules {
+            let tail = if module.is_empty() {
+                Some(canonical)
+            } else {
+                canonical.strip_prefix(&format!("{}::", module.join("::")))
+            };
+            let collides = tail
+                .is_some_and(|rest| rest.starts_with("tests::") || rest.starts_with("proptests::"));
+            ensure!(
+                !collides,
+                "cannot verify uniqueness of test prefix `{canonical}` because an unselected module failed to index"
+            );
+        }
+    }
+    let mut prefixes = vec![canonical.to_owned()];
+    let blocked = collisions.is_some_and(|entry| {
+        entry.incomplete
+            || if is_unit {
+                entry.unit.contains(shorthand)
+            } else {
+                entry.property.contains(shorthand)
+            }
+    });
+    if !shorthand.is_empty() && shorthand != "::" && shorthand != canonical && !blocked {
+        prefixes.push(shorthand.to_owned());
+    }
+    Ok(prefixes)
+}
 
 /// Resolve which binary and test names own one suite (`tests` or `proptests`) for a client.
 fn resolve_suite_binary<'bin>(
     production: &'bin InstrumentedBinary,
     external: Option<&'bin InstrumentedBinary>,
-    prefix: &str,
-    suite_segment: &str,
-) -> (&'bin InstrumentedBinary, Vec<String>) {
-    let inline_tests = matching_tests(&production.tests, &[prefix.to_owned()]);
+    canonical_prefix: &str,
+    external_shorthand: &str,
+    collisions: Option<&TargetExternalCollisions>,
+    is_unit: bool,
+) -> Result<(&'bin InstrumentedBinary, Vec<String>)> {
+    let prefixes =
+        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
+    let inline_tests = indexed_tests(production, &[canonical_prefix.to_owned()]);
     if !inline_tests.is_empty() {
-        return (production, inline_tests);
+        return Ok((production, inline_tests));
     }
     if let Some(ext_binary) = external {
-        let prefixes = external_suite_prefixes(&[prefix.to_owned()], suite_segment);
-        let ext_tests = matching_tests(&ext_binary.tests, &prefixes);
+        let ext_tests = indexed_tests(ext_binary, &prefixes);
         if !ext_tests.is_empty() {
-            return (ext_binary, ext_tests);
+            return Ok((ext_binary, ext_tests));
         }
     }
-    (production, Vec::new())
+    Ok((production, Vec::new()))
 }
 
 /// Measure unit, property, and combined metrics for one public client and release intermediate files.
@@ -885,17 +2241,32 @@ fn measure_client(
     binary: &InstrumentedBinary,
     external_unit: Option<&InstrumentedBinary>,
     external_property: Option<&InstrumentedBinary>,
+    collisions: Option<&TargetExternalCollisions>,
     id: usize,
     abs_file: &Path,
     spans: &[(usize, usize)],
     unit_prefix: &str,
     prop_prefix: &str,
+    external_shorthand: &str,
 ) -> Result<ClientMetrics> {
-    let (unit_binary, unit_tests) =
-        resolve_suite_binary(binary, external_unit, unit_prefix, "tests");
-    let (prop_binary, prop_tests) =
-        resolve_suite_binary(binary, external_property, prop_prefix, "proptests");
+    let (unit_binary, unit_tests) = resolve_suite_binary(
+        binary,
+        external_unit,
+        unit_prefix,
+        external_shorthand,
+        collisions,
+        true,
+    )?;
+    let (prop_binary, prop_tests) = resolve_suite_binary(
+        binary,
+        external_property,
+        prop_prefix,
+        external_shorthand,
+        collisions,
+        false,
+    )?;
 
+    let mut unit_collapsed = Vec::new();
     let unit_raw = cov_work.join(format!("client-{id}.unit.profraw"));
     let unit_data = cov_work.join(format!("client-{id}.unit.profdata"));
     let unit_metrics = if unit_tests.is_empty() {
@@ -910,9 +2281,11 @@ fn measure_client(
             abs_file,
         )?;
         let _removed = fs::remove_file(&unit_data);
+        unit_collapsed.extend(collect_collapsed_macro_symbols(&export, abs_file));
         Some(measure_spans(&export, abs_file, spans))
     };
 
+    let mut property_collapsed = Vec::new();
     let prop_raw = cov_work.join(format!("client-{id}.property.profraw"));
     let prop_data = cov_work.join(format!("client-{id}.property.profdata"));
     let prop_metrics = if prop_tests.is_empty() {
@@ -927,6 +2300,7 @@ fn measure_client(
             abs_file,
         )?;
         let _removed = fs::remove_file(&prop_data);
+        property_collapsed.extend(collect_collapsed_macro_symbols(&export, abs_file));
         Some(measure_spans(&export, abs_file, spans))
     };
 
@@ -963,7 +2337,9 @@ fn measure_client(
     Ok(ClientMetrics {
         combined: combined_metrics,
         property: (prop_tests, prop_metrics),
+        property_collapsed,
         unit: (unit_tests, unit_metrics),
+        unit_collapsed,
     })
 }
 
@@ -1030,6 +2406,7 @@ fn collect_client_jobs(
                 abs_file,
                 item.unit_prefixes.first().cloned().unwrap_or_default(),
                 item.property_prefixes.first().cloned().unwrap_or_default(),
+                item.external_prefixes.first().cloned().unwrap_or_default(),
             );
             if seen.insert(key.clone()) {
                 jobs.push(ClientJob {
@@ -1040,9 +2417,13 @@ fn collect_client_jobs(
                 });
             }
         } else {
-            for (unit_prefix, prop_prefix) in
-                item.unit_prefixes.iter().zip(item.property_prefixes.iter())
+            for (idx, (unit_prefix, prop_prefix)) in item
+                .unit_prefixes
+                .iter()
+                .zip(item.property_prefixes.iter())
+                .enumerate()
             {
+                let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
                 let key = (
                     item.package.to_owned(),
                     item.target_kind,
@@ -1050,6 +2431,7 @@ fn collect_client_jobs(
                     abs_file.clone(),
                     unit_prefix.clone(),
                     prop_prefix.clone(),
+                    ext_shorthand,
                 );
                 if seen.insert(key.clone()) {
                     jobs.push(ClientJob {
@@ -1075,6 +2457,7 @@ fn populate_client_cache(
     cov_work: &Path,
     tools: &LlvmTools,
     binaries: &BTreeMap<(&str, BinarySpec<'_>), InstrumentedBinary>,
+    shorthand_table: &ExternalShorthandTable,
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
     max_workers: Option<NonZeroUsize>,
@@ -1116,6 +2499,8 @@ fn populate_client_cache(
                     let external_property = job.external_property.as_deref().and_then(|name| {
                         binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
                     });
+                    let target_collisions =
+                        shorthand_table.get(&(key.0.clone(), key.1, key.2.clone()));
                     let spans = span_index
                         .by_file
                         .get(&key.3)
@@ -1126,11 +2511,13 @@ fn populate_client_cache(
                         binary,
                         external_unit,
                         external_property,
+                        target_collisions,
                         index,
                         &key.3,
                         spans,
                         &key.4,
                         &key.5,
+                        &key.6,
                     )?;
                     if fail_fast
                         && let Some(slot) = job.public_slot
@@ -1195,6 +2582,7 @@ fn measure_public_item(
     let abs_file = root.join(item.file);
     let unit_prefix = item.unit_prefixes.first().map_or("", String::as_str);
     let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
+    let ext_shorthand = item.external_prefixes.first().map_or("", String::as_str);
     let key = (
         item.package.to_owned(),
         item.target_kind,
@@ -1202,6 +2590,7 @@ fn measure_public_item(
         abs_file,
         unit_prefix.to_owned(),
         prop_prefix.to_owned(),
+        ext_shorthand.to_owned(),
     );
     let client = cache
         .get(&key)
@@ -1220,6 +2609,8 @@ fn measure_public_item(
         .combined
         .as_ref()
         .and_then(|rows| rows.get(slot).copied());
+    check_proc_macro_span_collapse(item, lines, unit_metric, &client.unit_collapsed)?;
+    check_proc_macro_span_collapse(item, lines, prop_metric, &client.property_collapsed)?;
     let (unit_ok, unit_json) = suite_json(&client.unit.0, unit_metric);
     let (prop_ok, prop_json) = suite_json(&client.property.0, prop_metric);
     let (combined_ok, combined_json) = combined_metric.map_or_else(
@@ -1274,7 +2665,13 @@ fn measure_private_item(
     let mut property_clients = Vec::new();
     let mut combined_clients = Vec::new();
 
-    for (unit_prefix, prop_prefix) in item.unit_prefixes.iter().zip(item.property_prefixes.iter()) {
+    for (idx, (unit_prefix, prop_prefix)) in item
+        .unit_prefixes
+        .iter()
+        .zip(item.property_prefixes.iter())
+        .enumerate()
+    {
+        let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
         let key = (
             item.package.to_owned(),
             item.target_kind,
@@ -1282,22 +2679,25 @@ fn measure_private_item(
             abs_file.clone(),
             unit_prefix.clone(),
             prop_prefix.clone(),
+            ext_shorthand,
         );
         let client = cache
             .get(&key)
             .context("missing cached private client coverage metrics")?;
-        let unit_ok = client
+        let unit_metric = client
             .unit
             .1
             .as_ref()
-            .and_then(|rows| rows.get(slot))
-            .is_some_and(|measured| measured.is_complete());
-        let prop_ok = client
+            .and_then(|rows| rows.get(slot).copied());
+        let prop_metric = client
             .property
             .1
             .as_ref()
-            .and_then(|rows| rows.get(slot))
-            .is_some_and(|measured| measured.is_complete());
+            .and_then(|rows| rows.get(slot).copied());
+        check_proc_macro_span_collapse(item, lines, unit_metric, &client.unit_collapsed)?;
+        check_proc_macro_span_collapse(item, lines, prop_metric, &client.property_collapsed)?;
+        let unit_ok = unit_metric.is_some_and(Metrics::is_complete);
+        let prop_ok = prop_metric.is_some_and(Metrics::is_complete);
         let combined_ok = client
             .combined
             .as_ref()
@@ -1341,43 +2741,29 @@ fn measure_private_item(
     clippy::redundant_pub_crate,
     reason = "shared with the sibling driver module"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coverage execution binds checkout, target, metadata, items, shorthands, jobs, fail-fast, and journal"
+)]
 pub(crate) fn run(
     checkout: &Checkout,
     cargo_target: &Path,
+    project: Option<&Value>,
     items: &[TargetItem<'_>],
+    shorthand_table: &ExternalShorthandTable,
     jobs: Option<NonZeroUsize>,
     fail_fast: bool,
     journal: &Journal,
 ) -> Result<Summary> {
     let root = checkout.root();
     let tools = resolve_llvm_tools(root)?;
-    let cov_target = cargo_target.join("rti/coverage-target");
+    let (_, effective_target) =
+        artifacts::cargo_target(root, cargo_target).map_err(anyhow::Error::msg)?;
+    let cov_target = effective_target.join("rti/coverage-target");
     fs::create_dir_all(&cov_target)?;
     let cov_work = tempfile::tempdir()?;
 
-    let mut binaries: BTreeMap<(&str, BinarySpec<'_>), InstrumentedBinary> = BTreeMap::new();
-    for item in items {
-        let prod_key = (
-            item.package,
-            BinarySpec::Production(item.target_kind, item.target_name),
-        );
-        if let Entry::Vacant(entry) = binaries.entry(prod_key) {
-            let built =
-                build_instrumented(checkout, &cov_target, &tools, item.package, prod_key.1)?;
-            entry.insert(built);
-        }
-        for ext_name in [item.external_unit_target, item.external_property_target]
-            .into_iter()
-            .flatten()
-        {
-            let ext_key = (item.package, BinarySpec::ExternalTest(ext_name));
-            if let Entry::Vacant(entry) = binaries.entry(ext_key) {
-                let built =
-                    build_instrumented(checkout, &cov_target, &tools, item.package, ext_key.1)?;
-                entry.insert(built);
-            }
-        }
-    }
+    let binaries = build_target_binaries(checkout, &cov_target, project, Some(&tools), items)?;
 
     let span_index = index_file_spans(root, items);
     let cache = populate_client_cache(
@@ -1385,6 +2771,7 @@ pub(crate) fn run(
         cov_work.path(),
         &tools,
         &binaries,
+        shorthand_table,
         &span_index,
         items,
         jobs,
@@ -1404,6 +2791,7 @@ pub(crate) fn run(
             root.join(item.file),
             item.unit_prefixes.first().cloned().unwrap_or_default(),
             item.property_prefixes.first().cloned().unwrap_or_default(),
+            item.external_prefixes.first().cloned().unwrap_or_default(),
         );
         if fail_fast && !cache.contains_key(&key) {
             continue;
@@ -1430,6 +2818,543 @@ pub(crate) fn run(
     }
 
     Ok(Summary { all_passed, rows })
+}
+
+/// Look up exact test names matching any prefix using the binary's pre-built prefix index.
+fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for prefix in prefixes {
+        let key = prefix.trim_end_matches("::");
+        if let Some(entries) = binary.by_prefix.get(key) {
+            found.extend(entries.iter().cloned());
+        }
+    }
+    found
+}
+
+/// Pair of a compiled test binary key and the exact test names to run in it.
+type SuiteGroup<'item> = ((&'item str, BinarySpec<'item>), Vec<String>);
+
+/// Resolve matching tests across both the production binary and any external `[[test]]` binary.
+fn resolve_suite_entries<'item>(
+    binaries: &BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>,
+    prod_key: (&'item str, BinarySpec<'item>),
+    external_key: Option<(&'item str, BinarySpec<'item>)>,
+    canonical_prefix: &str,
+    external_shorthand: &str,
+    collisions: Option<&TargetExternalCollisions>,
+    is_unit: bool,
+) -> Result<Vec<SuiteGroup<'item>>> {
+    let prefixes =
+        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
+    let mut resolved = Vec::new();
+    let prod = binaries
+        .get(&prod_key)
+        .context("missing built production test binary")?;
+    let inline = indexed_tests(prod, &[canonical_prefix.to_owned()]);
+    if !inline.is_empty() {
+        resolved.push((prod_key, inline));
+    }
+    if let Some(ext_key) = external_key {
+        let ext = binaries
+            .get(&ext_key)
+            .context("missing built external test binary")?;
+        let found = indexed_tests(ext, &prefixes);
+        if !found.is_empty() {
+            resolved.push((ext_key, found));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Deduplicated exact test names per binary for an aggregate test-only pass.
+struct AggregateTestPlan<'item> {
+    /// Exact test names to run against each compiled binary.
+    by_binary: BTreeMap<(&'item str, BinarySpec<'item>), BTreeSet<String>>,
+    /// Missing-suite diagnostics for functions lacking unit or property tests.
+    missing: Vec<String>,
+    /// Exact property test identities mapped by `(package, target, test_name)`.
+    property_tests: BTreeSet<(&'item str, BinarySpec<'item>, String)>,
+    /// Exact unit test identities mapped by `(package, target, test_name)`.
+    unit_tests: BTreeSet<(&'item str, BinarySpec<'item>, String)>,
+}
+
+/// Cache key identifying one resolved public owner's unit and property suite pair.
+type OwnerResolutionKey<'item> = (
+    (&'item str, BinarySpec<'item>),
+    Option<(&'item str, BinarySpec<'item>)>,
+    Option<(&'item str, BinarySpec<'item>)>,
+    &'item str,
+    &'item str,
+    &'item str,
+);
+
+/// Merge any per-target shorthand and canonical-prefix collisions among selected public `items`.
+fn item_external_collisions(
+    items: &[TargetItem<'_>],
+    base: &ExternalShorthandTable,
+) -> ExternalShorthandTable {
+    type TargetOwnerEntries<'item> = BTreeMap<
+        (String, TargetKind, String),
+        Vec<(&'item str, &'item str, &'item str, &'item str)>,
+    >;
+
+    let mut merged: ExternalShorthandTable = base.clone();
+    let mut by_target: TargetOwnerEntries<'_> = BTreeMap::new();
+    for item in items {
+        if !item.public {
+            continue;
+        }
+        let target_key = (
+            item.package.to_owned(),
+            item.target_kind,
+            item.target_name.to_owned(),
+        );
+        let list = by_target.entry(target_key).or_default();
+        for (idx, (unit, prop)) in item
+            .unit_prefixes
+            .iter()
+            .zip(item.property_prefixes.iter())
+            .enumerate()
+        {
+            let shorthand = item.external_prefixes.get(idx).map_or("", String::as_str);
+            list.push((item.identity, unit.as_str(), prop.as_str(), shorthand));
+        }
+    }
+    for (target_key, owners) in by_target {
+        let mut unit_shorthands: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut prop_shorthands: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut all_canonicals: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut unit_canonicals: BTreeSet<&str> = BTreeSet::new();
+        let mut prop_canonicals: BTreeSet<&str> = BTreeSet::new();
+        for (identity, unit, prop, shorthand) in owners {
+            unit_canonicals.insert(unit);
+            prop_canonicals.insert(prop);
+            all_canonicals.entry(unit).or_default().insert(identity);
+            all_canonicals.entry(prop).or_default().insert(identity);
+            if !shorthand.is_empty() && shorthand != "::" {
+                unit_shorthands
+                    .entry(shorthand)
+                    .or_default()
+                    .insert(identity);
+                prop_shorthands
+                    .entry(shorthand)
+                    .or_default()
+                    .insert(identity);
+            }
+        }
+        let entry = merged.entry(target_key).or_default();
+        for (canon, ids) in &all_canonicals {
+            if ids.len() > 1 {
+                entry.ambiguous_canonicals.insert((*canon).to_owned());
+            }
+        }
+        for (shorthand, ids) in unit_shorthands {
+            if ids.len() > 1 || unit_canonicals.contains(shorthand) {
+                entry.unit.insert(shorthand.to_owned());
+            }
+        }
+        for (shorthand, ids) in prop_shorthands {
+            if ids.len() > 1 || prop_canonicals.contains(shorthand) {
+                entry.property.insert(shorthand.to_owned());
+            }
+        }
+    }
+    merged
+}
+
+/// Record one suite's resolved test groups into the aggregate plan's per-binary and per-suite sets.
+fn record_suite_groups<'item>(
+    groups: Vec<SuiteGroup<'item>>,
+    suite_set: &mut BTreeSet<(&'item str, BinarySpec<'item>, String)>,
+    by_binary: &mut BTreeMap<(&'item str, BinarySpec<'item>), BTreeSet<String>>,
+) -> bool {
+    let any = !groups.is_empty();
+    for (bin_key, tests) in groups {
+        for test in tests {
+            suite_set.insert((bin_key.0, bin_key.1, test.clone()));
+            by_binary.entry(bin_key).or_default().insert(test);
+        }
+    }
+    any
+}
+
+/// Resolve all selected functions' unit and property tests into one per-binary execution plan.
+fn plan_aggregate_tests<'item>(
+    binaries: &BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>,
+    items: &[TargetItem<'item>],
+    shorthand_table: &ExternalShorthandTable,
+) -> Result<AggregateTestPlan<'item>> {
+    let effective_table = item_external_collisions(items, shorthand_table);
+    let mut plan = AggregateTestPlan {
+        by_binary: BTreeMap::new(),
+        missing: Vec::new(),
+        property_tests: BTreeSet::new(),
+        unit_tests: BTreeSet::new(),
+    };
+    let mut resolved_owners: BTreeMap<OwnerResolutionKey<'item>, (bool, bool)> = BTreeMap::new();
+    for item in items {
+        if item.public && (item.unit_prefixes.is_empty() || item.property_prefixes.is_empty()) {
+            plan.missing.push(format!(
+                "missing unit and property test owners for {}",
+                item.identity
+            ));
+            continue;
+        }
+        let prod_key = (
+            item.package,
+            BinarySpec::Production(item.target_kind, item.target_name),
+        );
+        let ext_unit = item
+            .external_unit_target
+            .map(|name| (item.package, BinarySpec::ExternalTest(name)));
+        let ext_prop = item
+            .external_property_target
+            .map(|name| (item.package, BinarySpec::ExternalTest(name)));
+        let target_collisions = effective_table.get(&(
+            item.package.to_owned(),
+            item.target_kind,
+            item.target_name.to_owned(),
+        ));
+        let mut any_complete_client = false;
+        for (idx, (unit_prefix, prop_prefix)) in item
+            .unit_prefixes
+            .iter()
+            .zip(item.property_prefixes.iter())
+            .enumerate()
+        {
+            let ext_shorthand = item.external_prefixes.get(idx).map_or("", String::as_str);
+            let cache_key = (
+                prod_key,
+                ext_unit,
+                ext_prop,
+                unit_prefix.as_str(),
+                prop_prefix.as_str(),
+                ext_shorthand,
+            );
+            let (has_unit, has_prop) = if let Some(&cached) = resolved_owners.get(&cache_key) {
+                cached
+            } else {
+                let unit_groups = resolve_suite_entries(
+                    binaries,
+                    prod_key,
+                    ext_unit,
+                    unit_prefix,
+                    ext_shorthand,
+                    target_collisions,
+                    true,
+                )?;
+                let prop_groups = resolve_suite_entries(
+                    binaries,
+                    prod_key,
+                    ext_prop,
+                    prop_prefix,
+                    ext_shorthand,
+                    target_collisions,
+                    false,
+                )?;
+                let pair = (
+                    record_suite_groups(unit_groups, &mut plan.unit_tests, &mut plan.by_binary),
+                    record_suite_groups(prop_groups, &mut plan.property_tests, &mut plan.by_binary),
+                );
+                resolved_owners.insert(cache_key, pair);
+                pair
+            };
+            if has_unit && has_prop {
+                any_complete_client = true;
+            } else if item.public {
+                if !has_unit {
+                    plan.missing
+                        .push(format!("missing unit tests for {}", item.identity));
+                }
+                if !has_prop {
+                    plan.missing
+                        .push(format!("missing property tests for {}", item.identity));
+                }
+            } else {
+                // Private helpers only need at least one public owner in the module with both suites.
+            }
+        }
+        if !item.public && !any_complete_client {
+            plan.missing.push(format!(
+                "missing unit and property tests for public owners of {}",
+                item.identity
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+/// Partition sorted test names into bounded argument batches well below OS `ARG_MAX`.
+fn batch_test_names<'name>(tests: &'name BTreeSet<String>) -> Result<Vec<Vec<&'name str>>> {
+    let mut batches: Vec<Vec<&'name str>> = Vec::new();
+    let mut current: Vec<&'name str> = Vec::new();
+    let mut current_bytes: usize = 0;
+    for name in tests {
+        let entry_bytes = name.len().wrapping_add(1);
+        ensure!(
+            entry_bytes <= MAX_ARG_BYTES,
+            "test name exceeds single-argument batch budget ({entry_bytes} > {MAX_ARG_BYTES}): {name}"
+        );
+        if !current.is_empty() && current_bytes.wrapping_add(entry_bytes) > MAX_ARG_BYTES {
+            batches.push(current);
+            current = Vec::new();
+            current_bytes = 0;
+        }
+        current.push(name.as_str());
+        current_bytes = current_bytes.wrapping_add(entry_bytes);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
+/// Compute the idle and hard wall-clock timeout budget for one supervised test batch.
+fn batch_budget(test_count: usize) -> TimeoutBudget {
+    let per_test = env::var("RTI_TEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
+    let count = u64::try_from(test_count).unwrap_or(u64::MAX).max(1);
+    let cap = MAX_BATCH_TIMEOUT_SECS.max(per_test);
+    let hard = per_test.checked_mul(count).unwrap_or(cap).min(cap);
+    TimeoutBudget {
+        hard: Duration::from_secs(hard),
+        idle: Duration::from_secs(per_test),
+    }
+}
+
+/// Verify that libtest executed every requested test with zero failures and zero ignored tests.
+fn verify_libtest_output(stdout: &str, expected: &[&str]) -> bool {
+    let summary_prefix = format!(
+        "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured;",
+        expected.len()
+    );
+    result_body(stdout, &summary_prefix)
+        .is_some_and(|body| expected.iter().all(|name| has_result(body, name, "ok")))
+}
+
+/// Parse `(passed, failed)` counts from a libtest final `test result: ...` summary line.
+fn parse_summary_counts(summary: &str) -> (usize, usize) {
+    let passed = summary
+        .split_once(" passed;")
+        .and_then(|(before, _)| before.split_whitespace().last())
+        .and_then(|num| num.parse::<usize>().ok())
+        .unwrap_or(0);
+    let failed = summary
+        .split_once(" failed;")
+        .and_then(|(before, _)| before.split_whitespace().last())
+        .and_then(|num| num.parse::<usize>().ok())
+        .unwrap_or(0);
+    (passed, failed)
+}
+
+/// Identify which expected test names actually completed (`ok` or `FAILED`) in `stdout`.
+fn completed_tests_in_output<'name>(stdout: &str, expected: &[&'name str]) -> BTreeSet<&'name str> {
+    let mut completed = BTreeSet::new();
+    let expected_set: BTreeSet<&str> = expected.iter().copied().collect();
+    if let Some((body, summary)) = stdout
+        .trim_end()
+        .rsplit_once('\n')
+        .filter(|&(_, tail)| tail.starts_with("test result: "))
+    {
+        let (passed_count, failed_count) = parse_summary_counts(summary);
+        let section_matches = |chunk: &&str, heading: &str, expected_len: usize| -> bool {
+            let mut lines = chunk.trim_start_matches('\n').lines();
+            if lines.next() != Some(heading) {
+                return false;
+            }
+            let mut count: usize = 0;
+            for line in lines {
+                if !line.starts_with("    ") {
+                    return false;
+                }
+                count = count.wrapping_add(1);
+            }
+            count == expected_len
+        };
+        if passed_count > 0
+            && let Some(section) = body
+                .split("\n\n")
+                .find(|chunk| section_matches(chunk, "successes:", passed_count))
+        {
+            for line in section.trim_start_matches('\n').lines().skip(1) {
+                if let Some(name) = line.strip_prefix("    ")
+                    && let Some(&matched) = expected_set.get(name)
+                {
+                    completed.insert(matched);
+                }
+            }
+        }
+        if failed_count > 0
+            && let Some(section) = body
+                .rsplit("\n\n")
+                .find(|chunk| section_matches(chunk, "failures:", failed_count))
+        {
+            for line in section.trim_start_matches('\n').lines().skip(1) {
+                if let Some(name) = line.strip_prefix("    ")
+                    && let Some(&matched) = expected_set.get(name)
+                {
+                    completed.insert(matched);
+                }
+            }
+        }
+        return completed;
+    }
+    for &name in expected {
+        let plain_prefix = format!("test {name} ... ");
+        let panic_prefix = format!("test {name} - should panic ... ");
+        if stdout.lines().any(|row| {
+            (row.contains(&plain_prefix) || row.contains(&panic_prefix))
+                && (row.ends_with("ok") || row.ends_with("FAILED"))
+        }) {
+            completed.insert(name);
+        }
+    }
+    completed
+}
+
+/// Run the selected functions' unit and property tests in a fast aggregate pass without coverage or mutation.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with the sibling driver module"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "aggregate execution binds checkout, target, metadata, items, shorthands, jobs, fail-fast, and journal"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "aggregate test loop coordinates batch execution, completion accounting, and timeout reporting"
+)]
+pub(crate) fn run_tests(
+    checkout: &Checkout,
+    cargo_target: &Path,
+    project: Option<&Value>,
+    items: &[TargetItem<'_>],
+    shorthand_table: &ExternalShorthandTable,
+    jobs: Option<NonZeroUsize>,
+    fail_fast: bool,
+    journal: &Journal,
+) -> Result<TestSummary> {
+    let (_, effective_target) =
+        artifacts::cargo_target(checkout.root(), cargo_target).map_err(anyhow::Error::msg)?;
+    fs::create_dir_all(&effective_target)?;
+    let binaries = build_target_binaries(checkout, &effective_target, project, None, items)?;
+    let plan = plan_aggregate_tests(&binaries, items, shorthand_table)?;
+    let mut failures = Vec::new();
+    let mut executed_unit: usize = 0;
+    let mut executed_property: usize = 0;
+
+    if !fail_fast || plan.missing.is_empty() {
+        'binaries: for (&key, tests) in &plan.by_binary {
+            let binary = binaries.get(&key).context("missing compiled test binary")?;
+            let target_name = match key.1 {
+                BinarySpec::ExternalTest(name) | BinarySpec::Production(_, name) => name,
+            };
+            for batch in batch_test_names(tests)? {
+                let mut command = Command::new(&binary.path);
+                apply_test_runtime_env(
+                    &mut command,
+                    &binary.package_dir,
+                    &binary.library_path,
+                    &binary.cargo_env,
+                );
+                command.args(["--exact", "--format", "pretty", "--show-output"]);
+                if let Some(threads) = jobs {
+                    command.arg(format!("--test-threads={threads}"));
+                }
+                command.args(&batch);
+                let budget = batch_budget(batch.len());
+                match checkout
+                    .run_with_timeout(&mut command, budget)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    TimedOutput::TimedOut(output) => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let completed = completed_tests_in_output(&stdout, &batch);
+                        for &test in &completed {
+                            let test_key = (key.0, key.1, test.to_owned());
+                            if plan.unit_tests.contains(&test_key) {
+                                executed_unit = executed_unit.wrapping_add(1);
+                            }
+                            if plan.property_tests.contains(&test_key) {
+                                executed_property = executed_property.wrapping_add(1);
+                            }
+                        }
+                        let incomplete: Vec<&str> = batch
+                            .iter()
+                            .copied()
+                            .filter(|name| !completed.contains(name))
+                            .collect();
+                        let partial = diagnostic(&output);
+                        let message = if partial.trim().is_empty() {
+                            format!(
+                                "test batch timed out after {}s idle / {}s total; incomplete tests: {}",
+                                budget.idle.as_secs(),
+                                budget.hard.as_secs(),
+                                incomplete.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "test batch timed out after {}s idle / {}s total; incomplete tests: {}\n{partial}",
+                                budget.idle.as_secs(),
+                                budget.hard.as_secs(),
+                                incomplete.join(", ")
+                            )
+                        };
+                        failures.push(json!({
+                            "package": key.0,
+                            "target": target_name,
+                            "tests": batch.len(),
+                            "incomplete_tests": incomplete,
+                            "output": message,
+                        }));
+                        if fail_fast {
+                            break 'binaries;
+                        }
+                    }
+                    TimedOutput::Exited(output) => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let completed = completed_tests_in_output(&stdout, &batch);
+                        for &test in &completed {
+                            let test_key = (key.0, key.1, test.to_owned());
+                            if plan.unit_tests.contains(&test_key) {
+                                executed_unit = executed_unit.wrapping_add(1);
+                            }
+                            if plan.property_tests.contains(&test_key) {
+                                executed_property = executed_property.wrapping_add(1);
+                            }
+                        }
+                        if !output.status.success() || !verify_libtest_output(&stdout, &batch) {
+                            failures.push(json!({
+                                "package": key.0,
+                                "target": target_name,
+                                "tests": batch.len(),
+                                "output": diagnostic(&output),
+                            }));
+                            if fail_fast {
+                                break 'binaries;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let passed = plan.missing.is_empty() && failures.is_empty();
+    let report = json!({
+        "passed": passed,
+        "unit_tests": executed_unit,
+        "property_tests": executed_property,
+        "missing": plan.missing,
+        "failures": failures,
+    });
+    journal.record("tests_executed", None, &report)?;
+    Ok(TestSummary { passed, report })
 }
 
 #[cfg(test)]
@@ -1571,11 +3496,14 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let unit_prefixes = vec!["tests::covered::".to_owned()];
         let prop_prefixes = vec!["proptests::covered::".to_owned()];
+        let ext_covered = vec!["covered::".to_owned()];
         let missing_unit = vec!["tests::uncovered::".to_owned()];
         let missing_prop = vec!["proptests::uncovered::".to_owned()];
+        let ext_uncovered = vec!["uncovered::".to_owned()];
 
         let items = vec![
             TargetItem {
+                external_prefixes: &ext_covered,
                 external_property_target: None,
                 external_unit_target: None,
                 file: Path::new("src/lib.rs"),
@@ -1590,6 +3518,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 unit_prefixes: &unit_prefixes,
             },
             TargetItem {
+                external_prefixes: &ext_uncovered,
                 external_property_target: None,
                 external_unit_target: None,
                 file: Path::new("src/lib.rs"),
@@ -1604,6 +3533,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 unit_prefixes: &missing_unit,
             },
             TargetItem {
+                external_prefixes: &ext_covered,
                 external_property_target: None,
                 external_unit_target: None,
                 file: Path::new("src/lib.rs"),
@@ -1622,10 +3552,13 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_dir = root.join("target/rti/run-test");
         fs::create_dir_all(&run_dir).expect("run dir");
         let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let empty = super::ExternalShorthandTable::new();
         let summary = run(
             &checkout,
             &root.join("target"),
+            None,
             &items,
+            &empty,
             None,
             false,
             &journal,
@@ -1691,7 +3624,9 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
         let unit_prefixes = vec!["ops::tests::clamp_pos::".to_owned()];
         let prop_prefixes = vec!["ops::proptests::clamp_pos::".to_owned()];
+        let ext_prefixes = vec!["ops::clamp_pos::".to_owned()];
         let items = vec![TargetItem {
+            external_prefixes: &ext_prefixes,
             external_property_target: Some("property"),
             external_unit_target: Some("unit"),
             file: Path::new("src/ops.rs"),
@@ -1709,10 +3644,13 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_dir = root.join("target/rti/run-ext");
         fs::create_dir_all(&run_dir).expect("run dir");
         let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let empty = super::ExternalShorthandTable::new();
         let summary = run(
             &checkout,
             &root.join("target"),
+            None,
             &items,
+            &empty,
             None,
             false,
             &journal,
@@ -1725,6 +3663,159 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         assert_eq!(summary.rows[0]["combined_passed"], true);
         assert_eq!(summary.rows[0]["unit"]["covered"], true);
         assert_eq!(summary.rows[0]["property"]["covered"], true);
+    }
+
+    /// Exercise aggregate test-only execution across passing, missing-suite, and failing fixtures.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture builds one real Cargo crate and verifies passing, missing, and failing runs"
+    )]
+    pub(super) fn check_aggregate_tests(witness: i32) {
+        use super::{TargetItem, run_tests};
+        use crate::{FunctionSpan, Journal, checkout::Checkout, workspace::TargetKind};
+        use std::process::Command as StdCommand;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"agg_cov\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("manifest");
+        fs::write(root.join(".gitignore"), "/target/\n").expect("gitignore");
+        let lib_source = format!(
+            "pub fn check(x: i32) -> bool {{ helper(x) }}\n\
+             fn helper(x: i32) -> bool {{ x > 0 }}\n\
+             pub fn missing_prop(x: i32) -> bool {{ x == 0 }}\n\
+             pub fn broken(x: i32) -> bool {{ x > 0 }}\n\
+             #[cfg(test)] mod tests {{\n\
+                 mod check {{ #[test] fn ok() {{ assert!(super::super::check({witness})); }} }}\n\
+                 mod missing_prop {{ #[test] fn ok() {{ assert!(super::super::missing_prop(0)); }} }}\n\
+                 mod broken {{ #[test] fn fails() {{ assert!(!super::super::broken({witness})); }} }}\n\
+             }}\n\
+             #[cfg(test)] mod proptests {{\n\
+                 mod check {{ #[test] fn ok() {{ assert!(super::super::check({witness})); }} }}\n\
+                 mod broken {{ #[test] fn ok() {{ assert!(super::super::broken({witness})); }} }}\n\
+             }}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &lib_source).expect("lib.rs");
+        assert!(
+            StdCommand::new("cargo")
+                .current_dir(root)
+                .args(["generate-lockfile", "--offline"])
+                .status()
+                .expect("cargo generate-lockfile")
+                .success()
+        );
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.name", "RTI Test"],
+            vec!["config", "user.email", "rti@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                StdCommand::new("git")
+                    .current_dir(root)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success()
+            );
+        }
+
+        let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
+        let empty = super::ExternalShorthandTable::new();
+        let no_ext: Vec<String> = Vec::new();
+        let span = FunctionSpan::new(0, lib_source.len()).unwrap();
+        let make = |identity, public, unit_prefixes, property_prefixes| TargetItem {
+            external_prefixes: &no_ext,
+            external_property_target: None,
+            external_unit_target: None,
+            file: Path::new("src/lib.rs"),
+            identity,
+            package: "agg_cov",
+            property_prefixes,
+            public,
+            source: &lib_source,
+            span,
+            target_kind: TargetKind::Lib,
+            target_name: "agg_cov",
+            unit_prefixes,
+        };
+
+        let run_case = |label: &str, items: &[TargetItem<'_>], fail_fast| {
+            let run_dir = root.join("target/rti").join(label);
+            fs::create_dir_all(&run_dir).expect("run dir");
+            let tree = checkout.tree().as_inner();
+            let journal = Journal::create(&run_dir, tree).expect("journal");
+            let summary = run_tests(
+                &checkout,
+                &root.join("target"),
+                None,
+                items,
+                &empty,
+                None,
+                fail_fast,
+                &journal,
+            )
+            .expect("aggregate test pass");
+            let terminal = json!({
+                "working_tree": tree,
+                "selection": label,
+                "status": if summary.passed { "passed" } else { "failed" },
+                "mutants": [],
+                "foundation_checks": [],
+                "tests": summary.report,
+            });
+            journal.finish(&terminal).expect("finish journal");
+            assert_eq!(
+                Journal::replay(&run_dir).expect("replay journal"),
+                Some(terminal)
+            );
+            summary
+        };
+
+        let (check_u, check_p) = (
+            vec!["tests::check::".to_owned()],
+            vec!["proptests::check::".to_owned()],
+        );
+        let passing = run_case(
+            "run-agg-pass",
+            &[
+                make("check", true, &check_u, &check_p),
+                make("helper", false, &check_u, &check_p),
+            ],
+            false,
+        );
+        assert!(passing.passed, "{passing:?}");
+        assert_eq!(passing.report["unit_tests"].as_u64(), Some(1));
+        assert_eq!(passing.report["property_tests"].as_u64(), Some(1));
+
+        let (missing_u, missing_p) = (
+            vec!["tests::missing_prop::".to_owned()],
+            vec!["proptests::missing_prop::".to_owned()],
+        );
+        let missing = run_case(
+            "run-agg-missing",
+            &[make("missing_prop", true, &missing_u, &missing_p)],
+            false,
+        );
+        assert!(!missing.passed, "{missing:?}");
+        assert_eq!(missing.report["missing"].as_array().map(Vec::len), Some(1));
+
+        let (broken_u, broken_p) = (
+            vec!["tests::broken::".to_owned()],
+            vec!["proptests::broken::".to_owned()],
+        );
+        let broken = run_case(
+            "run-agg-broken",
+            &[make("broken", true, &broken_u, &broken_p)],
+            true,
+        );
+        assert!(!broken.passed, "{broken:?}");
+        assert_eq!(broken.report["failures"].as_array().map(Vec::len), Some(1));
     }
 }
 
@@ -1923,7 +4014,18 @@ mod tests {
     }
 
     mod run {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed synthetic export JSON fixtures verify proc-macro span-collapse detection"
+        )]
         use super::super::test_support::{check_end_to_end, check_external_blackbox_targets};
+        use super::super::{
+            Metrics, TargetItem, check_proc_macro_span_collapse, collect_collapsed_macro_symbols,
+            symbol_matches_identity,
+        };
+        use crate::{FunctionSpan, workspace::TargetKind};
+        use serde_json::json;
+        use std::path::Path;
 
         #[test]
         fn measures_public_private_and_uncovered_functions() {
@@ -1933,6 +4035,389 @@ mod tests {
         #[test]
         fn measures_external_blackbox_unit_and_property_test_targets() {
             check_external_blackbox_targets();
+        }
+
+        #[test]
+        #[expect(
+            clippy::default_numeric_fallback,
+            reason = "synthetic llvm-cov JSON arrays use compact untyped integer literals"
+        )]
+        fn detects_proc_macro_span_collapse_on_unmatched_function() {
+            let path = Path::new("/repo/crates/symbiote-babl/src/domain.rs");
+            let export = json!({
+                "data": [{
+                    "functions": [
+                        {
+                            "name": "_RNvMs2o_NtCsjhl7Jbf5obo_13symbiote_babl6domainNtB6_6GitOid7is_sha1",
+                            "count": 2,
+                            "filenames": ["/repo/crates/symbiote-babl/src/domain.rs"],
+                            "regions": [[247, 1, 247, 2, 2, 0, 0, 0]]
+                        },
+                        {
+                            "name": "_ZN13symbiote_babl6domain6GitOid9is_sha25617h0123456789abcdefE",
+                            "count": 0,
+                            "filenames": ["/repo/crates/symbiote-babl/src/domain.rs"],
+                            "regions": [[247, 1, 247, 2, 0, 0, 0, 0]]
+                        },
+                        {
+                            "name": "_RNvNtCs1_4demo6normal",
+                            "count": 1,
+                            "filenames": ["/repo/crates/symbiote-babl/src/domain.rs"],
+                            "regions": [[10, 1, 15, 2, 1, 0, 0, 0]]
+                        }
+                    ]
+                }]
+            });
+            let collapsed = collect_collapsed_macro_symbols(&export, path);
+            assert_eq!(collapsed.len(), 2);
+            assert!(symbol_matches_identity(
+                "_RNvMs2o_NtCsjhl7Jbf5obo_13symbiote_babl6domainNtB6_6GitOid7is_sha1",
+                "domain::GitOid::is_sha1"
+            ));
+            assert!(symbol_matches_identity(
+                "_RNvMNtCs9eZBR1k0TBu_10cargo_util6sha256NtB2_6Sha2566finish",
+                "sha256::Sha256::finish"
+            ));
+            assert!(symbol_matches_identity(
+                "_ZN13symbiote_babl6domain6GitOid9is_sha25617h0123456789abcdefE",
+                "domain::GitOid::is_sha256"
+            ));
+            assert!(!symbol_matches_identity("_RNvNtCs1_4demo11a_other", "a"));
+            assert!(!symbol_matches_identity(
+                "_RNvNtCs1_4demoNtB0_1B3new",
+                "A::new"
+            ));
+            assert!(symbol_matches_identity(
+                "_RNvXs_NtCs1_3pkgNtB4_3BarINtNtCs2_4core7convert4FromhE4from",
+                "<Bar as From<u8>>::from"
+            ));
+            assert!(symbol_matches_identity(
+                "_RINvMs_NtCs1_3pkgNtB2_6Policy8capacityhE",
+                "Policy<R>::capacity"
+            ));
+            assert!(!symbol_matches_identity(
+                "_RNvMs1_NtCs1_4demo3Oth4open",
+                "open"
+            ));
+            assert!(!symbol_matches_identity("_RNvNtCs1_4demo5tests1f2ok", "f"));
+
+            let empty_prefixes: Vec<String> = Vec::new();
+            let item = TargetItem {
+                external_prefixes: &empty_prefixes,
+                external_property_target: None,
+                external_unit_target: None,
+                file: Path::new("crates/symbiote-babl/src/domain.rs"),
+                identity: "domain::GitOid::is_sha1",
+                package: "symbiote-babl",
+                property_prefixes: &empty_prefixes,
+                public: true,
+                source: "pub fn is_sha1(&self) -> bool { true }",
+                span: FunctionSpan::new(0, 38).expect("valid span"),
+                target_kind: TargetKind::Lib,
+                target_name: "symbiote_babl",
+                unit_prefixes: &empty_prefixes,
+            };
+            let missed_empty = Metrics {
+                branches_missed: 0,
+                branches_total: 0,
+                functions_missed: 1,
+                functions_total: 1,
+                lines_missed: 0,
+                lines_total: 0,
+                regions_missed: 0,
+                regions_total: 0,
+            };
+            let err =
+                check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &collapsed)
+                    .expect_err("collapsed symbol outside span must fail closed");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("proc-macro span collapse"), "{msg}");
+            assert!(msg.contains("247"), "{msg}");
+
+            // A collapsed symbol inside the function's own line range must not trigger.
+            check_proc_macro_span_collapse(&item, (240, 250), Some(missed_empty), &collapsed)
+                .expect("in-span single-line function is not a macro collapse");
+
+            // A normal missed function with no collapsed match returns Ok(()).
+            check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &[])
+                .expect("normal uncovered function without collapsed symbol");
+        }
+    }
+
+    mod run_tests {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test batch fixtures are bounded below MAX_ARG_BYTES"
+        )]
+        use super::super::test_support::check_aggregate_tests;
+        use super::super::{
+            BTreeSet, MAX_ARG_BYTES, batch_test_names, completed_tests_in_output, hash_dir_files,
+            is_valid_test_path, package_cargo_env, verify_libtest_output,
+        };
+        use serde_json::json;
+        use std::fs;
+        use std::path::Path;
+
+        #[test]
+        fn verifies_passing_missing_and_failing_suites() {
+            check_aggregate_tests(7);
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "verifies SemVer, workspace inheritance, Unicode test names, and libtest summary spoofing together"
+        )]
+        fn parses_semver_build_metadata_and_reconciles_libtest_summary() {
+            fn lookup<'env>(env: &'env [(String, String)], key: &str) -> Option<&'env str> {
+                env.iter()
+                    .find(|pair| pair.0 == key)
+                    .map(|pair| pair.1.as_str())
+            }
+
+            let project = json!({
+                "packages": [
+                    {
+                        "name": "pre_meta",
+                        "version": "1.2.3-rc.1+b-5",
+                        "manifest_path": "/repo/a/Cargo.toml",
+                        "readme": "README.md"
+                    },
+                    {
+                        "name": "build_only",
+                        "version": "1.2.3+ci.7",
+                        "manifest_path": "/repo/b/Cargo.toml"
+                    }
+                ]
+            });
+            let pre_env = package_cargo_env(
+                Some(&project),
+                "pre_meta",
+                Path::new("/repo/a/Cargo.toml"),
+                Path::new("/repo/a"),
+            );
+            assert_eq!(lookup(&pre_env, "CARGO_PKG_VERSION_PATCH"), Some("3"));
+            assert_eq!(lookup(&pre_env, "CARGO_PKG_VERSION_PRE"), Some("rc.1"));
+            assert_eq!(lookup(&pre_env, "CARGO_PKG_README"), Some("README.md"));
+            assert!(lookup(&pre_env, "CARGO").is_some());
+
+            let build_env = package_cargo_env(
+                Some(&project),
+                "build_only",
+                Path::new("/repo/b/Cargo.toml"),
+                Path::new("/repo/b"),
+            );
+            assert_eq!(lookup(&build_env, "CARGO_PKG_VERSION_PATCH"), Some("3"));
+            assert_eq!(lookup(&build_env, "CARGO_PKG_VERSION_PRE"), Some(""));
+
+            let spoofed_failures_block = "\
+running 2 tests
+test a::tests::f::one ... ok
+test a::tests::f::two ... ignored, note
+
+failures:
+    a::tests::f::two
+
+successes:
+
+successes:
+    a::tests::f::one
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+            let completed = completed_tests_in_output(
+                spoofed_failures_block,
+                &["a::tests::f::one", "a::tests::f::two"],
+            );
+            assert_eq!(completed, BTreeSet::from(["a::tests::f::one"]));
+
+            // Fabricated `successes:` block printed inside a failing test's captured output must not spoof counts.
+            let fabricated_successes_in_failure = "\
+running 3 tests
+test proptests::f::ok ... ok
+test tests::f::ignored ... ignored
+test tests::f::fails ... FAILED
+
+successes:
+
+successes:
+    proptests::f::ok
+
+failures:
+
+---- tests::f::fails stdout ----
+
+successes:
+    proptests::f::ok
+    tests::f::ignored
+
+failures:
+    tests::f::fails
+
+test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+            let completed_strict = completed_tests_in_output(
+                fabricated_successes_in_failure,
+                &["proptests::f::ok", "tests::f::ignored", "tests::f::fails"],
+            );
+            assert_eq!(
+                completed_strict,
+                BTreeSet::from(["proptests::f::ok", "tests::f::fails"])
+            );
+
+            // Triple newline before `successes:` (emitted when a passing test prints stdout ending in `\n`)
+            // and partial serial output (`... hiok`) must both be parsed accurately.
+            let triple_newline_successes = "\
+running 2 tests
+test proptests::f::ok ... ok
+test tests::f::ok ... ok
+
+successes:
+
+---- tests::f::ok stdout ----
+hello
+
+
+successes:
+    proptests::f::ok
+    tests::f::ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+            assert_eq!(
+                completed_tests_in_output(
+                    triple_newline_successes,
+                    &["proptests::f::ok", "tests::f::ok"],
+                ),
+                BTreeSet::from(["proptests::f::ok", "tests::f::ok"])
+            );
+            assert_eq!(
+                completed_tests_in_output(
+                    "running 2 tests\ntest a::tests::f::one ... hiok\n",
+                    &["a::tests::f::one", "a::tests::f::two"],
+                ),
+                BTreeSet::from(["a::tests::f::one"])
+            );
+
+            // Unicode UAX #31 combining identifiers (`q\u{0301}`) and edition-2015 keywords (`try`) are valid test names.
+            assert!(is_valid_test_path("tests::f::q\u{0301}"));
+            assert!(is_valid_test_path("tests::r#type::case_1"));
+            assert!(is_valid_test_path("f::try"));
+            assert!(!is_valid_test_path("tests::f::bad name"));
+
+            // Workspace-inherited manifest fields (`version.workspace = true`) resolve for both nested members
+            // and non-virtual root workspace manifests when metadata is absent.
+            let ws_temp = tempfile::tempdir().expect("tempdir");
+            let ws_root = ws_temp.path();
+            fs::create_dir_all(ws_root.join("member")).expect("member dir");
+            let root_manifest = ws_root.join("Cargo.toml");
+            fs::write(
+                &root_manifest,
+                "[workspace]\nmembers = [\"member\"]\n[workspace.package]\nversion = \"2.4.6\"\nlicense = \"MIT\"\n[package]\nname = \"root_pkg\"\nversion.workspace = true\nlicense.workspace = true\n",
+            )
+            .expect("workspace Cargo.toml");
+            let member_manifest = ws_root.join("member/Cargo.toml");
+            fs::write(
+                &member_manifest,
+                "[package]\nname = \"member\"\nversion.workspace = true\nlicense.workspace = true\n",
+            )
+            .expect("member Cargo.toml");
+            let ws_env =
+                package_cargo_env(None, "member", &member_manifest, &ws_root.join("member"));
+            assert_eq!(lookup(&ws_env, "CARGO_PKG_VERSION"), Some("2.4.6"));
+            assert_eq!(lookup(&ws_env, "CARGO_PKG_VERSION_MAJOR"), Some("2"));
+            assert_eq!(lookup(&ws_env, "CARGO_PKG_LICENSE"), Some("MIT"));
+            let root_env = package_cargo_env(None, "root_pkg", &root_manifest, ws_root);
+            assert_eq!(lookup(&root_env, "CARGO_PKG_VERSION"), Some("2.4.6"));
+            assert_eq!(lookup(&root_env, "CARGO_PKG_LICENSE"), Some("MIT"));
+        }
+
+        #[test]
+        fn hashes_ten_thousand_files_without_pipe_deadlock() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            let out_dir = root.join("out");
+            fs::create_dir_all(&out_dir).expect("out dir");
+            let count: usize = 10_000;
+            for idx in 0..count {
+                fs::write(out_dir.join(format!("f_{idx:05}.txt")), "x").expect("write file");
+            }
+            let expected =
+                super::super::hash_file(root, &out_dir.join("f_00000.txt")).expect("single hash");
+            let hashes = hash_dir_files(root, &out_dir).expect("batched hash without deadlock");
+            assert_eq!(hashes.len(), count);
+            assert!(hashes.values().all(|oid| oid == &expected));
+        }
+
+        #[test]
+        fn partitions_batches_and_verifies_libtest_output() {
+            let count: usize = 1_200;
+            let names: BTreeSet<String> = (0..count)
+                .map(|idx| format!("module::tests::owner::case_{idx:04}_{}", "x".repeat(64)))
+                .collect();
+            let batches = batch_test_names(&names).expect("valid batches");
+            assert!(batches.len() > 1);
+            for batch in &batches {
+                let bytes: usize = batch.iter().map(|name| name.len().wrapping_add(1)).sum();
+                assert!(bytes <= MAX_ARG_BYTES);
+            }
+            let flattened: BTreeSet<String> =
+                batches.into_iter().flatten().map(str::to_owned).collect();
+            assert_eq!(flattened, names);
+
+            let oversized = BTreeSet::from(["x".repeat(MAX_ARG_BYTES)]);
+            let _err = batch_test_names(&oversized).expect_err("oversized test name rejected");
+
+            let ok = "\
+running 2 tests
+hitest a::tests::f::one ... ok
+test a::tests::f::two - should panic ... ok
+
+successes:
+
+successes:
+    a::tests::f::one
+    a::tests::f::two
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+";
+            assert!(verify_libtest_output(
+                ok,
+                &["a::tests::f::one", "a::tests::f::two"]
+            ));
+            let spoofed_ignore = "\
+running 2 tests
+test a::tests::f::one ... ignored, saved transcript
+test a::tests::f::one ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;
+test a::tests::f::two ... ok
+
+successes:
+
+successes:
+    a::tests::f::two
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+            assert!(!verify_libtest_output(
+                spoofed_ignore,
+                &["a::tests::f::one", "a::tests::f::two"]
+            ));
+            let missing_line = "\
+running 1 test
+test a::tests::f::one ... ok
+
+successes:
+
+successes:
+    a::tests::f::one
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+            assert!(!verify_libtest_output(
+                missing_line,
+                &["a::tests::f::one", "a::tests::f::two"]
+            ));
         }
     }
 }
@@ -2150,6 +4635,20 @@ mod proptests {
             #[test]
             fn verifies_generated_branch_witness(value in 1i32..100i32) {
                 check_end_to_end(value);
+            }
+        }
+    }
+
+    mod run_tests {
+        use super::super::test_support::check_aggregate_tests;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(1))]
+            #[test]
+            fn verifies_generated_aggregate_witness(value in 1i32..100i32) {
+                check_aggregate_tests(value);
             }
         }
     }
