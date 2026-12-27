@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{ExitCode, Termination};
 
 use anyhow::{Result, ensure};
+use core::num::NonZeroUsize;
 use serde_json::Value;
 
 /// The result of one invocation, including errors that must be printed before exit.
@@ -28,6 +29,103 @@ impl Termination for Invocation {
     }
 }
 
+/// Parsed foreground CLI flags and scope request.
+struct ParsedArgs<'args> {
+    /// Whether to emit raw JSON instead of the human summary.
+    json: bool,
+    /// Execution options forwarded to the driver.
+    options: super::driver::Options,
+    /// Scope selected by the caller.
+    request: super::driver::Request<'args>,
+    /// Whether to print skipped-file diagnostics in human output.
+    verbose: bool,
+}
+
+/// Parse one positive `--jobs` worker count.
+fn parse_jobs(raw: &str) -> Result<NonZeroUsize> {
+    raw.parse::<NonZeroUsize>()
+        .map_err(|error| anyhow::anyhow!("expected positive integer for --jobs: {error}"))
+}
+
+/// Parse foreground CLI flags and selection arguments.
+fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
+    use super::driver::{Options, Request};
+
+    let usage = "expected rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
+    let mut json = false;
+    let mut verbose = false;
+    let mut jobs = None;
+    let mut coverage = false;
+    let mut mutate_flag = false;
+    let mut selection = None;
+    let mut arguments = args.iter();
+    while let Some(arg) = arguments.next() {
+        match arg.as_str() {
+            "--json" => {
+                ensure!(!json, "duplicate --json");
+                json = true;
+            }
+            "--verbose" => {
+                ensure!(!verbose, "duplicate --verbose");
+                verbose = true;
+            }
+            "--jobs" => {
+                ensure!(jobs.is_none(), "duplicate --jobs");
+                let raw = arguments
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("expected --jobs N"))?;
+                jobs = Some(parse_jobs(raw)?);
+            }
+            arg_with_value if arg_with_value.starts_with("--jobs=") => {
+                ensure!(jobs.is_none(), "duplicate --jobs");
+                jobs = Some(parse_jobs(arg_with_value.trim_start_matches("--jobs="))?);
+            }
+            "--coverage" => {
+                ensure!(!coverage, "duplicate --coverage");
+                coverage = true;
+            }
+            "--mutate" => {
+                ensure!(!mutate_flag, "duplicate --mutate");
+                mutate_flag = true;
+            }
+            "--all-functions" => {
+                ensure!(selection.is_none(), "{usage}");
+                selection = Some(Request::AllFunctions);
+            }
+            "--function" if selection.is_none() => {
+                let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
+                    anyhow::bail!("expected --function FILE QUALIFIED_NAME");
+                };
+                for value in [file, identity] {
+                    ensure!(
+                        !value.is_empty() && !value.starts_with('-'),
+                        "expected --function FILE QUALIFIED_NAME"
+                    );
+                }
+                selection = Some(Request::Function { file, identity });
+            }
+            reference => {
+                ensure!(!reference.is_empty(), "empty Git reference");
+                ensure!(
+                    !reference.starts_with('-') && selection.is_none(),
+                    "{usage}"
+                );
+                selection = Some(Request::Diff(Some(reference)));
+            }
+        }
+    }
+    Ok(ParsedArgs {
+        json,
+        options: Options {
+            coverage,
+            jobs,
+            mutate: !coverage || mutate_flag,
+        },
+        request: selection.unwrap_or(Request::Diff(None)),
+        verbose,
+    })
+}
+
 /// Dispatch an oracle or a foreground check against the caller's selected source.
 #[expect(
     clippy::redundant_pub_crate,
@@ -40,8 +138,6 @@ pub(super) fn invoke(
     oracle: impl FnOnce(&Path, &str, &str) -> Result<()>,
     capture: impl FnOnce() -> Result<String>,
 ) -> Result<ExitCode> {
-    use super::driver::{Options, Request};
-
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "match the CLI argument slice by reference"
@@ -61,75 +157,19 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
-    let mut json = false;
-    let mut verbose = false;
-    let mut coverage = false;
-    let mut mutate_flag = false;
-    let mut selection = None;
-    let mut arguments = args.iter();
-    while let Some(arg) = arguments.next() {
-        match arg.as_str() {
-            "--json" => {
-                ensure!(!json, "duplicate --json");
-                json = true;
-            }
-            "--verbose" => {
-                ensure!(!verbose, "duplicate --verbose");
-                verbose = true;
-            }
-            "--coverage" => {
-                ensure!(!coverage, "duplicate --coverage");
-                coverage = true;
-            }
-            "--mutate" => {
-                ensure!(!mutate_flag, "duplicate --mutate");
-                mutate_flag = true;
-            }
-            "--all-functions" => {
-                ensure!(
-                    selection.is_none(),
-                    "expected rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
-                );
-                selection = Some(Request::AllFunctions);
-            }
-            "--function" if selection.is_none() => {
-                let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
-                    anyhow::bail!("expected --function FILE QUALIFIED_NAME");
-                };
-                for value in [file, identity] {
-                    ensure!(
-                        !value.is_empty() && !value.starts_with('-'),
-                        "expected --function FILE QUALIFIED_NAME"
-                    );
-                }
-                selection = Some(Request::Function { file, identity });
-            }
-            reference => {
-                ensure!(!reference.is_empty(), "empty Git reference");
-                ensure!(
-                    !reference.starts_with('-') && selection.is_none(),
-                    "expected rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
-                );
-                selection = Some(Request::Diff(Some(reference)));
-            }
-        }
-    }
-    let options = Options {
-        coverage,
-        mutate: !coverage || mutate_flag,
-    };
-    let report = run(selection.unwrap_or(Request::Diff(None)), options);
-    if json {
+    let parsed = parse_run_args(args)?;
+    let report = run(parsed.request, parsed.options);
+    if parsed.json {
         serde_json::to_writer(&mut *out, &report)?;
         writeln!(out)?;
     } else {
-        write_summary(out, &report, verbose)?;
+        write_summary(out, &report, parsed.verbose)?;
     }
     Ok(match report.get("status").and_then(Value::as_str) {
         Some("passed") => ExitCode::SUCCESS,
@@ -303,6 +343,8 @@ mod test_support {
             vec!["--json", "--all-functions"],
             vec!["--coverage", "--all-functions"],
             vec!["--coverage", "--mutate", "--all-functions"],
+            vec!["--jobs", "2", "--coverage", "--all-functions"],
+            vec!["--jobs=4", "--coverage", "--all-functions"],
         ] {
             let reply = request(&args, &report);
             assert_eq!(reply.code.expect("reported survivor"), ExitCode::FAILURE);
@@ -325,6 +367,11 @@ mod test_support {
             vec!["--coverage", "--coverage", "--all-functions"],
             vec!["--mutate", "--mutate", "--all-functions"],
             vec!["--verbose", "--verbose", "--all-functions"],
+            vec!["--jobs"],
+            vec!["--jobs", "0"],
+            vec!["--jobs", "abc"],
+            vec!["--jobs=0"],
+            vec!["--jobs", "1", "--jobs", "2"],
         ] {
             let invalid = request(&args, &report);
             let _rejected = invalid.code.expect_err("invalid explicit scope");

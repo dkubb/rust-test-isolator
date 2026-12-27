@@ -901,6 +901,7 @@ fn populate_client_cache(
     binaries: &BTreeMap<(&str, TargetKind, &str), InstrumentedBinary>,
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
+    max_workers: Option<NonZeroUsize>,
 ) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
     let mut seen = BTreeSet::new();
     let mut jobs: Vec<ClientKey> = Vec::new();
@@ -936,8 +937,11 @@ fn populate_client_cache(
             }
         }
     }
-    let workers = thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
+    let workers = max_workers
+        .map_or_else(
+            || thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            NonZeroUsize::get,
+        )
         .min(jobs.len().max(1));
     let cursor = AtomicUsize::new(0);
     let results: Result<Vec<Vec<(ClientKey, ClientMetrics)>>> = thread::scope(|scope| {
@@ -1168,6 +1172,7 @@ pub(crate) fn run(
     checkout: &Checkout,
     cargo_target: &Path,
     items: &[TargetItem<'_>],
+    jobs: Option<NonZeroUsize>,
     journal: &Journal,
 ) -> Result<Summary> {
     let root = checkout.root();
@@ -1193,8 +1198,15 @@ pub(crate) fn run(
     }
 
     let span_index = index_file_spans(root, items);
-    let cache =
-        populate_client_cache(root, cov_work.path(), &tools, &binaries, &span_index, items)?;
+    let cache = populate_client_cache(
+        root,
+        cov_work.path(),
+        &tools,
+        &binaries,
+        &span_index,
+        items,
+        jobs,
+    )?;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
 
@@ -1401,7 +1413,8 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_dir = root.join("target/rti/run-test");
         fs::create_dir_all(&run_dir).expect("run dir");
         let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
-        let summary = run(&checkout, &root.join("target"), &items, &journal).expect("coverage run");
+        let summary =
+            run(&checkout, &root.join("target"), &items, None, &journal).expect("coverage run");
 
         assert!(!summary.all_passed);
         assert_eq!(summary.rows.len(), 3);

@@ -38,6 +38,7 @@ use crate::{contains_edit, foundation};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
+use core::num::NonZeroUsize;
 use core::str;
 use serde_json::{Value, json};
 
@@ -97,6 +98,8 @@ pub enum Request<'request> {
 pub struct Options {
     /// Run isolated per-function LLVM branch coverage for unit and property suites.
     pub coverage: bool,
+    /// Optional worker limit for parallel coverage evaluation.
+    pub jobs: Option<NonZeroUsize>,
     /// Run mutation verification (enabled by default unless only `--coverage` is passed).
     pub mutate: bool,
 }
@@ -106,6 +109,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             coverage: false,
+            jobs: None,
             mutate: true,
         }
     }
@@ -1278,6 +1282,7 @@ fn run_coverage(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
+    jobs: Option<NonZeroUsize>,
     journal: &Journal,
 ) -> Result<coverage::Summary> {
     let items: Vec<TargetItem<'_>> = scope
@@ -1304,7 +1309,7 @@ fn run_coverage(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    coverage::run(checkout, cargo_target(project)?, &items, journal)
+    coverage::run(checkout, cargo_target(project)?, &items, jobs, journal)
 }
 
 /// Plan and evaluate mutations for the resolved scope, handling zero-mutant functions cleanly.
@@ -1438,7 +1443,7 @@ fn assess(
         return Ok(());
     }
     if options.coverage {
-        let summary = run_coverage(checkout, project, &scope, journal)?;
+        let summary = run_coverage(checkout, project, &scope, options.jobs, journal)?;
         report["coverage"] = json!(summary.rows);
         if !options.mutate || !summary.all_passed {
             report["status"] = json!(if summary.all_passed {
@@ -1477,6 +1482,7 @@ mod tests {
                     Options::default(),
                     Options {
                         coverage: false,
+                        jobs: None,
                         mutate: true,
                     }
                 );
@@ -1501,6 +1507,7 @@ mod tests {
                 Request::AllFunctions,
                 Options {
                     coverage: true,
+                    jobs: None,
                     mutate: false,
                 },
                 Err("missing repo".to_owned()),
@@ -1755,7 +1762,11 @@ mod proptests {
                     foundation: |_, _| Ok(Vec::new()),
                     evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unused")),
                 };
-                let opts = Options { coverage, mutate };
+                let opts = Options {
+                    coverage,
+                    jobs: None,
+                    mutate,
+                };
                 let all_rep = verify_with_options(Request::AllFunctions, opts, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&all_rep["scope_request"]["kind"], "all-functions");
                 let diff_rep = verify_with_options(Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
