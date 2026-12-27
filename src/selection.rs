@@ -196,6 +196,59 @@ pub(crate) fn all_functions_in_source(
         .collect()
 }
 
+/// Collapse whitespace around non-word punctuation so `Type < R >::f` matches `Type<R>::f`.
+fn normalize_identity(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    let mut prev_word = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        let is_word = ch.is_alphanumeric() || ch == '_';
+        if pending_space && prev_word && is_word {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+        prev_word = is_word;
+    }
+    out
+}
+
+/// Remove balanced `<...>` generic parameter lists attached to identifiers while keeping `<T as Trait>` paths.
+fn strip_type_generics(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    let mut depth: usize = 0;
+    let mut prev_word = false;
+    for ch in normalized.chars() {
+        if depth > 0 {
+            match ch {
+                '<' => {
+                    if let Some(next) = depth.checked_add(1) {
+                        depth = next;
+                    }
+                }
+                '>' => {
+                    if let Some(next) = depth.checked_sub(1) {
+                        depth = next;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '<' && prev_word {
+            depth = 1;
+            continue;
+        }
+        out.push(ch);
+        prev_word = ch.is_alphanumeric() || ch == '_';
+    }
+    out
+}
+
 /// Resolve an exact production identity using only the captured working source.
 pub(crate) fn named_function(
     root: &Path,
@@ -212,11 +265,69 @@ pub(crate) fn named_function(
         ));
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
-    let function = index
+    if let Some(function) = index.functions.get(identity) {
+        return resolve(&relative, identity, function, &index);
+    }
+    let normalized_query = normalize_identity(identity);
+    let normalized_matches: Vec<_> = index
         .functions
-        .get(identity)
-        .ok_or_else(|| format!("no production function {identity} in {}", path.display()))?;
-    resolve(&relative, identity, function, &index)
+        .iter()
+        .filter(|&(key, _)| normalize_identity(key) == normalized_query)
+        .collect();
+    match normalized_matches.as_slice() {
+        [(key, function)] => return resolve(&relative, key, function, &index),
+        [] => {}
+        many => {
+            let names = many
+                .iter()
+                .map(|&(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "ambiguous production function {identity} in {} (matches: {names})",
+                path.display()
+            ));
+        }
+    }
+    let stripped_query = strip_type_generics(&normalized_query);
+    let stripped_matches: Vec<_> = index
+        .functions
+        .iter()
+        .filter(|&(key, _)| strip_type_generics(&normalize_identity(key)) == stripped_query)
+        .collect();
+    match stripped_matches.as_slice() {
+        [(key, function)] => resolve(&relative, key, function, &index),
+        [] => {
+            if index.functions.is_empty() {
+                Err(format!(
+                    "no production function {identity} in {} (no production functions discovered)",
+                    path.display()
+                ))
+            } else {
+                let available = index
+                    .functions
+                    .keys()
+                    .map(|key| normalize_identity(key))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "no production function {identity} in {} (available: {available})",
+                    path.display()
+                ))
+            }
+        }
+        many => {
+            let names = many
+                .iter()
+                .map(|&(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "ambiguous production function {identity} in {} (matches: {names})",
+                path.display()
+            ))
+        }
+    }
 }
 
 /// Resolve one concrete edit from a policy against the actual source byte range.
@@ -718,6 +829,10 @@ mod test_support {
     }
 
     /// Resolve a production identity from a snapshot that differs from the live editor.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture exercises exact, normalized, generic-omitted, and error selector paths"
+    )]
     pub(super) fn named(name: &str) {
         use super::named_function;
         use crate::selection::source_targets;
@@ -804,6 +919,42 @@ mod test_support {
                 .expect("snapshot-only named function on existing root")
                 .identity,
             identity
+        );
+
+        // Generic impls match regardless of whitespace around angle brackets and accept unambiguous omitted generics.
+        let generic_source_text = format!(
+            "pub struct Policy<R>(core::marker::PhantomData<R>); \
+             impl<R> Policy<R> {{ pub fn {name}(&self) -> usize {{ 1 }} }} \
+             pub trait Ranker {{ fn rank(&self); }} \
+             pub struct Fifo; \
+             impl Ranker for Fifo {{ fn rank(&self) {{}} }}"
+        );
+        let generic_source =
+            |path: &Path| Ok((path == child).then(|| generic_source_text.as_bytes().to_vec()));
+        let compact = format!("parser::Policy<R>::{name}");
+        let omitted = format!("parser::Policy::{name}");
+        let spaced = format!("parser::Policy < R >::{name}");
+        for query in [&compact, &omitted, &spaced] {
+            let resolved = named_function(&root, child, parser, query, &generic_source)
+                .expect("normalized generic query");
+            assert_eq!(resolved.name, name);
+        }
+        let trait_resolved = named_function(
+            &root,
+            child,
+            parser,
+            "parser::<Fifo as Ranker>::rank",
+            &generic_source,
+        )
+        .expect("normalized trait impl query");
+        assert_eq!(trait_resolved.name, "rank");
+        let missing = named_function(&root, child, parser, "parser::missing", &generic_source)
+            .expect_err("unknown function reports available candidates");
+        assert!(
+            missing.contains("no production function parser::missing")
+                && missing.contains(&compact)
+                && missing.contains("parser::<Fifo as Ranker>::rank"),
+            "{missing}"
         );
     }
 
