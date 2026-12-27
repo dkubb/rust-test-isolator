@@ -4,10 +4,12 @@ RTI checks whether the added or modified Rust functions in a Git diff achieve is
 
 ```sh
 rti
+rti --fast
+rti --no-coverage --no-mutate
 rti --json HEAD
 rti --json main..feature
 rti --json main..
-rti --coverage --mutate --function src/parser.rs parser::Parser::parse
+rti --function src/parser.rs parser::Parser::parse
 rti --coverage --all-functions --jobs 4 --fail-fast
 ```
 
@@ -15,7 +17,7 @@ With no revision or named function, RTI compares `HEAD` with the current working
 
 Diff-scoped runs automatically skip integration tests, examples, benchmarks, build scripts, ineligible Cargo targets, standalone non-workspace packages (such as `xtask/`), and auxiliary non-Rust files, recording them in `skipped` (printed with `--verbose`) while still rejecting orphan Rust files inside `src/` and weakened `clippy.toml` rules.
 
-Before editing a function, use `--function FILE QUALIFIED_NAME` to run its coverage or mutation checks even on a clean checkout. Generic whitespace is normalized automatically (for example `policy::SchedulerPolicy<R>::capacity` or unambiguous `policy::SchedulerPolicy::capacity`). Use `--all-functions` to audit every public and private production function across testable workspace targets. Pass `--coverage` for isolated 4-axis LLVM branch coverage (functions, lines, regions, branches), `--mutate` for mutation testing, or both (`--coverage --mutate`) to gate mutation behind coverage.
+Before editing a function, use `--function FILE QUALIFIED_NAME` to run its checks even on a clean checkout. Generic whitespace is normalized automatically (for example `policy::SchedulerPolicy<R>::capacity` or unambiguous `policy::SchedulerPolicy::capacity`). Use `--all-functions` to audit every public and private production function across testable workspace targets. By default, RTI runs isolated 4-axis LLVM branch coverage (functions, lines, regions, branches) first and gates mutation testing behind 100% coverage passing (`--coverage --mutate`). Pass `--coverage` or `--no-mutate` for coverage only, `--mutate` or `--no-coverage` for mutation only, or `--fast` (equivalent to `--no-coverage --no-mutate`, and invalid when combined with `--coverage`, `--no-coverage`, `--mutate`, or `--no-mutate`) for a fast aggregate pass that builds affected test targets once and verifies that the selected functions' unit and property tests exist and pass.
 
 ### Test Layout
 
@@ -48,17 +50,17 @@ RTI confirms a compiler type error against the selected source file. If compiler
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | Every selected coverage and mutation obligation closed, or the selected declarations/skipped diff passed. |
-| 1 | RTI completed the check and at least one function remained uncovered or at least one mutation survived. |
+| 0 | Every selected coverage, mutation, or aggregate test obligation passed, or the selected declarations/skipped diff passed. |
+| 1 | RTI completed the check and at least one function remained uncovered, at least one mutation survived, or at least one selected test failed or suite was missing. |
 | 2 | The request was invalid, a required check remained incomplete, or an unexpected write superseded the run. |
 
-The JSON report records function scope, working tree, optional coverage rows, per-mutant outcomes with source locations, skipped files, zero-mutant functions, and the path to the JSON Lines event log under the checkout’s `target/rti/`, even when Cargo builds elsewhere. An unexpected source edit supersedes the run; RTI preserves conflicting edits and reports any recovery record requiring inspection.
+The JSON report records function scope, working tree, optional `coverage` rows, optional aggregate `tests` summary (`--no-coverage --no-mutate`), per-mutant outcomes with source locations, skipped files, zero-mutant functions, and the path to the JSON Lines event log under the checkout’s `target/rti/`, even when Cargo builds elsewhere. An unexpected source edit supersedes the run; RTI preserves conflicting edits and reports any recovery record requiring inspection.
 
 ### Building RTI
 
 RTI requires a Unix host. The qualification runs use macOS on Apple silicon.
 
-Use the toolchain in `rust-toolchain.toml` (`1.100.1`). Install Verus `0.2026.12.20.7c69201` and put the release directory containing `cargo-verus` and `verus` on your path when verifying Verus crates. RTI uses `cargo-mutants` to discover ordinary Rust substitutions and the pinned `cargo-verus-mutants` runner to apply mutations in place. For `--coverage`, install the pinned nightly toolchain and `llvm-tools-preview`.
+Use the toolchain in `rust-toolchain.toml` (`1.100.1`). Install Verus `0.2026.12.20.7c69201` and put the release directory containing `cargo-verus` and `verus` on your path when verifying Verus crates. Mutation modes (`rti` default and `--mutate`/`--no-coverage`) use `cargo-mutants` and the pinned `cargo-verus-mutants` runner; coverage modes (`rti` default and `--coverage`/`--no-mutate`) require Cargo with an up-to-date `Cargo.lock` (`--locked`) and the pinned nightly toolchain with `llvm-tools-preview`. Fast test-only mode (`rti --fast` or `rti --no-coverage --no-mutate`) requires Cargo, an up-to-date `Cargo.lock` (`--locked`), the workspace toolchain, and foundation tools (`rustfmt`, `clippy`, `rustdoc`, and Verus) when workspace declarations change. On diff selections, any change to `.rti-equivalents.toml` requires `--mutate` (exits `2` otherwise). Set `RTI_TEST_TIMEOUT_SECS` to override the per-test timeout (default `60` seconds idle per test in fast/coverage modes; `10` seconds per test in mutation mode).
 
 ```sh
 rustup toolchain install nightly-2026-12-09 --component llvm-tools-preview

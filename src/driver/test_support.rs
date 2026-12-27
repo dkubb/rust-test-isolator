@@ -1604,3 +1604,1170 @@ pub(super) fn zero_mutant_function() -> Result<()> {
     ensure!(Journal::replay(journal)? == Some(report));
     Ok(())
 }
+
+/// Exercise `--no-coverage --no-mutate` end-to-end through `verify_with_options` and `Journal::replay`:
+/// passing, failing, missing-suite (`--fail-fast`), `#[ignore]`d suite, `CARGO_MANIFEST_DIR`,
+/// `.rti-equivalents.toml` rejection without `--mutate`, and checkout supersession.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "end-to-end test verifies seven fast-mode contracts against one real Cargo checkout"
+)]
+pub(super) fn fast_aggregate_test_mode() -> Result<()> {
+    use super::{Options, Request, verify_with_options};
+
+    let tools = Verification {
+        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        foundation: |_, _| Err("unexpected declaration verification".into()),
+        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+    };
+    let fast = Options {
+        coverage: false,
+        fail_fast: false,
+        jobs: None,
+        mutate: false,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='fast_trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    let lib_source = "\
+pub fn ok(x: i32) -> bool { x > 0 }\n\
+pub fn broken(x: i32) -> bool { x > 0 }\n\
+pub fn missing_prop(x: i32) -> bool { x == 0 }\n\
+pub fn ignored_prop(x: i32) -> bool { x > 0 }\n\
+pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
+#[cfg(test)] mod tests {\n\
+    mod ok {\n\
+        #[test] fn runs() {\n\
+            assert!(std::env::var(\"CARGO_MANIFEST_DIR\").is_ok());\n\
+            assert_eq!(std::env::var(\"CARGO_PKG_NAME\").as_deref(), Ok(\"fast_trial\"));\n\
+            let _ = std::process::Command::new(\"/usr/bin/printf\").arg(\"hi\").status();\n\
+            assert!(super::super::ok(1));\n\
+        }\n\
+    }\n\
+    mod broken { #[test] fn fails() { assert!(!super::super::broken(1)); } }\n\
+    mod missing_prop { #[test] fn runs() { assert!(super::super::missing_prop(0)); } }\n\
+    mod ignored_prop { #[test] fn runs() { assert!(super::super::ignored_prop(1)); } }\n\
+    mod mutates_source { #[test] fn drifts() { std::fs::write(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/lib.rs\"), \"// drifted\\n\").unwrap(); assert!(super::super::mutates_source(1)); } }\n\
+}\n\
+#[cfg(test)] mod proptests {\n\
+    mod ok { #[test] fn runs() { assert!(super::super::ok(2)); } }\n\
+    mod broken { #[test] fn runs() { assert!(super::super::broken(2)); } }\n\
+    mod ignored_prop {\n\
+        #[test]\n\
+        #[ignore = \"saved transcript\\ntest proptests::ignored_prop::skipped ... ok\\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\"]\n\
+        fn skipped() { panic!(\"must not pass\"); }\n\
+    }\n\
+    mod mutates_source { #[test] fn runs() { assert!(super::super::mutates_source(2)); } }\n\
+}\n";
+    fs::write(root.join("src/lib.rs"), lib_source)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let check_replay = |report: &Value| -> Result<()> {
+        let journal = Path::new(report["events"].as_str().context("missing event path")?)
+            .parent()
+            .context("missing journal root")?;
+        ensure!(
+            Journal::replay(journal)? == Some(report.clone()),
+            "{report}"
+        );
+        Ok(())
+    };
+
+    // 1. Passing unit + property suites (including CARGO_MANIFEST_DIR).
+    let passed = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "ok",
+        },
+        fast,
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        passed["status"] == "passed"
+            && passed["tests"]["passed"] == true
+            && passed["tests"]["unit_tests"].as_u64() == Some(1)
+            && passed["tests"]["property_tests"].as_u64() == Some(1),
+        "{passed}"
+    );
+    check_replay(&passed)?;
+
+    // 2. Failing test reports `failed` and replays cleanly.
+    let failed = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "broken",
+        },
+        fast,
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        failed["status"] == "failed"
+            && failed["tests"]["passed"] == false
+            && failed["tests"]["failures"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1),
+        "{failed}"
+    );
+    check_replay(&failed)?;
+
+    // 3. Missing suite under `--fail-fast` skips execution and reports 0 executed tests.
+    let missing = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "missing_prop",
+        },
+        Options {
+            fail_fast: true,
+            ..fast
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        missing["status"] == "failed"
+            && missing["tests"]["passed"] == false
+            && missing["tests"]["unit_tests"].as_u64() == Some(0)
+            && missing["tests"]["property_tests"].as_u64() == Some(0)
+            && missing["tests"]["missing"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1),
+        "{missing}"
+    );
+    check_replay(&missing)?;
+
+    // 4. Multiline `#[ignore = "..."]` property test fails strict libtest verification and is not counted.
+    let ignored = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "ignored_prop",
+        },
+        fast,
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        ignored["status"] == "failed"
+            && ignored["tests"]["passed"] == false
+            && ignored["tests"]["unit_tests"].as_u64() == Some(1)
+            && ignored["tests"]["property_tests"].as_u64() == Some(0),
+        "{ignored}"
+    );
+    check_replay(&ignored)?;
+
+    // 5. `.rti-equivalents.toml` edits must fail closed when mutation is disabled.
+    fs::write(root.join(".rti-equivalents.toml"), "[[equivalent]]\n")?;
+    let policy_rejected = verify_with_options(Request::Diff(None), fast, Ok(root.clone()), &tools);
+    ensure!(
+        policy_rejected["status"] == "incomplete"
+            && policy_rejected["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("equivalence policy .rti-equivalents.toml changed")),
+        "{policy_rejected}"
+    );
+    fs::remove_file(root.join(".rti-equivalents.toml"))?;
+
+    // 6. A test mutating a tracked source file supersedes the run and drops `tests` evidence.
+    let superseded = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "mutates_source",
+        },
+        fast,
+        Ok(root),
+        &tools,
+    );
+    ensure!(
+        superseded["status"] == "superseded" && superseded.get("tests").is_none(),
+        "{superseded}"
+    );
+    check_replay(&superseded)?;
+    Ok(())
+}
+
+/// Exercise Round 2 source-attestation, `$OUT_DIR`, stale-cache freshness, and external-prefix guards.
+pub(super) fn fast_mode_attestation_and_external_guards() -> Result<()> {
+    use super::Options;
+
+    let tools = Verification {
+        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        foundation: |_, _| Err("unexpected declaration verification".into()),
+        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+    };
+    let fast = Options {
+        coverage: false,
+        fail_fast: false,
+        jobs: None,
+        mutate: false,
+    };
+    check_out_dir_and_freshness(&tools, fast)?;
+    check_untracked_local_dep(&tools, fast)?;
+    check_external_prefix_guards(&tools, fast)
+}
+
+/// Verify `$OUT_DIR` generated code, `cargo:rustc-env`, mtime-preserving edits, and untracked `build.rs` inputs.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "fixture verifies OUT_DIR, mtime-preserving edits, build.rs inputs, and rerun-if-changed against one crate"
+)]
+fn check_out_dir_and_freshness(tools: &Verification, fast: super::Options) -> Result<()> {
+    use super::{Options, Request, verify_with_options};
+    use crate::artifacts;
+    use std::env;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='out_dir_fx'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        root.join(".gitignore"),
+        "/target/\nignored_secret.txt\ndata/ignored_flag.txt\n",
+    )?;
+    fs::write(
+        root.join("build.rs"),
+        "fn main() {\n\
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+         let gen_path = format!(\"{out}/gen.rs\");\n\
+         std::fs::write(&gen_path, \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
+         println!(\"cargo:rerun-if-changed=build.rs\");\n\
+         println!(\"cargo:rerun-if-changed=.git/HEAD\");\n\
+         println!(\"cargo:rerun-if-changed={gen_path}\");\n\
+         println!(\"cargo:rerun-if-changed=/usr/bin/true\");\n\
+         println!(\"cargo:rustc-env=CUSTOM_ENV=hello\");\n\
+         }\n",
+    )?;
+    let lib_ok = "\
+include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n\
+pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
+#[cfg(test)] mod tests {\n\
+    mod check { #[test] fn ok() { assert_eq!(std::env::var(\"CUSTOM_ENV\").as_deref(), Ok(\"hello\")); assert!(super::super::check(5)); assert!(!super::super::check(0)); } }\n\
+}\n\
+#[cfg(test)] mod proptests {\n\
+    mod check { #[test] fn ok() { assert!(super::super::check(3)); assert!(!super::super::check(-1)); } }\n\
+}\n";
+    let lib_path = root.join("src/lib.rs");
+    fs::write(&lib_path, lib_ok)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let fast_pass = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(fast_pass["status"] == "passed", "{fast_pass}");
+
+    let cov_pass = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        Options {
+            coverage: true,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(cov_pass["status"] == "passed", "{cov_pass}");
+
+    // Tampering directly with cached `$OUT_DIR/gen.rs` without changing `build.rs` must force a
+    // producer refresh so stale/tampered generated code cannot override the captured tree.
+    let configured_target =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let (_, effective_target) =
+        artifacts::cargo_target(&root, &configured_target).map_err(anyhow::Error::msg)?;
+    let mut tampered = false;
+    let mut stack = vec![effective_target];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|name| name == "gen.rs") {
+                fs::write(&path, "pub const GEN: i32 = 99;\n")?;
+                tampered = true;
+            } else {
+                // Ignore unrelated target files while locating generated `gen.rs`.
+            }
+        }
+    }
+    ensure!(tampered, "expected generated OUT_DIR/gen.rs in target/");
+    let after_tamper = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(after_tamper["status"] == "passed", "{after_tamper}");
+
+    // Mtime-preserving source edit (`x > 0` -> `x < 0`, exact same length) must invalidate cache and fail.
+    let mtime_ref = root.join("target/.mtime-ref");
+    fs::create_dir_all(root.join("target"))?;
+    fs::copy(&lib_path, &mtime_ref)?;
+    command(&root, "touch", &["-r", "src/lib.rs", "target/.mtime-ref"])?;
+    fs::write(&lib_path, lib_ok.replace("x > 0", "x < 0"))?;
+    command(&root, "touch", &["-r", "target/.mtime-ref", "src/lib.rs"])?;
+    let stale_rebuilt = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(stale_rebuilt["status"] == "failed", "{stale_rebuilt}");
+
+    // Git-ignored compile-time input in `build.rs` must be rejected by artifact attestation.
+    fs::write(&lib_path, lib_ok)?;
+    fs::write(root.join("ignored_secret.txt"), "secret")?;
+    fs::write(
+        root.join("build.rs"),
+        "fn main() {\n\
+         let _ = include_str!(\"ignored_secret.txt\");\n\
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+         std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
+         }\n",
+    )?;
+    let untracked_build = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        untracked_build["status"] == "incomplete"
+            && untracked_build["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("ignored_secret.txt")),
+        "{untracked_build}"
+    );
+
+    // Git-ignored `cargo:rerun-if-changed` input read at runtime by `build.rs` must also be rejected.
+    fs::write(
+        root.join("build.rs"),
+        "fn main() {\n\
+         println!(\"cargo:rerun-if-changed=ignored_secret.txt\");\n\
+         println!(\"cargo:rustc-env=CUSTOM_ENV=hello\");\n\
+         let _ = std::fs::read_to_string(\"ignored_secret.txt\");\n\
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+         std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
+         }\n",
+    )?;
+    let untracked_rerun = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        untracked_rerun["status"] == "incomplete"
+            && untracked_rerun["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("ignored_secret.txt")),
+        "{untracked_rerun}"
+    );
+
+    // Git-ignored file inside a `cargo:rerun-if-changed=<dir>` directory must also be rejected.
+    fs::create_dir_all(root.join("data"))?;
+    fs::write(root.join("data/keep.txt"), "ok")?;
+    fs::write(root.join("data/ignored_flag.txt"), "secret")?;
+    fs::write(
+        root.join("build.rs"),
+        "fn main() {\n\
+         println!(\"cargo:rerun-if-changed=data\");\n\
+         println!(\"cargo:rustc-env=CUSTOM_ENV=hello\");\n\
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+         std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
+         }\n",
+    )?;
+    let untracked_dir_rerun = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        untracked_dir_rerun["status"] == "incomplete"
+            && untracked_dir_rerun["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("ignored_flag.txt")),
+        "{untracked_dir_rerun}"
+    );
+
+    // Git-ignored symlink alias (`data/active.txt -> keep.txt`) must be rejected even though its target is tracked.
+    fs::remove_file(root.join("data/ignored_flag.txt"))?;
+    fs::write(
+        root.join(".gitignore"),
+        "/target/\nignored_secret.txt\ndata/ignored_flag.txt\ndata/active.txt\n",
+    )?;
+    command(&root, "git", &["add", "data/keep.txt", ".gitignore"])?;
+    commit(&root, "track data keep")?;
+    symlink("keep.txt", root.join("data/active.txt"))?;
+    let ignored_symlink = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        ignored_symlink["status"] == "incomplete"
+            && ignored_symlink["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("uncaptured symlink")),
+        "{ignored_symlink}"
+    );
+    fs::remove_file(root.join("data/active.txt"))?;
+
+    // Tracked directory symlink (`schemas/link -> ../shared`), `..`-prefixed symlink traversal,
+    // and tracked dangling symlink (`schemas/gone -> nowhere`) inside `cargo:rerun-if-changed` must pass.
+    fs::create_dir_all(root.join("shared"))?;
+    fs::create_dir_all(root.join("schemas"))?;
+    fs::write(root.join("shared/val.txt"), "ok")?;
+    symlink("../shared", root.join("schemas/link"))?;
+    symlink("nowhere", root.join("schemas/gone"))?;
+    fs::write(
+        root.join("build.rs"),
+        "fn main() {\n\
+         println!(\"cargo:rerun-if-changed=schemas\");\n\
+         println!(\"cargo:rerun-if-changed=schemas/../schemas/link\");\n\
+         println!(\"cargo:rustc-env=CUSTOM_ENV=hello\");\n\
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+         std::fs::write(format!(\"{out}/gen.rs\"), \"pub const GEN: i32 = 1;\\n\").unwrap();\n\
+         }\n",
+    )?;
+    command(&root, "git", &["add", "shared", "schemas", "build.rs"])?;
+    commit(&root, "track symlinked schema dir and dangling link")?;
+    let tracked_dir_symlink = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        tracked_dir_symlink["status"] == "passed",
+        "{tracked_dir_symlink}"
+    );
+
+    // Git-ignored directory symlink alias (`schemas/z_alias -> ../shared`) whose target was already
+    // visited via `schemas/link` must still be caught and rejected (Fable R6 P1-2).
+    fs::write(
+        root.join(".gitignore"),
+        "/target/\nignored_secret.txt\ndata/ignored_flag.txt\ndata/active.txt\nschemas/z_alias\n",
+    )?;
+    command(&root, "git", &["add", ".gitignore"])?;
+    commit(&root, "ignore directory symlink alias")?;
+    symlink("../shared", root.join("schemas/z_alias"))?;
+    let ignored_dir_alias = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        ignored_dir_alias["status"] == "incomplete"
+            && ignored_dir_alias["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("uncaptured symlink")),
+        "{ignored_dir_alias}"
+    );
+    fs::remove_file(root.join("schemas/z_alias"))?;
+
+    // Tracked self-referencing symlink (`schemas/self_loop -> self_loop`) must pass (Fable R7 P3-2).
+    symlink("self_loop", root.join("schemas/self_loop"))?;
+    command(&root, "git", &["add", "schemas/self_loop"])?;
+    commit(&root, "track self-referencing symlink")?;
+    let tracked_loop = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(tracked_loop["status"] == "passed", "{tracked_loop}");
+
+    // Tracked symlink pointing through a Git-ignored second symlink (`schemas/hop -> ../current`,
+    // `current -> shared`) must be rejected for both directory and file targets (Fable R7 P2-1).
+    fs::write(
+        root.join(".gitignore"),
+        "/target/\nignored_secret.txt\ndata/ignored_flag.txt\ndata/active.txt\nschemas/z_alias\ncurrent\n",
+    )?;
+    symlink("../current", root.join("schemas/hop"))?;
+    command(&root, "git", &["add", ".gitignore", "schemas/hop"])?;
+    commit(&root, "track symlink into ignored hop")?;
+    symlink("shared", root.join("current"))?;
+    let ignored_hop = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root),
+        tools,
+    );
+    ensure!(
+        ignored_hop["status"] == "incomplete"
+            && ignored_hop["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("uncaptured symlink")),
+        "{ignored_hop}"
+    );
+    Ok(())
+}
+
+/// Verify Git-ignored files in local workspace path dependencies are rejected by artifact attestation.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixture inspects named report fields"
+)]
+fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Result<()> {
+    use super::{Request, verify_with_options};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("dep/src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app_fx'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ndep = { path = 'dep' }\n",
+    )?;
+    fs::write(
+        root.join("dep/Cargo.toml"),
+        "[package]\nname='dep'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\ndep/src/hidden.rs\n")?;
+    fs::write(
+        root.join("dep/src/lib.rs"),
+        "mod hidden;\npub fn t() -> i32 { hidden::T }\n",
+    )?;
+    fs::write(root.join("dep/src/hidden.rs"), "pub const T: i32 = 0;\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn check(x: i32) -> bool { x > dep::t() }\n\
+         #[cfg(test)] mod tests { mod check { #[test] fn ok() { assert!(super::super::check(1)); } } }\n\
+         #[cfg(test)] mod proptests { mod check { #[test] fn ok() { assert!(super::super::check(2)); } } }\n",
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+    let dep_rejected = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "check",
+        },
+        fast,
+        Ok(root),
+        tools,
+    );
+    ensure!(
+        dep_rejected["status"] == "incomplete"
+            && dep_rejected["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("hidden.rs")),
+        "{dep_rejected}"
+    );
+    Ok(())
+}
+
+/// Verify external shorthand collision rejection, canonical-prefix reservation,
+/// `pub mod tests`, and `impl api::Tests` external test resolution.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "fixture verifies shorthand collisions, canonical-prefix reservation, mod tests, and impl Tests against one crate"
+)]
+fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> Result<()> {
+    use super::{Request, verify_with_options};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='ext_guard'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Foo;\n\
+         impl Foo { pub fn f() -> u8 { 0 } }\n\
+         pub mod foo { pub fn f() -> u8 { 1 } }\n\
+         pub struct Bar;\n\
+         impl Bar { pub fn f() -> u8 { 4 } }\n\
+         pub mod api {\n\
+             pub struct Tests;\n\
+             impl Tests {\n\
+                 pub fn f() -> u8 { 3 }\n\
+                 #[cfg(test)] pub fn _marker() {}\n\
+             }\n\
+             #[cfg(test)] mod tests { mod tests { mod f { #[test] fn ok() { assert_eq!(super::super::super::Tests::f(), 3); } } } }\n\
+             #[cfg(test)] mod proptests { mod tests { mod f { #[test] fn ok() { assert_eq!(super::super::super::Tests::f(), 3); } } } }\n\
+         }\n\
+         pub mod tests {\n\
+             pub mod bar { pub fn f() -> u8 { 5 } }\n\
+             pub mod math {\n\
+                 pub fn f() -> u8 { 2 }\n\
+                 #[cfg(test)] mod tests { mod f { #[test] fn ok() { assert_eq!(super::super::f(), 2); } } }\n\
+                 #[cfg(test)] mod proptests { mod f { #[test] fn ok() { assert_eq!(super::super::f(), 2); } } }\n\
+             }\n\
+         }\n",
+    )?;
+    fs::write(
+        root.join("tests/unit.rs"),
+        "mod foo { mod f { #[test] fn ok() { assert_eq!(ext_guard::foo::f(), 1); } } }\n\
+         mod api { mod tests { mod f { #[test] fn regression() { panic!(\"api tests failure\"); } } } }\n\
+         mod tests {\n\
+             mod bar { mod f { #[test] fn ok() { assert_eq!(ext_guard::Bar::f(), 4); } } }\n\
+             mod math { mod f { #[test] fn regression() { panic!(\"external failure\"); } } }\n\
+         }\n",
+    )?;
+    fs::write(
+        root.join("tests/property.rs"),
+        "mod foo { mod f { #[test] fn ok() { assert_eq!(ext_guard::foo::f(), 1); } } }\n\
+         mod tests { mod bar { mod f { #[test] fn ok() { assert_eq!(ext_guard::Bar::f(), 4); } } } }\n",
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let collision = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "Foo::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        collision["status"] == "failed"
+            && collision["tests"]["missing"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+        "{collision}"
+    );
+
+    // `tests::bar::f::` is `Bar::f`'s canonical unit prefix, so `tests::bar::f` must not claim it as shorthand.
+    let reserved_canonical = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "tests::bar::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        reserved_canonical["status"] == "failed"
+            && reserved_canonical["tests"]["missing"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+        "{reserved_canonical}"
+    );
+
+    // `impl api::Tests { pub fn f() }` keeps exact shorthand `api::tests::f::` without stripping `tests::`.
+    let impl_tests = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "api::Tests::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        impl_tests["status"] == "failed"
+            && impl_tests["tests"]["failures"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1),
+        "{impl_tests}"
+    );
+
+    let mod_tests = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "tests::math::f",
+        },
+        fast,
+        Ok(root),
+        tools,
+    );
+    ensure!(
+        mod_tests["status"] == "failed"
+            && mod_tests["tests"]["failures"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1),
+        "{mod_tests}"
+    );
+    Ok(())
+}
+
+/// Exercise Round 3 fixes: lib+bin+external tests (`CARGO_BIN_EXE_*` + top-level bin `.d`),
+/// unselected target with unsupported impl owner, per-target shorthand isolation across workspace
+/// members, and mixed warm/cold path-dependency cache persistence.
+pub(super) fn round3_regression_guards() -> Result<()> {
+    use super::Options;
+
+    let tools = Verification {
+        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        foundation: |_, _| Err("unexpected declaration verification".into()),
+        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+    };
+    let fast = Options {
+        coverage: false,
+        fail_fast: false,
+        jobs: None,
+        mutate: false,
+    };
+    check_lib_bin_external_and_unselected_target(&tools, fast)?;
+    check_workspace_shorthands_and_mixed_cache(&tools, fast)?;
+    check_incomplete_target_and_canonical_ambiguity(&tools, fast)
+}
+
+/// Verify that an unindexable sibling module disables external shorthands for its target (Astra #1)
+/// and distinct owners sharing a canonical prefix fail closed (Astra #2).
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "fixture verifies incomplete target shorthands, canonical/cross-suite ambiguity, child modules, and separate TargetKind keys"
+)]
+fn check_incomplete_target_and_canonical_ambiguity(
+    tools: &Verification,
+    fast: super::Options,
+) -> Result<()> {
+    use super::{Request, verify_with_options};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='inc_guard'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Foo;\nimpl Foo { pub fn f() -> u8 { 0 } }\npub mod foo;\n",
+    )?;
+    fs::write(
+        root.join("src/foo.rs"),
+        "pub fn f() -> u8 { 1 }\ntrait Marker { fn mark(); }\nimpl Marker for fn() { fn mark() {} }\n",
+    )?;
+    let ext = "mod foo { mod f { #[test] fn ok() { assert_eq!(inc_guard::foo::f(), 1); } } }\n";
+    fs::write(root.join("tests/unit.rs"), ext)?;
+    fs::write(root.join("tests/property.rs"), ext)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    // Unindexable sibling `src/foo.rs` disables shorthands for target `inc_guard`, so `Foo::f` cannot steal `foo::f::ok`.
+    let blocked = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "Foo::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        blocked["status"] == "failed"
+            && blocked["tests"]["missing"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+        "{blocked}"
+    );
+
+    // Distinct owners `Tests::f` and `mod tests { pub fn f() }` share canonical `tests::tests::f::` and must fail closed.
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Tests;\nimpl Tests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
+    )?;
+    let ambiguous = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "Tests::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(ambiguous["status"] == "incomplete", "{ambiguous}");
+
+    // Cross-suite canonical collision (`Proptests::f` unit `tests::proptests::f::` vs `tests::f` property `tests::proptests::f::`).
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Proptests;\nimpl Proptests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
+    )?;
+    let cross_suite = verify_with_options(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "Proptests::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(cross_suite["status"] == "incomplete", "{cross_suite}");
+
+    // Unindexable root `src/lib.rs` must not block inline suites in a child file module `src/foo.rs` (Fable R6 P2-1).
+    fs::remove_file(root.join("tests/unit.rs"))?;
+    fs::remove_file(root.join("tests/property.rs"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod foo;\ntrait Marker { fn m(); }\nimpl Marker for fn() { fn m() {} }\n",
+    )?;
+    fs::write(
+        root.join("src/foo.rs"),
+        "pub fn check(x: i32) -> bool { x > 0 }\n\
+         #[cfg(test)] mod tests { mod check { #[test] fn ok() { assert!(super::super::check(1)); } } }\n\
+         #[cfg(test)] mod proptests { mod check { #[test] fn ok() { assert!(super::super::check(2)); } } }\n",
+    )?;
+    let child_module_pass = verify_with_options(
+        Request::Function {
+            file: "src/foo.rs",
+            identity: "foo::check",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        child_module_pass["status"] == "passed",
+        "{child_module_pass}"
+    );
+
+    // Separate Cargo targets (`lib` vs `bin`) with identical normalized owners (`Url::parse` vs `URL::parse`) do not collide.
+    fs::remove_file(root.join("src/foo.rs"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Url;\nimpl Url { pub fn parse() -> u8 { 1 } }\n\
+         #[cfg(test)] mod tests { mod url { mod parse { #[test] fn ok() { println!(\"captured stdout\"); assert_eq!(super::super::super::Url::parse(), 1); } } } }\n\
+         #[cfg(test)] mod proptests { mod url { mod parse { #[test] fn ok() { assert_eq!(super::super::super::Url::parse(), 1); } } } }\n",
+    )?;
+    fs::write(
+        root.join("src/main.rs"),
+        "pub struct URL;\nimpl URL { pub fn parse() -> u8 { 2 } }\nfn main() {}\n\
+         #[cfg(test)] mod tests { mod url { mod parse { #[test] fn ok() { assert_eq!(super::super::super::URL::parse(), 2); } } } }\n\
+         #[cfg(test)] mod proptests { mod url { mod parse { #[test] fn ok() { assert_eq!(super::super::super::URL::parse(), 2); } } } }\n",
+    )?;
+    let separate_targets = verify_with_options(Request::AllFunctions, fast, Ok(root), tools);
+    ensure!(separate_targets["status"] == "passed", "{separate_targets}");
+    Ok(())
+}
+
+/// Verify lib+bin crate with external `tests/unit.rs` + `tests/property.rs` using `CARGO_BIN_EXE_*`
+/// and an unselected bin target with an unsupported `fn()` impl passes cold/warm `--fast` and `--coverage`.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixture inspects named report fields"
+)]
+fn check_lib_bin_external_and_unselected_target(
+    tools: &Verification,
+    fast: super::Options,
+) -> Result<()> {
+    use super::{Options, Request, verify_with_options};
+    use crate::artifacts;
+    use std::env;
+    use std::path::PathBuf;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src/bin"))?;
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='combo-fx'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn check(x: i32) -> bool { if x > 0 { true } else { false } }\n",
+    )?;
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() { let _ = combo_fx::check(1); }\n",
+    )?;
+    fs::write(
+        root.join("src/bin/unselected_fn_impl.rs"),
+        "trait Marker {}\nimpl Marker for fn() {}\nfn main() {}\n",
+    )?;
+    let ext_test = "\
+mod check {\n\
+    #[test]\n\
+    fn ok() {\n\
+        assert!(std::env::var(\"CARGO_BIN_EXE_combo-fx\").is_ok());\n\
+        assert_eq!(std::env::var(\"CARGO_PKG_NAME\").as_deref(), Ok(\"combo-fx\"));\n\
+        assert!(combo_fx::check(1));\n\
+        assert!(!combo_fx::check(0));\n\
+    }\n\
+}\n";
+    fs::write(root.join("tests/unit.rs"), ext_test)?;
+    fs::write(root.join("tests/property.rs"), ext_test)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let req = Request::Function {
+        file: "src/lib.rs",
+        identity: "check",
+    };
+    let fast_cold = verify_with_options(req, fast, Ok(root.clone()), tools);
+    ensure!(fast_cold["status"] == "passed", "{fast_cold}");
+
+    let fast_warm = verify_with_options(req, fast, Ok(root.clone()), tools);
+    ensure!(fast_warm["status"] == "passed", "{fast_warm}");
+
+    // Editing `src/main.rs` and running `cargo build` outside RTI must refresh cleanly on the next `--fast` run.
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() { let _ = combo_fx::check(2); }\n",
+    )?;
+    command(&root, "cargo", &["build", "--locked"])?;
+    let after_cargo_build = verify_with_options(req, fast, Ok(root.clone()), tools);
+    ensure!(
+        after_cargo_build["status"] == "passed",
+        "{after_cargo_build}"
+    );
+
+    // Removing only the unit's `out/combo_fx.d` while leaving binary + fingerprint intact must self-heal on `--fast`.
+    let configured_target =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let (_, effective_target) =
+        artifacts::cargo_target(&root, &configured_target).map_err(anyhow::Error::msg)?;
+    let mut removed_bin_dep = false;
+    let mut dep_stack = vec![effective_target];
+    while let Some(dir) = dep_stack.pop() {
+        for entry in fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dep_stack.push(path);
+            } else if path.file_name().is_some_and(|name| name == "combo_fx.d") {
+                fs::remove_file(&path)?;
+                removed_bin_dep = true;
+            } else {
+                // Skip unrelated files while locating `combo_fx.d`.
+            }
+        }
+    }
+    ensure!(removed_bin_dep, "expected combo_fx.d in target/");
+    let after_missing_dep = verify_with_options(req, fast, Ok(root.clone()), tools);
+    ensure!(
+        after_missing_dep["status"] == "passed",
+        "{after_missing_dep}"
+    );
+
+    let cov_pass = verify_with_options(
+        req,
+        Options {
+            coverage: true,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root),
+        tools,
+    );
+    ensure!(cov_pass["status"] == "passed", "{cov_pass}");
+    Ok(())
+}
+
+/// Verify per-target external shorthand isolation across workspace members and mixed warm/cold cache updates.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "workspace fixture inspects named report fields"
+)]
+fn check_workspace_shorthands_and_mixed_cache(
+    tools: &Verification,
+    fast: super::Options,
+) -> Result<()> {
+    use super::{Request, verify_with_options};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    for dir in [
+        "pkg_a/src",
+        "pkg_a/tests",
+        "pkg_b/src",
+        "pkg_b/tests",
+        "dep_one/src",
+        "dep_two/src",
+    ] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = ['pkg_a', 'pkg_b', 'dep_one', 'dep_two']\nresolver = '2'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("dep_one/Cargo.toml"),
+        "[package]\nname='dep_one'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join("dep_one/src/lib.rs"), "pub fn a() -> u8 { 1 }\n")?;
+    fs::write(
+        root.join("dep_two/Cargo.toml"),
+        "[package]\nname='dep_two'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join("dep_two/src/lib.rs"), "pub fn b() -> u8 { 2 }\n")?;
+    fs::write(
+        root.join("pkg_a/Cargo.toml"),
+        "[package]\nname='pkg_a'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(
+        root.join("pkg_a/src/lib.rs"),
+        "pub struct Foo;\nimpl Foo { pub fn f() -> u8 { 1 } }\n",
+    )?;
+    let first_pkg_test =
+        "mod foo { mod f { #[test] fn ok() { assert_eq!(pkg_a::Foo::f(), 1); } } }\n";
+    fs::write(root.join("pkg_a/tests/unit.rs"), first_pkg_test)?;
+    fs::write(root.join("pkg_a/tests/property.rs"), first_pkg_test)?;
+    fs::write(
+        root.join("pkg_b/Cargo.toml"),
+        "[package]\nname='pkg_b'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ndep_one = { path = '../dep_one' }\ndep_two = { path = '../dep_two' }\n",
+    )?;
+    fs::write(
+        root.join("pkg_b/src/lib.rs"),
+        "pub mod foo { pub fn f() -> u8 { dep_one::a().wrapping_add(dep_two::b()) } }\n",
+    )?;
+    let second_pkg_test =
+        "mod foo { mod f { #[test] fn ok() { assert!(pkg_b::foo::f() >= 3); } } }\n";
+    fs::write(root.join("pkg_b/tests/unit.rs"), second_pkg_test)?;
+    fs::write(root.join("pkg_b/tests/property.rs"), second_pkg_test)?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    // Per-target isolation: `pkg_a::Foo::f` and `pkg_b::foo::f` both use `foo::f::` without colliding.
+    let pkg_a_pass = verify_with_options(
+        Request::Function {
+            file: "pkg_a/src/lib.rs",
+            identity: "Foo::f",
+        },
+        fast,
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(pkg_a_pass["status"] == "passed", "{pkg_a_pass}");
+
+    let pkg_b_req = Request::Function {
+        file: "pkg_b/src/lib.rs",
+        identity: "foo::f",
+    };
+    let pkg_b_warm = verify_with_options(pkg_b_req, fast, Ok(root.clone()), tools);
+    ensure!(pkg_b_warm["status"] == "passed", "{pkg_b_warm}");
+
+    // Mixed warm/cold cache scenario: edit `dep_one` and build outside RTI via `cargo test`,
+    // then edit `dep_two` and rerun RTI — RTI must persist freshly built `dep_two` while refreshing `dep_one`.
+    fs::write(root.join("dep_one/src/lib.rs"), "pub fn a() -> u8 { 10 }\n")?;
+    command(
+        &root,
+        "cargo",
+        &["test", "--locked", "-p", "pkg_b", "--no-run"],
+    )?;
+    fs::write(root.join("dep_two/src/lib.rs"), "pub fn b() -> u8 { 20 }\n")?;
+    let mixed_pass = verify_with_options(pkg_b_req, fast, Ok(root), tools);
+    ensure!(mixed_pass["status"] == "passed", "{mixed_pass}");
+    Ok(())
+}
+
+/// Verify `driver::verify` stays mutation-only on a real repository while `Options::default()` enables both phases.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixture inspects named report keys"
+)]
+pub(super) fn verify_runs_mutation_only() -> Result<()> {
+    use super::{Options, Request, verify};
+
+    let defaults = Options::default();
+    ensure!(defaults.coverage && defaults.mutate);
+    let tools = Verification {
+        inventory: |_| Ok(Vec::new()),
+        foundation: |_, _| Err("unexpected foundation".into()),
+        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected evaluation")),
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='verify_mut_only'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn noop() {}\n")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let report = verify(
+        Request::Function {
+            file: "src/lib.rs",
+            identity: "noop",
+        },
+        Ok(root),
+        &tools,
+    );
+    ensure!(
+        report["status"] == "passed"
+            && report.get("coverage").is_none()
+            && report.get("tests").is_none(),
+        "{report}"
+    );
+    Ok(())
+}

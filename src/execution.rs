@@ -30,6 +30,7 @@ mod harness;
 #[cfg(test)]
 mod test_support;
 mod verify;
+pub(crate) use harness::{has_result, result_body};
 pub use verify::verus_cargo_proxy;
 
 use crate::artifacts;

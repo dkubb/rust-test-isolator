@@ -30,6 +30,7 @@ impl Termination for Invocation {
 }
 
 /// Parsed foreground CLI flags and scope request.
+#[derive(Debug)]
 struct ParsedArgs<'args> {
     /// Whether to emit raw JSON instead of the human summary.
     json: bool,
@@ -47,17 +48,24 @@ fn parse_jobs(raw: &str) -> Result<NonZeroUsize> {
         .map_err(|error| anyhow::anyhow!("expected positive integer for --jobs: {error}"))
 }
 
+/// Record one `--flag` / `--no-flag` toggle, rejecting duplicate or contradictory spellings.
+fn set_toggle(slot: &mut Option<bool>, value: bool, label: &str) -> Result<()> {
+    ensure!(slot.is_none(), "duplicate or conflicting {label}");
+    *slot = Some(value);
+    Ok(())
+}
+
 /// Parse foreground CLI flags and selection arguments.
 fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
     use super::driver::{Options, Request};
 
-    let usage = "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
+    let usage = "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
     let mut json = false;
     let mut verbose = false;
     let mut jobs = None;
     let mut fail_fast = false;
-    let mut coverage = false;
-    let mut mutate_flag = false;
+    let mut coverage_flag: Option<bool> = None;
+    let mut mutate_flag: Option<bool> = None;
     let mut selection = None;
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
@@ -85,14 +93,18 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
                 ensure!(jobs.is_none(), "duplicate --jobs");
                 jobs = Some(parse_jobs(arg_with_value.trim_start_matches("--jobs="))?);
             }
-            "--coverage" => {
-                ensure!(!coverage, "duplicate --coverage");
-                coverage = true;
+            "--fast" => {
+                set_toggle(
+                    &mut coverage_flag,
+                    false,
+                    "--fast / --coverage / --no-coverage",
+                )?;
+                set_toggle(&mut mutate_flag, false, "--fast / --mutate / --no-mutate")?;
             }
-            "--mutate" => {
-                ensure!(!mutate_flag, "duplicate --mutate");
-                mutate_flag = true;
-            }
+            "--coverage" => set_toggle(&mut coverage_flag, true, "--coverage / --no-coverage")?,
+            "--no-coverage" => set_toggle(&mut coverage_flag, false, "--coverage / --no-coverage")?,
+            "--mutate" => set_toggle(&mut mutate_flag, true, "--mutate / --no-mutate")?,
+            "--no-mutate" => set_toggle(&mut mutate_flag, false, "--mutate / --no-mutate")?,
             "--all-functions" => {
                 ensure!(selection.is_none(), "{usage}");
                 selection = Some(Request::AllFunctions);
@@ -119,13 +131,15 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
             }
         }
     }
+    let coverage = coverage_flag.unwrap_or_else(|| mutate_flag != Some(true));
+    let mutate = mutate_flag.unwrap_or_else(|| coverage_flag != Some(true));
     Ok(ParsedArgs {
         json,
         options: Options {
             coverage,
             fail_fast,
             jobs,
-            mutate: !coverage || mutate_flag,
+            mutate,
         },
         request: selection.unwrap_or(Request::Diff(None)),
         verbose,
@@ -167,7 +181,7 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\n       rti --version\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --all-functions\n       rti --capture-parent\n       rti --version\nWith no revision, check HEAD against the working source. By default runs coverage then mutation; pass --fast (or --no-coverage --no-mutate) for a fast test-only pass."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -183,7 +197,7 @@ pub(super) fn invoke(
     }
     Ok(match report.get("status").and_then(Value::as_str) {
         Some("passed") => ExitCode::SUCCESS,
-        Some("survived") => ExitCode::FAILURE,
+        Some("survived" | "failed") => ExitCode::FAILURE,
         _ => ExitCode::from(2),
     })
 }
@@ -254,6 +268,37 @@ fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io:
                 row["path"].as_str().unwrap_or("unknown"),
                 row["reason"].as_str().unwrap_or("skipped"),
             )?;
+        }
+    }
+    if let Some(tests) = report.get("tests").and_then(Value::as_object) {
+        let passed = tests.get("passed").and_then(Value::as_bool) == Some(true);
+        let unit = tests.get("unit_tests").and_then(Value::as_u64).unwrap_or(0);
+        let prop = tests
+            .get("property_tests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        writeln!(
+            out,
+            "tests {} ({unit} unit, {prop} property)",
+            if passed { "passed" } else { "failed" },
+        )?;
+        if let Some(missing) = tests.get("missing").and_then(Value::as_array) {
+            for item in missing {
+                if let Some(text) = item.as_str() {
+                    writeln!(out, "  {text}")?;
+                }
+            }
+        }
+        if let Some(failures) = tests.get("failures").and_then(Value::as_array) {
+            for failure in failures {
+                writeln!(
+                    out,
+                    "  FAILED {}/{}: {}",
+                    failure["package"].as_str().unwrap_or("unknown"),
+                    failure["target"].as_str().unwrap_or("unknown"),
+                    failure["output"].as_str().unwrap_or("test failure"),
+                )?;
+            }
         }
     }
     if let Some(rows) = report["coverage"].as_array() {
@@ -387,7 +432,11 @@ mod test_support {
             vec!["--all-functions"],
             vec!["--json", "--all-functions"],
             vec!["--coverage", "--all-functions"],
+            vec!["--no-mutate", "--all-functions"],
+            vec!["--mutate", "--all-functions"],
+            vec!["--no-coverage", "--all-functions"],
             vec!["--coverage", "--mutate", "--all-functions"],
+            vec!["--no-coverage", "--no-mutate", "--all-functions"],
             vec!["--jobs", "2", "--coverage", "--all-functions"],
             vec!["--jobs=4", "--fail-fast", "--coverage", "--all-functions"],
         ] {
@@ -410,7 +459,11 @@ mod test_support {
             vec!["--all-functions", "HEAD"],
             vec!["--all-functions", "--function", file, identity],
             vec!["--coverage", "--coverage", "--all-functions"],
+            vec!["--coverage", "--no-coverage", "--all-functions"],
+            vec!["--no-coverage", "--no-coverage", "--all-functions"],
             vec!["--mutate", "--mutate", "--all-functions"],
+            vec!["--mutate", "--no-mutate", "--all-functions"],
+            vec!["--no-mutate", "--no-mutate", "--all-functions"],
             vec!["--verbose", "--verbose", "--all-functions"],
             vec!["--jobs"],
             vec!["--jobs", "0"],
@@ -614,6 +667,62 @@ mod tests {
                     .expect("incomplete"),
                 ExitCode::from(2)
             );
+        }
+
+        #[test]
+        fn resolves_coverage_and_mutate_flag_matrix() {
+            use super::super::parse_run_args;
+            let parse = |args: &[&str]| {
+                let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+                let parsed = parse_run_args(&owned).expect("valid CLI flags");
+                (parsed.options.coverage, parsed.options.mutate)
+            };
+            assert_eq!(parse(&[]), (true, true));
+            assert_eq!(parse(&["--coverage"]), (true, false));
+            assert_eq!(parse(&["--no-mutate"]), (true, false));
+            assert_eq!(parse(&["--coverage", "--no-mutate"]), (true, false));
+            assert_eq!(parse(&["--mutate"]), (false, true));
+            assert_eq!(parse(&["--no-coverage"]), (false, true));
+            assert_eq!(parse(&["--no-coverage", "--mutate"]), (false, true));
+            assert_eq!(parse(&["--coverage", "--mutate"]), (true, true));
+            assert_eq!(parse(&["--no-coverage", "--no-mutate"]), (false, false));
+            assert_eq!(parse(&["--fast"]), (false, false));
+
+            for invalid in [
+                &["--fast", "--fast"][..],
+                &["--fast", "--coverage"][..],
+                &["--coverage", "--fast"][..],
+                &["--fast", "--mutate"][..],
+                &["--mutate", "--fast"][..],
+                &["--fast", "--no-coverage"][..],
+                &["--no-coverage", "--fast"][..],
+                &["--fast", "--no-mutate"][..],
+                &["--no-mutate", "--fast"][..],
+                &["--fast", "--coverage", "--mutate"][..],
+            ] {
+                let owned: Vec<String> = invalid.iter().map(|arg| (*arg).to_owned()).collect();
+                let _err = parse_run_args(&owned).expect_err("conflicting --fast rejected");
+            }
+
+            let unit_count: u64 = 2;
+            let prop_count: u64 = 1;
+            let total_count: u64 = 3;
+            let mut failed_tests = sample("failed");
+            let _inserted = failed_tests.as_object_mut().expect("report object").insert(
+                "tests".to_owned(),
+                serde_json::json!({
+                    "passed": false,
+                    "unit_tests": unit_count,
+                    "property_tests": prop_count,
+                    "missing": ["missing property tests for pkg::f"],
+                    "failures": [{"package": "pkg", "target": "pkg", "tests": total_count, "output": "boom"}],
+                }),
+            );
+            let reply = request(&["--no-coverage", "--no-mutate"], &failed_tests);
+            assert_eq!(reply.code.expect("failed test status"), ExitCode::FAILURE);
+            assert!(reply.output.contains("tests failed (2 unit, 1 property)\n"));
+            assert!(reply.output.contains("missing property tests for pkg::f\n"));
+            assert!(reply.output.contains("FAILED pkg/pkg: boom\n"));
         }
 
         #[test]

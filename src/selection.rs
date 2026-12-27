@@ -27,12 +27,12 @@ mod external;
 mod index;
 mod visibility;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::workspace::regular_relative_path;
 pub use crate::workspace::{Target, source_targets, source_targets_at};
+use crate::workspace::{TargetKind, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
 use index::{Definition, Index};
 
@@ -40,6 +40,8 @@ use index::{Definition, Index};
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Function {
+    /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
+    pub external_prefixes: Vec<String>,
     /// Workspace-relative source file.
     pub file: PathBuf,
     /// Source-level qualified name, including any impl owner.
@@ -58,6 +60,25 @@ pub struct Function {
     pub verus: bool,
 }
 
+/// Per-target external shorthand and canonical-prefix collision table for one `(package, target_kind, target_name)`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TargetExternalCollisions {
+    /// Canonical test prefixes shared by multiple distinct public owners across unit or property suites.
+    pub ambiguous_canonicals: BTreeSet<String>,
+    /// Whether an unselected source file in this target failed to index, disabling all shorthands.
+    pub incomplete: bool,
+    /// Lexical module paths of unselected source files in this target that failed to index.
+    pub incomplete_modules: Vec<Vec<String>>,
+    /// Shorthands disallowed in the external `property` target (shared by multiple owners or matching another owner's canonical prefix).
+    pub property: BTreeSet<String>,
+    /// Shorthands disallowed in the external `unit` target (shared by multiple owners or matching another owner's canonical prefix).
+    pub unit: BTreeSet<String>,
+}
+
+/// Per-target external shorthand collisions keyed by `(package, target_kind, target_name)`.
+pub(crate) type ExternalShorthandTable =
+    BTreeMap<(String, TargetKind, String), TargetExternalCollisions>;
+
 /// Scope selected by this file comparison.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -72,6 +93,100 @@ pub struct Selection {
     pub declarations_changed: bool,
     /// Added or changed functions, including owners of changed named tests.
     pub functions: Vec<Function>,
+}
+
+/// Precomputed per-module public owners and O(M log M) ambiguity index for one parsed file.
+struct ModuleOwners<'index> {
+    /// Function identities whose test contract collides with another owner in the same module.
+    ambiguous: BTreeSet<&'index str>,
+    /// Public non-proc-macro owners grouped by module path.
+    public_by_module: BTreeMap<&'index [String], Vec<(&'index str, &'index Definition)>>,
+}
+
+impl<'index> ModuleOwners<'index> {
+    /// Precompute per-module public owners and prefix-collision ambiguities once per `Index`.
+    fn from_index(current: &'index Index) -> Self {
+        let mut by_module: BTreeMap<&'index [String], Vec<(&'index str, &'index Definition)>> =
+            BTreeMap::new();
+        let mut public_by_module: BTreeMap<
+            &'index [String],
+            Vec<(&'index str, &'index Definition)>,
+        > = BTreeMap::new();
+        for (id, def) in &current.functions {
+            by_module
+                .entry(def.module.as_slice())
+                .or_default()
+                .push((id.as_str(), def));
+            if def.public && !def.proc_macro {
+                public_by_module
+                    .entry(def.module.as_slice())
+                    .or_default()
+                    .push((id.as_str(), def));
+            }
+        }
+        let mut ambiguous = BTreeSet::new();
+        for entries in by_module.values() {
+            let mut exact_counts: BTreeMap<&[String], usize> = BTreeMap::new();
+            let mut public_entries: Vec<(&[String], &'index str)> = Vec::new();
+            for &(id, def) in entries {
+                let count = exact_counts.entry(def.contract.as_slice()).or_insert(0);
+                *count = count.wrapping_add(1);
+                if def.public {
+                    public_entries.push((def.contract.as_slice(), id));
+                }
+            }
+            for &(id, def) in entries {
+                if exact_counts
+                    .get(def.contract.as_slice())
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+                {
+                    ambiguous.insert(id);
+                }
+            }
+            public_entries.sort_unstable();
+            let mut stack: Vec<(&[String], &'index str)> = Vec::new();
+            for (contract, id) in public_entries {
+                while let Some(&(top_contract, _)) = stack.last() {
+                    if contract.starts_with(top_contract) {
+                        break;
+                    }
+                    let _popped = stack.pop();
+                }
+                if let Some(&(_, top_id)) = stack.last() {
+                    ambiguous.insert(top_id);
+                    ambiguous.insert(id);
+                }
+                stack.push((contract, id));
+            }
+        }
+        let mut by_canonical_prefix: BTreeMap<String, BTreeSet<&'index str>> = BTreeMap::new();
+        for (id, def) in &current.functions {
+            if !def.public || def.proc_macro {
+                continue;
+            }
+            by_canonical_prefix
+                .entry(def.prefix("tests"))
+                .or_default()
+                .insert(id.as_str());
+            by_canonical_prefix
+                .entry(def.prefix("proptests"))
+                .or_default()
+                .insert(id.as_str());
+        }
+        for ids in by_canonical_prefix.values() {
+            if ids.len() > 1 {
+                for &id in ids {
+                    ambiguous.insert(id);
+                }
+            }
+        }
+        Self {
+            ambiguous,
+            public_by_module,
+        }
+    }
 }
 
 vstd::prelude::verus! {
@@ -168,6 +283,118 @@ pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<
     introduced_nominal_syntax(parse_file(before)?, parse_file(after)?)
 }
 
+/// Collect per-target external test shorthands and canonical prefix ambiguities in `tests/unit`
+/// or `tests/property` using distinct public owner identities.
+///
+/// Unselected files that fail to index mark their owning target `incomplete`, which disables
+/// shorthand attribution for that target instead of aborting a scoped check or allowing a collision.
+pub(crate) fn external_shorthand_table(
+    root: &Path,
+    targets: &[Target],
+    selected_files: &BTreeSet<PathBuf>,
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+) -> Result<ExternalShorthandTable, String> {
+    type TargetKey = (String, TargetKind, String);
+    type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(String, String, String, String)>>;
+
+    let mut by_target: TargetOwnerEntries = BTreeMap::new();
+    let mut incomplete_targets: BTreeMap<TargetKey, Vec<Vec<String>>> = BTreeMap::new();
+    for target in targets {
+        if target.owner().is_some() {
+            continue;
+        }
+        let Ok(relative) = target.source().file().strip_prefix(root) else {
+            continue;
+        };
+        let (canonical, rel) = captured_relative_path(root, relative)?;
+        let key = (target.package.clone(), target.kind, target.name.clone());
+        let index = match external::parse(target.source(), &canonical, &rel, working) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if selected_files.contains(&rel) {
+                    return Err(err);
+                }
+                incomplete_targets
+                    .entry(key)
+                    .or_default()
+                    .push(target.module.clone());
+                continue;
+            }
+        };
+        let entry = by_target.entry(key).or_default();
+        for (identity, definition) in &index.functions {
+            if !definition.public || definition.proc_macro {
+                continue;
+            }
+            let shorthand = definition.external_shorthand();
+            if shorthand != "::" {
+                entry.push((
+                    identity.clone(),
+                    definition.prefix("tests"),
+                    definition.prefix("proptests"),
+                    shorthand,
+                ));
+            }
+        }
+    }
+    let mut table: ExternalShorthandTable = BTreeMap::new();
+    for (key, owners) in by_target {
+        let mut unit_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut prop_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut all_canonicals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unit_canonicals: BTreeSet<String> = BTreeSet::new();
+        let mut prop_canonicals: BTreeSet<String> = BTreeSet::new();
+        for (identity, unit_canon, prop_canon, shorthand) in owners {
+            unit_canonicals.insert(unit_canon.clone());
+            prop_canonicals.insert(prop_canon.clone());
+            all_canonicals
+                .entry(unit_canon)
+                .or_default()
+                .insert(identity.clone());
+            all_canonicals
+                .entry(prop_canon)
+                .or_default()
+                .insert(identity.clone());
+            unit_shorthands
+                .entry(shorthand.clone())
+                .or_default()
+                .insert(identity.clone());
+            prop_shorthands
+                .entry(shorthand)
+                .or_default()
+                .insert(identity);
+        }
+        let incomplete_mods = incomplete_targets.remove(&key).unwrap_or_default();
+        let mut collisions = TargetExternalCollisions {
+            incomplete: !incomplete_mods.is_empty(),
+            incomplete_modules: incomplete_mods,
+            ..TargetExternalCollisions::default()
+        };
+        for (canon, ids) in &all_canonicals {
+            if ids.len() > 1 {
+                collisions.ambiguous_canonicals.insert(canon.clone());
+            }
+        }
+        for (shorthand, ids) in unit_shorthands {
+            if ids.len() > 1 || unit_canonicals.contains(&shorthand) {
+                collisions.unit.insert(shorthand);
+            }
+        }
+        for (shorthand, ids) in prop_shorthands {
+            if ids.len() > 1 || prop_canonicals.contains(&shorthand) {
+                collisions.property.insert(shorthand);
+            }
+        }
+        table.insert(key, collisions);
+    }
+    for (key, incomplete_mods) in incomplete_targets {
+        let entry = table.entry(key).or_default();
+        entry.incomplete = true;
+        entry.incomplete_modules.extend(incomplete_mods);
+    }
+    Ok(table)
+}
+
 /// Resolve every production function (public and private) in one captured working source file.
 pub(crate) fn all_functions_in_source(
     root: &Path,
@@ -183,6 +410,7 @@ pub(crate) fn all_functions_in_source(
         ));
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
+    let owners = ModuleOwners::from_index(&index);
     index
         .functions
         .iter()
@@ -192,7 +420,9 @@ pub(crate) fn all_functions_in_source(
                     && definition.module.is_empty()
                     && !definition.public))
         })
-        .map(|(identity, definition)| resolve(&relative, identity, definition, &index))
+        .map(|(identity, definition)| {
+            resolve_with(&relative, identity, definition, &index, &owners)
+        })
         .collect()
 }
 
@@ -505,13 +735,14 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
     }
     let all_functions_selected =
         complete_scope(selected.len(), new.functions.len(), current.functions.len());
+    let owners = ModuleOwners::from_index(current);
     let mut functions = Vec::with_capacity(selected.len());
     for identity in selected {
         let definition = current
             .functions
             .get(&identity)
             .ok_or_else(|| format!("{identity} is missing in the current source"))?;
-        functions.push(resolve(path, &identity, definition, current)?);
+        functions.push(resolve_with(path, &identity, definition, current, &owners)?);
     }
     Ok(Selection {
         all_functions_selected,
@@ -529,6 +760,18 @@ fn resolve(
     function: &Definition,
     current: &Index,
 ) -> Result<Function, String> {
+    let owners = ModuleOwners::from_index(current);
+    resolve_with(path, identity, function, current, &owners)
+}
+
+/// Resolve one function using precomputed per-module owner and ambiguity tables.
+fn resolve_with(
+    path: &Path,
+    identity: &str,
+    function: &Definition,
+    current: &Index,
+    owners: &ModuleOwners<'_>,
+) -> Result<Function, String> {
     if !function.public
         && current.suites.keys().any(|key| {
             (key.module.as_slice(), key.owner.as_slice())
@@ -541,30 +784,24 @@ fn resolve(
     }
     let mut unit_prefixes = Vec::new();
     let mut property_prefixes = Vec::new();
-    for (id, owner) in &current.functions {
-        if !owner.public
-            || owner.proc_macro
-            || owner.module != function.module
-            || (function.public && id != identity)
-        {
-            continue;
+    let mut external_prefixes = Vec::new();
+    if let Some(module_publics) = owners.public_by_module.get(function.module.as_slice()) {
+        for &(id, owner) in module_publics {
+            if function.public && id != identity {
+                continue;
+            }
+            if owners.ambiguous.contains(id) {
+                return Err(format!("ambiguous test owner for {id}"));
+            }
+            unit_prefixes.push(owner.prefix("tests"));
+            property_prefixes.push(owner.prefix("proptests"));
+            external_prefixes.push(owner.external_shorthand());
         }
-        if current.functions.iter().any(|(other_id, other)| {
-            other_id != id
-                && other.module == owner.module
-                && (other.contract == owner.contract
-                    || (other.public
-                        && (other.contract.starts_with(&owner.contract)
-                            || owner.contract.starts_with(&other.contract))))
-        }) {
-            return Err(format!("ambiguous test owner for {id}"));
-        }
-        unit_prefixes.push(owner.prefix("tests"));
-        property_prefixes.push(owner.prefix("proptests"));
     }
     // A private function can still be killed by proof; no direct suites may
     // be invented for it. The caller must reject an empty suite on a survivor.
     Ok(Function {
+        external_prefixes,
         file: path.to_owned(),
         identity: identity.to_owned(),
         name: function.name.clone(),

@@ -656,43 +656,6 @@ pub(crate) fn external_test_targets(
     Ok(found)
 }
 
-/// Expand inline `<mod>::<suite>::<owner>::` prefixes to also match `<mod>::<owner>::` in external `[[test]]` binaries.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "shared between coverage and mutation harness test matching"
-)]
-pub(crate) fn external_suite_prefixes(prefixes: &[String], suite_segment: &str) -> Vec<String> {
-    let mut expanded = Vec::new();
-    for prefix in prefixes {
-        if !expanded.contains(prefix) {
-            expanded.push(prefix.clone());
-        }
-        let segments: Vec<&str> = prefix
-            .trim_end_matches("::")
-            .split("::")
-            .filter(|segment| !segment.is_empty())
-            .collect();
-        if let Some(pos) = segments
-            .iter()
-            .position(|&segment| segment == suite_segment)
-        {
-            let mut stripped = Vec::with_capacity(segments.len());
-            for (index, &segment) in segments.iter().enumerate() {
-                if index != pos {
-                    stripped.push(segment);
-                }
-            }
-            if !stripped.is_empty() {
-                let candidate = format!("{}::", stripped.join("::"));
-                if !expanded.contains(&candidate) {
-                    expanded.push(candidate);
-                }
-            }
-        }
-    }
-    expanded
-}
-
 /// Return normalized workspace-relative root paths of testable library and binary targets in `package`.
 #[expect(
     clippy::redundant_pub_crate,

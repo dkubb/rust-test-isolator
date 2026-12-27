@@ -2,6 +2,28 @@
 
 use std::path::{Path, PathBuf};
 
+/// Candidate `(depfile, rule_target, companion_outputs, depfile_missing)` for a top-level binary.
+type TopLevelBinDep = (PathBuf, PathBuf, Vec<PathBuf>, bool);
+
+/// Metadata for one local workspace `compiler-artifact` reported by Cargo.
+#[derive(Debug)]
+pub(crate) struct LocalArtifact {
+    /// Rustc or Cargo dep-info file listing every compile-time input for this artifact.
+    pub depfile: PathBuf,
+    /// Whether the expected dep-info file was absent on disk (forcing stale-cache refresh).
+    pub depfile_missing: bool,
+    /// Additional companion outputs (for example `build/<pkg>/<hash>/out/<bin>`) tied to this artifact.
+    pub extra_outputs: Vec<PathBuf>,
+    /// All output filenames emitted by Cargo for this artifact.
+    pub filenames: Vec<PathBuf>,
+    /// Whether Cargo reused this artifact from cache without recompiling.
+    pub fresh: bool,
+    /// Owning package manifest path (`Cargo.toml`) inside the checkout.
+    pub manifest_path: PathBuf,
+    /// Left-hand side target path expected in `depfile`'s dependency rule.
+    pub rule_target: PathBuf,
+}
+
 /// Resolve Cargo's configured artifact path and the directory owned by this checkout.
 /// Local targets stay warm across invocations. An external target has one namespace per checkout.
 ///
@@ -43,13 +65,114 @@ pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf)
     Ok((resolved, effective))
 }
 
-/// Find rustc's dependency file for a hashed crate artifact or a local build script.
+/// Locate the dep-info file for a top-level binary artifact (`target/<profile>/<bin>`), supporting
+/// both classic Cargo (`<bin>.d` / `deps/<bin>-*.d`) and Cargo's per-unit `build/<pkg>/<hash>/out/<bin>.d`,
+/// including crate-normalized (`-` -> `_`) binary names.
 #[expect(
+    clippy::question_mark_used,
     clippy::single_call_fn,
+    reason = "isolate top-level binary depfile lookup across Cargo target directory layouts"
+)]
+fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
+    use std::fs;
+
+    let direct = path.with_added_extension("d");
+    let parent = path.parent()?;
+    let file_name = path.file_name()?.to_str()?;
+    let stem = path.file_stem()?.to_str()?;
+    let target_len = fs::metadata(path).ok()?.len();
+    let target_bytes = fs::read(path).ok()?;
+
+    let mut name_variants = vec![(file_name.to_owned(), stem.to_owned())];
+    if stem.contains('-') {
+        let underscored_stem = stem.replace('-', "_");
+        let underscored_name = file_name.replacen(stem, &underscored_stem, 1);
+        name_variants.push((underscored_name, underscored_stem));
+    }
+
+    let build_root = parent.join("build");
+    let mut missing_fallback: Option<TopLevelBinDep> = None;
+    if let Ok(pkgs) = fs::read_dir(&build_root) {
+        for pkg_entry in pkgs.flatten() {
+            let Ok(units) = fs::read_dir(pkg_entry.path()) else {
+                continue;
+            };
+            for unit_entry in units.flatten() {
+                let out_dir = unit_entry.path().join("out");
+                for variant in &name_variants {
+                    let candidate_bin = out_dir.join(&variant.0);
+                    if fs::metadata(&candidate_bin).is_ok_and(|meta| meta.len() == target_len)
+                        && fs::read(&candidate_bin).is_ok_and(|bytes| bytes == target_bytes)
+                    {
+                        let dep = out_dir.join(format!("{}.d", variant.1));
+                        let mut extras = vec![candidate_bin];
+                        if direct.is_file() {
+                            extras.push(direct.clone());
+                        }
+                        if dep.is_file() {
+                            return Some((dep.clone(), dep, extras, false));
+                        }
+                        if missing_fallback.is_none() {
+                            missing_fallback = Some((dep.clone(), dep, extras, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let deps_dir = parent.join("deps");
+    let hashed_prefixes: Vec<String> = name_variants
+        .iter()
+        .map(|variant| format!("{}-", variant.1))
+        .collect();
+    if let Ok(entries) = fs::read_dir(&deps_dir) {
+        for entry in entries.flatten() {
+            let candidate_bin = entry.path();
+            if candidate_bin.extension().is_some_and(|ext| ext == "d") {
+                continue;
+            }
+            let Some(cand_stem) = candidate_bin.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !hashed_prefixes
+                .iter()
+                .any(|prefix| cand_stem.starts_with(prefix))
+            {
+                continue;
+            }
+            if fs::metadata(&candidate_bin).is_ok_and(|meta| meta.len() == target_len)
+                && fs::read(&candidate_bin).is_ok_and(|bytes| bytes == target_bytes)
+            {
+                let dep = deps_dir.join(format!("{cand_stem}.d"));
+                let mut extras = vec![candidate_bin];
+                if direct.is_file() {
+                    extras.push(direct.clone());
+                }
+                if dep.is_file() {
+                    return Some((dep.clone(), dep, extras, false));
+                }
+                if missing_fallback.is_none() {
+                    missing_fallback = Some((dep.clone(), dep, extras, true));
+                }
+            }
+        }
+    }
+    if missing_fallback.is_some() {
+        return missing_fallback;
+    }
+    if direct.is_file() {
+        return Some((direct, path.to_path_buf(), Vec::new(), false));
+    }
+    None
+}
+
+/// Find rustc's or Cargo's dependency file, expected rule target, companion outputs, and missing flag.
+#[expect(
     clippy::question_mark_used,
     reason = "isolate Cargo filename conventions and retain the failing path"
 )]
-fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, String> {
+fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinDep, String> {
     use std::fs;
 
     let paths = files
@@ -73,7 +196,7 @@ fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, String> {
             }
             let mut found = candidates.into_iter();
             return match (found.next(), found.next()) {
-                (Some(file), None) => Ok(file),
+                (Some(file), None) => Ok((file.clone(), file, Vec::new(), false)),
                 _ => Err(format!(
                     "expected one build-script dependency file in {}",
                     parent.display()
@@ -93,13 +216,42 @@ fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, String> {
             } else {
                 stem
             };
-            return Ok(parent.join(format!("{name}.d")));
+            let dep = parent.join(format!("{name}.d"));
+            let missing = !dep.is_file();
+            return Ok((dep.clone(), dep, Vec::new(), missing));
+        }
+    }
+    for filename in paths {
+        let path = Path::new(filename.as_str().ok_or("invalid Cargo artifact filename")?);
+        if let Some(found) = find_top_level_bin_depfile(path) {
+            return Ok(found);
         }
     }
     Err("Cargo omitted the hashed compiler output for a cached local target".into())
 }
 
-/// Resolve equivalent filesystem spellings of the exact dependency rule rustc recorded.
+/// Find rustc's dependency file for a hashed crate artifact, top-level binary, or local build script.
+#[expect(
+    clippy::question_mark_used,
+    clippy::single_call_fn,
+    reason = "isolate Cargo filename conventions and retain the failing path"
+)]
+pub(crate) fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, String> {
+    Ok(artifact_depfile_and_target(files)?.0)
+}
+
+/// Compare two paths literally or via canonicalization when absolute.
+fn same_origin_path(origin: &Path, candidate: &Path) -> bool {
+    origin == candidate
+        || (origin.is_absolute()
+            && origin
+                .canonicalize()
+                .ok()
+                .zip(candidate.canonicalize().ok())
+                .is_some_and(|(source, current)| source == current))
+}
+
+/// Resolve equivalent filesystem spellings of the exact dependency rule rustc or Cargo recorded.
 #[expect(
     clippy::single_call_fn,
     reason = "isolate the compiler-origin identity from artifact discovery"
@@ -109,13 +261,300 @@ fn dependency_origin_matches(dependency_file: &Path, data: &str) -> bool {
         return false;
     };
     let origin = Path::new(recorded);
-    origin == dependency_file
-        || (origin.is_absolute()
-            && origin
-                .canonicalize()
-                .ok()
-                .zip(dependency_file.canonicalize().ok())
-                .is_some_and(|(source, current)| source == current))
+    same_origin_path(origin, dependency_file)
+        || same_origin_path(origin, &dependency_file.with_extension(""))
+}
+
+/// Collect every local workspace `compiler-artifact` (including build scripts, binaries, and dependencies).
+#[expect(
+    clippy::question_mark_used,
+    clippy::single_call_fn,
+    reason = "propagate incomplete Cargo artifact metadata from the shared artifacts module"
+)]
+pub(crate) fn local_artifacts(
+    root: &Path,
+    records: &[serde_json::Value],
+) -> Result<Vec<LocalArtifact>, String> {
+    let checkout = root
+        .canonicalize()
+        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+    let mut found = Vec::new();
+    for row in records {
+        if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        let manifest = row
+            .get("manifest_path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("Cargo omitted the compiled manifest path")?;
+        let manifest_path = Path::new(manifest);
+        if !manifest_path.is_absolute() {
+            return Err(format!(
+                "Cargo reported a relative compiled manifest path: {manifest}"
+            ));
+        }
+        let canonical_manifest = manifest_path
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve compiled manifest {manifest}: {err}"))?;
+        if !canonical_manifest.starts_with(&checkout) {
+            continue;
+        }
+        let fresh = row
+            .get("fresh")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or("Cargo omitted artifact freshness")?;
+        let files = row
+            .get("filenames")
+            .ok_or("Cargo omitted the artifact filenames")?;
+        let (depfile, rule_target, extra_outputs, depfile_missing) =
+            artifact_depfile_and_target(files)?;
+        let filenames = files
+            .as_array()
+            .ok_or("Cargo omitted the artifact filenames array")?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| String::from("invalid Cargo artifact filename"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        found.push(LocalArtifact {
+            depfile,
+            depfile_missing,
+            extra_outputs,
+            filenames,
+            fresh,
+            manifest_path: canonical_manifest,
+            rule_target,
+        });
+    }
+    Ok(found)
+}
+
+/// Recursively collect every file and symlink inside `dir` in deterministic sorted order,
+/// following directory symlinks with cycle detection while preserving every symlink entry
+/// (including already-visited directory aliases and dangling symlinks) for caller validation.
+#[expect(
+    clippy::question_mark_used,
+    clippy::single_call_fn,
+    clippy::std_instead_of_alloc,
+    reason = "walk declared cargo:rerun-if-changed directories fail-closed with cycle detection"
+)]
+fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    let mut visited = BTreeSet::new();
+    if fs::symlink_metadata(dir)
+        .map_err(|err| format!("cannot stat {}: {err}", dir.display()))?
+        .file_type()
+        .is_symlink()
+    {
+        out.push(dir.to_path_buf());
+    }
+    if let Ok(canon) = dir.canonicalize() {
+        let _inserted = visited.insert(canon);
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&current).map_err(|err| {
+            format!(
+                "cannot read rerun-if-changed directory {}: {err}",
+                current.display()
+            )
+        })? {
+            children.push(entry.map_err(|err| err.to_string())?.path());
+        }
+        children.sort();
+        for child in children {
+            let link_meta = fs::symlink_metadata(&child)
+                .map_err(|err| format!("cannot stat {}: {err}", child.display()))?;
+            let is_symlink = link_meta.file_type().is_symlink();
+            if is_symlink {
+                out.push(child.clone());
+            }
+            match fs::metadata(&child) {
+                Ok(meta) if meta.is_dir() => {
+                    let canon = child
+                        .canonicalize()
+                        .map_err(|err| format!("cannot resolve {}: {err}", child.display()))?;
+                    if visited.insert(canon) {
+                        stack.push(child);
+                    }
+                }
+                Ok(_) => {
+                    if !is_symlink {
+                        out.push(child);
+                    }
+                }
+                Err(_) if is_symlink => {
+                    // Dangling, self-referencing, or non-directory symlink was already collected above.
+                }
+                Err(err) => return Err(format!("cannot stat {}: {err}", child.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect `cargo:rerun-if-changed` input paths declared by local build scripts in `records`.
+#[expect(
+    clippy::question_mark_used,
+    clippy::single_call_fn,
+    clippy::std_instead_of_alloc,
+    reason = "propagate build-script rerun-if-changed path validation errors using std collections"
+)]
+pub(crate) fn build_script_rerun_inputs(
+    root: &Path,
+    target_dir: &Path,
+    records: &[serde_json::Value],
+) -> Result<Vec<PathBuf>, String> {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    let checkout = root
+        .canonicalize()
+        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+    let canonical_target = target_dir.canonicalize().map_err(|err| {
+        format!(
+            "cannot resolve Cargo target {}: {err}",
+            target_dir.display()
+        )
+    })?;
+    let mut pkg_dirs: BTreeMap<&str, PathBuf> = BTreeMap::new();
+    for row in records {
+        if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if let (Some(pkg_id), Some(manifest)) = (
+            row.get("package_id").and_then(serde_json::Value::as_str),
+            row.get("manifest_path").and_then(serde_json::Value::as_str),
+        ) && let Ok(canonical_manifest) = Path::new(manifest).canonicalize()
+            && canonical_manifest.starts_with(&checkout)
+            && let Some(dir) = canonical_manifest.parent()
+        {
+            let _prev = pkg_dirs.insert(pkg_id, dir.to_path_buf());
+        }
+    }
+    let mut inputs = Vec::new();
+    for row in records {
+        if row.get("reason").and_then(serde_json::Value::as_str) != Some("build-script-executed") {
+            continue;
+        }
+        let Some(pkg_id) = row.get("package_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(pkg_dir) = pkg_dirs.get(pkg_id) else {
+            continue;
+        };
+        let Some(out_dir) = row.get("out_dir").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let canonical_out = Path::new(out_dir)
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve build-script OUT_DIR {out_dir}: {err}"))?;
+        if !canonical_out.starts_with(&canonical_target) {
+            continue;
+        }
+        let build_dir = canonical_out.parent().ok_or_else(|| {
+            format!(
+                "build-script OUT_DIR has no parent directory: {}",
+                canonical_out.display()
+            )
+        })?;
+        let raw_output = fs::read_to_string(build_dir.join("run").join("stdout"))
+            .or_else(|_| fs::read_to_string(build_dir.join("output")))
+            .map_err(|err| {
+                format!(
+                    "cannot read build-script output under {}: {err}",
+                    build_dir.display()
+                )
+            })?;
+        for line in raw_output.lines() {
+            let trimmed = line.trim();
+            let candidate = trimmed
+                .strip_prefix("cargo::rerun-if-changed=")
+                .or_else(|| trimmed.strip_prefix("cargo:rerun-if-changed="));
+            let Some(rel) = candidate.filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let resolved = pkg_dir.join(rel);
+            if resolved.is_dir() {
+                collect_dir_files(&resolved, &mut inputs)?;
+            } else {
+                inputs.push(resolved);
+            }
+        }
+    }
+    Ok(inputs)
+}
+
+/// Collect canonical `out_dir` paths inside `target_dir` emitted by local workspace
+/// `build-script-executed` records.
+#[expect(
+    clippy::question_mark_used,
+    clippy::single_call_fn,
+    clippy::std_instead_of_alloc,
+    reason = "propagate invalid build-script target paths from the shared artifacts module"
+)]
+pub(crate) fn build_script_out_dirs(
+    root: &Path,
+    target_dir: &Path,
+    records: &[serde_json::Value],
+) -> Result<Vec<PathBuf>, String> {
+    use std::collections::BTreeSet;
+
+    let checkout = root
+        .canonicalize()
+        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+    let canonical_target = target_dir.canonicalize().map_err(|err| {
+        format!(
+            "cannot resolve Cargo target {}: {err}",
+            target_dir.display()
+        )
+    })?;
+    let mut local_pkg_ids: BTreeSet<&str> = BTreeSet::new();
+    for row in records {
+        if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
+            continue;
+        }
+        if let (Some(pkg_id), Some(manifest)) = (
+            row.get("package_id").and_then(serde_json::Value::as_str),
+            row.get("manifest_path").and_then(serde_json::Value::as_str),
+        ) && let Ok(canonical_manifest) = Path::new(manifest).canonicalize()
+            && canonical_manifest.starts_with(&checkout)
+        {
+            let _inserted = local_pkg_ids.insert(pkg_id);
+        }
+    }
+    let mut dirs = Vec::new();
+    for row in records {
+        if row.get("reason").and_then(serde_json::Value::as_str) != Some("build-script-executed") {
+            continue;
+        }
+        let Some(pkg_id) = row.get("package_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !local_pkg_ids.contains(pkg_id) {
+            continue;
+        }
+        let Some(raw) = row.get("out_dir").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let path = Path::new(raw);
+        if let Ok(canonical) = path.canonicalize()
+            && canonical.starts_with(&canonical_target)
+            && !dirs.contains(&canonical)
+        {
+            dirs.push(canonical);
+        }
+    }
+    Ok(dirs)
 }
 
 /// Verify the origin recorded by rustc before trusting cached local Cargo outputs.

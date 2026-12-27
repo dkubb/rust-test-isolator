@@ -59,9 +59,15 @@ pub struct Candidate {
 pub struct Challenge {
     /// The exact substitution selected for execution.
     pub candidate: Candidate,
+    /// Resolved allowed prefixes for external property `[[test]]` matching.
+    #[serde(default)]
+    pub external_property_prefixes: Vec<String>,
     /// Optional external `[[test]]` target supplying black-box property tests.
     #[serde(default)]
     pub external_property_target: Option<String>,
+    /// Resolved allowed prefixes for external unit `[[test]]` matching.
+    #[serde(default)]
+    pub external_unit_prefixes: Vec<String>,
     /// Optional external `[[test]]` target supplying black-box unit tests.
     #[serde(default)]
     pub external_unit_target: Option<String>,

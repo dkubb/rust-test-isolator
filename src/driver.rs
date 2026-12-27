@@ -111,7 +111,7 @@ impl Default for Options {
     #[inline]
     fn default() -> Self {
         Self {
-            coverage: false,
+            coverage: true,
             fail_fast: false,
             jobs: None,
             mutate: true,
@@ -119,21 +119,35 @@ impl Default for Options {
     }
 }
 
-/// Check selected changes against the captured working tree and return their JSON report.
+/// Check selected changes against the captured working tree using mutation-only compatibility options.
 ///
 /// A complete run reports `passed` or `survived`. An `incomplete` run can retain
 /// confirmed evidence. A `superseded` run discards evidence invalidated by a source edit.
+/// Call [`verify_with_options`] with [`Options::default()`] to run both coverage and mutation.
 #[inline]
 #[must_use]
 pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
     verify(Request::Diff(reference), root, tools)
 }
 
-/// Verify a Git comparison or an explicitly named function on the actual captured checkout.
+/// Verify a Git comparison or named function using mutation-only compatibility options.
+///
+/// For coverage + mutation (matching [`Options::default()`] and the CLI default) or fast
+/// test-only mode, call [`verify_with_options`] directly.
 #[inline]
 #[must_use]
 pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
-    verify_with_options(request, Options::default(), root, tools)
+    verify_with_options(
+        request,
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: None,
+            mutate: true,
+        },
+        root,
+        tools,
+    )
 }
 
 /// Verify a requested scope with explicit coverage and mutation phase selection.
@@ -170,6 +184,9 @@ pub fn verify_with_options(
     {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
+        if let Some(fields) = report.as_object_mut() {
+            let _removed_tests = fields.remove("tests");
+        }
         let diagnostic = if let Some(cause) = report["error"].as_str() {
             error.context(cause.to_owned())
         } else {
@@ -188,6 +205,7 @@ fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
         report["foundation_checks"] = json!([]);
         if let Some(fields) = report.as_object_mut() {
             let _removed_coverage = fields.remove("coverage");
+            let _removed_tests = fields.remove("tests");
             let _removed_skipped = fields.remove("skipped");
             let _removed_zero_mutants = fields.remove("zero_mutant_functions");
         }
@@ -379,6 +397,9 @@ fn foreground(
     if completed.is_err() {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
+        if let Some(object) = report.as_object_mut() {
+            drop(object.remove("tests"));
+        }
     }
     let outcome = match (result, completed) {
         (Err(work), Err(finish)) => Err(work.context(finish)),
@@ -912,24 +933,56 @@ fn add_owner(
 }
 
 impl Owner {
-    /// Compile the suites for this candidate with the selected Cargo target.
+    /// Compile the suites for this candidate with the selected Cargo target and pre-resolved external prefixes.
     fn challenge(
         &self,
         candidate: &Candidate,
         verus_verified: bool,
         external: &ExternalTestTargets,
-    ) -> Challenge {
+        collisions: Option<&selection::TargetExternalCollisions>,
+    ) -> Result<Challenge> {
         let is_lib = self.target.kind != TargetKind::Bin;
-        Challenge {
+        let mut external_unit_prefixes = Vec::new();
+        let mut external_property_prefixes = Vec::new();
+        for (idx, (unit_prefix, prop_prefix)) in self
+            .function
+            .unit_prefixes
+            .iter()
+            .zip(self.function.property_prefixes.iter())
+            .enumerate()
+        {
+            let shorthand = self
+                .function
+                .external_prefixes
+                .get(idx)
+                .map_or("", String::as_str);
+            for prefix in
+                coverage::allowed_external_prefixes(unit_prefix, shorthand, collisions, true)?
+            {
+                if !external_unit_prefixes.contains(&prefix) {
+                    external_unit_prefixes.push(prefix);
+                }
+            }
+            for prefix in
+                coverage::allowed_external_prefixes(prop_prefix, shorthand, collisions, false)?
+            {
+                if !external_property_prefixes.contains(&prefix) {
+                    external_property_prefixes.push(prefix);
+                }
+            }
+        }
+        Ok(Challenge {
             candidate: candidate.clone(),
+            external_property_prefixes,
             external_property_target: is_lib.then(|| external.property.clone()).flatten(),
+            external_unit_prefixes,
             external_unit_target: is_lib.then(|| external.unit.clone()).flatten(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
             unit_prefixes: self.function.unit_prefixes.clone(),
             property_prefixes: self.function.property_prefixes.clone(),
             verus_verified,
-        }
+        })
     }
 
     /// Include the production owner and its independent test scopes in the run report.
@@ -966,6 +1019,7 @@ fn challenges(
     project: &Value,
     candidates: &[Candidate],
     changes: &[Change],
+    shorthand_table: &selection::ExternalShorthandTable,
 ) -> Result<MutationPlan> {
     let working_files: BTreeMap<_, _> = changes
         .iter()
@@ -1012,6 +1066,11 @@ fn challenges(
         };
         let expected = (&owner.target.package, function.file.as_path(), campaign);
         let mut found = false;
+        let collisions = shorthand_table.get(&(
+            owner.target.package.clone(),
+            owner.target.kind,
+            owner.target.name.clone(),
+        ));
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
             (
                 &candidate.package,
@@ -1021,7 +1080,7 @@ fn challenges(
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
-                challenge: owner.challenge(candidate, verus_verified, &external),
+                challenge: owner.challenge(candidate, verus_verified, &external, collisions)?,
                 function: function.identity.clone(),
                 requires_lint: false,
             };
@@ -1090,11 +1149,16 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
 }
 
 /// Replay every changed equivalence claim on the current working source.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "policy replay binds checkout, policy diff, metadata, inventory, shorthand collisions, plan, scope, and journal"
+)]
 fn include_policy(
     checkout: &Checkout,
     change: &Change,
     project: &Value,
     inventory: &[Candidate],
+    shorthand_table: &mut selection::ExternalShorthandTable,
     plan: &mut BTreeMap<MutantId, Planned>,
     scope: &mut Value,
     journal: &Journal,
@@ -1133,8 +1197,32 @@ fn include_policy(
                 if !functions.contains(&description) {
                     functions.push(description);
                 }
+                let target_key = (
+                    owner.target.package.clone(),
+                    owner.target.kind,
+                    owner.target.name.clone(),
+                );
+                if !shorthand_table.contains_key(&target_key) {
+                    let selected_files = BTreeSet::from([owner.function.file.clone()]);
+                    let target_keys = BTreeSet::from([target_key.clone()]);
+                    let extra = target_collisions_for_keys(
+                        checkout,
+                        project,
+                        &target_keys,
+                        &selected_files,
+                    )?;
+                    shorthand_table.extend(extra);
+                }
+                let fallback_incomplete = selection::TargetExternalCollisions {
+                    incomplete: true,
+                    ..selection::TargetExternalCollisions::default()
+                };
+                let collisions = shorthand_table.get(&target_key).or_else(|| {
+                    (external.unit.is_some() || external.property.is_some())
+                        .then_some(&fallback_incomplete)
+                });
                 entry.insert(Planned {
-                    challenge: owner.challenge(candidate, verus_verified, &external),
+                    challenge: owner.challenge(candidate, verus_verified, &external, collisions)?,
                     function: owner.function.identity,
                     requires_lint: claim.expects_lint,
                 });
@@ -1359,25 +1447,12 @@ fn nominal_check(
     nominal::qualify(checkout, comparison.left_endpoint(), &names, project)
 }
 
-/// Execute isolated per-function coverage for every owner in `scope`.
-fn run_coverage(
-    checkout: &Checkout,
-    project: &Value,
-    scope: &Scope,
-    options: Options,
-    journal: &Journal,
-) -> Result<coverage::Summary> {
-    let mut external_by_package: BTreeMap<&str, ExternalTestTargets> = BTreeMap::new();
-    for owner in &scope.owners {
-        if owner.target.kind != TargetKind::Bin {
-            let pkg = owner.target.package.as_str();
-            if let Entry::Vacant(entry) = external_by_package.entry(pkg) {
-                let targets = adapter(external_test_targets(project, pkg))?;
-                let _inserted = entry.insert(targets);
-            }
-        }
-    }
-    let items: Vec<TargetItem<'_>> = scope
+/// Project every owner in `scope` to a `TargetItem` using pre-resolved external test targets.
+fn build_target_items<'scope>(
+    scope: &'scope Scope,
+    external_by_package: &'scope BTreeMap<&'scope str, ExternalTestTargets>,
+) -> Result<Vec<TargetItem<'scope>>> {
+    scope
         .owners
         .iter()
         .map(|owner| {
@@ -1391,6 +1466,7 @@ fn run_coverage(
                 .then(|| external_by_package.get(owner.target.package.as_str()))
                 .flatten();
             Ok(TargetItem {
+                external_prefixes: owner.function.external_prefixes.as_slice(),
                 external_property_target: external.and_then(|ext| ext.property.as_deref()),
                 external_unit_target: external.and_then(|ext| ext.unit.as_deref()),
                 file: owner.function.file.as_path(),
@@ -1405,11 +1481,120 @@ fn run_coverage(
                 unit_prefixes: owner.function.unit_prefixes.as_slice(),
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+}
+
+/// Collect active external `[[test]]` targets for every non-binary package represented in `scope`.
+fn package_external_tests<'scope>(
+    project: &Value,
+    scope: &'scope Scope,
+) -> Result<BTreeMap<&'scope str, ExternalTestTargets>> {
+    let mut external_by_package: BTreeMap<&'scope str, ExternalTestTargets> = BTreeMap::new();
+    for owner in &scope.owners {
+        if owner.target.kind != TargetKind::Bin {
+            let pkg = owner.target.package.as_str();
+            if let Entry::Vacant(entry) = external_by_package.entry(pkg) {
+                let targets = adapter(external_test_targets(project, pkg))?;
+                let _inserted = entry.insert(targets);
+            }
+        }
+    }
+    Ok(external_by_package)
+}
+
+/// Compute per-target shorthand and canonical-prefix collisions for a specific set of target keys.
+fn target_collisions_for_keys(
+    checkout: &Checkout,
+    project: &Value,
+    target_keys: &BTreeSet<(String, TargetKind, String)>,
+    selected_files: &BTreeSet<PathBuf>,
+) -> Result<selection::ExternalShorthandTable> {
+    if target_keys.is_empty() {
+        return Ok(selection::ExternalShorthandTable::new());
+    }
+    let root = checkout.root();
+    let targets = adapter(all_production_targets_at(root, project, &|path| {
+        checkout.working_file(path)
+    }))?;
+    let relevant: Vec<_> = targets
+        .into_iter()
+        .filter(|target| {
+            target_keys.contains(&(target.package.clone(), target.kind, target.name.clone()))
+        })
+        .collect();
+    adapter(selection::external_shorthand_table(
+        root,
+        &relevant,
+        selected_files,
+        &|path| checkout.working_file(path),
+    ))
+}
+
+/// Compute per-target shorthand and canonical-prefix collisions across every target in `scope`.
+fn external_shorthand_collisions(
+    checkout: &Checkout,
+    project: &Value,
+    scope: &Scope,
+) -> Result<selection::ExternalShorthandTable> {
+    let target_keys: BTreeSet<(String, TargetKind, String)> = scope
+        .owners
+        .iter()
+        .map(|owner| {
+            (
+                owner.target.package.clone(),
+                owner.target.kind,
+                owner.target.name.clone(),
+            )
+        })
+        .collect();
+    let selected_files: BTreeSet<PathBuf> = scope
+        .owners
+        .iter()
+        .map(|owner| owner.function.file.clone())
+        .collect();
+    target_collisions_for_keys(checkout, project, &target_keys, &selected_files)
+}
+
+/// Execute isolated per-function coverage for every owner in `scope`.
+fn run_coverage(
+    checkout: &Checkout,
+    project: &Value,
+    scope: &Scope,
+    options: Options,
+    journal: &Journal,
+) -> Result<coverage::Summary> {
+    let external_by_package = package_external_tests(project, scope)?;
+    let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
+    let items = build_target_items(scope, &external_by_package)?;
     coverage::run(
         checkout,
         cargo_target(project)?,
+        Some(project),
         &items,
+        &shorthand_table,
+        options.jobs,
+        options.fail_fast,
+        journal,
+    )
+}
+
+/// Execute a fast aggregate pass of selected unit and property tests without coverage or mutation.
+fn run_tests_only(
+    checkout: &Checkout,
+    project: &Value,
+    scope: &Scope,
+    options: Options,
+    journal: &Journal,
+) -> Result<coverage::TestSummary> {
+    let external_by_package = package_external_tests(project, scope)?;
+    let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
+    let items = build_target_items(scope, &external_by_package)?;
+    coverage::run_tests(
+        checkout,
+        cargo_target(project)?,
+        Some(project),
+        &items,
+        &shorthand_table,
         options.jobs,
         options.fail_fast,
         journal,
@@ -1433,10 +1618,11 @@ fn run_mutations(
     report: &mut Value,
 ) -> Result<()> {
     let inventory = (tools.inventory)(checkout)?;
+    let mut shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let MutationPlan {
         mut plan,
         zero_mutants,
-    } = challenges(scope, project, &inventory, changes)?;
+    } = challenges(scope, project, &inventory, changes, &shorthand_table)?;
     if !zero_mutants.is_empty() {
         report["zero_mutant_functions"] = json!(zero_mutants);
         journal.record(
@@ -1451,6 +1637,7 @@ fn run_mutations(
             change,
             project,
             &inventory,
+            &mut shorthand_table,
             &mut plan,
             &mut report["scope"],
             journal,
@@ -1548,12 +1735,21 @@ fn assess(
     let policy_change = changes
         .iter()
         .find(|change| change.path == Path::new(".rti-equivalents.toml"));
+    if policy_change.is_some() && !options.mutate {
+        anyhow::bail!("equivalence policy .rti-equivalents.toml changed; rerun with --mutate");
+    }
     if scope.owners.is_empty() && policy_change.is_none() {
         ensure!(
             !scope.declarations.is_empty() || !scope.skipped.is_empty(),
             "no selected functions or declarations"
         );
         report["status"] = json!("passed");
+        return Ok(());
+    }
+    if !options.coverage && !options.mutate {
+        let summary = run_tests_only(checkout, project, &scope, options, journal)?;
+        report["tests"] = summary.report;
+        report["status"] = json!(if summary.passed { "passed" } else { "failed" });
         return Ok(());
     }
     if options.coverage {
@@ -1591,11 +1787,11 @@ mod tests {
             use super::super::super::Options;
 
             #[test]
-            fn defaults_to_mutation_only() {
+            fn defaults_to_coverage_and_mutation() {
                 assert_eq!(
                     Options::default(),
                     Options {
-                        coverage: false,
+                        coverage: true,
                         fail_fast: false,
                         jobs: None,
                         mutate: true,
@@ -1651,12 +1847,32 @@ mod tests {
             );
             assert_eq!(fn_rep["scope_request"]["kind"], "function");
         }
+
+        #[test]
+        fn runs_fast_aggregate_test_mode_end_to_end() -> anyhow::Result<()> {
+            super::super::test_support::fast_aggregate_test_mode()
+        }
+
+        #[test]
+        fn enforces_attestation_out_dir_freshness_and_external_prefixes() -> anyhow::Result<()> {
+            super::super::test_support::fast_mode_attestation_and_external_guards()
+        }
+
+        #[test]
+        fn enforces_bin_depfile_mixed_cache_and_scoped_external_guards() -> anyhow::Result<()> {
+            super::super::test_support::round3_regression_guards()
+        }
     }
     mod verify {
         use anyhow::Result;
         #[test]
         fn preserves_a_completed_explicit_survivor() -> Result<()> {
             super::super::test_support::named_request("parser", false)
+        }
+
+        #[test]
+        fn stays_mutation_only_while_options_default_enables_coverage_and_mutate() -> Result<()> {
+            super::super::test_support::verify_runs_mutation_only()
         }
     }
     mod run {
@@ -1848,9 +2064,9 @@ mod proptests {
             proptest! {
                 #![proptest_config(ProptestConfig { cases: 8, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
                 #[test]
-                fn always_disables_coverage_and_enables_mutate(_seed in any::<u8>()) {
+                fn always_enables_coverage_and_mutate(_seed in any::<u8>()) {
                     let defaults = Options::default();
-                    prop_assert!(!defaults.coverage);
+                    prop_assert!(defaults.coverage);
                     prop_assert!(defaults.mutate);
                 }
             }

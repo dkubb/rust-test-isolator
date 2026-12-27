@@ -83,9 +83,12 @@ enum Status {
     /// Every obligation closed.
     #[verin(wire = "passed")]
     Passed,
-    /// At least one mutant remains open.
+    /// At least one mutant or coverage obligation remains open.
     #[verin(wire = "survived")]
     Survived,
+    /// Aggregate test-only verification failed or lacked required suites.
+    #[verin(wire = "failed")]
+    Failed,
     /// Execution stopped without complete evidence.
     #[verin(wire = "incomplete")]
     Incomplete,
@@ -95,15 +98,17 @@ enum Status {
 }
 
 ::vstd::prelude::verus! {
-    /// The three realizable conclusions across checked obligations.
+    /// The four realizable conclusions across checked obligations.
     #[derive(Clone, Copy)]
     enum EvidenceSummary {
-        /// No mutant or foundation check contributed evidence.
+        /// No mutant, coverage, test, or foundation check contributed evidence.
         Empty,
-        /// At least one obligation was checked and every mutant closed.
+        /// At least one obligation was checked and every obligation closed.
         Closed,
-        /// At least one mutant remains open.
+        /// At least one mutant or coverage obligation remains open.
         Open,
+        /// Aggregate test-only verification failed or lacked required suites.
+        FailedTests,
     }
 
     /// Record a first receipt and retain that original witness on every duplicate.
@@ -121,12 +126,13 @@ enum Status {
     }
 
     impl Status {
-        /// A pass has positive evidence and no survivors; a survivor report has an open mutant.
+        /// A pass has positive evidence and no failures; survivor reports have open coverage/mutation evidence; failed reports have failed aggregate tests.
         const fn permits(self, summary: EvidenceSummary) -> (permitted: bool)
             ensures
                 permitted == match self {
                     Self::Passed => summary is Closed,
                     Self::Survived => summary is Open,
+                    Self::Failed => summary is FailedTests,
                     Self::Incomplete => true,
                     Self::Superseded => summary is Empty,
                 },
@@ -134,6 +140,7 @@ enum Status {
             match self {
                 Self::Passed => matches!(summary, EvidenceSummary::Closed),
                 Self::Survived => matches!(summary, EvidenceSummary::Open),
+                Self::Failed => matches!(summary, EvidenceSummary::FailedTests),
                 Self::Incomplete => true,
                 Self::Superseded => matches!(summary, EvidenceSummary::Empty),
             }
@@ -159,6 +166,8 @@ struct Report<'run> {
     mutants: Vec<(&'run str, &'run Value)>,
     /// Checks that must match the earlier foundation receipt.
     foundation_checks: &'run [Value],
+    /// Aggregate test-only summary that must match the earlier `tests_executed` receipt.
+    tests: Option<&'run Value>,
 }
 
 /// A mutation verdict recorded by the runtime.
@@ -198,6 +207,8 @@ struct Receipts {
     foundation: Option<Value>,
     /// Diagnostic from an observed source change that superseded this run.
     source_change: Option<Value>,
+    /// Aggregate test-only execution summary recorded by `tests_executed`.
+    tests: Option<Value>,
 }
 
 impl Receipts {
@@ -227,11 +238,11 @@ impl Receipts {
                     return Err(invalid("duplicate oracle verdict"));
                 }
             }
-            "foundation_passed" | "source_superseded" => {
-                let receipt = if entry.kind == "source_superseded" {
-                    &mut self.source_change
-                } else {
-                    &mut self.foundation
+            "foundation_passed" | "source_superseded" | "tests_executed" => {
+                let receipt = match entry.kind.as_str() {
+                    "source_superseded" => &mut self.source_change,
+                    "tests_executed" => &mut self.tests,
+                    _ => &mut self.foundation,
                 };
                 if !record_once(receipt, entry.details) {
                     return Err(invalid("duplicate run receipt"));
@@ -245,17 +256,16 @@ impl Receipts {
     /// Corroborate every published raw observation; RTI may add production metadata.
     fn confirm(mut self, report: &Report<'_>) -> io::Result<()> {
         let superseded = matches!(report.status, Status::Superseded);
-        let empty = report.mutants.is_empty() && report.foundation_checks.is_empty();
+        let empty = report.mutants.is_empty()
+            && report.foundation_checks.is_empty()
+            && report.tests.is_none();
         let diagnosed = report
             .fields
             .get("error")
             .and_then(Value::as_str)
             .is_some_and(|reason| !reason.trim().is_empty());
-        let active_checks = if report.status.withdraws(empty, diagnosed) {
-            None
-        } else {
-            self.foundation
-        };
+        let withdrawn = report.status.withdraws(empty, diagnosed);
+        let active_checks = if withdrawn { None } else { self.foundation };
         if report.foundation_checks
             != active_checks
                 .as_ref()
@@ -263,6 +273,10 @@ impl Receipts {
                 .map_or(&[][..], Vec::as_slice)
         {
             return Err(invalid("foundation receipt disagrees with report"));
+        }
+        let active_tests = if withdrawn { None } else { self.tests };
+        if report.tests != active_tests.as_ref() {
+            return Err(invalid("tests receipt disagrees with report"));
         }
         match (superseded, self.source_change) {
             (true, Some(diagnostic)) if report.fields.get("error") == Some(&diagnostic) => {}
@@ -285,7 +299,11 @@ impl Receipts {
                 return Err(invalid("oracle and final mutation evidence disagree"));
             }
         }
-        if matches!(report.status, Status::Passed | Status::Survived) && !self.mutants.is_empty() {
+        if matches!(
+            report.status,
+            Status::Passed | Status::Survived | Status::Failed
+        ) && !self.mutants.is_empty()
+        {
             return Err(invalid("completed report omitted a restoration or verdict"));
         }
         if !diagnosed && self.mutants.values().any(Option::is_some) {
@@ -374,7 +392,7 @@ fn check_activity(kind: &str, mutant: Option<&str>, details: &Value) -> io::Resu
                 _ => Err(invalid("missing oracle witness")),
             }
         }
-        "source_superseded" | "foundation_passed" if mutant.is_some() => {
+        "source_superseded" | "foundation_passed" | "tests_executed" if mutant.is_some() => {
             Err(invalid("mutant-scoped run receipt"))
         }
         "source_superseded" if details.as_str().is_none_or(|text| text.trim().is_empty()) => {
@@ -383,8 +401,56 @@ fn check_activity(kind: &str, mutant: Option<&str>, details: &Value) -> io::Resu
         "foundation_passed" if foundation_checks(details)?.is_empty() => {
             Err(invalid("empty foundation receipt"))
         }
+        "tests_executed" => validate_tests_report(details).map(|_| ()),
         _ => Ok(()),
     }
+}
+
+/// Validate the aggregate `tests` report object and return whether it passed.
+fn validate_tests_report(value: &Value) -> io::Result<bool> {
+    let passed = value
+        .get("passed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid("tests summary requires boolean passed field"))?;
+    let unit = value
+        .get("unit_tests")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("tests summary requires integer unit_tests field"))?;
+    let prop = value
+        .get("property_tests")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("tests summary requires integer property_tests field"))?;
+    let missing = value
+        .get("missing")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("tests summary requires missing array"))?;
+    if missing
+        .iter()
+        .any(|entry| entry.as_str().is_none_or(|text| text.trim().is_empty()))
+    {
+        return Err(invalid("tests missing entries must be nonblank strings"));
+    }
+    let failures = value
+        .get("failures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("tests summary requires failures array"))?;
+    if failures
+        .iter()
+        .any(|entry| entry.as_object().is_none_or(serde_json::Map::is_empty))
+    {
+        return Err(invalid("tests failure entries must be nonempty objects"));
+    }
+    if passed != (missing.is_empty() && failures.is_empty()) {
+        return Err(invalid(
+            "tests passed flag disagrees with missing/failures entries",
+        ));
+    }
+    if passed && (unit == 0 || prop == 0) {
+        return Err(invalid(
+            "passing tests summary requires positive unit and property counts",
+        ));
+    }
+    Ok(passed)
 }
 
 /// Validate optional `skipped` diff-filtering entries and report whether any are present.
@@ -702,9 +768,37 @@ impl Journal {
         Ok(terminal)
     }
 
+    /// Validates report mutant rows and reports whether any mutant remains open.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "keeps report mutant row validation distinct from summary checks"
+    )]
+    fn check_mutant_rows(rows: &[Value]) -> io::Result<(Vec<(&str, &Value)>, bool)> {
+        use alloc::collections::BTreeSet;
+        use serde::Deserialize as _;
+
+        let mut seen = BTreeSet::new();
+        let mut mutants = Vec::with_capacity(rows.len());
+        let mut has_open = false;
+        for row in rows {
+            let mutant = Observation::deserialize(row)?;
+            if mutant.id.trim().is_empty() || !seen.insert(mutant.id) {
+                return Err(invalid("missing or duplicated mutation identity"));
+            }
+            if mutant.closed != mutant.evidence.closed() {
+                return Err(invalid("mutation closure disagrees with its evidence"));
+            }
+            check_labels(row, mutant.evidence)?;
+            if !mutant.closed {
+                has_open = true;
+            }
+            mutants.push((mutant.id, row));
+        }
+        Ok((mutants, has_open))
+    }
+
     /// Checks the reported verdict against the independently recorded mutant evidence.
     fn check_report<'run>(&self, value: &'run Value) -> io::Result<Report<'run>> {
-        use alloc::collections::BTreeSet;
         use serde::Deserialize as _;
 
         let fields = value
@@ -730,7 +824,8 @@ impl Journal {
             return Err(invalid("report diagnostic must be a nonblank string"));
         }
         // Git accepts refs composed of non-ASCII whitespace. A rejected ref must still be journaled.
-        if matches!(status, Status::Passed | Status::Survived) && selection.trim_ascii().is_empty()
+        if matches!(status, Status::Passed | Status::Survived | Status::Failed)
+            && selection.trim_ascii().is_empty()
         {
             return Err(invalid("completed report has an empty selection"));
         }
@@ -752,19 +847,17 @@ impl Journal {
             ),
             None => None,
         };
+        let tests_report = fields.get("tests");
+        let tests_passed = tests_report.map(validate_tests_report).transpose()?;
         let has_coverage = coverage_rows.is_some_and(|items| !items.is_empty());
         let has_skipped = has_valid_skipped(fields)?;
         let has_zero_mutants = has_valid_zero_mutants(fields)?;
-        let mut summary = if rows.is_empty()
-            && checks.is_empty()
-            && !has_coverage
-            && !has_skipped
-            && !has_zero_mutants
-        {
-            EvidenceSummary::Empty
-        } else {
-            EvidenceSummary::Closed
-        };
+        if tests_report.is_some() && (!rows.is_empty() || has_coverage || has_zero_mutants) {
+            return Err(invalid(
+                "aggregate tests report cannot be combined with coverage or mutation evidence",
+            ));
+        }
+        let mut has_open = false;
         if let Some(items) = coverage_rows {
             for item in items {
                 let passed = item
@@ -772,26 +865,26 @@ impl Journal {
                     .and_then(Value::as_bool)
                     .ok_or_else(|| invalid("coverage row missing boolean passed field"))?;
                 if !passed {
-                    summary = EvidenceSummary::Open;
+                    has_open = true;
                 }
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut mutants = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mutant = Observation::deserialize(row)?;
-            if mutant.id.trim().is_empty() || !seen.insert(mutant.id) {
-                return Err(invalid("missing or duplicated mutation identity"));
-            }
-            if mutant.closed != mutant.evidence.closed() {
-                return Err(invalid("mutation closure disagrees with its evidence"));
-            }
-            check_labels(row, mutant.evidence)?;
-            if !mutant.closed {
-                summary = EvidenceSummary::Open;
-            }
-            mutants.push((mutant.id, row));
-        }
+        let (mutants, open_mutants) = Self::check_mutant_rows(rows)?;
+        let summary = if has_open || open_mutants {
+            EvidenceSummary::Open
+        } else if tests_passed == Some(false) {
+            EvidenceSummary::FailedTests
+        } else if rows.is_empty()
+            && checks.is_empty()
+            && !has_coverage
+            && !has_skipped
+            && !has_zero_mutants
+            && tests_report.is_none()
+        {
+            EvidenceSummary::Empty
+        } else {
+            EvidenceSummary::Closed
+        };
         if !status.permits(summary) {
             return Err(invalid(
                 "reported status disagrees with the recorded evidence",
@@ -802,6 +895,7 @@ impl Journal {
             fields,
             mutants,
             foundation_checks: checks,
+            tests: tests_report,
         })
     }
 

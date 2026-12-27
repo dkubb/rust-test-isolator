@@ -180,15 +180,16 @@ impl<'checkout> TreeCache<'checkout> {
         }
     }
 
-    /// Confirm an on-disk regular file matches the exact mode and bytes recorded in this tree.
-    pub(super) fn same_regular_input(
+    /// Confirm an on-disk regular file matches the exact mode and bytes recorded in this tree,
+    /// returning its verified Git blob object ID when it matches.
+    pub(super) fn regular_input_blob(
         &self,
         store: &BlobStore,
         path: &Path,
         checked_dirs: &mut HashSet<PathBuf>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<String>, String> {
         let Some(TreeEntry::Regular(executable, hash)) = self.entries()?.get(path) else {
-            return Ok(false);
+            return Ok(None);
         };
         let file = self.root.join(path);
         let metadata = fs::symlink_metadata(&file).map_err(error)?;
@@ -196,10 +197,112 @@ impl<'checkout> TreeCache<'checkout> {
             || !parent_is_canonical(self.root, path, checked_dirs)?
             || *executable != (metadata.permissions().mode() & 0o111 != 0)
         {
+            return Ok(None);
+        }
+        if fs::read(&file).map_err(error)? == store.read(self.root, hash)? {
+            Ok(Some(hash.as_inner().to_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+    /// Confirm an on-disk symlink matches the exact link target recorded in this Git tree.
+    pub(super) fn symlink_input_matches(
+        &self,
+        store: &BlobStore,
+        path: &Path,
+    ) -> Result<bool, String> {
+        let Some(TreeEntry::Symlink(hash)) = self.entries()?.get(path) else {
+            return Ok(false);
+        };
+        let file = self.root.join(path);
+        let metadata = fs::symlink_metadata(&file).map_err(error)?;
+        if !metadata.file_type().is_symlink() {
             return Ok(false);
         }
-        Ok(fs::read(&file).map_err(error)? == store.read(self.root, hash)?)
+        let target = fs::read_link(&file).map_err(error)?;
+        Ok(target.as_os_str().as_encoded_bytes() == store.read(self.root, hash)?.as_slice())
     }
+}
+
+/// Compute the Git blob hash of an arbitrary regular file without writing to the object database.
+pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, String> {
+    let raw = output(git(root).args(["hash-object", "--"]).arg(file))?;
+    let oid = str::from_utf8(&raw).map_err(error)?.trim().to_owned();
+    if oid.is_empty() {
+        return Err(format!(
+            "git hash-object returned empty hash for {}",
+            file.display()
+        ));
+    }
+    Ok(oid)
+}
+
+/// Compute Git blob hashes for a slice of regular files in a single `git hash-object --stdin-paths`
+/// invocation when paths are plain single-line UTF-8, falling back per file otherwise.
+///
+/// Writes paths on a scoped worker thread while draining stdout/stderr concurrently so large
+/// file lists (thousands of `$OUT_DIR` files) never deadlock on OS pipe buffers.
+pub(super) fn hash_objects_batch(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::thread;
+
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plain_paths: Option<Vec<&str>> = files
+        .iter()
+        .map(|path| {
+            path.to_str().filter(|text| {
+                !text.contains('\n')
+                    && !text.contains('\r')
+                    && !text.contains('"')
+                    && !text.contains('\\')
+            })
+        })
+        .collect();
+    let Some(lines) = plain_paths else {
+        return files.iter().map(|file| hash_object(root, file)).collect();
+    };
+    let mut child = git(root)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    let stdin = child.stdin.take();
+    let (write_result, output_result) = thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Result<(), String> {
+            if let Some(mut handle) = stdin {
+                for line in &lines {
+                    writeln!(handle, "{line}").map_err(error)?;
+                }
+            }
+            Ok(())
+        });
+        let collected = child.wait_with_output().map_err(error);
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(String::from("git hash-object stdin writer panicked")));
+        (written, collected)
+    });
+    let result = output_result?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        return Err(format!("git hash-object --stdin-paths failed: {stderr}"));
+    }
+    write_result?;
+    let text = str::from_utf8(&result.stdout).map_err(error)?;
+    let oids: Vec<String> = text.lines().map(|row| row.trim().to_owned()).collect();
+    if oids.len() != files.len() || oids.iter().any(String::is_empty) {
+        return Err(format!(
+            "git hash-object --stdin-paths returned {} hashes for {} files",
+            oids.len(),
+            files.len()
+        ));
+    }
+    Ok(oids)
 }
 
 /// Lifetime-free tree index owned by a live `Checkout` for repeated working-tree lookups.

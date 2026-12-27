@@ -1098,6 +1098,178 @@ mod journal {
             assert_eq!(run.rows()?.last().unwrap()["details"]["status"], "survived");
             Ok(())
         }
+
+        #[test]
+        fn reconciles_tests_executed_receipts_and_failed_status() -> io::Result<()> {
+            let passed_tests = json!({
+                "passed": true,
+                "unit_tests": 2,
+                "property_tests": 1,
+                "missing": [],
+                "failures": [],
+            });
+            let failed_tests = json!({
+                "passed": false,
+                "unit_tests": 1,
+                "property_tests": 1,
+                "missing": [],
+                "failures": [{"package": "demo", "target": "demo", "tests": 1, "output": "boom"}],
+            });
+
+            let ok_run = Run::new("tree")?;
+            let mut ok_report = report("tree", "passed", json!([]));
+            ok_report["tests"] = passed_tests.clone();
+            assert_eq!(
+                ok_run.log.finish(&ok_report).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            ok_run.log.record("tests_executed", None, &passed_tests)?;
+            ok_run.log.finish(&ok_report)?;
+            assert_eq!(Journal::replay(ok_run.dir.path())?, Some(ok_report.clone()));
+
+            let dup_run = Run::new("tree")?;
+            dup_run.log.record("tests_executed", None, &passed_tests)?;
+            dup_run.log.record("tests_executed", None, &passed_tests)?;
+            assert_eq!(
+                dup_run.log.finish(&ok_report).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let fail_run = Run::new("tree")?;
+            let mut fail_report = report("tree", "failed", json!([]));
+            fail_report["tests"] = failed_tests.clone();
+            fail_run.log.record("tests_executed", None, &failed_tests)?;
+            for wrong in ["passed", "survived"] {
+                let mut wrong_status = fail_report.clone();
+                wrong_status["status"] = json!(wrong);
+                assert_eq!(
+                    fail_run.log.finish(&wrong_status).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            fail_run.log.finish(&fail_report)?;
+            assert_eq!(Journal::replay(fail_run.dir.path())?, Some(fail_report));
+
+            let mutant_run = Run::new("tree")?;
+            let open = mutant("m", json!("open"), false);
+            mutant_run.attest(&open)?;
+            assert_eq!(
+                mutant_run
+                    .log
+                    .finish(&report("tree", "failed", json!([open])))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let mixed_run = Run::new("tree")?;
+            mixed_run
+                .log
+                .record("tests_executed", None, &failed_tests)?;
+            let mut mixed_report = report("tree", "survived", json!([]));
+            mixed_report["tests"] = failed_tests;
+            mixed_report["coverage"] = json!([{"passed": false}]);
+            assert_eq!(
+                mixed_run.log.finish(&mixed_report).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_contradictory_and_zero_count_tests_receipts() -> io::Result<()> {
+            let bad_run = Run::new("tree")?;
+            for contradictory in [
+                json!({
+                    "passed": true,
+                    "unit_tests": 0,
+                    "property_tests": 0,
+                    "missing": [],
+                    "failures": [],
+                }),
+                json!({
+                    "passed": true,
+                    "unit_tests": 1,
+                    "property_tests": 0,
+                    "missing": [],
+                    "failures": [],
+                }),
+                json!({
+                    "passed": true,
+                    "unit_tests": 0,
+                    "property_tests": 1,
+                    "missing": [],
+                    "failures": [],
+                }),
+                json!({
+                    "passed": true,
+                    "unit_tests": 1,
+                    "property_tests": 0,
+                    "missing": ["missing property tests"],
+                    "failures": [],
+                }),
+                json!({
+                    "passed": false,
+                    "unit_tests": 1,
+                    "property_tests": 1,
+                    "missing": [],
+                    "failures": [],
+                }),
+            ] {
+                assert_eq!(
+                    bad_run
+                        .log
+                        .record("tests_executed", None, &contradictory)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                let mut forged = report("tree", "passed", json!([]));
+                forged["tests"] = contradictory;
+                assert_eq!(
+                    bad_run.log.finish(&forged).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn withdraws_tests_receipt_when_run_is_superseded() -> io::Result<()> {
+            let passed_tests = json!({
+                "passed": true,
+                "unit_tests": 2,
+                "property_tests": 1,
+                "missing": [],
+                "failures": [],
+            });
+            let superseded = Run::new("tree")?;
+            superseded
+                .log
+                .record("tests_executed", None, &passed_tests)?;
+            superseded
+                .log
+                .record("source_superseded", None, &json!("changed src/lib.rs"))?;
+            let mut superseded_with_tests = report("tree", "superseded", json!([]));
+            superseded_with_tests["error"] = json!("changed src/lib.rs");
+            superseded_with_tests["tests"] = passed_tests;
+            assert_eq!(
+                superseded
+                    .log
+                    .finish(&superseded_with_tests)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut superseded_clean = report("tree", "superseded", json!([]));
+            superseded_clean["error"] = json!("changed src/lib.rs");
+            superseded.log.finish(&superseded_clean)?;
+            assert_eq!(
+                Journal::replay(superseded.dir.path())?,
+                Some(superseded_clean)
+            );
+            Ok(())
+        }
     }
 
     mod replay {
