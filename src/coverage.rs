@@ -429,14 +429,18 @@ pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
 
 /// Run exact test names against an instrumented binary and write a `.profraw` file.
 fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Path) -> Result<()> {
-    let output = Command::new(&binary.path)
+    let mut command = Command::new(&binary.path);
+    command
         .current_dir(&binary.package_dir)
         .env(DYNAMIC_LIBRARY_PATH, &binary.library_path)
         .env("LLVM_PROFILE_FILE", profraw)
         .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
         .args(["--exact", "--test-threads=1"])
-        .args(tests)
-        .output()?;
+        .args(tests);
+    if env::var_os("PROPTEST_RNG_SEED").is_none() {
+        command.env("PROPTEST_RNG_SEED", "0");
+    }
+    let output = command.output()?;
     ensure!(
         output.status.success(),
         "coverage test execution failed ({tests:?}): {}",
@@ -1320,7 +1324,7 @@ mod test_support {
 pub fn covered(x: i32) -> i32 {{\n    helper(x)\n}}\n\n\
 pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 #[cfg(test)]\nmod tests {{\n    mod covered {{\n        #[test]\n        fn covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(0), 0);\n        }}\n    }}\n}}\n\n\
-#[cfg(test)]\nmod proptests {{\n    mod covered {{\n        #[test]\n        fn prop_covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(-1), 0);\n        }}\n    }}\n}}\n"
+#[cfg(test)]\nmod proptests {{\n    mod covered {{\n        #[test]\n        fn prop_covers_both() {{\n            assert_eq!(std::env::var(\"PROPTEST_DISABLE_FAILURE_PERSISTENCE\").as_deref(), Ok(\"1\"));\n            assert!(std::env::var(\"PROPTEST_RNG_SEED\").is_ok());\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(-1), 0);\n        }}\n    }}\n}}\n"
         );
         fs::write(root.join("src/lib.rs"), &source).expect("src/lib.rs");
 
