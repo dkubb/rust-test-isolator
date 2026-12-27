@@ -519,7 +519,8 @@ fn reference_impl_owners(owner: &str) {
              impl<T> SliceTrait for [T] {{ fn inspect(&self) {{}} }}
              impl UnitTrait for () {{ fn unit_op(&self) {{}} }}
              impl External for ({owner}, {owner}) {{ fn f() {{}} }}
-             impl<T> core::ops::Index<()> for {owner}<T> {{ fn index(&self, _: ()) {{}} }}"
+             impl<T> core::ops::Index<()> for {owner}<T> {{ fn index(&self, _: ()) {{}} }}
+             impl syn::visit_mut::VisitMut for {owner} {{ fn visit_expr_mut(&mut self) {{}} }}"
         ),
     )
     .expect("reference, array, slice, unit, and tuple impl owners");
@@ -572,6 +573,16 @@ fn reference_impl_owners(owner: &str) {
             .expect("unit trait carrier")
             .prefix("tests")
             .ends_with("::core::ops::index::unit::")
+    );
+    assert!(
+        borrowed
+            .functions
+            .get(&format!(
+                "<{owner} as syn :: visit_mut :: VisitMut>::visit_expr_mut"
+            ))
+            .expect("deduplicated trait module path")
+            .prefix("tests")
+            .ends_with("::syn::visit_mut::visit_expr_mut::")
     );
     let qualified_err = Index::parse(
         &[],

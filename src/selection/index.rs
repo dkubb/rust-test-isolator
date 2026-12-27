@@ -891,13 +891,17 @@ fn attr_tokens(attrs: &[Attribute]) -> String {
         .join(" ")
 }
 
-/// Project a Rust path into lexical test-module names, omitting path-resolution keywords.
+/// Project a Rust path into lexical test-module names, omitting path-resolution keywords
+/// and collapsing adjacent duplicate module/type segments (e.g. `syn::visit_mut::VisitMut`).
 fn path_components(path: &Path) -> Vec<String> {
-    path.segments
+    let mut parts: Vec<String> = path
+        .segments
         .iter()
         .map(|segment| snake(&segment.ident.to_string()))
         .filter(|segment| !matches!(segment.as_str(), "crate" | "super" | "self"))
-        .collect()
+        .collect();
+    parts.dedup();
+    parts
 }
 
 /// Split capitalized words and acronyms at the existing RTI identifier boundaries.
