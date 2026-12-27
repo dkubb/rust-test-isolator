@@ -51,10 +51,11 @@ fn parse_jobs(raw: &str) -> Result<NonZeroUsize> {
 fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
     use super::driver::{Options, Request};
 
-    let usage = "expected rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
+    let usage = "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
     let mut json = false;
     let mut verbose = false;
     let mut jobs = None;
+    let mut fail_fast = false;
     let mut coverage = false;
     let mut mutate_flag = false;
     let mut selection = None;
@@ -68,6 +69,10 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
             "--verbose" => {
                 ensure!(!verbose, "duplicate --verbose");
                 verbose = true;
+            }
+            "--fail-fast" => {
+                ensure!(!fail_fast, "duplicate --fail-fast");
+                fail_fast = true;
             }
             "--jobs" => {
                 ensure!(jobs.is_none(), "duplicate --jobs");
@@ -118,6 +123,7 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
         json,
         options: Options {
             coverage,
+            fail_fast,
             jobs,
             mutate: !coverage || mutate_flag,
         },
@@ -157,7 +163,7 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -344,7 +350,7 @@ mod test_support {
             vec!["--coverage", "--all-functions"],
             vec!["--coverage", "--mutate", "--all-functions"],
             vec!["--jobs", "2", "--coverage", "--all-functions"],
-            vec!["--jobs=4", "--coverage", "--all-functions"],
+            vec!["--jobs=4", "--fail-fast", "--coverage", "--all-functions"],
         ] {
             let reply = request(&args, &report);
             assert_eq!(reply.code.expect("reported survivor"), ExitCode::FAILURE);
@@ -372,6 +378,7 @@ mod test_support {
             vec!["--jobs", "abc"],
             vec!["--jobs=0"],
             vec!["--jobs", "1", "--jobs", "2"],
+            vec!["--fail-fast", "--fail-fast", "--all-functions"],
         ] {
             let invalid = request(&args, &report);
             let _rejected = invalid.code.expect_err("invalid explicit scope");

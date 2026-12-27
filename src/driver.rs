@@ -98,6 +98,8 @@ pub enum Request<'request> {
 pub struct Options {
     /// Run isolated per-function LLVM branch coverage for unit and property suites.
     pub coverage: bool,
+    /// Stop evaluating further targets after the first coverage failure.
+    pub fail_fast: bool,
     /// Optional worker limit for parallel coverage evaluation.
     pub jobs: Option<NonZeroUsize>,
     /// Run mutation verification (enabled by default unless only `--coverage` is passed).
@@ -109,6 +111,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             coverage: false,
+            fail_fast: false,
             jobs: None,
             mutate: true,
         }
@@ -1282,7 +1285,7 @@ fn run_coverage(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
-    jobs: Option<NonZeroUsize>,
+    options: Options,
     journal: &Journal,
 ) -> Result<coverage::Summary> {
     let items: Vec<TargetItem<'_>> = scope
@@ -1309,7 +1312,14 @@ fn run_coverage(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    coverage::run(checkout, cargo_target(project)?, &items, jobs, journal)
+    coverage::run(
+        checkout,
+        cargo_target(project)?,
+        &items,
+        options.jobs,
+        options.fail_fast,
+        journal,
+    )
 }
 
 /// Plan and evaluate mutations for the resolved scope, handling zero-mutant functions cleanly.
@@ -1443,7 +1453,7 @@ fn assess(
         return Ok(());
     }
     if options.coverage {
-        let summary = run_coverage(checkout, project, &scope, options.jobs, journal)?;
+        let summary = run_coverage(checkout, project, &scope, options, journal)?;
         report["coverage"] = json!(summary.rows);
         if !options.mutate || !summary.all_passed {
             report["status"] = json!(if summary.all_passed {
@@ -1482,6 +1492,7 @@ mod tests {
                     Options::default(),
                     Options {
                         coverage: false,
+                        fail_fast: false,
                         jobs: None,
                         mutate: true,
                     }
@@ -1507,6 +1518,7 @@ mod tests {
                 Request::AllFunctions,
                 Options {
                     coverage: true,
+                    fail_fast: false,
                     jobs: None,
                     mutate: false,
                 },
@@ -1764,6 +1776,7 @@ mod proptests {
                 };
                 let opts = Options {
                     coverage,
+                    fail_fast: false,
                     jobs: None,
                     mutate,
                 };

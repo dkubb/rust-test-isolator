@@ -22,7 +22,7 @@ use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
 use core::iter::repeat_with;
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -773,6 +773,25 @@ struct ClientMetrics {
     unit: (Vec<String>, Option<Vec<Metrics>>),
 }
 
+impl ClientMetrics {
+    /// Whether both unit and property suites achieved complete coverage at `slot`.
+    fn slot_covered(&self, slot: usize) -> bool {
+        let unit_ok = self
+            .unit
+            .1
+            .as_ref()
+            .and_then(|rows| rows.get(slot))
+            .is_some_and(|metrics| metrics.is_complete());
+        let prop_ok = self
+            .property
+            .1
+            .as_ref()
+            .and_then(|rows| rows.get(slot))
+            .is_some_and(|metrics| metrics.is_complete());
+        unit_ok && prop_ok
+    }
+}
+
 /// Cache key identifying one public client's test prefixes within one file and target.
 type ClientKey = (String, TargetKind, String, PathBuf, String, String);
 
@@ -894,6 +913,10 @@ fn index_file_spans(root: &Path, items: &[TargetItem<'_>]) -> FileSpanIndex {
 }
 
 /// Collect and execute all unique public-client coverage measurements in parallel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker scheduler binds workspace paths, tools, binaries, spans, items, jobs, and fail-fast"
+)]
 fn populate_client_cache(
     root: &Path,
     cov_work: &Path,
@@ -902,10 +925,11 @@ fn populate_client_cache(
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
     max_workers: Option<NonZeroUsize>,
+    fail_fast: bool,
 ) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
     let mut seen = BTreeSet::new();
-    let mut jobs: Vec<ClientKey> = Vec::new();
-    for item in items {
+    let mut jobs: Vec<(ClientKey, Option<usize>)> = Vec::new();
+    for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
         let abs_file = root.join(item.file);
         if item.public {
             let key = (
@@ -917,7 +941,7 @@ fn populate_client_cache(
                 item.property_prefixes.first().cloned().unwrap_or_default(),
             );
             if seen.insert(key.clone()) {
-                jobs.push(key);
+                jobs.push((key, Some(slot)));
             }
         } else {
             for (unit_prefix, prop_prefix) in
@@ -932,7 +956,7 @@ fn populate_client_cache(
                     prop_prefix.clone(),
                 );
                 if seen.insert(key.clone()) {
-                    jobs.push(key);
+                    jobs.push((key, None));
                 }
             }
         }
@@ -944,16 +968,21 @@ fn populate_client_cache(
         )
         .min(jobs.len().max(1));
     let cursor = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
     let results: Result<Vec<Vec<(ClientKey, ClientMetrics)>>> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             handles.push(scope.spawn(|| -> Result<Vec<(ClientKey, ClientMetrics)>> {
                 let mut local = Vec::new();
                 loop {
+                    if fail_fast && stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let index = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(key) = jobs.get(index) else {
+                    let Some(entry) = jobs.get(index) else {
                         break;
                     };
+                    let key = &entry.0;
                     let bin_key = (key.0.as_str(), key.1, key.2.as_str());
                     let binary = binaries
                         .get(&bin_key)
@@ -965,6 +994,12 @@ fn populate_client_cache(
                     let metrics = measure_client(
                         cov_work, tools, binary, index, &key.3, spans, &key.4, &key.5,
                     )?;
+                    if fail_fast
+                        && let Some(slot) = entry.1
+                        && !metrics.slot_covered(slot)
+                    {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
                     local.push((key.clone(), metrics));
                 }
                 Ok(local)
@@ -1173,6 +1208,7 @@ pub(crate) fn run(
     cargo_target: &Path,
     items: &[TargetItem<'_>],
     jobs: Option<NonZeroUsize>,
+    fail_fast: bool,
     journal: &Journal,
 ) -> Result<Summary> {
     let root = checkout.root();
@@ -1206,6 +1242,7 @@ pub(crate) fn run(
         &span_index,
         items,
         jobs,
+        fail_fast,
     )?;
     let mut rows = Vec::with_capacity(items.len());
     let mut all_passed = true;
@@ -1214,20 +1251,36 @@ pub(crate) fn run(
         if !item.public {
             continue;
         }
+        let key = (
+            item.package.to_owned(),
+            item.target_kind,
+            item.target_name.to_owned(),
+            root.join(item.file),
+            item.unit_prefixes.first().cloned().unwrap_or_default(),
+            item.property_prefixes.first().cloned().unwrap_or_default(),
+        );
+        if fail_fast && !cache.contains_key(&key) {
+            continue;
+        }
         let (passed, row) = measure_public_item(root, item, slot, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);
+        if fail_fast && !passed {
+            return Ok(Summary { all_passed, rows });
+        }
     }
 
     for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
-        if item.public {
-            continue;
+        if !item.public {
+            let (passed, row) = measure_private_item(root, item, slot, &cache)?;
+            all_passed &= passed;
+            journal.record("coverage_measured", None, &row)?;
+            rows.push(row);
+            if fail_fast && !passed {
+                return Ok(Summary { all_passed, rows });
+            }
         }
-        let (passed, row) = measure_private_item(root, item, slot, &cache)?;
-        all_passed &= passed;
-        journal.record("coverage_measured", None, &row)?;
-        rows.push(row);
     }
 
     Ok(Summary { all_passed, rows })
@@ -1413,8 +1466,15 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_dir = root.join("target/rti/run-test");
         fs::create_dir_all(&run_dir).expect("run dir");
         let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
-        let summary =
-            run(&checkout, &root.join("target"), &items, None, &journal).expect("coverage run");
+        let summary = run(
+            &checkout,
+            &root.join("target"),
+            &items,
+            None,
+            false,
+            &journal,
+        )
+        .expect("coverage run");
 
         assert!(!summary.all_passed);
         assert_eq!(summary.rows.len(), 3);
