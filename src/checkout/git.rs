@@ -529,13 +529,17 @@ fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, Str
             let (left, right) = range
                 .split_once("..")
                 .ok_or("missing comparison endpoints")?;
-            if left.is_empty() || right.is_empty() || right.starts_with('.') || right.contains("..")
-            {
+            if left.is_empty() || right.starts_with('.') || right.contains("..") {
                 return Err(String::from(
-                    "expected an explicit two-commit comparison A..B",
+                    "expected an explicit comparison A..B or open-ended A..",
                 ));
             }
-            Ok((commit(root, left)?, commit(root, right)?))
+            let after = if right.is_empty() {
+                tree.to_owned()
+            } else {
+                commit(root, right)?
+            };
+            Ok((commit(root, left)?, after))
         }
         Some(reference) => {
             let id = commit(root, reference)?;
@@ -1109,11 +1113,20 @@ mod test_support {
         assert_eq!(entry.before.as_deref(), Some(b"one".as_slice()));
         assert_eq!(entry.after.as_deref(), Some(b"two".as_slice()));
         assert_eq!(entry.working.as_deref(), Some(bytes));
-        for invalid in ["..HEAD", "HEAD..", "HEAD...HEAD", "HEAD..HEAD..HEAD"] {
+        let open_ended = compare(&fixture.paths, &working, &blobs, Some("HEAD^.."))
+            .expect("open-ended range to working tree")
+            .changes;
+        assert_eq!(open_ended.len(), 1);
+        let open_entry = open_ended.first().expect("open-ended change");
+        assert_eq!(open_entry.path, Path::new(name));
+        assert_eq!(open_entry.before.as_deref(), Some(b"one".as_slice()));
+        assert_eq!(open_entry.after.as_deref(), Some(bytes));
+        assert_eq!(open_entry.working.as_deref(), Some(bytes));
+        for invalid in ["..HEAD", "HEAD...HEAD", "HEAD..HEAD..HEAD"] {
             assert!(
                 change(Some(invalid))
                     .expect_err("invalid range syntax")
-                    .contains("explicit two-commit"),
+                    .contains("explicit comparison"),
                 "{invalid}"
             );
         }

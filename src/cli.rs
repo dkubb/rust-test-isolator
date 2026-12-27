@@ -61,7 +61,7 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--coverage] [--mutate] [COMMIT | A..B]\n       rti [--json] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
