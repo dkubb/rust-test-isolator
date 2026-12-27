@@ -160,10 +160,14 @@ pub(super) fn invoke(
             writeln!(out, "{}", capture()?)?;
             return Ok(ExitCode::SUCCESS);
         }
+        [entry] if matches!(entry.as_str(), "--version" | "-V") => {
+            writeln!(out, "rti {}", env!("CARGO_PKG_VERSION"))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\n       rti --version\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -618,6 +622,12 @@ mod tests {
                 let reply = request(&args, &Value::Null);
                 assert_eq!(reply.code.expect("help"), ExitCode::SUCCESS);
                 assert!(reply.output.starts_with("Usage: rti "));
+                assert_eq!(reply.selections, []);
+            }
+            for args in [["--version"], ["-V"]] {
+                let reply = request(&args, &Value::Null);
+                assert_eq!(reply.code.expect("version"), ExitCode::SUCCESS);
+                assert_eq!(reply.output, format!("rti {}\n", env!("CARGO_PKG_VERSION")));
                 assert_eq!(reply.selections, []);
             }
             let reply = request(&["__oracle", "here", "mutant", "m1"], &Value::Null);
