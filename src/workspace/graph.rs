@@ -143,7 +143,7 @@ impl Target {
     }
 }
 
-/// Collect every production source file across all workspace library and binary targets.
+/// Collect every production source file across testable workspace library and binary targets.
 ///
 /// # Errors
 ///
@@ -172,49 +172,21 @@ where
             .map_err(|error| error.to_string())?;
         read(relative)
     };
-    let packages = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata packages")?;
-    let members = metadata
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata members")?;
     let mut found = BTreeSet::new();
-    for package in packages {
-        if !members.contains(&package["id"]) {
-            continue;
-        }
+    for package in workspace_member_packages(metadata)? {
+        let default_features = default_package_features(package)?;
         let targets = package["targets"]
             .as_array()
             .ok_or("invalid Cargo metadata targets")?;
         for target in targets {
-            let kinds = target["kind"]
-                .as_array()
-                .ok_or("invalid Cargo metadata kind")?;
-            let Some(kind) = kinds
-                .iter()
-                .filter_map(Value::as_str)
-                .find_map(|raw| TargetKind::parse(raw).ok())
-            else {
+            let Some(kind) = target_kind(target)? else {
                 continue;
             };
-            let declared = Path::new(field(target, "src_path")?);
-            let raw_relative = declared
-                .strip_prefix(root)
-                .or_else(|_| declared.strip_prefix(&canonical))
-                .map_err(|error| {
-                    format!(
-                        "Cargo target {} is outside the workspace: {error}",
-                        declared.display()
-                    )
-                })?;
-            let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
-                format!(
-                    "Cargo target {} is outside the workspace: {error}",
-                    declared.display()
-                )
-            })?;
+            if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
+                let _: &str = field(target, "src_path")?;
+                continue;
+            }
+            let (_, relative) = target_source_path(root, &canonical, target)?;
             let source = canonical.join(&relative);
             let target_directory = source.parent().ok_or("target source has no directory")?;
             let mut modules = BTreeSet::new();

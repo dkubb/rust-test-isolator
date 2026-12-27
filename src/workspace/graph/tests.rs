@@ -15,12 +15,15 @@ mod all_production_targets_at {
     use std::path::Path;
 
     #[test]
-    fn enumerates_workspace_production_files_and_skips_test_and_external_targets() {
+    fn enumerates_eligible_workspace_production_files() {
         let root = Path::new("/graph_all");
         let read = |rel: &Path| {
             Ok(match rel.to_str() {
                 Some("src/lib.rs") => Some(b"mod child;\n#[cfg(test)] mod tests;\n".to_vec()),
                 Some("src/child.rs") => Some(b"pub fn ok() {}\n".to_vec()),
+                Some("src/enabled.rs" | "src/inactive.rs" | "src/no_tests.rs") => {
+                    Some(b"pub fn target() {}\n".to_vec())
+                }
                 Some("src/tests.rs") => Some(b"#[test] fn t() {}\n".to_vec()),
                 _ => None,
             })
@@ -36,9 +39,17 @@ mod all_production_targets_at {
                 {
                     "id": "pkg",
                     "name": "pkg",
+                    "features": {
+                        "default": ["enabled"],
+                        "enabled": [],
+                        "inactive": []
+                    },
                     "targets": [
                         {"name": "build", "kind": ["custom-build"], "src_path": root.join("build.rs")},
-                        {"name": "pkg", "kind": ["lib"], "src_path": root.join("src/lib.rs")}
+                        {"name": "pkg", "kind": ["lib"], "src_path": root.join("src/lib.rs")},
+                        {"name": "enabled", "kind": ["bin"], "required-features": ["enabled"], "src_path": root.join("src/enabled.rs")},
+                        {"name": "inactive", "kind": ["bin"], "required-features": ["inactive"], "src_path": root.join("src/inactive.rs")},
+                        {"name": "no-tests", "kind": ["bin"], "test": false, "src_path": root.join("src/no_tests.rs")}
                     ]
                 }
             ]
@@ -51,6 +62,7 @@ mod all_production_targets_at {
         assert_eq!(
             files,
             vec![
+                root.join("src/enabled.rs").as_path(),
                 root.join("src/lib.rs").as_path(),
                 root.join("src/child.rs").as_path()
             ]
@@ -58,16 +70,22 @@ mod all_production_targets_at {
         let _err1 = all_production_targets_at(root, &json!({}), &read).expect_err("no packages");
         let _err2 = all_production_targets_at(root, &json!({"packages": []}), &read)
             .expect_err("no members");
+        let malformed_member = json!({
+            "workspace_members": [null],
+            "packages": [{"id": "pkg", "name": "pkg", "targets": []}]
+        });
+        let _err3 = all_production_targets_at(root, &malformed_member, &read)
+            .expect_err("malformed member");
         let missing = json!({
             "workspace_members": ["pkg"],
             "packages": [{"id": "pkg", "name": "pkg", "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join("src/missing.rs")}]}]
         });
-        let _err3 = all_production_targets_at(root, &missing, &read).expect_err("missing source");
+        let _err4 = all_production_targets_at(root, &missing, &read).expect_err("missing source");
         let outside = json!({
             "workspace_members": ["pkg"],
             "packages": [{"id": "pkg", "name": "pkg", "targets": [{"name": "pkg", "kind": ["lib"], "src_path": "/elsewhere/lib.rs"}]}]
         });
-        let _err4 = all_production_targets_at(root, &outside, &read).expect_err("outside root");
+        let _err5 = all_production_targets_at(root, &outside, &read).expect_err("outside root");
     }
 }
 

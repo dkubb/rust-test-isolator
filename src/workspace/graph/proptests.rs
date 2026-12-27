@@ -19,15 +19,24 @@ mod all_production_targets_at {
     proptest::proptest! {
         #![proptest_config(cases())]
         #[test]
-        fn enumerates_generated_child_modules_without_test_files(child in "mod_[a-z]{1,6}") {
+        fn enumerates_generated_child_modules_without_test_files(
+            child in "mod_[a-z]{1,6}",
+            feature in "feat_[a-z]{1,6}",
+        ) {
             let root = Path::new("/graph_all_prop");
             let child_rel = format!("src/{child}.rs");
             let lib_src = format!("mod {child};\n#[cfg(test)] mod tests;\n");
+            let inactive_feature = format!("{feature}_off");
             let read = |rel: &Path| {
                 Ok(if rel == Path::new("src/lib.rs") {
                     Some(lib_src.as_bytes().to_vec())
                 } else if rel == Path::new(&child_rel) {
                     Some(b"pub fn ok() {}\n".to_vec())
+                } else if matches!(
+                    rel.to_str(),
+                    Some("src/enabled.rs" | "src/inactive.rs" | "src/no_tests.rs")
+                ) {
+                    Some(b"pub fn target() {}\n".to_vec())
                 } else if rel == Path::new("src/tests.rs") {
                     Some(b"#[test] fn t() {}\n".to_vec())
                 } else {
@@ -36,24 +45,48 @@ mod all_production_targets_at {
             };
             let metadata = json!({
                 "workspace_members": ["pkg"],
-                "packages": [{
-                    "id": "pkg",
-                    "name": "pkg",
-                    "targets": [
-                        {"name": "build", "kind": ["custom-build"], "src_path": root.join("build.rs")},
-                        {"name": "pkg", "kind": ["lib"], "src_path": root.join("src/lib.rs")}
-                    ]
-                }]
+                "packages": [
+                    {
+                        "id": "other",
+                        "name": "other",
+                        "targets": [{"name": "other", "kind": ["lib"], "src_path": root.join("src/inactive.rs")}]
+                    },
+                    {
+                        "id": "pkg",
+                        "name": "pkg",
+                        "features": {
+                            "default": [feature],
+                            feature.clone(): [],
+                            inactive_feature.clone(): []
+                        },
+                        "targets": [
+                            {"name": "build", "kind": ["custom-build"], "src_path": root.join("build.rs")},
+                            {"name": "pkg", "kind": ["lib"], "src_path": root.join("src/lib.rs")},
+                            {"name": "enabled", "kind": ["bin"], "required-features": [feature], "src_path": root.join("src/enabled.rs")},
+                            {"name": "inactive", "kind": ["bin"], "required-features": [inactive_feature], "src_path": root.join("src/inactive.rs")},
+                            {"name": "no-tests", "kind": ["bin"], "test": false, "src_path": root.join("src/no_tests.rs")}
+                        ]
+                    }
+                ]
             });
             let targets = all_production_targets_at(root, &metadata, &read).expect("targets");
             let mut files: Vec<&Path> = targets.iter().map(|target| target.source().file()).collect();
             files.sort();
-            let mut expected = [root.join(&child_rel), root.join("src/lib.rs")];
+            let mut expected = [
+                root.join("src/enabled.rs"),
+                root.join(&child_rel),
+                root.join("src/lib.rs"),
+            ];
             expected.sort();
             let expected_refs: Vec<&Path> = expected.iter().map(PathBuf::as_path).collect();
             prop_assert_eq!(files, expected_refs);
             let empty = json!({});
             prop_assert!(all_production_targets_at(root, &empty, &read).is_err());
+            let malformed_member = json!({
+                "workspace_members": [null],
+                "packages": [{"id": "pkg", "name": "pkg", "targets": []}]
+            });
+            prop_assert!(all_production_targets_at(root, &malformed_member, &read).is_err());
         }
     }
 }
