@@ -2,7 +2,7 @@
 
 use super::compiler::type_rejection;
 use super::{Campaign, Challenge, diagnostic, receipt};
-use crate::workspace::TargetKind;
+use crate::workspace::{TargetKind, graph::external_suite_prefixes};
 use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -31,13 +31,28 @@ const DYNAMIC_LIBRARY_PATH: &str = "DYLD_FALLBACK_LIBRARY_PATH";
 #[cfg(not(target_os = "macos"))]
 const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 
-/// Exact test names captured from the selected Cargo executable.
+/// Exact test names captured from the selected Cargo executable(s).
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct Names {
     /// Boundary unit tests belonging to the selected owners.
     unit: BTreeSet<String>,
     /// Property tests belonging to the selected owners.
     property: BTreeSet<String>,
+    /// Optional external `[[test]]` target owning `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit_target: Option<String>,
+    /// Optional external `[[test]]` target owning `property`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    property_target: Option<String>,
+}
+
+/// Which Cargo test target is compiled for a baseline or mutant check.
+#[derive(Clone, Copy)]
+enum BuildTarget<'target> {
+    /// Standalone external `[[test]]` binary (for example `tests/unit.rs` or `tests/property.rs`).
+    ExternalTest(&'target str),
+    /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
+    Production(TargetKind, &'target str),
 }
 
 /// Observed results of executing one suite until its first kill.
@@ -204,6 +219,7 @@ fn build(
     root: &Path,
     cargo: &Path,
     item: &Challenge,
+    target: BuildTarget<'_>,
     mode: Mode,
     journal: &Journal,
 ) -> Result<Build> {
@@ -221,19 +237,20 @@ fn build(
         &item.candidate.package,
         "--message-format=json",
     ]);
-    match item.target_kind {
-        TargetKind::Lib
-        | TargetKind::ProcMacro
-        | TargetKind::Rlib
-        | TargetKind::Staticlib
-        | TargetKind::Cdylib
-        | TargetKind::Dylib => {
+    let (target_name, expected_kind) = match target {
+        BuildTarget::ExternalTest(test_name) => {
+            command.args(["--test", test_name]);
+            (test_name, "test")
+        }
+        BuildTarget::Production(TargetKind::Bin, name) => {
+            command.args(["--bin", name]);
+            (name, TargetKind::Bin.as_str())
+        }
+        BuildTarget::Production(kind, name) => {
             command.arg("--lib");
+            (name, kind.as_str())
         }
-        TargetKind::Bin => {
-            command.args(["--bin", &item.target_name]);
-        }
-    }
+    };
     if !matches!(mode, Mode::StrictOriginal) {
         command.args(["--", "--cap-lints", "allow"]);
     }
@@ -242,8 +259,7 @@ fn build(
     if !output.status.success() {
         let failure = || {
             anyhow::anyhow!(
-                "building {} tests failed: {}",
-                item.target_name,
+                "building {target_name} tests failed: {}",
                 diagnostic(&output)
             )
         };
@@ -274,12 +290,11 @@ fn build(
         .filter(|record| {
             record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
                 && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
-                && record.pointer("/target/name").and_then(Value::as_str)
-                    == Some(item.target_name.as_str())
+                && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name)
                 && record
                     .pointer("/target/kind")
                     .and_then(Value::as_array)
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind))
         })
         .filter(|record| record.get("executable").and_then(Value::as_str).is_some());
     let artifact = artifacts
@@ -287,8 +302,7 @@ fn build(
         .context("Cargo did not identify a selected test executable")?;
     ensure!(
         artifacts.next().is_none(),
-        "ambiguous Cargo test artifact for {}",
-        item.target_name
+        "ambiguous Cargo test artifact for {target_name}"
     );
     let path = PathBuf::from(
         artifact
@@ -346,29 +360,20 @@ fn strip_raw_segments(path: &str) -> String {
         .join("::")
 }
 
-/// Select exact named test leaves from the Cargo target inventory.
-fn names(list: &BTreeSet<String>, item: &Challenge) -> Result<Names> {
-    let matching = |prefixes: &[String]| {
-        list.iter()
-            .filter(|name| {
-                let normalized = strip_raw_segments(name);
-                prefixes.iter().any(|prefix| {
-                    normalized
-                        .strip_prefix(prefix.trim_end_matches("::"))
-                        .and_then(|span| span.strip_prefix("::"))
-                        .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
-                })
+/// Match exact leaf test names under any prefix in `prefixes`.
+fn matching_names(list: &BTreeSet<String>, prefixes: &[String]) -> BTreeSet<String> {
+    list.iter()
+        .filter(|name| {
+            let normalized = strip_raw_segments(name);
+            prefixes.iter().any(|prefix| {
+                normalized
+                    .strip_prefix(prefix.trim_end_matches("::"))
+                    .and_then(|span| span.strip_prefix("::"))
+                    .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
             })
-            .cloned()
-            .collect::<BTreeSet<_>>()
-    };
-    let unit = matching(&item.unit_prefixes);
-    let property = matching(&item.property_prefixes);
-    ensure!(
-        unit.is_disjoint(&property),
-        "unit and property scopes overlapped"
-    );
-    Ok(Names { unit, property })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Separate libtest's final count summary from its output, which may include sample transcripts.
@@ -550,6 +555,198 @@ fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite
     Ok(suite)
 }
 
+/// Outcome of resolving one mutant suite against either the production or an external `[[test]]` binary.
+enum SuiteBuild {
+    /// Compiled optional external binary and matched exact test names.
+    Ready(Option<Binary>, BTreeSet<String>),
+    /// Located compiler type rejection introduced by this mutation.
+    Rejected(Value),
+}
+
+/// Compile one optional external `[[test]]` binary for a mutant and match its suite names.
+fn resolve_mutant_suite(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+    prod_list: &BTreeSet<String>,
+    suite_class: SuiteClass,
+    external_target: Option<&str>,
+    journal: &Journal,
+) -> Result<SuiteBuild> {
+    let (prefixes, suite_segment) = match suite_class {
+        SuiteClass::Unit => (item.unit_prefixes.as_slice(), "tests"),
+        SuiteClass::Property => (item.property_prefixes.as_slice(), "proptests"),
+    };
+    let Some(ext_name) = external_target else {
+        return Ok(SuiteBuild::Ready(None, matching_names(prod_list, prefixes)));
+    };
+    let built = build(
+        &campaign.root,
+        cargo,
+        item,
+        BuildTarget::ExternalTest(ext_name),
+        Mode::TestMutant,
+        journal,
+    )?;
+    let ext_binary = match built {
+        Build::Ready(binary) => binary,
+        Build::Rejected(reason) => return Ok(SuiteBuild::Rejected(reason)),
+    };
+    let ext_list = listing(&ext_binary)?;
+    let expanded = external_suite_prefixes(prefixes, suite_segment);
+    Ok(SuiteBuild::Ready(
+        Some(ext_binary),
+        matching_names(&ext_list, &expanded),
+    ))
+}
+
+/// Run unit and property suites concurrently for one mutant and return both outcomes.
+fn run_mutant_suites(
+    campaign: &Campaign,
+    id: &str,
+    unit_binary: &Binary,
+    prop_binary: &Binary,
+    scope: &Names,
+    journal: &Journal,
+) -> Result<(Suite, Suite)> {
+    let observed_suite = |suite_class: SuiteClass, bin: &Binary, names: &BTreeSet<String>| {
+        let label = suite_class.as_str();
+        let log = campaign.output.join(format!("{id}.{label}.log"));
+        journal.record(
+            "suite_started",
+            Some(id),
+            &json!({"suite":label,"tests":names,"log":log}),
+        )?;
+        let suite_outcome = suite(bin, names, &log);
+        let detail = match suite_outcome.as_ref() {
+            Ok(completed) => json!({"suite":label,"result":completed}),
+            Err(error) => json!({"suite":label,"error":error.to_string()}),
+        };
+        journal.record("suite_finished", Some(id), &detail)?;
+        suite_outcome
+    };
+    let (unit_thread, property_thread) = thread::scope(|threads| {
+        let unit = threads.spawn(|| observed_suite(SuiteClass::Unit, unit_binary, &scope.unit));
+        let property =
+            threads.spawn(|| observed_suite(SuiteClass::Property, prop_binary, &scope.property));
+        (unit.join(), property.join())
+    });
+    let unit =
+        unit_thread.map_err(|panic| anyhow::anyhow!("unit suite worker panicked: {panic:?}"))??;
+    let property = property_thread
+        .map_err(|panic| anyhow::anyhow!("property suite worker panicked: {panic:?}"))??;
+    Ok((unit, property))
+}
+
+/// Execute both independent suites for one applied mutant and publish its verdict receipt.
+fn check_mutant(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+    journal: &Journal,
+) -> Result<()> {
+    let id = item.candidate.id.as_inner().as_str();
+    let prod_target = BuildTarget::Production(item.target_kind, &item.target_name);
+    let result = build(
+        &campaign.root,
+        cargo,
+        item,
+        prod_target,
+        Mode::TestMutant,
+        journal,
+    )?;
+    let binary = match result {
+        Build::Ready(binary) => binary,
+        Build::Rejected(reason) => {
+            return receipt(campaign, item, CheckEvidence::Structure, reason);
+        }
+    };
+    let prod_list = listing(&binary)?;
+    let baseline: Names =
+        serde_json::from_slice(&fs::read(campaign.output.join(format!("{id}.scope.json")))?)?;
+    let (ext_unit_bin, unit_names) = match resolve_mutant_suite(
+        cargo,
+        campaign,
+        item,
+        &prod_list,
+        SuiteClass::Unit,
+        baseline.unit_target.as_deref(),
+        journal,
+    )? {
+        SuiteBuild::Ready(bin, found) => (bin, found),
+        SuiteBuild::Rejected(reason) => {
+            return receipt(campaign, item, CheckEvidence::Structure, reason);
+        }
+    };
+    let (ext_prop_bin, prop_names) = match resolve_mutant_suite(
+        cargo,
+        campaign,
+        item,
+        &prod_list,
+        SuiteClass::Property,
+        baseline.property_target.as_deref(),
+        journal,
+    )? {
+        SuiteBuild::Ready(bin, found) => (bin, found),
+        SuiteBuild::Rejected(reason) => {
+            return receipt(campaign, item, CheckEvidence::Structure, reason);
+        }
+    };
+    let scope = Names {
+        unit: unit_names,
+        property: prop_names,
+        unit_target: baseline.unit_target.clone(),
+        property_target: baseline.property_target.clone(),
+    };
+    ensure!(scope == baseline, "mutant changed test inventory for {id}");
+    journal.record(
+        "mutant_tests_built",
+        Some(id),
+        &json!({"artifact":binary.path,"scope":scope}),
+    )?;
+    let unit_binary = ext_unit_bin.as_ref().unwrap_or(&binary);
+    let prop_binary = ext_prop_bin.as_ref().unwrap_or(&binary);
+    let (unit, property) =
+        run_mutant_suites(campaign, id, unit_binary, prop_binary, &scope, journal)?;
+    let equivalent_rule = if unit
+        .failure
+        .as_ref()
+        .or(property.failure.as_ref())
+        .is_none()
+    {
+        equivalent::check(&campaign.root, cargo, &campaign.output, item)?
+    } else {
+        None
+    };
+    if let Some(policy) = equivalent_rule {
+        return receipt(
+            campaign,
+            item,
+            CheckEvidence::EquivalentByLint,
+            json!({"unit":unit,"property":property,"policy":policy}),
+        );
+    }
+    let evidence = if scope.unit.is_empty() || scope.property.is_empty() {
+        CheckEvidence::Open
+    } else {
+        let unit_outcome = unit
+            .failure
+            .as_ref()
+            .map_or(UnitOutcome::Survived, |_| UnitOutcome::Killed);
+        let prop_outcome = property
+            .failure
+            .as_ref()
+            .map_or(PropertyOutcome::Survived, |_| PropertyOutcome::Killed);
+        CheckEvidence::Suites(unit_outcome, prop_outcome)
+    };
+    receipt(
+        campaign,
+        item,
+        evidence,
+        json!({"unit":unit,"property":property ,"artifact":binary.path}),
+    )
+}
+
 /// Run original checks or both independent suites against one applied mutant.
 pub(super) fn check(
     cargo: &Path,
@@ -559,90 +756,229 @@ pub(super) fn check(
     journal: &Journal,
 ) -> Result<()> {
     if let Some(item) = mutant {
-        let id = item.candidate.id.as_inner().as_str();
-        let result = build(&campaign.root, cargo, item, Mode::TestMutant, journal)?;
-        let binary = match result {
-            Build::Ready(binary) => binary,
-            Build::Rejected(reason) => {
-                return receipt(campaign, item, CheckEvidence::Structure, reason);
-            }
-        };
-        let scope = names(&listing(&binary)?, item)?;
-        let baseline: Names =
-            serde_json::from_slice(&fs::read(campaign.output.join(format!("{id}.scope.json")))?)?;
-        ensure!(scope == baseline, "mutant changed test inventory for {id}");
-        journal.record(
-            "mutant_tests_built",
-            Some(id),
-            &json!({"artifact":binary.path,"scope":scope}),
-        )?;
-        let observed_suite = |suite_class: SuiteClass, names: &BTreeSet<String>| {
-            let label = suite_class.as_str();
-            let log = campaign.output.join(format!("{id}.{label}.log"));
-            journal.record(
-                "suite_started",
-                Some(id),
-                &json!({"suite":label,"tests":names,"log":log}),
-            )?;
-            let suite_outcome = suite(&binary, names, &log);
-            let detail = match suite_outcome.as_ref() {
-                Ok(completed) => json!({"suite":label,"result":completed}),
-                Err(error) => json!({"suite":label,"error":error.to_string()}),
-            };
-            journal.record("suite_finished", Some(id), &detail)?;
-            suite_outcome
-        };
-        let (unit_thread, property_thread) = thread::scope(|threads| {
-            let unit = threads.spawn(|| observed_suite(SuiteClass::Unit, &scope.unit));
-            let property = threads.spawn(|| observed_suite(SuiteClass::Property, &scope.property));
-            (unit.join(), property.join())
-        });
-        let unit = unit_thread
-            .map_err(|panic| anyhow::anyhow!("unit suite worker panicked: {panic:?}"))??;
-        let property = property_thread
-            .map_err(|panic| anyhow::anyhow!("property suite worker panicked: {panic:?}"))??;
-        let equivalent_rule = if unit
-            .failure
-            .as_ref()
-            .or(property.failure.as_ref())
-            .is_none()
-        {
-            equivalent::check(&campaign.root, cargo, &campaign.output, item)?
-        } else {
-            None
-        };
-        if let Some(policy) = equivalent_rule {
-            return receipt(
-                campaign,
-                item,
-                CheckEvidence::EquivalentByLint,
-                json!({"unit":unit,"property":property,"policy":policy}),
-            );
-        }
-        let evidence = if scope.unit.is_empty() || scope.property.is_empty() {
-            CheckEvidence::Open
-        } else {
-            CheckEvidence::Suites(
-                if unit.failure.is_some() {
-                    UnitOutcome::Killed
-                } else {
-                    UnitOutcome::Survived
-                },
-                if property.failure.is_some() {
-                    PropertyOutcome::Killed
-                } else {
-                    PropertyOutcome::Survived
-                },
-            )
-        };
-        return receipt(
-            campaign,
-            item,
-            evidence,
-            json!({"unit":unit,"property":property ,"artifact":binary.path}),
-        );
+        return check_mutant(cargo, campaign, item, journal);
     }
     baseline(cargo, campaign, selected, journal)
+}
+
+/// Cached strict and capped original build for one external `[[test]]` binary.
+struct ExternalBaseline {
+    /// Capped original test executable.
+    binary: Binary,
+    /// Test names listed from the capped original executable.
+    capped_names: BTreeSet<String>,
+    /// Test names listed from the strict original executable.
+    strict_names: BTreeSet<String>,
+    /// Union of baseline tests to execute against this binary.
+    tests: BTreeSet<String>,
+}
+
+/// Lazily build and validate one external `[[test]]` binary for the original checkout.
+fn ensure_external_baseline<'cache>(
+    cache: &'cache mut BTreeMap<String, ExternalBaseline>,
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+    ext_name: &str,
+    journal: &Journal,
+) -> Result<&'cache mut ExternalBaseline> {
+    if !cache.contains_key(ext_name) {
+        let ext_target = BuildTarget::ExternalTest(ext_name);
+        let Build::Ready(strict_binary) = build(
+            &campaign.root,
+            cargo,
+            item,
+            ext_target,
+            Mode::StrictOriginal,
+            journal,
+        )?
+        else {
+            bail!("strict original external test build rejected");
+        };
+        let Build::Ready(binary) = build(
+            &campaign.root,
+            cargo,
+            item,
+            ext_target,
+            Mode::TestOriginal,
+            journal,
+        )?
+        else {
+            bail!("original external test build rejected");
+        };
+        for original in [&strict_binary, &binary] {
+            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let strict_names = listing(&strict_binary)?;
+        let capped_names = listing(&binary)?;
+        let _inserted = cache.insert(
+            ext_name.to_owned(),
+            ExternalBaseline {
+                binary,
+                capped_names,
+                strict_names,
+                tests: BTreeSet::new(),
+            },
+        );
+    }
+    cache
+        .get_mut(ext_name)
+        .context("missing cached external test baseline")
+}
+
+/// Resolve one suite's baseline names, falling back to an external `[[test]]` target when empty.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "suite baseline resolution binds Cargo, campaign, challenge, inventories, and external cache"
+)]
+fn resolve_baseline_suite(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+    prod_strict: &BTreeSet<String>,
+    prod_capped: &BTreeSet<String>,
+    prefixes: &[String],
+    suite_segment: &str,
+    external_target: Option<&str>,
+    externals: &mut BTreeMap<String, ExternalBaseline>,
+    prod_all: &mut BTreeSet<String>,
+    journal: &Journal,
+) -> Result<(BTreeSet<String>, Option<String>)> {
+    let capped = matching_names(prod_capped, prefixes);
+    let strict = matching_names(prod_strict, prefixes);
+    ensure!(
+        capped == strict,
+        "root lint cap changed the original test inventory"
+    );
+    if !capped.is_empty() {
+        prod_all.extend(capped.iter().cloned());
+        return Ok((capped, None));
+    }
+    if let Some(ext_name) = external_target {
+        let entry = ensure_external_baseline(externals, cargo, campaign, item, ext_name, journal)?;
+        let expanded = external_suite_prefixes(prefixes, suite_segment);
+        let ext_capped = matching_names(&entry.capped_names, &expanded);
+        let ext_strict = matching_names(&entry.strict_names, &expanded);
+        ensure!(
+            ext_capped == ext_strict,
+            "root lint cap changed the original external test inventory"
+        );
+        if !ext_capped.is_empty() {
+            entry.tests.extend(ext_capped.iter().cloned());
+            return Ok((ext_capped, Some(ext_name.to_owned())));
+        }
+    }
+    Ok((capped, None))
+}
+
+/// Run baseline checks for one Cargo target group and persist each candidate's scope.
+fn baseline_target_group(
+    cargo: &Path,
+    campaign: &Campaign,
+    items: &[&Challenge],
+    journal: &Journal,
+) -> Result<()> {
+    use core::iter;
+    let first = items
+        .first()
+        .copied()
+        .context("empty selected Cargo target")?;
+    let prod_target = BuildTarget::Production(first.target_kind, &first.target_name);
+    let Build::Ready(strict_binary) = build(
+        &campaign.root,
+        cargo,
+        first,
+        prod_target,
+        Mode::StrictOriginal,
+        journal,
+    )?
+    else {
+        bail!("strict original build rejected");
+    };
+    let Build::Ready(binary) = build(
+        &campaign.root,
+        cargo,
+        first,
+        prod_target,
+        Mode::TestOriginal,
+        journal,
+    )?
+    else {
+        bail!("original build rejected")
+    };
+    for original in [&strict_binary, &binary] {
+        checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
+            .map_err(anyhow::Error::msg)?;
+    }
+    let strict_names = listing(&strict_binary)?;
+    let capped_names = listing(&binary)?;
+    let mut all = BTreeSet::new();
+    let mut externals: BTreeMap<String, ExternalBaseline> = BTreeMap::new();
+    let mut scopes = Vec::new();
+    for item in items {
+        equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
+        let (unit, unit_target) = resolve_baseline_suite(
+            cargo,
+            campaign,
+            item,
+            &strict_names,
+            &capped_names,
+            &item.unit_prefixes,
+            "tests",
+            item.external_unit_target.as_deref(),
+            &mut externals,
+            &mut all,
+            journal,
+        )?;
+        let (property, property_target) = resolve_baseline_suite(
+            cargo,
+            campaign,
+            item,
+            &strict_names,
+            &capped_names,
+            &item.property_prefixes,
+            "proptests",
+            item.external_property_target.as_deref(),
+            &mut externals,
+            &mut all,
+            journal,
+        )?;
+        if unit_target == property_target {
+            ensure!(
+                unit.is_disjoint(&property),
+                "unit and property scopes overlapped"
+            );
+        }
+        scopes.push((
+            &item.candidate.id,
+            Names {
+                unit,
+                property,
+                unit_target,
+                property_target,
+            },
+        ));
+    }
+    for (bin, tests) in iter::once((&binary, &all)).chain(
+        externals
+            .values()
+            .map(|entry| (&entry.binary, &entry.tests)),
+    ) {
+        baseline_tests(bin, tests)?;
+        journal.record(
+            "baseline_tests_passed",
+            None,
+            &json!({"package":first.candidate.package ,"artifact":bin.path,"tests":tests}),
+        )?;
+    }
+    for (id, scope) in scopes {
+        fs::write(
+            campaign.output.join(format!("{id}.scope.json")),
+            serde_json::to_vec(&scope)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Run the union of selected original tests per Cargo target and persist each scope.
@@ -660,50 +996,7 @@ fn baseline(
             .push(item);
     }
     for items in targets.into_values() {
-        let first = items
-            .first()
-            .copied()
-            .context("empty selected Cargo target")?;
-        let Build::Ready(strict_binary) =
-            build(&campaign.root, cargo, first, Mode::StrictOriginal, journal)?
-        else {
-            bail!("strict original build rejected");
-        };
-        let Build::Ready(binary) =
-            build(&campaign.root, cargo, first, Mode::TestOriginal, journal)?
-        else {
-            bail!("original build rejected")
-        };
-        for original in [&strict_binary, &binary] {
-            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
-                .map_err(anyhow::Error::msg)?;
-        }
-        let strict_names = listing(&strict_binary)?;
-        let capped_names = listing(&binary)?;
-        let mut all = BTreeSet::new();
-        let mut scopes = Vec::new();
-        for item in items {
-            equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
-            let scope = names(&capped_names, item)?;
-            ensure!(
-                scope == names(&strict_names, item)?,
-                "root lint cap changed the original test inventory"
-            );
-            all.extend(scope.unit.iter().chain(&scope.property).cloned());
-            scopes.push((&item.candidate.id, scope));
-        }
-        baseline_tests(&binary, &all)?;
-        journal.record(
-            "baseline_tests_passed",
-            None,
-            &json!({"package":first.candidate.package ,"artifact":binary.path,"tests":all}),
-        )?;
-        for (id, scope) in scopes {
-            fs::write(
-                campaign.output.join(format!("{id}.scope.json")),
-                serde_json::to_vec(&scope)?,
-            )?;
-        }
+        baseline_target_group(cargo, campaign, &items, journal)?;
     }
     Ok(())
 }
@@ -829,6 +1122,8 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 original: "a".into(),
                 replacement: "b".into(),
             },
+            external_property_target: None,
+            external_unit_target: None,
             target_name: "chosen".into(),
             target_kind: super::TargetKind::Cdylib,
             unit_prefixes: vec![format!("tests::{owner}::")],
@@ -1183,6 +1478,98 @@ cat artifacts
                 .contains("rustc could not report library directories")
         );
     }
+
+    /// Exercise real Cargo builds and mutant execution against standalone external `tests/unit`
+    /// and `tests/property` binaries when `src/` contains zero `#[cfg(test)]` modules.
+    pub(super) fn external_blackbox_scenario() {
+        use crate::checkout::GitTreeId;
+        use crate::workspace::SourcePath;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::create_dir_all(root.join("tests/unit")).expect("tests/unit");
+        fs::create_dir_all(root.join("tests/property")).expect("tests/property");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"ext_mut\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            root.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"ext_mut\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.lock");
+        fs::write(root.join("src/lib.rs"), "pub mod ops;\n").expect("src/lib.rs");
+        let original_src = "pub fn is_pos(x: i32) -> bool { x > 0 }\n";
+        fs::write(root.join("src/ops.rs"), original_src).expect("src/ops.rs");
+        fs::write(root.join("tests/unit/main.rs"), "mod ops;\n").expect("tests/unit/main.rs");
+        fs::write(
+            root.join("tests/unit/ops.rs"),
+            "mod is_pos { #[test] fn boundary() { assert!(!ext_mut::ops::is_pos(0)); assert!(ext_mut::ops::is_pos(1)); } }\n",
+        )
+        .expect("tests/unit/ops.rs");
+        fs::write(root.join("tests/property/main.rs"), "mod ops;\n")
+            .expect("tests/property/main.rs");
+        fs::write(
+            root.join("tests/property/ops.rs"),
+            "mod is_pos { #[test] fn prop_boundary() { assert!(!ext_mut::ops::is_pos(0)); assert!(ext_mut::ops::is_pos(2)); } }\n",
+        )
+        .expect("tests/property/ops.rs");
+
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        let tree = GitTreeId::try_new(git(&root, &["write-tree"])).expect("tree ID");
+        let start = original_src.find('>').expect("operator");
+        let end = start.checked_add(1).expect("operator end");
+        let item = Challenge {
+            candidate: Candidate {
+                id: MutantId::try_new("ext-1".to_owned()).expect("mutant ID"),
+                campaign: MutationCampaign::Rust,
+                package: "ext_mut".into(),
+                file: SourcePath::try_new("src/ops.rs".to_owned()).expect("path"),
+                function: Some("ops::is_pos".into()),
+                start,
+                end,
+                original: ">".into(),
+                replacement: ">=".into(),
+            },
+            external_property_target: Some("property".into()),
+            external_unit_target: Some("unit".into()),
+            target_kind: super::TargetKind::Lib,
+            target_name: "ext_mut".into(),
+            unit_prefixes: vec!["ops::tests::is_pos::".into()],
+            property_prefixes: vec!["ops::proptests::is_pos::".into()],
+            verus_verified: false,
+        };
+        let out = root.join("run-ext");
+        fs::create_dir_all(&out).expect("run dir");
+        let journal = Journal::create(&out, tree.as_inner()).expect("journal");
+        let campaign = Campaign {
+            root: root.clone(),
+            tree,
+            output: out.clone(),
+            selected: vec![item.clone()],
+        };
+        let cargo = Path::new("cargo");
+        check(cargo, &campaign, &[&item], None, &journal).expect("external baseline");
+
+        // Apply mutant (`>` => `>=`) and confirm both external suites kill it independently.
+        fs::write(
+            root.join("src/ops.rs"),
+            "pub fn is_pos(x: i32) -> bool { x >= 0 }\n",
+        )
+        .expect("mutated source");
+        check(cargo, &campaign, &[&item], Some(&item), &journal).expect("external mutant check");
+        let recorded: Observation = serde_json::from_slice(
+            &fs::read(out.join("ext-1.json")).expect("recorded observation"),
+        )
+        .expect("parse observation");
+        assert_eq!(
+            recorded.evidence,
+            CheckEvidence::Suites(super::UnitOutcome::Killed, super::PropertyOutcome::Killed)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1193,6 +1580,11 @@ mod tests {
         #[test]
         fn independent_results() {
             super::super::test_support::scenario("positive");
+        }
+
+        #[test]
+        fn independent_results_from_external_test_targets() {
+            super::super::test_support::external_blackbox_scenario();
         }
     }
     mod package_id {

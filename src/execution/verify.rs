@@ -442,6 +442,8 @@ mod test_support {
                 original: "0".into(),
                 replacement: "1".into(),
             },
+            external_property_target: None,
+            external_unit_target: None,
             target_kind: super::TargetKind::Lib,
             target_name: "subject".into(),
             unit_prefixes: Vec::new(),

@@ -59,6 +59,12 @@ pub struct Candidate {
 pub struct Challenge {
     /// The exact substitution selected for execution.
     pub candidate: Candidate,
+    /// Optional external `[[test]]` target supplying black-box property tests.
+    #[serde(default)]
+    pub external_property_target: Option<String>,
+    /// Optional external `[[test]]` target supplying black-box unit tests.
+    #[serde(default)]
+    pub external_unit_target: Option<String>,
     /// Fully qualified property test module prefixes.
     pub property_prefixes: Vec<String>,
     /// Cargo target kind supplied by selection.

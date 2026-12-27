@@ -890,9 +890,17 @@ fn add_owner(
 
 impl Owner {
     /// Compile the suites for this candidate with the selected Cargo target.
-    fn challenge(&self, candidate: &Candidate, verus_verified: bool) -> Challenge {
+    fn challenge(
+        &self,
+        candidate: &Candidate,
+        verus_verified: bool,
+        external: &ExternalTestTargets,
+    ) -> Challenge {
+        let is_lib = self.target.kind != TargetKind::Bin;
         Challenge {
             candidate: candidate.clone(),
+            external_property_target: is_lib.then(|| external.property.clone()).flatten(),
+            external_unit_target: is_lib.then(|| external.unit.clone()).flatten(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
             unit_prefixes: self.function.unit_prefixes.clone(),
@@ -969,6 +977,11 @@ fn challenges(
     for owner in &scope.owners {
         let function = &owner.function;
         let verus_verified = function.verus && package_verifies(project, &owner.target.package)?;
+        let external = if owner.target.kind == TargetKind::Bin {
+            ExternalTestTargets::default()
+        } else {
+            adapter(external_test_targets(project, &owner.target.package))?
+        };
         let campaign = if function.verus {
             MutationCampaign::Exec
         } else {
@@ -985,7 +998,7 @@ fn challenges(
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
-                challenge: owner.challenge(candidate, verus_verified),
+                challenge: owner.challenge(candidate, verus_verified, &external),
                 function: function.identity.clone(),
                 requires_lint: false,
             };
@@ -1087,13 +1100,18 @@ fn include_policy(
                 let owner = policy_owner(checkout, project, candidate)?;
                 let verus_verified =
                     owner.function.verus && package_verifies(project, &owner.target.package)?;
+                let external = if owner.target.kind == TargetKind::Bin {
+                    ExternalTestTargets::default()
+                } else {
+                    adapter(external_test_targets(project, &owner.target.package))?
+                };
                 let description = owner.describe();
                 let functions = scope.as_array_mut().context("invalid scope")?;
                 if !functions.contains(&description) {
                     functions.push(description);
                 }
                 entry.insert(Planned {
-                    challenge: owner.challenge(candidate, verus_verified),
+                    challenge: owner.challenge(candidate, verus_verified, &external),
                     function: owner.function.identity,
                     requires_lint: claim.expects_lint,
                 });

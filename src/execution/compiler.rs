@@ -276,6 +276,8 @@ mod test_support {
                 original: "prior".into(),
                 replacement: "x".repeat(usize::from(length)),
             },
+            external_property_target: None,
+            external_unit_target: None,
             target_kind: TargetKind::Lib,
             target_name: "member".into(),
             unit_prefixes: Vec::new(),

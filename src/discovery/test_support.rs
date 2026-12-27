@@ -77,6 +77,8 @@ pub(crate) fn challenge(name: &str) -> Challenge {
             original: ">".into(),
             replacement: ">=".into(),
         },
+        external_property_target: None,
+        external_unit_target: None,
         target_name: "demo".into(),
         target_kind: TargetKind::Lib,
         unit_prefixes: Vec::new(),
