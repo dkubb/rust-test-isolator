@@ -1497,14 +1497,23 @@ pub(super) fn skips_non_production_diff_files() -> Result<()> {
         );
     }
 
-    // Commit everything, then edit only non-production files: diff run passes cleanly.
+    // Commit everything, then edit only non-production files: diff run passes cleanly,
+    // and checking an earlier commit ignores nominal drift in skipped non-production files.
     command(&root, "git", &["add", "."])?;
     commit(&root, "mixed commit")?;
     fs::write(
         root.join("tests/integration/scenario.rs"),
-        "#[test] fn end_to_end_v2() {}\n",
+        "pub struct DriftedNonProd;\n#[test] fn end_to_end_v2() {}\n",
     )?;
     fs::write(root.join("docs/notes.md"), "# Updated Notes\n")?;
+    let historical_with_non_prod_drift = run(Some("HEAD"), Ok(root.clone()), &tools);
+    ensure!(
+        historical_with_non_prod_drift["status"] == "passed"
+            && historical_with_non_prod_drift["scope"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1 && rows[0]["function"] == "parse"),
+        "{historical_with_non_prod_drift}"
+    );
     let non_prod_only = run(None, Ok(root.clone()), &tools);
     ensure!(
         non_prod_only["status"] == "passed"

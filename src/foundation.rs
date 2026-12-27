@@ -249,7 +249,7 @@ impl PreviousDeclarations {
         for item in items {
             if let Some(wrapper) = verus_macro(&item) {
                 let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| format!("Verus macro parse failed: {err}"))?;
                 self.collect(inner.items, true)?;
             } else {
                 let ordered_name = match &item {
@@ -926,7 +926,7 @@ fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
             }
             if let Some(wrapper) = verus_macro(&item) {
                 let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| format!("Verus macro parse failed: {err}"))?;
                 remaining.push((scope.clone(), inner.items));
             } else {
                 let (name, namespace) = match item {
@@ -1152,8 +1152,8 @@ fn residual(
     );
     for item in &file.items {
         if let Some(wrapper) = verus_macro(item) {
-            let inner =
-                verus_syn::parse2::<File>(wrapper.tokens.clone()).map_err(|err| err.to_string())?;
+            let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
+                .map_err(|err| format!("Verus macro parse failed: {err}"))?;
             let nested = residual(&inner, previous, routing, true, mounted)?;
             if !nested.is_empty() {
                 retained.push(format!("verus!{nested:?}"));

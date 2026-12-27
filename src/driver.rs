@@ -481,7 +481,10 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
         )
     })?;
     ensure!(
-        adapter(selection::same_nominal_names(original, working))?,
+        adapter(selection::same_nominal_names(original, working)).with_context(|| format!(
+            "failed to compare nominal bindings in {}",
+            change.path.display()
+        ))?,
         "selected nominal type names differ in the working tree at {}",
         change.path.display()
     );
@@ -673,11 +676,15 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             classify_non_rust_change(path, before, after, &mut declarations, &mut skipped)?;
             continue;
         }
-        let after = checked_rust_source(change)?;
-        let Some(target) = resolve_rust_target(root, path, comparison, project, &mut skipped)?
-        else {
-            continue;
+        let target = match resolve_rust_target(root, path, comparison, project, &mut skipped) {
+            Ok(Some(target)) => target,
+            Ok(None) => continue,
+            Err(target_error) => {
+                let _checked = checked_rust_source(change)?;
+                return Err(target_error);
+            }
         };
+        let after = checked_rust_source(change)?;
         let result = adapter(selection::select_source(
             root,
             path,
