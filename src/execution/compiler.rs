@@ -37,6 +37,14 @@ fn diagnostic_file(root: &Path, package: &Path, selected: &Path, spelling: &str)
             .is_ok_and(|resolved| resolved == selected)
 }
 
+/// Whether a compiler error code or uncoded syntax message is directly attributable on a primary span.
+fn is_direct_rejection_message(code: Option<&str>, description: &str) -> bool {
+    code.is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
+        || (code.is_none()
+            && (description.starts_with("cannot find macro ")
+                || description.contains("operators are not supported in let chain conditions")))
+}
+
 /// Collect type errors only when every compiler error points at the inserted expression.
 pub(super) fn type_rejection(
     root: &Path,
@@ -96,9 +104,7 @@ pub(super) fn type_rejection(
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
                 .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()));
-        let direct_span_rejection = (code
-            .is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
-            || (code.is_none() && description.starts_with("cannot find macro ")))
+        let direct_span_rejection = is_direct_rejection_message(code, description)
             && message
                 .get("spans")
                 .and_then(Value::as_array)
@@ -363,6 +369,13 @@ mod test_support {
             assert!(rejected(&[variant.clone()]), "{code}");
             assert!(rejected(&[record.clone(), variant]), "{code}");
         }
+        let mut let_chain = record;
+        let_chain["message"]["code"] = Value::Null;
+        let_chain["message"]["message"] =
+            json!("`||` operators are not supported in let chain conditions");
+        assert!(rejected(&[let_chain.clone()]));
+        let_chain["message"]["spans"][0]["file_name"] = json!("src/other.rs");
+        assert!(!rejected(&[let_chain]));
     }
 
     /// Exercise `has_type_rejection_line` across all supported codes and rejected shapes.
