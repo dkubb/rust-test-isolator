@@ -16,7 +16,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use quote::ToTokens as _;
 use std::path::Path;
 use verus_syn::{
-    Attribute, Expr, File, Item, Lit, Meta, Token, punctuated::Punctuated, visit::Visit,
+    Attribute, Expr, File, Item, Lit, Meta, Token, punctuated::Punctuated, spanned::Spanned as _,
+    visit::Visit,
 };
 
 /// Imported origin of bare `verus!` in the current module scope.
@@ -1124,21 +1125,173 @@ fn preserves_order(original: &verus_syn::ItemEnum, current: &verus_syn::ItemEnum
         })
 }
 
-/// Retain unsupported items in source order and consume each previous item only once.
+/// Summarize a single residual syntax item with its kind, identifier, and 1-based line number.
+#[expect(
+    clippy::pattern_type_mismatch,
+    clippy::wildcard_enum_match_arm,
+    reason = "match borrowed syntax items to render concise diagnostic labels"
+)]
+fn residual_item_label(item: &Item) -> String {
+    let line = item.span().start().line;
+    let summary = match item {
+        Item::Fn(function) => format!("fn {}", function.sig.ident),
+        Item::Struct(declared) => format!("struct {}", declared.ident),
+        Item::Enum(declared) => format!("enum {}", declared.ident),
+        Item::Type(alias) => format!("type {}", alias.ident),
+        Item::Const(constant) => format!("const {}", constant.ident),
+        Item::Static(declared) => format!("static {}", declared.ident),
+        Item::Mod(module) => format!("mod {}", module.ident),
+        Item::Trait(declared) => format!("trait {}", declared.ident),
+        Item::Impl(block) => format!("impl {}", block.self_ty.to_token_stream()),
+        Item::Use(_) => "use".to_owned(),
+        Item::Macro(mac) => mac.ident.as_ref().map_or_else(
+            || format!("{}!", mac.mac.path.to_token_stream()),
+            |ident| format!("macro_rules! {ident}"),
+        ),
+        Item::ExternCrate(declared) => format!("extern crate {}", declared.ident),
+        Item::Union(declared) => format!("union {}", declared.ident),
+        Item::ForeignMod(_) => "extern block".to_owned(),
+        _ => "item".to_owned(),
+    };
+    format!("{summary} (line {line})")
+}
+
+/// Summarize the mismatched residual entries between the prior and current snapshots.
+fn summarize_residual_diff(original: &[(String, String)], current: &[(String, String)]) -> String {
+    const LIMIT: usize = 5;
+    let mut remaining_prior: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in original {
+        let count = remaining_prior.entry(entry.0.as_str()).or_insert(0);
+        *count = count.wrapping_add(1);
+    }
+    let mut remaining_current: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in current {
+        let count = remaining_current.entry(entry.0.as_str()).or_insert(0);
+        *count = count.wrapping_add(1);
+    }
+    let mut details = Vec::new();
+    for entry in current {
+        if let Some(count) = remaining_prior.get_mut(entry.0.as_str())
+            && let Some(next) = count.checked_sub(1)
+        {
+            *count = next;
+            continue;
+        }
+        details.push(entry.1.clone());
+    }
+    for entry in original {
+        if let Some(count) = remaining_current.get_mut(entry.0.as_str())
+            && let Some(next) = count.checked_sub(1)
+        {
+            *count = next;
+            continue;
+        }
+        details.push(format!("removed {}", entry.1));
+    }
+    if details.is_empty() {
+        return "reordered declarations".to_owned();
+    }
+    let total = details.len();
+    let shown: Vec<&str> = details.iter().take(LIMIT).map(String::as_str).collect();
+    total
+        .checked_sub(LIMIT)
+        .filter(|&count| count > 0)
+        .map_or_else(
+            || shown.join(", "),
+            |extra| format!("{} (+{extra} more)", shown.join(", ")),
+        )
+}
+
+/// Format a retained file-level inner attribute as a token key and human-readable label.
+fn residual_file_attr(attr: &Attribute) -> (String, String) {
+    (
+        attr.to_token_stream().to_string(),
+        format!(
+            "#![{}] (line {})",
+            attr.path().to_token_stream(),
+            attr.span().start().line
+        ),
+    )
+}
+
+/// Collapse retained items inside a `verus!` wrapper into one residual token/label pair.
+fn residual_verus_entry(nested: &[(String, String)]) -> (String, String) {
+    let nested_tokens: Vec<&str> = nested.iter().map(|entry| entry.0.as_str()).collect();
+    let nested_labels: Vec<&str> = nested.iter().map(|entry| entry.1.as_str()).collect();
+    (
+        format!("verus!{nested_tokens:?}"),
+        format!("verus! {{ {} }}", nested_labels.join(", ")),
+    )
+}
+
+/// Reject Serde naming, derived-order, or implicit-discriminant drift against prior declarations.
 #[expect(
     clippy::pattern_type_mismatch,
     clippy::wildcard_enum_match_arm,
     reason = "compare only borrowed nominal declarations with their recorded ordering"
 )]
+fn check_prior_invariants(item: &Item, previous: &PreviousDeclarations) -> Result<(), String> {
+    use verus_syn::ext::IdentExt as _;
+    if let Some((name, _)) = serde_names(item).filter(|(name, current)| {
+        previous
+            .serde_names
+            .get(name)
+            .is_some_and(|prior_rules| prior_rules != current)
+    }) {
+        return Err(format!("Serde naming rules changed for {name}"));
+    }
+    let changed_order = match item {
+        Item::Enum(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
+            Some(Item::Enum(original)) if !preserves_order(original, current) => {
+                Some(("enum", &current.ident))
+            }
+            Some(Item::Struct(_)) => Some(("enum", &current.ident)),
+            _ => None,
+        },
+        Item::Struct(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
+            Some(Item::Struct(original))
+                if !preserves_parameters(&original.generics, &current.generics)
+                    || !preserves_fields(&original.fields, &current.fields) =>
+            {
+                Some(("struct", &current.ident))
+            }
+            Some(Item::Enum(_)) => Some(("struct", &current.ident)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((kind, name)) = changed_order {
+        return Err(format!("derived ordering changed for {kind} {name}"));
+    }
+    if let Some(name) = ordinal_entry(item).and_then(|(name, positions)| {
+        previous
+            .ordinals
+            .get(&name)
+            .is_some_and(|prior| {
+                positions.iter().any(|(variant, position)| {
+                    prior.get(variant).is_some_and(|old| old != position)
+                })
+            })
+            .then_some(name)
+    }) {
+        return Err(format!("implicit discriminant changed for enum {name}"));
+    }
+    Ok(())
+}
+
+/// Retain unsupported items in source order and consume each previous item only once.
 fn residual(
     file: &File,
     previous: &mut PreviousDeclarations,
     routing: Option<&Routing<'_>>,
     verus: bool,
     mounted: &mut bool,
-) -> Result<Vec<String>, String> {
-    use verus_syn::ext::IdentExt as _;
-    let mut retained: Vec<String> = file.shebang.iter().cloned().collect();
+) -> Result<Vec<(String, String)>, String> {
+    let mut retained: Vec<(String, String)> = file
+        .shebang
+        .iter()
+        .map(|shebang| (shebang.clone(), "shebang".to_owned()))
+        .collect();
     retained.extend(
         file.attrs
             .iter()
@@ -1148,7 +1301,7 @@ fn residual(
                         && routing.is_some_and(|scope| scope.new_executables)
                         && (test_module_lint(attr) || new_file_style_lint(attr))))
             })
-            .map(|attr| attr.to_token_stream().to_string()),
+            .map(residual_file_attr),
     );
     for item in &file.items {
         if let Some(wrapper) = verus_macro(item) {
@@ -1156,56 +1309,11 @@ fn residual(
                 .map_err(|err| format!("Verus macro parse failed: {err}"))?;
             let nested = residual(&inner, previous, routing, true, mounted)?;
             if !nested.is_empty() {
-                retained.push(format!("verus!{nested:?}"));
+                retained.push(residual_verus_entry(&nested));
             }
             continue;
         }
-        if let Some((name, _)) = serde_names(item).filter(|(name, current)| {
-            previous
-                .serde_names
-                .get(name)
-                .is_some_and(|prior_rules| prior_rules != current)
-        }) {
-            return Err(format!("Serde naming rules changed for {name}"));
-        }
-        let changed_order = match item {
-            Item::Enum(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
-                Some(Item::Enum(original)) if !preserves_order(original, current) => {
-                    Some(("enum", &current.ident))
-                }
-                Some(Item::Struct(_)) => Some(("enum", &current.ident)),
-                _ => None,
-            },
-            Item::Struct(current) => match previous.ordered.get(&current.ident.unraw().to_string())
-            {
-                Some(Item::Struct(original))
-                    if !preserves_parameters(&original.generics, &current.generics)
-                        || !preserves_fields(&original.fields, &current.fields) =>
-                {
-                    Some(("struct", &current.ident))
-                }
-                Some(Item::Enum(_)) => Some(("struct", &current.ident)),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((kind, name)) = changed_order {
-            return Err(format!("derived ordering changed for {kind} {name}"));
-        }
-        let shifted = ordinal_entry(item).and_then(|(name, positions)| {
-            previous
-                .ordinals
-                .get(&name)
-                .is_some_and(|prior| {
-                    positions.iter().any(|(variant, position)| {
-                        prior.get(variant).is_some_and(|old| old != position)
-                    })
-                })
-                .then_some(name)
-        });
-        if let Some(name) = shifted {
-            return Err(format!("implicit discriminant changed for enum {name}"));
-        }
+        check_prior_invariants(item, previous)?;
         if verus && proxy(item) {
             continue;
         }
@@ -1235,7 +1343,7 @@ fn residual(
                 continue;
             }
         }
-        retained.push(tokens);
+        retained.push((tokens, residual_item_label(item)));
     }
     Ok(retained)
 }
@@ -1498,11 +1606,16 @@ pub(crate) fn classify_source(
     previous.collect(old.items, false)?;
     let mut mounted = false;
     let current = residual(&new, &mut previous, Some(&routing), false, &mut mounted)?;
-    if original == current {
+    if original
+        .iter()
+        .map(|entry| &entry.0)
+        .eq(current.iter().map(|entry| &entry.0))
+    {
         Ok(mounted)
     } else {
+        let details = summarize_residual_diff(&original, &current);
         Err(format!(
-            "unsupported changed declaration or unowned executable in {}",
+            "unsupported changed declaration or unowned executable in {}: {details}",
             path.display()
         ))
     }
@@ -4090,7 +4203,7 @@ mod test_support {
             );
         }
         let expected_err = Err(format!(
-            "unsupported changed declaration or unowned executable in {}",
+            "unsupported changed declaration or unowned executable in {}: mod {ident} (line 1)",
             router.display()
         ));
         assert_eq!(
@@ -4132,7 +4245,11 @@ mod test_support {
             ),
             Ok(false)
         );
-        for executable_only in ["use other::x;", "const LIMIT: u8 = 1;", "impl Marker {}"] {
+        for (executable_only, detail) in [
+            ("use other::x;", "use (line 1)"),
+            ("const LIMIT: u8 = 1;", "const LIMIT (line 1)"),
+            ("impl Marker {}", "impl Marker (line 1)"),
+        ] {
             assert_eq!(
                 super::classify_source(
                     router,
@@ -4144,7 +4261,10 @@ mod test_support {
                     false,
                     false
                 ),
-                expected_err,
+                Err(format!(
+                    "unsupported changed declaration or unowned executable in {}: {detail}",
+                    router.display()
+                )),
                 "{executable_only}"
             );
         }

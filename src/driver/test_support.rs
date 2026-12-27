@@ -1293,7 +1293,7 @@ fn check_verified_declarations(
             );
         } else {
             check(&format!(
-                "unsupported changed declaration or unowned executable in {}",
+                "unsupported changed declaration or unowned executable in {}: verus! {{ impl Bounds (line 1) }}",
                 file.display()
             ))?;
         }
@@ -1410,10 +1410,12 @@ pub(super) fn nested_module_routers(name: &str) -> Result<()> {
 
 /// Assert an incomplete declaration diagnostic names the exact failing source file.
 fn rejects_declaration(file: &str, report: &Value) -> Result<()> {
+    let prefix = format!("unsupported changed declaration or unowned executable in {file}: ");
     ensure!(
         report["status"] == "incomplete"
             && report["error"]
-                == format!("unsupported changed declaration or unowned executable in {file}"),
+                .as_str()
+                .is_some_and(|message| message.starts_with(&prefix)),
         "{report}"
     );
     Ok(())
