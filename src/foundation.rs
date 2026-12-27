@@ -51,6 +51,8 @@ type NominalBindings = BTreeMap<(Vec<String>, String), NominalNamespace>;
 /// A declaration is eligible only if its fields contain no executable expression or macro.
 #[derive(Default)]
 struct Declaration {
+    /// Whether pure feature-only `#[cfg(...)]` attributes are admissible on this declaration.
+    allow_feature_cfg: bool,
     /// Whether the declaration contains syntax requiring a separate owner.
     unsupported: bool,
 }
@@ -211,7 +213,8 @@ impl BareVerusImport {
 )]
 impl<'ast> Visit<'ast> for Declaration {
     fn visit_attribute(&mut self, i: &'ast Attribute) {
-        self.unsupported |= !declaration_attribute(i);
+        self.unsupported |=
+            !(declaration_attribute(i) || (self.allow_feature_cfg && feature_cfg_attribute(i)));
     }
 
     fn visit_expr(&mut self, _: &'ast Expr) {
@@ -375,6 +378,45 @@ fn declaration_lint(path: &verus_syn::Path) -> bool {
             | "clippy :: std_instead_of_alloc"
             | "clippy :: std_instead_of_core"
     )
+}
+
+/// Return whether a `cfg(...)` predicate depends solely on explicit Cargo feature flags.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "inspect borrowed cfg predicate syntax"
+)]
+fn feature_cfg_predicate(meta: &Meta) -> bool {
+    match meta {
+        Meta::NameValue(named) => {
+            named.path.is_ident("feature")
+                && matches!(
+                    &named.value,
+                    Expr::Lit(lit) if lit.attrs.is_empty() && matches!(lit.lit, Lit::Str(_))
+                )
+        }
+        Meta::List(list) => {
+            let Ok(parts) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            else {
+                return false;
+            };
+            if list.path.is_ident("not") {
+                parts.len() == 1 && parts.iter().all(feature_cfg_predicate)
+            } else if list.path.is_ident("all") || list.path.is_ident("any") {
+                !parts.is_empty() && parts.iter().all(feature_cfg_predicate)
+            } else {
+                false
+            }
+        }
+        Meta::Path(_) => false,
+    }
+}
+
+/// Return whether an attribute is a pure Cargo feature gate (`#[cfg(feature = "...")]`).
+fn feature_cfg_attribute(attr: &Attribute) -> bool {
+    attr.path().is_ident("cfg")
+        && attr
+            .parse_args::<Meta>()
+            .is_ok_and(|meta| feature_cfg_predicate(&meta))
 }
 
 /// Recognize syntax-only attributes and the built-in derives used on data declarations.
@@ -1337,7 +1379,10 @@ fn residual(
         let new_owned_alias =
             matches!(item, Item::Type(_)) && routing.is_some_and(|scope| scope.new_executables);
         if matches!(item, Item::Enum(_) | Item::Struct(_)) || new_owned_alias {
-            let mut declaration = Declaration::default();
+            let mut declaration = Declaration {
+                allow_feature_cfg: matches!(item, Item::Enum(_) | Item::Struct(_)),
+                unsupported: false,
+            };
             declaration.visit_item(item);
             if !declaration.unsupported {
                 continue;
@@ -4443,18 +4488,42 @@ mod tests {
             mod visit_attribute {
                 #[test]
                 fn rejects_unowned_syntax() {
-                    let text = "#[custom] struct DATA;";
-                    assert!(
-                        super::super::super::super::classify_rust(
-                            std::path::Path::new("src/lib.rs"),
-                            std::path::Path::new("src"),
-                            None,
-                            Some(text),
-                            &[],
-                            false,
-                        )
-                        .is_err()
-                    );
+                    for text in [
+                        "#[custom] struct DATA;",
+                        "#[cfg(any())] struct DATA;",
+                        "#[cfg(test)] struct DATA;",
+                        "#[cfg(custom_flag)] struct DATA;",
+                    ] {
+                        assert!(
+                            super::super::super::super::classify_rust(
+                                std::path::Path::new("src/lib.rs"),
+                                std::path::Path::new("src"),
+                                None,
+                                Some(text),
+                                &[],
+                                false,
+                            )
+                            .is_err(),
+                            "{text}"
+                        );
+                    }
+                    for allowed in [
+                        "struct DATA { #[cfg(feature = \"unicode\")] runs: Option<(char, char)> }",
+                        "#[cfg(not(feature = \"verus\"))] struct DATA(u8);",
+                    ] {
+                        assert_eq!(
+                            super::super::super::super::classify_rust(
+                                std::path::Path::new("src/lib.rs"),
+                                std::path::Path::new("src"),
+                                None,
+                                Some(allowed),
+                                &[],
+                                false,
+                            ),
+                            Ok(()),
+                            "{allowed}"
+                        );
+                    }
                 }
             }
             /// Rejection is observable through the owner classifier.
