@@ -82,7 +82,8 @@ impl Binary {
         let mut command = Command::new(&self.path);
         command
             .current_dir(&self.package)
-            .env(DYNAMIC_LIBRARY_PATH, &self.library_path);
+            .env(DYNAMIC_LIBRARY_PATH, &self.library_path)
+            .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1");
         command
     }
 }
@@ -722,6 +723,7 @@ mod test_support {
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
     const LIBTEST: &str = r#"#!/bin/sh
 set -eu
+test "${PROPTEST_DISABLE_FAILURE_PERSISTENCE:-}" = 1 || exit 85
 if test "$1" = --list; then cat names; exit; fi
 mode=$(cat mode)
 case "$mode:$*" in noisy*:*--show-output*) ;; noisy*) exit 83 ;; esac

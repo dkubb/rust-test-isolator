@@ -253,6 +253,7 @@ fn list_instrumented_tests(
         .current_dir(package_dir)
         .env(DYNAMIC_LIBRARY_PATH, library_path)
         .env("LLVM_PROFILE_FILE", "/dev/null")
+        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
         .args(["--list", "--format", "terse"])
         .output()?;
     ensure!(
@@ -432,6 +433,7 @@ fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Pa
         .current_dir(&binary.package_dir)
         .env(DYNAMIC_LIBRARY_PATH, &binary.library_path)
         .env("LLVM_PROFILE_FILE", profraw)
+        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "1")
         .args(["--exact", "--test-threads=1"])
         .args(tests)
         .output()?;
