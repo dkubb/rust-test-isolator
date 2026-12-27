@@ -61,13 +61,14 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
+                "Usage: rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--coverage] [--mutate] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--coverage] [--mutate] --all-functions\n       rti --capture-parent\nWith no revision, check HEAD against the working source."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
     let mut json = false;
+    let mut verbose = false;
     let mut coverage = false;
     let mut mutate_flag = false;
     let mut selection = None;
@@ -77,6 +78,10 @@ pub(super) fn invoke(
             "--json" => {
                 ensure!(!json, "duplicate --json");
                 json = true;
+            }
+            "--verbose" => {
+                ensure!(!verbose, "duplicate --verbose");
+                verbose = true;
             }
             "--coverage" => {
                 ensure!(!coverage, "duplicate --coverage");
@@ -89,7 +94,7 @@ pub(super) fn invoke(
             "--all-functions" => {
                 ensure!(
                     selection.is_none(),
-                    "expected rti [--json] [--coverage] [--mutate] [COMMIT | A..B], --function FILE QUALIFIED_NAME, or --all-functions"
+                    "expected rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
                 );
                 selection = Some(Request::AllFunctions);
             }
@@ -109,7 +114,7 @@ pub(super) fn invoke(
                 ensure!(!reference.is_empty(), "empty Git reference");
                 ensure!(
                     !reference.starts_with('-') && selection.is_none(),
-                    "expected rti [--json] [--coverage] [--mutate] [COMMIT | A..B], --function FILE QUALIFIED_NAME, or --all-functions"
+                    "expected rti [--json] [--verbose] [--coverage] [--mutate] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
                 );
                 selection = Some(Request::Diff(Some(reference)));
             }
@@ -124,7 +129,7 @@ pub(super) fn invoke(
         serde_json::to_writer(&mut *out, &report)?;
         writeln!(out)?;
     } else {
-        write_summary(out, &report)?;
+        write_summary(out, &report, verbose)?;
     }
     Ok(match report.get("status").and_then(Value::as_str) {
         Some("passed") => ExitCode::SUCCESS,
@@ -134,7 +139,7 @@ pub(super) fn invoke(
 }
 
 /// Show the caller the selected source, survivors, and full event log.
-fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
+fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io::Result<()> {
     writeln!(
         out,
         "RTI {} for {} (working tree {})",
@@ -144,6 +149,16 @@ fn write_summary(out: &mut impl io::Write, report: &Value) -> io::Result<()> {
     )?;
     if let Some(message) = report["error"].as_str() {
         writeln!(out, "{message}")?;
+    }
+    if verbose && let Some(rows) = report["skipped"].as_array() {
+        for row in rows {
+            writeln!(
+                out,
+                "skipped {} ({})",
+                row["path"].as_str().unwrap_or("unknown"),
+                row["reason"].as_str().unwrap_or("skipped"),
+            )?;
+        }
     }
     if let Some(rows) = report["coverage"].as_array() {
         for row in rows {
@@ -309,6 +324,7 @@ mod test_support {
             vec!["--all-functions", "--function", file, identity],
             vec!["--coverage", "--coverage", "--all-functions"],
             vec!["--mutate", "--mutate", "--all-functions"],
+            vec!["--verbose", "--verbose", "--all-functions"],
         ] {
             let invalid = request(&args, &report);
             let _rejected = invalid.code.expect_err("invalid explicit scope");
@@ -458,6 +474,20 @@ mod tests {
             assert_eq!(
                 human.output,
                 "RTI passed for fixture (working tree abc)\ndiagnostic\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] uncovered (clients=0, combined=false)\nm f open 42\nEvents: journal\n"
+            );
+
+            let mut with_skipped = sample("passed");
+            let _inserted = with_skipped.as_object_mut().expect("report object").insert(
+                "skipped".to_owned(),
+                serde_json::json!([
+                    {"path": "tests/integration/a.rs", "reason": "non-production Cargo target"}
+                ]),
+            );
+            assert!(!request(&[], &with_skipped).output.contains("skipped "));
+            assert!(
+                request(&["--verbose"], &with_skipped)
+                    .output
+                    .contains("skipped tests/integration/a.rs (non-production Cargo target)\n")
             );
             assert_eq!(
                 request(&[], &sample("incomplete"))
