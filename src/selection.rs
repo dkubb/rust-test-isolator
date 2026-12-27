@@ -446,9 +446,22 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
             })
             .peekable();
         if owners.peek().is_none() {
+            let candidates: Vec<String> = new
+                .functions
+                .values()
+                .filter(|definition| definition.public && definition.module == key.module)
+                .map(|definition| definition.contract.join("::"))
+                .collect();
+            if candidates.is_empty() {
+                return Err(format!(
+                    "changed test module {} has no public owner (no public functions in module)",
+                    key.label()
+                ));
+            }
             return Err(format!(
-                "changed test module {} has no public owner",
-                key.label()
+                "changed test module {} has no public owner (public owners in module: {})",
+                key.label(),
+                candidates.join(", ")
             ));
         }
         selected.extend(owners.map(|(name, _)| name.clone()));
@@ -955,6 +968,23 @@ mod test_support {
                 && missing.contains(&compact)
                 && missing.contains("parser::<Fifo as Ranker>::rank"),
             "{missing}"
+        );
+
+        // A changed test module with no matching owner lists candidate public owners in that module.
+        let before_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn a() {} } }\n";
+        let after_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn b() {} } }\n";
+        let orphan_suite = super::select_source(
+            &root,
+            child,
+            parser,
+            &|path| Ok((path == child).then(|| before_mod.as_bytes().to_vec())),
+            &|path| Ok((path == child).then(|| after_mod.as_bytes().to_vec())),
+            &|path| Ok((path == child).then(|| after_mod.as_bytes().to_vec())),
+        )
+        .expect_err("mismatched test module reports public owner hints");
+        assert!(
+            orphan_suite.contains("has no public owner") && orphan_suite.contains("expected_owner"),
+            "{orphan_suite}"
         );
     }
 
