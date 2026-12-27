@@ -54,10 +54,17 @@ fn main() -> cli::Invocation {
         &args,
         &mut io::stdout(),
         |request, options| {
+            let root = if options.mutate {
+                discovery::preflight()
+                    .map_err(|err| format!("{err:#}"))
+                    .and_then(|_| checkout::root())
+            } else {
+                checkout::root()
+            };
             driver::verify_with_options(
                 request,
                 options,
-                checkout::root(),
+                root,
                 &driver::Verification {
                     inventory: discovery::inventory,
                     foundation: |source, project| {

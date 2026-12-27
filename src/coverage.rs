@@ -316,11 +316,18 @@ fn build_instrumented(
     let output = checkout
         .run(&mut command, &[])
         .map_err(anyhow::Error::msg)?;
-    ensure!(
-        output.status.success(),
-        "instrumented build failed for {package}/{target_name}: {}",
-        diagnostic(&output)
-    );
+    if !output.status.success() {
+        let detail = diagnostic(&output);
+        let hint = if detail.contains("rust-version") || detail.contains("requires rustc") {
+            format!(
+                " (coverage toolchain `{}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)",
+                tools.toolchain.to_string_lossy()
+            )
+        } else {
+            String::new()
+        };
+        anyhow::bail!("instrumented build failed for {package}/{target_name}{hint}: {detail}");
+    }
     let stdout = String::from_utf8(output.stdout)?;
     let records: Vec<Value> = stdout
         .lines()

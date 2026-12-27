@@ -27,8 +27,9 @@ use crate::mutation::Candidate;
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Command, Output};
 
@@ -58,6 +59,62 @@ impl Supervision for Checkout {
     fn invoke_mutator(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
         Self::run(self, command, edits)
     }
+}
+
+/// Check whether a filesystem path is a regular executable file on Unix.
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolve and validate the mutation runner executable before starting coverage or mutation.
+///
+/// # Errors
+/// Returns an actionable diagnostic naming the expected binary and `RTI_MUTANTS` when absent.
+#[inline]
+pub fn preflight_runner(requested: Option<&OsStr>, search_path: Option<&OsStr>) -> Result<PathBuf> {
+    let explicit = requested.is_some();
+    let path = PathBuf::from(requested.unwrap_or_else(|| OsStr::new("cargo-verus-mutants")));
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "RTI_MUTANTS is set to an empty path; point it to the `cargo-verus-mutants` executable or unset it"
+    );
+    if path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        let resolved = absolute(&path)?;
+        ensure!(
+            is_executable_file(&resolved),
+            "mutation runner `{}` (from RTI_MUTANTS) does not exist or is not executable",
+            resolved.display()
+        );
+        return Ok(resolved);
+    }
+    if let Some(paths) = search_path {
+        for dir in env::split_paths(paths) {
+            let candidate = dir.join(&path);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    let source = if explicit { "from RTI_MUTANTS " } else { "" };
+    anyhow::bail!(
+        "mutation runner `{}` ({source}expected on PATH) not found; install `cargo-verus-mutants` or set RTI_MUTANTS to its executable path",
+        path.display()
+    );
+}
+
+/// Validate the configured mutation runner against the current environment.
+///
+/// # Errors
+/// Returns an actionable error if `RTI_MUTANTS` or `cargo-verus-mutants` is missing.
+#[inline]
+pub fn preflight() -> Result<PathBuf> {
+    preflight_runner(
+        env::var_os("RTI_MUTANTS").as_deref(),
+        env::var_os("PATH").as_deref(),
+    )
 }
 
 /// Prepare an invocation against this checkout and configuration.
@@ -233,6 +290,48 @@ mod tests {
             }
         }
     }
+    mod preflight_runner {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture executables must be created cleanly"
+        )]
+        use super::super::preflight_runner;
+        use std::ffi::OsStr;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[test]
+        fn validates_explicit_and_path_executables_with_actionable_errors() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bin = dir.path().join("cargo-verus-mutants");
+            fs::write(&bin, "#!/bin/sh\n").expect("script");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+            assert_eq!(
+                preflight_runner(Some(bin.as_os_str()), None).expect("explicit executable"),
+                bin
+            );
+            assert_eq!(
+                preflight_runner(None, Some(dir.path().as_os_str())).expect("PATH executable"),
+                bin
+            );
+            let missing_path = dir.path().join("missing-runner");
+            let err_explicit = preflight_runner(Some(missing_path.as_os_str()), None)
+                .expect_err("missing explicit runner")
+                .to_string();
+            assert!(err_explicit.contains("RTI_MUTANTS"), "{err_explicit}");
+            let err_default = preflight_runner(None, Some(OsStr::new("")))
+                .expect_err("missing default runner")
+                .to_string();
+            assert!(
+                err_default.contains("cargo-verus-mutants") && err_default.contains("RTI_MUTANTS"),
+                "{err_default}"
+            );
+            let err_empty = preflight_runner(Some(OsStr::new("")), None)
+                .expect_err("empty RTI_MUTANTS")
+                .to_string();
+            assert!(err_empty.contains("RTI_MUTANTS"), "{err_empty}");
+        }
+    }
     mod runner {
         #[test]
         fn preserves_program_and_checkout_arguments() {
@@ -328,6 +427,37 @@ mod proptests {
                     #![proptest_config(super::super::super::super::test_support::cases(3))]
                     #[test] fn child_output(name in "[a-z]{1,6}") {super::super::super::super::test_support::real_checkout(&name);}
                 }
+            }
+        }
+    }
+    mod preflight_runner {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated fixture executable names are valid path components"
+        )]
+        use super::super::preflight_runner;
+        use std::ffi::OsStr;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        proptest::proptest! {
+            #![proptest_config(super::super::test_support::cases(4))]
+            #[test]
+            fn resolves_generated_executable_and_rejects_missing_names(name in "runner_[a-z]{1,8}") {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let bin = dir.path().join(&name);
+                fs::write(&bin, "#!/bin/sh\n").expect("script");
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+                proptest::prop_assert_eq!(
+                    preflight_runner(Some(OsStr::new(&name)), Some(dir.path().as_os_str()))
+                        .expect("found on PATH"),
+                    bin
+                );
+                let missing = format!("{name}_missing");
+                let err = preflight_runner(Some(OsStr::new(&missing)), Some(dir.path().as_os_str()))
+                    .expect_err("missing binary")
+                    .to_string();
+                proptest::prop_assert!(err.contains(&missing) && err.contains("RTI_MUTANTS"));
             }
         }
     }
