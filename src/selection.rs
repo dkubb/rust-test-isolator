@@ -196,23 +196,33 @@ pub(crate) fn all_functions_in_source(
         .collect()
 }
 
-/// Collapse whitespace around non-word punctuation so `Type < R >::f` matches `Type<R>::f`.
+/// Collapse whitespace around non-word punctuation so `Type < R >::f` matches `Type<R>::f`,
+/// while preserving a space before `as` in `<Type<T> as Trait>` spellings.
 fn normalize_identity(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
-    let mut prev_word = false;
-    for ch in raw.trim().chars() {
+    let mut prev_char: Option<char> = None;
+    let chars: Vec<char> = raw.trim().chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
         if ch.is_whitespace() {
             pending_space = true;
             continue;
         }
         let is_word = ch.is_alphanumeric() || ch == '_';
-        if pending_space && prev_word && is_word {
+        let prev_word = prev_char.is_some_and(|prev| prev.is_alphanumeric() || prev == '_');
+        let starts_as_keyword = prev_char == Some('>')
+            && ch == 'a'
+            && index.checked_add(1).and_then(|pos| chars.get(pos)) == Some(&'s')
+            && index
+                .checked_add(2)
+                .and_then(|pos| chars.get(pos))
+                .is_some_and(|after| after.is_whitespace());
+        if pending_space && ((prev_word && is_word) || starts_as_keyword) {
             out.push(' ');
         }
         pending_space = false;
         out.push(ch);
-        prev_word = is_word;
+        prev_char = Some(ch);
     }
     out
 }
@@ -961,6 +971,12 @@ mod test_support {
         )
         .expect("normalized trait impl query");
         assert_eq!(trait_resolved.name, "rank");
+        assert_eq!(
+            super::normalize_identity(
+                "plan_runner::platform::<PlanDirLockGuard < '_ > as Drop>::drop"
+            ),
+            "plan_runner::platform::<PlanDirLockGuard<'_> as Drop>::drop"
+        );
         let missing = named_function(&root, child, parser, "parser::missing", &generic_source)
             .expect_err("unknown function reports available candidates");
         assert!(
