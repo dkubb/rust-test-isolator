@@ -58,13 +58,13 @@ The JSON report records function scope, working tree, optional coverage rows, pe
 
 RTI requires a Unix host. The qualification runs use macOS on Apple silicon.
 
-Use the toolchain in `rust-toolchain.toml` (`1.100.1`). Install Verus `0.2026.12.06.d8ac11a` and put the release directory containing `cargo-verus` and `verus` on your path when verifying Verus crates. RTI uses `cargo-mutants` to discover ordinary Rust substitutions and the pinned `cargo-verus-mutants` runner to apply mutations in place. For `--coverage`, install the pinned nightly toolchain and `llvm-tools-preview`.
+Use the toolchain in `rust-toolchain.toml` (`1.100.1`). Install Verus `0.2026.12.20.7c69201` and put the release directory containing `cargo-verus` and `verus` on your path when verifying Verus crates. RTI uses `cargo-mutants` to discover ordinary Rust substitutions and the pinned `cargo-verus-mutants` runner to apply mutations in place. For `--coverage`, install the pinned nightly toolchain and `llvm-tools-preview`.
 
 ```sh
 rustup toolchain install nightly-2026-12-09 --component llvm-tools-preview
 cargo install --locked --version 27.1.0 cargo-mutants
 cargo install --locked --git https://github.com/dkubb/verus-mutants \
-  --rev df4cddc0361e04a41eb5a7467206c3bccfdc2551 cargo-verus-mutants
+  --rev 443a8eeb4eb89bbc0715e4799b0a341cb3b4da77 cargo-verus-mutants
 ```
 
 Run `cargo install --locked --path .` from the RTI repository to put `rti` on your Cargo binary path. The command looks up `cargo-verus-mutants` on your path (validated during preflight before coverage). Set `RTI_MUTANTS` to its absolute executable path to select a particular installation.
