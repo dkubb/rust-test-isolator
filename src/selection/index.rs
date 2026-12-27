@@ -787,6 +787,24 @@ fn is_location_independent_macro(name: &str) -> bool {
     )
 }
 
+/// Rust keywords that can precede unary `!` on a parenthesized or block expression (`if !(x)`).
+fn is_unary_not_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "await"
+            | "box"
+            | "break"
+            | "else"
+            | "if"
+            | "in"
+            | "let"
+            | "match"
+            | "return"
+            | "while"
+            | "yield"
+    )
+}
+
 /// Classify whether a token stream invokes any macro and whether any macro may inspect file line/column.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -810,8 +828,17 @@ fn classify_macros(stream: proc_macro2::TokenStream) -> (bool, bool) {
                     .is_some()
                     && matches!(tokens.peek(), Some(TokenTree::Group(_))) =>
             {
+                let name = ident.to_string();
+                if is_unary_not_keyword(&name) {
+                    if let Some(TokenTree::Group(group)) = tokens.next() {
+                        let (nested_any, nested_loc) = classify_macros(group.stream());
+                        any_macro |= nested_any;
+                        location_macro |= nested_loc;
+                    }
+                    continue;
+                }
                 any_macro = true;
-                if !is_location_independent_macro(&ident.to_string()) {
+                if !is_location_independent_macro(&name) {
                     location_macro = true;
                 }
                 if let Some(TokenTree::Group(group)) = tokens.next() {
