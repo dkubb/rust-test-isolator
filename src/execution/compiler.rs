@@ -11,12 +11,21 @@ pub(super) const TYPE_REJECTION_CODES: &[&str] = &[
     "E0308", "E0277", "E0599", "E0061", "E0369", "E0600", "E0433",
 ];
 
-/// Check whether raw compiler stderr reports any supported structural rejection error code.
+/// Exact uncoded rustc diagnostic emitted when Rust 2024 rejects `||` inside a let-chain.
+const LET_CHAIN_OR_MESSAGE: &str = "`||` operators are not supported in let chain conditions";
+
+/// Check whether raw compiler stderr reports any supported structural rejection error.
 pub(super) fn has_type_rejection_line(stderr: &str) -> bool {
     stderr.lines().any(|line| {
-        line.strip_prefix("error[")
+        if let Some((code, _)) = line
+            .strip_prefix("error[")
             .and_then(|rest| rest.split_once("]:"))
-            .is_some_and(|(code, _)| TYPE_REJECTION_CODES.contains(&code))
+        {
+            return TYPE_REJECTION_CODES.contains(&code) || code == "E0080";
+        }
+        line.strip_prefix("error: ").is_some_and(|message| {
+            message.starts_with("cannot find macro ") || message == LET_CHAIN_OR_MESSAGE
+        })
     })
 }
 
@@ -42,7 +51,7 @@ fn is_direct_rejection_message(code: Option<&str>, description: &str) -> bool {
     code.is_some_and(|error| TYPE_REJECTION_CODES.contains(&error))
         || (code.is_none()
             && (description.starts_with("cannot find macro ")
-                || description.contains("operators are not supported in let chain conditions")))
+                || description == LET_CHAIN_OR_MESSAGE))
 }
 
 /// Collect type errors only when every compiler error points at the inserted expression.
@@ -392,6 +401,13 @@ mod test_support {
             )));
             assert!(!has_type_rejection_line(&format!("error[{code}] {detail}")));
         }
+        assert!(has_type_rejection_line(&format!("error[E0080]: {detail}")));
+        assert!(has_type_rejection_line(
+            "error: cannot find macro `missing` in this scope"
+        ));
+        assert!(has_type_rejection_line(
+            "error: `||` operators are not supported in let chain conditions"
+        ));
         assert!(!has_type_rejection_line(&format!("error[E0001]: {detail}")));
         assert!(!has_type_rejection_line(detail));
     }
