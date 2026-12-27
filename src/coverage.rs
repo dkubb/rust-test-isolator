@@ -337,6 +337,7 @@ fn build_instrumented(
         .env("RUSTUP_TOOLCHAIN", &tools.toolchain)
         .env("CARGO_TARGET_DIR", cov_target)
         .env("LLVM_PROFILE_FILE", "/dev/null")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env(
             "RUSTFLAGS",
             "-C instrument-coverage -Z coverage-options=branch",
