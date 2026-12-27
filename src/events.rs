@@ -387,6 +387,34 @@ fn check_activity(kind: &str, mutant: Option<&str>, details: &Value) -> io::Resu
     }
 }
 
+/// Validate optional `skipped` diff-filtering entries and report whether any are present.
+#[expect(
+    clippy::single_call_fn,
+    reason = "isolate optional skipped-entry validation from report checking"
+)]
+fn has_valid_skipped(fields: &serde_json::Map<String, Value>) -> io::Result<bool> {
+    let Some(entry) = fields.get("skipped") else {
+        return Ok(false);
+    };
+    let items = entry
+        .as_array()
+        .ok_or_else(|| invalid("skipped must be an array"))?;
+    for item in items {
+        if item
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(|path| path.trim().is_empty())
+            || item
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return Err(invalid("skipped entry requires nonblank path and reason"));
+        }
+    }
+    Ok(!items.is_empty())
+}
+
 /// Validate the source-independent check names shared by receipts and terminal reports.
 fn foundation_checks(value: &Value) -> io::Result<&[Value]> {
     let checks = value
@@ -691,7 +719,8 @@ impl Journal {
             None => None,
         };
         let has_coverage = coverage_rows.is_some_and(|items| !items.is_empty());
-        let mut summary = if rows.is_empty() && checks.is_empty() && !has_coverage {
+        let has_skipped = has_valid_skipped(fields)?;
+        let mut summary = if rows.is_empty() && checks.is_empty() && !has_coverage && !has_skipped {
             EvidenceSummary::Empty
         } else {
             EvidenceSummary::Closed

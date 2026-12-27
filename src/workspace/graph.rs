@@ -469,6 +469,136 @@ pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>,
     Ok(selected)
 }
 
+/// Return normalized workspace-relative manifest paths for every workspace member package.
+fn member_manifest_paths(
+    root: &Path,
+    canonical: &Path,
+    metadata: &Value,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut manifests = BTreeSet::new();
+    for package in workspace_member_packages(metadata)? {
+        let declared = Path::new(field(package, "manifest_path")?);
+        let raw = workspace_relative(root, canonical, declared)?;
+        let normalized = normalize_relative(raw, true, declared)?;
+        manifests.insert(normalized);
+    }
+    Ok(manifests)
+}
+
+/// Whether `path` is a nested `Cargo.toml` belonging to a non-workspace package (for example `xtask/Cargo.toml`).
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver diff-scope filtering"
+)]
+pub(crate) fn is_non_workspace_manifest(
+    root: &Path,
+    path: &Path,
+    metadata: &Value,
+) -> Result<bool, String> {
+    use std::io::ErrorKind;
+    if path.file_name().is_none_or(|name| name != "Cargo.toml") {
+        return Ok(false);
+    }
+    let canonical = match root.canonicalize() {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let raw = workspace_relative(root, &canonical, path)?;
+    let normalized = normalize_relative(raw, true, path)?;
+    if normalized == Path::new("Cargo.toml") {
+        return Ok(false);
+    }
+    let manifests = member_manifest_paths(root, &canonical, metadata)?;
+    if manifests.contains(&normalized) {
+        return Ok(false);
+    }
+    for manifest in &manifests {
+        let pkg_dir = manifest.parent().unwrap_or_else(|| Path::new(""));
+        if !pkg_dir.as_os_str().is_empty() && normalized.starts_with(pkg_dir) {
+            return Ok(false);
+        }
+        if normalized.starts_with(pkg_dir.join("src")) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Classify a Rust source path outside testable production targets as a skippable non-production file.
+///
+/// Returns `Ok(Some(reason))` for integration tests, examples, benchmarks, build scripts, ineligible
+/// targets, or standalone non-workspace Cargo packages. Returns `Ok(None)` for genuinely orphaned
+/// Rust sources inside a workspace member's production tree.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver diff-scope filtering"
+)]
+pub(crate) fn non_production_rust_reason<Read>(
+    root: &Path,
+    path: &Path,
+    metadata: &Value,
+    read: &Read,
+) -> Result<Option<&'static str>, String>
+where
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+{
+    use std::io::ErrorKind;
+    let canonical = match root.canonicalize() {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let raw = workspace_relative(root, &canonical, path)?;
+    let requested = normalize_relative(raw, false, path)?;
+    let manifests = member_manifest_paths(root, &canonical, metadata)?;
+
+    for package in workspace_member_packages(metadata)? {
+        let default_features = default_package_features(package)?;
+        let declared_manifest = Path::new(field(package, "manifest_path")?);
+        let raw_manifest = workspace_relative(root, &canonical, declared_manifest)?;
+        let pkg_manifest = normalize_relative(raw_manifest, true, declared_manifest)?;
+        let pkg_dir = pkg_manifest.parent().unwrap_or_else(|| Path::new(""));
+        let targets = package["targets"]
+            .as_array()
+            .ok_or("invalid Cargo metadata targets")?;
+        for target in targets {
+            let kind = target_kind(target)?;
+            let (_, target_rel) = target_source_path(root, &canonical, target)?;
+            if target_rel == requested {
+                if kind.is_none() {
+                    return Ok(Some("non-production Cargo target"));
+                }
+                if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
+                    return Ok(Some("ineligible Cargo target"));
+                }
+            }
+        }
+        for aux_dir in ["tests", "examples", "benches"] {
+            let candidate = if pkg_dir.as_os_str().is_empty() {
+                PathBuf::from(aux_dir)
+            } else {
+                pkg_dir.join(aux_dir)
+            };
+            if requested.starts_with(&candidate) {
+                return Ok(Some("non-production Cargo target"));
+            }
+        }
+    }
+
+    for ancestor in requested.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let nested_manifest = ancestor.join("Cargo.toml");
+        if !manifests.contains(&nested_manifest) && read(&nested_manifest)?.is_some() {
+            return Ok(Some("non-workspace Cargo package"));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Return normalized workspace-relative root paths of testable library and binary targets in `package`.
 #[expect(
     clippy::redundant_pub_crate,

@@ -1414,3 +1414,124 @@ fn rejects_declaration(file: &str, report: &Value) -> Result<()> {
     );
     Ok(())
 }
+
+/// Skip integration tests, fixtures, docs, and non-workspace packages during diff scoping while
+/// still rejecting orphan files in `src/` and weakened `clippy.toml` rules.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "end-to-end fixture verifies mixed, non-production-only, orphan, and clippy diffs"
+)]
+pub(super) fn skips_non_production_diff_files() -> Result<()> {
+    let tools = Verification {
+        inventory,
+        evaluate,
+        foundation: |_, _| Ok(vec!["cargo check".to_owned()]),
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n/xtask/target/\n")?;
+    fs::write(
+        root.join("clippy.toml"),
+        "disallowed-methods = [\"core::primitive::u8::saturating_add\"]\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn parse(x: u8) -> bool { x < 3 } pub fn other() -> bool { true }\n",
+    )?;
+    fs::write(root.join("expected"), "parse passed")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    // Mixed diff: production change alongside integration test, fixture, docs, and standalone xtask.
+    fs::create_dir_all(root.join("tests/integration"))?;
+    fs::create_dir_all(root.join("tests/fixtures"))?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("xtask/src"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn parse(x: u8) -> bool { x > 3 } pub fn other() -> bool { true }\n",
+    )?;
+    fs::write(
+        root.join("tests/integration/scenario.rs"),
+        "#[test] fn end_to_end() {}\n",
+    )?;
+    fs::write(root.join("tests/fixtures/golden.json"), "{\"ok\":true}\n")?;
+    fs::write(root.join("docs/notes.md"), "# Notes\n")?;
+    fs::write(
+        root.join("xtask/Cargo.toml"),
+        "[package]\nname='xtask'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join("xtask/src/main.rs"), "fn main() {}\n")?;
+
+    let mixed = run(None, Ok(root.clone()), &tools);
+    check_suite_outcome(&mixed, "parse", true)?;
+    let skipped = mixed["skipped"]
+        .as_array()
+        .context("missing skipped entries")?;
+    let skipped_paths: Vec<&str> = skipped
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    for expected_path in [
+        "docs/notes.md",
+        "tests/fixtures/golden.json",
+        "tests/integration/scenario.rs",
+        "xtask/Cargo.toml",
+        "xtask/src/main.rs",
+    ] {
+        ensure!(
+            skipped_paths.contains(&expected_path),
+            "expected {expected_path} in skipped: {mixed}"
+        );
+    }
+
+    // Commit everything, then edit only non-production files: diff run passes cleanly.
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "mixed commit")?;
+    fs::write(
+        root.join("tests/integration/scenario.rs"),
+        "#[test] fn end_to_end_v2() {}\n",
+    )?;
+    fs::write(root.join("docs/notes.md"), "# Updated Notes\n")?;
+    let non_prod_only = run(None, Ok(root.clone()), &tools);
+    ensure!(
+        non_prod_only["status"] == "passed"
+            && non_prod_only["scope"] == json!([])
+            && non_prod_only["skipped"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2),
+        "{non_prod_only}"
+    );
+
+    // An orphan Rust file inside src/ must still fail closed.
+    fs::write(root.join("src/orphan.rs"), "pub fn unused() {}\n")?;
+    let orphan = run(None, Ok(root.clone()), &tools);
+    ensure!(
+        orphan["status"] == "incomplete"
+            && orphan["error"].as_str().is_some_and(
+                |msg| msg.contains("no library or binary declares source src/orphan.rs")
+            ),
+        "{orphan}"
+    );
+    fs::remove_file(root.join("src/orphan.rs"))?;
+
+    // Weakening clippy.toml must still fail closed.
+    fs::write(root.join("clippy.toml"), "disallowed-methods = []\n")?;
+    let weakened_clippy = run(None, Ok(root), &tools);
+    ensure!(
+        weakened_clippy["status"] == "incomplete"
+            && weakened_clippy["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("no qualification")),
+        "{weakened_clippy}"
+    );
+    Ok(())
+}

@@ -30,7 +30,8 @@ use crate::selection::{self, Function, Target};
 use crate::workspace::{
     TargetKind, all_production_targets_at,
     graph::{
-        normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
+        is_non_workspace_manifest, non_production_rust_reason, normalize_relative,
+        testable_target_sources, workspace_member_packages, workspace_relative,
     },
 };
 use crate::{contains_edit, foundation};
@@ -177,6 +178,10 @@ fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
     if superseded {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
+        if let Some(fields) = report.as_object_mut() {
+            let _removed_coverage = fields.remove("coverage");
+            let _removed_skipped = fields.remove("skipped");
+        }
     }
     report["status"] = json!(if superseded {
         "superseded"
@@ -421,12 +426,29 @@ fn verifies_functions(
     package_verifies(project, &target.package)
 }
 
+/// A changed path outside testable workspace production targets that diff scoping skipped cleanly.
+struct SkippedFile {
+    /// Workspace-relative path of the skipped change.
+    path: PathBuf,
+    /// Human-readable classification explaining why RTI skipped this file.
+    reason: &'static str,
+}
+
+impl SkippedFile {
+    /// Render this skipped entry for the run report and event journal.
+    fn describe(&self) -> Value {
+        json!({"path": self.path, "reason": self.reason})
+    }
+}
+
 /// Functions and declarations selected by the diff, with each owner's captured source.
 struct Scope {
     /// Working production functions reached by the selected source or test changes.
     owners: Vec<Owner>,
     /// Changed files that also require foundation checks.
     declarations: Vec<PathBuf>,
+    /// Changed non-production files skipped cleanly during diff scoping.
+    skipped: Vec<SkippedFile>,
     /// Working bytes, decoded once per owner file and shared by both validation stages.
     sources: BTreeMap<PathBuf, String>,
 }
@@ -488,6 +510,7 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     Ok(Scope {
         owners: by_identity.into_values().collect(),
         declarations: Vec::new(),
+        skipped: Vec::new(),
         sources,
     })
 }
@@ -539,8 +562,79 @@ fn named_scope(
     Ok(Scope {
         owners: vec![Owner { target, function }],
         declarations: Vec::new(),
+        skipped: Vec::new(),
         sources: BTreeMap::from([(file.to_owned(), String::from_utf8(source)?)]),
     })
+}
+
+/// Whether a `source_targets_at` error means the Rust file is unclaimed by any testable production target.
+fn is_unclaimed_target_error(message: &str) -> bool {
+    message.starts_with("no library or binary declares source ")
+        || message.contains("requires non-default features")
+        || message.contains("disables unit tests")
+}
+
+/// Classify a changed non-Rust file as a foundation declaration or a skippable auxiliary file.
+fn classify_non_rust_change(
+    path: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+    declarations: &mut Vec<PathBuf>,
+    skipped: &mut Vec<SkippedFile>,
+) -> Result<()> {
+    let strict_config = matches!(
+        path.to_str(),
+        Some("clippy.toml" | "Cargo.lock" | "rust-toolchain.toml")
+    );
+    match foundation::classify(path, before, after) {
+        Ok(()) => declarations.push(path.to_owned()),
+        Err(error) if strict_config => return adapter(Err(error)),
+        Err(_) => skipped.push(SkippedFile {
+            path: path.to_owned(),
+            reason: "auxiliary non-Rust file",
+        }),
+    }
+    Ok(())
+}
+
+/// Resolve the unique Cargo target owning `path`, or record a skippable non-production Rust source.
+fn resolve_rust_target(
+    root: &Path,
+    path: &Path,
+    comparison: &Comparison<'_>,
+    project: &Value,
+    skipped: &mut Vec<SkippedFile>,
+) -> Result<Option<Target>> {
+    let targets =
+        match selection::source_targets_at(root, path, project, &|file| comparison.working(file)) {
+            Ok(targets) => targets,
+            Err(target_error) if is_unclaimed_target_error(&target_error) => {
+                if let Some(reason) =
+                    adapter(non_production_rust_reason(root, path, project, &|file| {
+                        comparison.working(file)
+                    }))?
+                {
+                    skipped.push(SkippedFile {
+                        path: path.to_owned(),
+                        reason,
+                    });
+                    return Ok(None);
+                }
+                return adapter(Err(target_error));
+            }
+            Err(target_error) => return adapter(Err(target_error)),
+        };
+    ensure!(
+        targets.len() == 1,
+        "{} belongs to {} build targets; target identity is ambiguous",
+        path.display(),
+        targets.len()
+    );
+    let target = targets
+        .into_iter()
+        .next()
+        .context("source has no Cargo target")?;
+    Ok(Some(target))
 }
 
 /// Resolve each executable, then qualify any remaining syntax in the diff.
@@ -548,35 +642,33 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
     let changes = comparison.changes();
     let mut by_identity = BTreeMap::new();
     let mut declarations = Vec::new();
+    let mut skipped = Vec::new();
     let mut unresolved = Vec::new();
     for change in changes {
         let path = &change.path;
-        if path == Path::new(".rti-equivalents.toml")
-            || path.file_name().is_some_and(|name| name == "Cargo.toml")
-        {
+        if path == Path::new(".rti-equivalents.toml") {
+            continue;
+        }
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            if adapter(is_non_workspace_manifest(root, path, project))? {
+                skipped.push(SkippedFile {
+                    path: path.clone(),
+                    reason: "non-workspace Cargo manifest",
+                });
+            }
             continue;
         }
         let before = source(&change.path, change.before.as_deref())?;
         if path.extension().is_none_or(|ext| ext != "rs") {
             let after = source(path, change.after.as_deref())?;
-            adapter(foundation::classify(path, before, after))?;
-            declarations.push(path.clone());
+            classify_non_rust_change(path, before, after, &mut declarations, &mut skipped)?;
             continue;
         }
         let after = checked_rust_source(change)?;
-        let targets = adapter(selection::source_targets_at(root, path, project, &|file| {
-            comparison.working(file)
-        }))?;
-        ensure!(
-            targets.len() == 1,
-            "{} belongs to {} build targets; target identity is ambiguous",
-            path.display(),
-            targets.len()
-        );
-        let target = targets
-            .into_iter()
-            .next()
-            .context("source has no Cargo target")?;
+        let Some(target) = resolve_rust_target(root, path, comparison, project, &mut skipped)?
+        else {
+            continue;
+        };
         let result = adapter(selection::select_source(
             root,
             path,
@@ -623,6 +715,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
     Ok(Scope {
         owners,
         declarations,
+        skipped,
         sources,
     })
 }
@@ -716,6 +809,9 @@ fn qualify_manifests(
             .file_name()
             .is_some_and(|name| name == "Cargo.toml")
     }) {
+        if adapter(is_non_workspace_manifest(root, &change.path, project))? {
+            continue;
+        }
         let parent = change.path.parent().context("manifest has no directory")?;
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let expected_manifest = adapter(normalize_relative(&change.path, true, &change.path))?;
@@ -1240,6 +1336,11 @@ fn assess(
     };
     report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
     let mut selected_scope = json!({"functions":report["scope"],"declarations":scope.declarations});
+    if !scope.skipped.is_empty() {
+        let skipped_rows: Vec<_> = scope.skipped.iter().map(SkippedFile::describe).collect();
+        report["skipped"] = json!(skipped_rows);
+        selected_scope["skipped"] = report["skipped"].clone();
+    }
     if let Some(explicit) = report.get("scope_request") {
         selected_scope["request"] = explicit.clone();
     }
@@ -1264,7 +1365,7 @@ fn assess(
         .find(|change| change.path == Path::new(".rti-equivalents.toml"));
     if scope.owners.is_empty() && policy_change.is_none() {
         ensure!(
-            !scope.declarations.is_empty(),
+            !scope.declarations.is_empty() || !scope.skipped.is_empty(),
             "no selected functions or declarations"
         );
         report["status"] = json!("passed");
@@ -1540,6 +1641,11 @@ mod tests {
         #[test]
         fn qualifies_multi_hop_module_routers() -> Result<()> {
             test_support::nested_module_routers("zeta")
+        }
+
+        #[test]
+        fn skips_non_production_diff_files_and_rejects_src_orphans() -> Result<()> {
+            test_support::skips_non_production_diff_files()
         }
 
         #[test]
