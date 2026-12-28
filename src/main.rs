@@ -30,7 +30,9 @@ fn main() -> cli::Invocation {
         );
     }
     if env::var_os("RTI_VERUS_CARGO_PROXY").is_some() {
-        return cli::Invocation(execution::verus_cargo_proxy(env::args_os().skip(1)));
+        return cli::Invocation(
+            execution::verus_cargo_proxy(env::args_os().skip(1)).map_err(Into::into),
+        );
     }
     let arguments = env::args_os()
         .skip(1)
