@@ -7,11 +7,11 @@
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
 use crate::discovery::DiscoveryError;
+use crate::execution::ExecutionError;
 use crate::foundation::FoundationError;
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
-use anyhow::Result as AnyhowResult;
 use core::error::Error;
 use core::str;
 use serde_json::{Value, json};
@@ -83,8 +83,10 @@ fn unexpected_evaluate(
     _: &Path,
     _: &[Challenge],
     _: &mut Vec<Observation>,
-) -> AnyhowResult<()> {
-    anyhow::bail!("unexpected mutation evaluation")
+) -> Result<(), ExecutionError> {
+    Err(ExecutionError::Io(io::Error::other(
+        "unexpected mutation evaluation",
+    )))
 }
 
 /// Return one selected mutation and four controls outside the selected scope.
@@ -157,24 +159,37 @@ fn evaluate(
     output: &Path,
     selected: &[Challenge],
     observations: &mut Vec<Observation>,
-) -> AnyhowResult<()> {
-    anyhow::ensure!(cargo_target.is_absolute());
+) -> Result<(), ExecutionError> {
+    if !cargo_target.is_absolute() {
+        return Err(ExecutionError::Io(io::Error::other(
+            "expected an absolute Cargo target directory",
+        )));
+    }
     let [item] = selected else {
-        anyhow::bail!("incorrect selected mutations")
+        return Err(ExecutionError::Io(io::Error::other(
+            "incorrect selected mutations",
+        )));
     };
-    anyhow::ensure!(
-        item.candidate.id.as_inner() == "selected"
-            && item.target_kind == TargetKind::Lib
-            && item.target_name == "trial"
-    );
+    if !(item.candidate.id.as_inner() == "selected"
+        && item.target_kind == TargetKind::Lib
+        && item.target_name == "trial")
+    {
+        return Err(ExecutionError::Io(io::Error::other(
+            "unexpected selected target",
+        )));
+    }
     let expected = fs::read_to_string(checkout.root().join("expected"))?;
     let (name, status) = expected
         .split_once(' ')
-        .ok_or_else(|| anyhow::anyhow!("missing expected test scope"))?;
-    anyhow::ensure!(
-        item.unit_prefixes == [format!("tests::{name}::")]
-            && item.property_prefixes == [format!("proptests::{name}::")]
-    );
+        .ok_or_else(|| ExecutionError::Io(io::Error::other("missing expected test scope")))?;
+    if !(item.unit_prefixes == [format!("tests::{name}::")]
+        && item.property_prefixes == [format!("proptests::{name}::")])
+    {
+        return Err(ExecutionError::Io(io::Error::other(format!(
+            "unexpected suites: {:?} / {:?}",
+            item.unit_prefixes, item.property_prefixes
+        ))));
+    }
     let property = if status == "passed" {
         PropertyOutcome::Killed
     } else {
@@ -496,13 +511,27 @@ fn check_root_errors(name: &str, tools: &Verification) -> TestResult {
 }
 
 /// Record the restore and oracle evidence, exactly as an honest evaluator would.
-fn attest(journal: &Journal, observation: &Observation) -> AnyhowResult<()> {
+fn attest(journal: &Journal, observation: &Observation) -> Result<(), ExecutionError> {
     journal.record("restored", Some(observation.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
         Some(observation.id.as_inner()),
         &serde_json::to_value(observation)?,
     )?;
+    Ok(())
+}
+
+/// Verify a report's `events` path replays identically to `report`.
+fn assert_replayed_events(report: Value) -> TestResult {
+    let dir = Path::new(
+        report
+            .get("events")
+            .and_then(Value::as_str)
+            .context("missing events")?,
+    )
+    .parent()
+    .context("missing directory")?;
+    ensure!(Journal::replay(dir)? == Some(report));
     Ok(())
 }
 
@@ -544,7 +573,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
                 ("last", CheckEvidence::Proof, false),
             ] {
                 let value = Observation {
-                    id: MutantId::try_new(id.to_owned())?,
+                    id: MutantId::try_new(id.to_owned()).map_err(io::Error::other)?,
                     evidence,
                     detail: json!("witness"),
                 };
@@ -555,7 +584,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             }
             if flipped {
                 observations.push(Observation {
-                    id: MutantId::try_new("selected".to_owned())?,
+                    id: MutantId::try_new("selected".to_owned()).map_err(io::Error::other)?,
                     evidence: CheckEvidence::Proof,
                     detail: json!("third observation"),
                 });
@@ -579,20 +608,19 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
                 .is_some_and(|error| error.contains("selected") && error.contains("duplicate")),
         "{contradictory}"
     );
-    let dir = Path::new(contradictory["events"].as_str().context("missing events")?)
-        .parent()
-        .context("missing directory")?;
-    ensure!(Journal::replay(dir)? == Some(contradictory));
+    assert_replayed_events(contradictory)?;
     verifier.evaluate = |checkout, _, output, _, observations| {
         let log = Journal::open(output, checkout.tree().as_inner())?;
         let event = Observation {
-            id: MutantId::try_new("first".to_owned())?,
+            id: MutantId::try_new("first".to_owned()).map_err(io::Error::other)?,
             evidence: CheckEvidence::Proof,
             detail: json!("proof without tests"),
         };
         attest(&log, &event)?;
         observations.push(event);
-        anyhow::bail!("ordinary interruption")
+        Err(ExecutionError::Io(io::Error::other(
+            "ordinary interruption",
+        )))
     };
     let partial = run(None, Ok(root.to_owned()), &verifier);
     ensure!(
@@ -606,11 +634,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             && partial["error"] == "ordinary interruption",
         "{partial}"
     );
-    let partial_dir = Path::new(partial["events"].as_str().context("missing events")?)
-        .parent()
-        .context("missing directory")?;
-    ensure!(Journal::replay(partial_dir)? == Some(partial));
-    Ok(())
+    assert_replayed_events(partial)
 }
 
 /// A passing declaration check cannot cover an omitted selected mutant.
@@ -646,7 +670,9 @@ fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
     let missing_receipt = Verification {
         evaluate: |_, _, _, selected, observations| {
             let [challenge] = selected else {
-                anyhow::bail!("expected one mutation")
+                return Err(ExecutionError::Io(io::Error::other(
+                    "expected one mutation",
+                )));
             };
             observations.push(Observation {
                 id: challenge.candidate.id.clone(),
@@ -730,7 +756,11 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     let src = root.join("src/lib.rs");
     let original = fs::read(&src)?;
     let misleading = Verification {
-        evaluate: |_, _, _, _, _| anyhow::bail!("superseded: source was saved"),
+        evaluate: |_, _, _, _, _| {
+            Err(ExecutionError::Io(io::Error::other(
+                "superseded: source was saved",
+            )))
+        },
         ..*tools
     };
     let unchanged = run(None, Ok(root.to_owned()), &misleading);
@@ -744,7 +774,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
         evaluate: |checkout, _, _, _, _| {
             fs::write(checkout.root().join("src/lib.rs"), SAVE)?;
-            anyhow::bail!("child also failed")
+            Err(ExecutionError::Io(io::Error::other("child also failed")))
         },
         ..*tools
     };
@@ -790,7 +820,7 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Te
         evaluate: |checkout, _, dir, _, _| {
             fs::write(checkout.root().join("src/lib.rs"), "// newer edit\n")?;
             fs::write(dir.join("events.jsonl"), "invalid journal\n")?;
-            anyhow::bail!("child also failed")
+            Err(ExecutionError::Io(io::Error::other("child also failed")))
         },
         ..*tools
     };
@@ -813,7 +843,9 @@ fn check_interrupted_policy(root: &Path, tools: &Verification) -> TestResult {
     let interrupted = Verification {
         evaluate: |checkout, target, output, selected, observations| {
             evaluate(checkout, target, output, selected, observations)?;
-            anyhow::bail!("interrupted after ordinary tests")
+            Err(ExecutionError::Io(io::Error::other(
+                "interrupted after ordinary tests",
+            )))
         },
         ..*tools
     };
@@ -873,7 +905,7 @@ lint = "clippy::bool_comparison"
             candidates.push(extra);
             Ok(candidates)
         },
-        evaluate: |_, _, _, _, _| anyhow::bail!("stop after selection"),
+        evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("stop after selection"))),
         ..*tools
     };
     let selection = run(None, Ok(root.to_owned()), &additional_edit);

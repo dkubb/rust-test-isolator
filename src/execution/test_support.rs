@@ -8,8 +8,8 @@
     reason = "keep the complete baseline and mutation trace in the fixture"
 )]
 use super::{
-    Campaign, Challenge, CheckEvidence, Edit, Journal, Observation, auto_candidate, oracle,
-    oracle_with, receipt, run,
+    Campaign, Challenge, CheckEvidence, Edit, ExecutionError, Journal, Observation, auto_candidate,
+    oracle, oracle_with, receipt, run,
 };
 use crate::checkout::GitTreeId;
 pub(super) use crate::discovery::test_support::cases;
@@ -19,10 +19,10 @@ use crate::workspace::SourcePath;
 use core::slice;
 use serde_json::json;
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt as _,
+    fs, io,
+    os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Output},
 };
 /// Demand the exact selected set, native outcome and independent oracle receipt.
 #[expect(
@@ -149,10 +149,271 @@ pub(super) fn results(name: &str) {
             assert_eq!(items.len(), 1);
             assert_eq!(items.first().expect("entry").id, item.candidate.id);
         } else {
-            assert!(actual.is_err(), "{mode}");
+            let err = actual.expect_err("rejected mode must fail");
+            assert_results_rejection(mode, &item.candidate.id, &err);
             assert!(items.is_empty(), "{mode}");
         }
     }
+}
+
+/// Assert the inner corroboration failure for an `IncompleteMutants` rejection mode.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "match borrows failures slice without ref patterns"
+)]
+fn assert_incomplete_cause(mode: &str, expected_id: &MutantId, err: &ExecutionError) -> bool {
+    let ExecutionError::IncompleteMutants { failures } = err else {
+        return false;
+    };
+    let [failure] = failures.as_slice() else {
+        return false;
+    };
+    if &failure.id != expected_id {
+        return false;
+    }
+    match mode {
+        "timeout" => matches!(
+            &*failure.cause,
+            ExecutionError::MutantIncomplete { id, outcome, log }
+                if id == expected_id && outcome == "timeout" && log.is_null()
+        ),
+        "unreported" => matches!(
+            &*failure.cause,
+            ExecutionError::MissingOracleReceipt { id, source }
+                if id == expected_id && source.kind() == io::ErrorKind::NotFound
+        ),
+        "unlocated" | "native-open" => matches!(
+            &*failure.cause,
+            ExecutionError::UnlocatedProofRejection { id } if id == expected_id
+        ),
+        "native-proof" => matches!(
+            &*failure.cause,
+            ExecutionError::ForkAndOracleDisagree { id } if id == expected_id
+        ),
+        _ => false,
+    }
+}
+
+/// Assert the exact typed error returned for each rejected `results` fixture mode.
+fn assert_results_rejection(mode: &str, expected_id: &MutantId, err: &ExecutionError) {
+    let matched = match mode {
+        "missing" => matches!(
+            err,
+            ExecutionError::MissingMutantResults { ids } if ids.as_slice() == [expected_id.clone()]
+        ),
+        "duplicate" => matches!(err, ExecutionError::UnexpectedOrDuplicateResult),
+        "changed" => matches!(
+            err,
+            ExecutionError::MutantDefinitionChanged { id } if id == expected_id
+        ),
+        "proof-exit-error" | "survivor-exit-success" => {
+            matches!(err, ExecutionError::RunnerExitDisagrees)
+        }
+        _ => assert_incomplete_cause(mode, expected_id, err),
+    };
+    assert!(matched, "unexpected error for mode {mode}: {err:?}");
+}
+
+/// Exercise pre-runner rejection boundaries (`EmptySelection`, `StaleReceipt`).
+fn early_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let invoked = AtomicBool::new(false);
+    let no_call = Stub(root, |_: &mut Command, _: &[Edit]| {
+        invoked.store(true, Ordering::SeqCst);
+        Ok(output(0, &json!({})))
+    });
+    let mut observations = Vec::new();
+    let empty_err = run(
+        &no_call,
+        configured,
+        &root.join("empty"),
+        &[],
+        &mut observations,
+    )
+    .expect_err("empty selection must fail");
+    assert!(matches!(empty_err, ExecutionError::EmptySelection));
+    assert!(!invoked.load(Ordering::SeqCst) && observations.is_empty());
+
+    let stale_dir = root.join("stale");
+    fs::create_dir_all(&stale_dir).expect("stale dir");
+    Journal::create(&stale_dir, &"0".repeat(40)).expect("stale journal");
+    let stale_receipt = stale_dir.join(format!("{}.json", item.candidate.id));
+    fs::write(&stale_receipt, "preserved-receipt").expect("seed stale receipt");
+    let stale_err = run(
+        &no_call,
+        configured,
+        &stale_dir,
+        slice::from_ref(item),
+        &mut observations,
+    )
+    .expect_err("stale receipt must fail");
+    assert!(
+        matches!(&stale_err, ExecutionError::StaleReceipt { id } if *id == item.candidate.id),
+        "unexpected stale error: {stale_err:?}"
+    );
+    assert!(!invoked.load(Ordering::SeqCst) && observations.is_empty());
+    assert_eq!(
+        fs::read_to_string(&stale_receipt).expect("stale receipt preserved"),
+        "preserved-receipt"
+    );
+}
+
+/// Exercise report-level rejection boundaries (`RunnerReportParse`, `InvalidRunnerReport`, `DuplicateChallenge`).
+fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
+    use core::error::Error as _;
+    const UNSUPPORTED_SCHEMA_VERSION: u64 = 99;
+
+    let mut observations = Vec::new();
+    let parse_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
+        Ok(Output {
+            status: ExitStatus::from_raw(256),
+            stdout: b"{not-json".to_vec(),
+            stderr: b"runner crashed".to_vec(),
+        })
+    });
+    let bad_json = root.join("bad-json");
+    fs::create_dir_all(&bad_json).expect("bad-json dir");
+    Journal::create(&bad_json, &"0".repeat(40)).expect("bad-json journal");
+    let parse_err = run(
+        &parse_stub,
+        configured,
+        &bad_json,
+        slice::from_ref(item),
+        &mut observations,
+    )
+    .expect_err("malformed stdout must fail");
+    assert!(matches!(
+        &parse_err,
+        ExecutionError::RunnerReportParse { diagnostic, source }
+            if diagnostic.contains("runner crashed") && !source.to_string().is_empty()
+    ));
+    assert!(parse_err.source().is_some() && observations.is_empty());
+
+    let schema_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
+        Ok(output(
+            0,
+            &json!({"schema_version": UNSUPPORTED_SCHEMA_VERSION, "results": []}),
+        ))
+    });
+    let bad_schema = root.join("bad-schema");
+    fs::create_dir_all(&bad_schema).expect("bad-schema dir");
+    Journal::create(&bad_schema, &"0".repeat(40)).expect("bad-schema journal");
+    let schema_err = run(
+        &schema_stub,
+        configured,
+        &bad_schema,
+        slice::from_ref(item),
+        &mut observations,
+    )
+    .expect_err("unsupported schema version must fail");
+    assert!(matches!(
+        schema_err,
+        ExecutionError::InvalidRunnerReport { diagnostic } if !diagnostic.is_empty()
+    ));
+    assert!(observations.is_empty());
+
+    let dup_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
+        Ok(output(
+            1,
+            &json!({"schema_version": super::REPORT_VERSION, "results": []}),
+        ))
+    });
+    let dup_dir = root.join("dup-challenge");
+    fs::create_dir_all(&dup_dir).expect("dup-challenge dir");
+    Journal::create(&dup_dir, &"0".repeat(40)).expect("dup-challenge journal");
+    let dup_err = run(
+        &dup_stub,
+        configured,
+        &dup_dir,
+        &[item.clone(), item.clone()],
+        &mut observations,
+    )
+    .expect_err("duplicate selected challenge must fail");
+    assert!(matches!(dup_err, ExecutionError::DuplicateChallenge));
+    assert!(observations.is_empty());
+}
+
+/// Exercise per-mutant corroboration errors (`MissingRunnerOutcome`, `MisattributedOracleReceipt`).
+fn corroboration_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
+    let mut observations = Vec::new();
+    let missing_outcome_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
+        Ok(output(
+            1,
+            &json!({"schema_version": super::REPORT_VERSION, "results": [{"mutant": item.candidate}]}),
+        ))
+    });
+    let missing_dir = root.join("missing-outcome");
+    fs::create_dir_all(&missing_dir).expect("missing-outcome dir");
+    Journal::create(&missing_dir, &"0".repeat(40)).expect("missing-outcome journal");
+    let missing_outcome_err = run(
+        &missing_outcome_stub,
+        configured,
+        &missing_dir,
+        slice::from_ref(item),
+        &mut observations,
+    )
+    .expect_err("missing outcome must fail");
+    assert!(matches!(
+        missing_outcome_err,
+        ExecutionError::IncompleteMutants { failures }
+            if matches!(
+                failures.as_slice(),
+                [failure] if failure.id == item.candidate.id
+                    && matches!(&*failure.cause, ExecutionError::MissingRunnerOutcome)
+            )
+    ));
+    assert!(observations.is_empty());
+
+    let misattr_dir = root.join("misattributed");
+    fs::create_dir_all(&misattr_dir).expect("misattributed dir");
+    Journal::create(&misattr_dir, &"0".repeat(40)).expect("misattributed journal");
+    let other_id = MutantId::try_new(String::from("other-id")).expect("valid other ID");
+    let misattr_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
+        let fake_obs = super::Observation {
+            id: other_id.clone(),
+            evidence: CheckEvidence::Open,
+            detail: json!("wrong owner"),
+        };
+        fs::write(
+            misattr_dir.join(format!("{}.json", item.candidate.id)),
+            serde_json::to_vec(&fake_obs).expect("encode receipt"),
+        )
+        .expect("write misattributed receipt");
+        Ok(output(
+            1,
+            &json!({"schema_version": super::REPORT_VERSION, "results": [{"mutant": item.candidate, "outcome": "survived"}]}),
+        ))
+    });
+    let misattr_err = run(
+        &misattr_stub,
+        configured,
+        &misattr_dir,
+        slice::from_ref(item),
+        &mut observations,
+    )
+    .expect_err("misattributed receipt must fail");
+    assert!(matches!(
+        misattr_err,
+        ExecutionError::IncompleteMutants { failures }
+            if matches!(
+                failures.as_slice(),
+                [failure] if failure.id == item.candidate.id
+                    && matches!(&*failure.cause, ExecutionError::MisattributedOracleReceipt)
+            )
+    ));
+    assert!(observations.is_empty());
+}
+
+/// Exercise direct error boundaries for empty, stale, malformed, duplicate, and misattributed runs.
+pub(super) fn error_boundary_cases() {
+    let dir = tempfile::tempdir().expect("boundary fixture");
+    let root = dir.path();
+    let configured = root.join("target");
+    let item = challenge("bound");
+    early_rejection_cases(root, &configured, &item);
+    report_rejection_cases(root, &configured, &item);
+    corroboration_rejection_cases(root, &configured, &item);
 }
 
 /// Keep each confirmed success around an infrastructure failure and reject a corrupted inventory.
@@ -197,22 +458,65 @@ fn mixed_results(root: &Path, name: &str) {
             &selected,
             &mut retained,
         )
-        .expect_err("run incomplete")
-        .to_string();
+        .expect_err("run incomplete");
         let [before, failed, after] = selected.each_ref();
         if duplicate {
-            assert!(retained.is_empty() && error.contains("duplicate"));
-        } else {
             assert!(
-                error.contains(failed.candidate.id.as_inner())
-                    && error.contains("infrastructure-failure")
+                retained.is_empty() && matches!(error, ExecutionError::UnexpectedOrDuplicateResult)
             );
+        } else {
+            assert!(matches!(
+                error,
+                ExecutionError::IncompleteMutants { failures }
+                    if matches!(
+                        failures.as_slice(),
+                        [failure] if failure.id == failed.candidate.id
+                            && matches!(
+                                &*failure.cause,
+                                ExecutionError::MutantIncomplete { id, outcome, log }
+                                    if *id == failed.candidate.id
+                                        && outcome == "infrastructure-failure"
+                                        && log == "worker.log"
+                            )
+                    )
+            ));
             assert_eq!(
                 retained.iter().map(|row| &row.id).collect::<Vec<_>>(),
                 [&before.candidate.id, &after.candidate.id]
             );
         }
     }
+}
+
+/// Assert an active-edit lookup fails with the expected mismatch or ambiguity variant.
+fn assert_active_edit_rejection(reason: &str, chosen: Result<Option<&Challenge>, ExecutionError>) {
+    if reason == "duplicate" {
+        assert!(matches!(
+            chosen.expect_err("duplicate identity must fail"),
+            ExecutionError::AmbiguousActiveEdit
+        ));
+    } else {
+        assert!(matches!(
+            chosen.expect_err("identity must be unique"),
+            ExecutionError::ActiveEditMismatch
+        ));
+    }
+}
+
+/// Assert invalid oracle arguments return their exact typed `ExecutionError` variants.
+fn assert_invalid_oracle_calls(folder: &Path) {
+    assert!(matches!(
+        oracle(folder, "baseline", "other").expect_err("unknown package must fail"),
+        ExecutionError::UnknownPackage { package } if package == "other"
+    ));
+    assert!(matches!(
+        oracle(folder, "mutant", "missing").expect_err("missing mutant must fail"),
+        ExecutionError::UnexpectedMutationId
+    ));
+    assert!(matches!(
+        oracle(folder, "unknown", "demo").expect_err("unknown phase must fail"),
+        ExecutionError::UnknownOraclePhase { phase } if phase == "unknown"
+    ));
 }
 
 /// Exercise callback identity against both the prepared edit and the bytes on disk.
@@ -280,7 +584,7 @@ pub(super) fn callback(name: &str) {
                 item.candidate.id
             );
         } else {
-            chosen.expect_err("identity must be unique");
+            assert_active_edit_rejection(reason, chosen);
         }
     }
     for unrelated in ["src/missing.rs", "src"] {
@@ -289,12 +593,11 @@ pub(super) fn callback(name: &str) {
             serde_json::to_vec(&json!({"original":"a>b","file":unrelated})).expect("JSON"),
         )
         .expect("replace recovery record");
-        assert_eq!(
+        assert!(matches!(
             auto_candidate(&campaign, "demo")
-                .expect_err("source is outside the campaign selection")
-                .to_string(),
-            "active Rust edit does not match the selection"
-        );
+                .expect_err("source is outside the campaign selection"),
+            ExecutionError::ActiveEditMismatch
+        ));
     }
     fs::write(
         &backup,
@@ -334,13 +637,7 @@ pub(super) fn callback(name: &str) {
         serde_json::to_vec(&campaign).expect("JSON"),
     )
     .expect("campaign");
-    for (phase, key) in [
-        ("baseline", "other"),
-        ("mutant", "missing"),
-        ("unknown", "demo"),
-    ] {
-        assert!(oracle(&folder, phase, key).is_err());
-    }
+    assert_invalid_oracle_calls(&folder);
     for (phase, key, tool) in [
         ("mutant", "VM-proof", "verifier"),
         ("mutant", "VM-plain-verin", "cargo"),
@@ -468,7 +765,8 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
     let calls = fs::read_to_string(folder.join("invoked")).expect("invoked log");
     assert!(calls.lines().all(|line| line == "structure_verifier"));
     assert_ne!(calls, "");
-    let observed = corroborate(folder, "VM-structure", &json!({"outcome": "survived"}))
+    let structure_id = MutantId::try_new(String::from("VM-structure")).expect("valid mutant ID");
+    let observed = corroborate(folder, &structure_id, &json!({"outcome": "survived"}))
         .expect("structural rejection corroborates with survived outcome");
     assert_eq!(observed.evidence, CheckEvidence::Structure);
 }

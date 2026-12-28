@@ -31,11 +31,8 @@ mod harness;
 #[cfg(test)]
 mod test_support;
 mod verify;
-#[expect(
-    clippy::module_name_repetitions,
-    reason = "ExecutionError is the public module error type"
-)]
-pub use error::ExecutionError;
+pub use error::{ExecutionError, IncompleteMutant};
+pub use harness::{PackageId, PackageIdError};
 pub(crate) use harness::{has_result, result_body};
 pub use verify::verus_cargo_proxy;
 
@@ -44,7 +41,6 @@ use crate::checkout::{Edit, GitTreeId};
 use crate::discovery::{Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::{CheckEvidence, Journal};
-use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,7 +84,8 @@ struct Campaign {
 /// Apply the complete selection serially under the checkout supervisor.
 ///
 /// # Errors
-/// Returns an error when source supervision, the native runner, or a candidate result is inconclusive. Observations already corroborated are retained.
+///
+/// Returns [`ExecutionError`] when source supervision, the native runner, or a candidate result is inconclusive. Observations already corroborated are retained.
 #[inline]
 pub fn run<Supervisor>(
     checkout: &Supervisor,
@@ -96,11 +93,13 @@ pub fn run<Supervisor>(
     output: &Path,
     selected: &[Challenge],
     observations: &mut Vec<Observation>,
-) -> Result<()>
+) -> Result<(), ExecutionError>
 where
     Supervisor: Supervision,
 {
-    ensure!(!selected.is_empty(), "empty mutation selection");
+    if selected.is_empty() {
+        return Err(ExecutionError::EmptySelection);
+    }
     fs::create_dir_all(output)?;
     let directory = output.canonicalize()?;
     let campaign = Campaign {
@@ -127,13 +126,14 @@ where
     for item in selected {
         let candidate = &item.candidate;
         let substitution = candidate.substitution()?;
-        ensure!(
-            !directory
-                .join(format!("{}.json", candidate.id))
-                .try_exists()?,
-            "stale receipt for {}",
-            candidate.id
-        );
+        if directory
+            .join(format!("{}.json", candidate.id))
+            .try_exists()?
+        {
+            return Err(ExecutionError::StaleReceipt {
+                id: candidate.id.clone(),
+            });
+        }
         command.arg(format!("--mutant={}", candidate.id));
         edits.push(Edit {
             id: candidate.id.clone(),
@@ -158,111 +158,132 @@ fn validate_report(
     selected: &[Challenge],
     journal: &Journal,
     observations: &mut Vec<Observation>,
-) -> Result<()> {
-    let summary: Value = serde_json::from_slice(&report.stdout)
-        .with_context(|| format!("runner failed before completion: {}", diagnostic(report)))?;
-    ensure!(
-        matches!(report.status.code(), Some(RUNNER_PASS | RUNNER_FINDINGS))
-            && summary.get("schema_version").and_then(Value::as_u64) == Some(REPORT_VERSION),
-        "invalid runner report or exit: {}",
-        diagnostic(report)
-    );
+) -> Result<(), ExecutionError> {
+    let summary: Value = serde_json::from_slice(&report.stdout).map_err(|source| {
+        ExecutionError::RunnerReportParse {
+            diagnostic: diagnostic(report),
+            source,
+        }
+    })?;
+    if !(matches!(report.status.code(), Some(RUNNER_PASS | RUNNER_FINDINGS))
+        && summary.get("schema_version").and_then(Value::as_u64) == Some(REPORT_VERSION))
+    {
+        return Err(ExecutionError::InvalidRunnerReport {
+            diagnostic: diagnostic(report),
+        });
+    }
     let mut pending: BTreeMap<_, _> = selected
         .iter()
         .map(|candidate| (candidate.candidate.id.as_inner().as_str(), candidate))
         .collect();
-    ensure!(pending.len() == selected.len(), "duplicate challenge");
+    if pending.len() != selected.len() {
+        return Err(ExecutionError::DuplicateChallenge);
+    }
     let mut rows = Vec::new();
     let results = summary
         .get("results")
         .and_then(Value::as_array)
-        .context("missing runner results")?;
+        .ok_or(ExecutionError::MissingRunnerResults)?;
     for row in results {
-        let mutant = row.get("mutant").context("missing mutant ID")?;
+        let mutant = row.get("mutant").ok_or(ExecutionError::MissingMutantId)?;
         let id = mutant
             .get("id")
             .and_then(Value::as_str)
-            .context("missing mutant ID")?;
+            .ok_or(ExecutionError::MissingMutantId)?;
         let item = pending
             .remove(id)
-            .context("unexpected or duplicate runner result")?;
+            .ok_or(ExecutionError::UnexpectedOrDuplicateResult)?;
         let actual = serde_json::from_value::<Candidate>(mutant.clone())?;
-        ensure!(
-            serde_json::to_value(actual)? == serde_json::to_value(&item.candidate)?,
-            "mutant definition changed for {id}"
-        );
-        rows.push((id, row));
+        if serde_json::to_value(actual)? != serde_json::to_value(&item.candidate)? {
+            return Err(ExecutionError::MutantDefinitionChanged {
+                id: item.candidate.id.clone(),
+            });
+        }
+        rows.push((&item.candidate.id, row));
     }
-    ensure!(
-        pending.is_empty(),
-        "missing mutant results: {:?}",
-        pending.keys()
-    );
+    if !pending.is_empty() {
+        return Err(ExecutionError::MissingMutantResults {
+            ids: pending
+                .into_values()
+                .map(|item| item.candidate.id.clone())
+                .collect(),
+        });
+    }
     // The external runner sees RTI's successful suite oracles as native survivors.
     // In this command mode it exits successfully only for an entirely proof-killed batch.
     let native_passed = rows
         .iter()
         .all(|&(_, row)| row.get("outcome").and_then(Value::as_str) == Some("killed-by-proof"));
-    ensure!(
-        report.status.success() == native_passed,
-        "runner exit disagrees with reported mutation outcomes"
-    );
-    let mut errors = Vec::new();
+    if report.status.success() != native_passed {
+        return Err(ExecutionError::RunnerExitDisagrees);
+    }
+    let mut failures = Vec::new();
     for (id, row) in rows {
         match corroborate(directory, id, row) {
             Ok(observation) => {
                 journal.record(
                     "mutant_verdict",
-                    Some(id),
+                    Some(id.as_inner()),
                     &serde_json::to_value(&observation)?,
                 )?;
                 observations.push(observation);
             }
-            Err(error) => errors.push(format!("{id}: {error:#}")),
+            Err(error) => failures.push(IncompleteMutant {
+                cause: Box::new(error),
+                id: id.clone(),
+            }),
         }
     }
-    ensure!(
-        errors.is_empty(),
-        "incomplete mutants: {}",
-        errors.join("; ")
-    );
+    if !failures.is_empty() {
+        return Err(ExecutionError::IncompleteMutants { failures });
+    }
     Ok(())
 }
 
 /// Reconcile one restored mutant’s native result with the corresponding oracle evidence.
-fn corroborate(directory: &Path, id: &str, row: &Value) -> Result<Observation> {
+fn corroborate(
+    directory: &Path,
+    id: &MutantId,
+    row: &Value,
+) -> Result<Observation, ExecutionError> {
     let outcome = row
         .get("outcome")
         .and_then(Value::as_str)
-        .context("missing runner outcome")?;
-    ensure!(
-        matches!(outcome, "survived" | "killed-by-proof"),
-        "{id} incomplete: {outcome}, see {}",
-        row.get("log").unwrap_or(&Value::Null)
-    );
-    let observation: Observation = serde_json::from_slice(
-        &fs::read(directory.join(format!("{id}.json")))
-            .with_context(|| format!("missing oracle receipt for {id}"))?,
-    )?;
-    ensure!(
-        observation.id.as_inner() == id,
-        "misattributed oracle receipt"
-    );
+        .ok_or(ExecutionError::MissingRunnerOutcome)?;
+    if !matches!(outcome, "survived" | "killed-by-proof") {
+        return Err(ExecutionError::MutantIncomplete {
+            id: id.clone(),
+            outcome: outcome.to_owned(),
+            log: row.get("log").cloned().unwrap_or(Value::Null),
+        });
+    }
+    let receipt_bytes = fs::read(directory.join(format!("{id}.json"))).map_err(|source| {
+        ExecutionError::MissingOracleReceipt {
+            id: id.clone(),
+            source,
+        }
+    })?;
+    let observation: Observation = serde_json::from_slice(&receipt_bytes)?;
+    if &observation.id != id {
+        return Err(ExecutionError::MisattributedOracleReceipt);
+    }
     if observation.evidence == CheckEvidence::Proof {
-        ensure!(
-            outcome == "killed-by-proof"
-                && row
-                    .pointer("/kill/kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| kind != "other")
-                && row
-                    .pointer("/kill/line")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0),
-            "unlocated proof rejection for {id}"
-        );
+        if !(outcome == "killed-by-proof"
+            && row
+                .pointer("/kill/kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "other")
+            && row
+                .pointer("/kill/line")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0))
+        {
+            return Err(ExecutionError::UnlocatedProofRejection { id: id.clone() });
+        }
+    } else if outcome != "survived" {
+        return Err(ExecutionError::ForkAndOracleDisagree { id: id.clone() });
     } else {
-        ensure!(outcome == "survived", "fork and oracle disagree on {id}");
+        // Non-proof receipts corroborate against native `survived` outcomes.
     }
     Ok(observation)
 }
@@ -273,7 +294,7 @@ fn receipt(
     challenge: &Challenge,
     evidence: CheckEvidence,
     detail: Value,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     let id = &challenge.candidate.id;
     let file = fs::File::create_new(campaign.output.join(format!("{id}.json")))?;
     serde_json::to_writer(
@@ -291,7 +312,7 @@ fn receipt(
 fn auto_candidate<'campaign>(
     campaign: &'campaign Campaign,
     package: &str,
-) -> Result<Option<&'campaign Challenge>> {
+) -> Result<Option<&'campaign Challenge>, ExecutionError> {
     let recovery = campaign
         .root
         .join("target/verus-mutants/in-place-original.json");
@@ -302,13 +323,13 @@ fn auto_candidate<'campaign>(
     let original = backup
         .get("original")
         .and_then(Value::as_str)
-        .context("missing mutation backup")?
+        .ok_or(ExecutionError::MissingMutationBackup)?
         .as_bytes();
     let path = Path::new(
         backup
             .get("file")
             .and_then(Value::as_str)
-            .context("missing backup filename")?,
+            .ok_or(ExecutionError::MissingBackupFilename)?,
     );
     let mut selected = campaign
         .selected
@@ -322,7 +343,7 @@ fn auto_candidate<'campaign>(
         .peekable();
     let selected_path = &selected
         .peek()
-        .context("active Rust edit does not match the selection")?
+        .ok_or(ExecutionError::ActiveEditMismatch)?
         .candidate
         .file;
     let current = fs::read(campaign.root.join(selected_path))?;
@@ -340,19 +361,20 @@ fn auto_candidate<'campaign>(
                         .copied())
                 })
     });
-    let candidate = matching
-        .next()
-        .context("active Rust edit does not match the selection")?;
-    ensure!(matching.next().is_none(), "ambiguous active Rust edit");
+    let candidate = matching.next().ok_or(ExecutionError::ActiveEditMismatch)?;
+    if matching.next().is_some() {
+        return Err(ExecutionError::AmbiguousActiveEdit);
+    }
     Ok(Some(candidate))
 }
 
 /// Execute the baseline or mutant checks invoked by the mutation runner.
 ///
 /// # Errors
-/// Returns an error for a failed baseline, an incomplete operation or a Verus proof rejection.
+///
+/// Returns [`ExecutionError`] for a failed baseline, an incomplete operation, or a Verus proof rejection.
 #[inline]
-pub fn oracle(context: &Path, phase: &str, key: &str) -> Result<()> {
+pub fn oracle(context: &Path, phase: &str, key: &str) -> Result<(), ExecutionError> {
     oracle_with(
         context,
         phase,
@@ -371,7 +393,7 @@ fn oracle_with(
     cargo: &Path,
     verifier: &Path,
     output: &mut impl Write,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     let campaign: Campaign = serde_json::from_slice(&fs::read(context.join("campaign.json"))?)?;
     let candidate = match phase {
         "baseline" => None,
@@ -380,10 +402,14 @@ fn oracle_with(
                 .selected
                 .iter()
                 .find(|candidate| candidate.candidate.id.as_inner() == key)
-                .context("unexpected mutation ID")?,
+                .ok_or(ExecutionError::UnexpectedMutationId)?,
         ),
         "auto" => auto_candidate(&campaign, key)?,
-        _ => bail!("unknown oracle phase {phase}"),
+        _ => {
+            return Err(ExecutionError::UnknownOraclePhase {
+                phase: phase.to_owned(),
+            });
+        }
     };
     let package = candidate.map_or(key, |item| item.candidate.package.as_str());
     let selected: Vec<_> = campaign
@@ -391,7 +417,11 @@ fn oracle_with(
         .iter()
         .filter(|item| item.candidate.package == package)
         .collect();
-    ensure!(!selected.is_empty(), "unknown package {package}");
+    if selected.is_empty() {
+        return Err(ExecutionError::UnknownPackage {
+            package: package.to_owned(),
+        });
+    }
     let journal = Journal::open(context, campaign.tree.as_inner())?;
     let id = candidate.map(|item| item.candidate.id.as_inner().as_str());
     journal.record("oracle_started", id, &json!({"package":package}))?;
@@ -429,12 +459,93 @@ mod tests {
         fn validates_each_result() {
             super::super::test_support::results("help");
         }
+        #[test]
+        fn rejects_empty_stale_duplicate_malformed_and_misattributed_runs() {
+            super::super::test_support::error_boundary_cases();
+        }
     }
     mod oracle {
         //! Reconcile the live source and the active worker before assigning evidence.
         #[test]
         fn matches_active_callback() {
             super::super::test_support::callback("edge");
+        }
+    }
+    mod execution_error {
+        //! Verify contextual source formatting without duplicating underlying messages.
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "literal fixture values and controlled errors must succeed"
+        )]
+        fn displays_context_and_source_chain_without_duplication() {
+            use super::super::{ExecutionError, IncompleteMutant, PackageId};
+            use crate::mutation::MutantId;
+            use core::error::Error as _;
+            use std::io;
+
+            let id = MutantId::try_new(String::from("M1")).expect("valid fixture mutant ID");
+            let missing = ExecutionError::MissingOracleReceipt {
+                id: id.clone(),
+                source: io::Error::new(io::ErrorKind::NotFound, "receipt absent"),
+            };
+            assert_eq!(missing.to_string(), "missing oracle receipt for M1");
+            assert!(missing.source().is_some());
+            assert_eq!(
+                crate::format_error_chain(&missing),
+                "missing oracle receipt for M1: receipt absent"
+            );
+
+            let parse_source = serde_json::from_slice::<serde_json::Value>(b"{bad")
+                .expect_err("malformed JSON must fail");
+            let parse_err = ExecutionError::RunnerReportParse {
+                diagnostic: String::from("exit status: 1"),
+                source: parse_source,
+            };
+            assert_eq!(
+                parse_err.to_string(),
+                "runner failed before completion: exit status: 1"
+            );
+            assert!(parse_err.source().is_some());
+            assert_eq!(
+                crate::format_error_chain(&parse_err)
+                    .matches("runner failed before completion")
+                    .count(),
+                1
+            );
+
+            let empty_pkg = ExecutionError::EmptyPackageId {
+                source: PackageId::try_new(String::new()).expect_err("empty package ID"),
+            };
+            assert_eq!(
+                crate::format_error_chain(&empty_pkg),
+                "Cargo returned an empty package ID: string must not be empty"
+            );
+            assert_eq!(
+                ExecutionError::LintCapChangedInventory { external: true }.to_string(),
+                "root lint cap changed the original external test inventory"
+            );
+            assert_eq!(
+                ExecutionError::LintCapChangedInventory { external: false }.to_string(),
+                "root lint cap changed the original test inventory"
+            );
+            assert_eq!(
+                ExecutionError::MissingMutantResults {
+                    ids: vec![id.clone()],
+                }
+                .to_string(),
+                r#"missing mutant results: ["M1"]"#
+            );
+            let aggregated = ExecutionError::IncompleteMutants {
+                failures: vec![IncompleteMutant {
+                    cause: Box::new(missing),
+                    id,
+                }],
+            };
+            assert_eq!(
+                aggregated.to_string(),
+                "incomplete mutants: M1: missing oracle receipt for M1: receipt absent"
+            );
         }
     }
 }

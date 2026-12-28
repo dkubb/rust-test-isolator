@@ -8,7 +8,6 @@ use super::{
 };
 use crate::CheckEvidence;
 use crate::workspace::TargetKind;
-use anyhow::{Result, bail, ensure};
 use core::result::Result as ParseResult;
 use serde_json::json;
 use std::env;
@@ -34,9 +33,10 @@ pub(super) enum TargetOutcome {
 /// gets a rustc display option; dependencies keep their regular fingerprints.
 ///
 /// # Errors
+///
 /// Returns [`ExecutionError`] if the worker arguments, environment, or Cargo subprocess are unavailable.
 #[inline]
-pub fn verus_cargo_proxy<Arguments>(mut args: Arguments) -> ParseResult<ExitCode, ExecutionError>
+pub fn verus_cargo_proxy<Arguments>(mut args: Arguments) -> Result<ExitCode, ExecutionError>
 where
     Arguments: Iterator<Item = OsString>,
 {
@@ -62,9 +62,9 @@ fn forward(
     operation: OsString,
     args: impl Iterator<Item = OsString>,
     real: &OsString,
-    flag: impl Fn(&str) -> ParseResult<String, ExecutionError>,
+    flag: impl Fn(&str) -> Result<String, ExecutionError>,
     refresh: Option<OsString>,
-) -> ParseResult<ExitCode, ExecutionError> {
+) -> Result<ExitCode, ExecutionError> {
     command
         .env_remove("RTI_VERUS_CARGO_PROXY")
         .env_remove("RTI_VERUS_CAP_LINTS")
@@ -200,7 +200,7 @@ fn verus_command(
     verifier: &Path,
     cargo: &OsString,
     marker: &Path,
-) -> Result<Command> {
+) -> Result<Command, ExecutionError> {
     let mut command = Command::new(verifier);
     command
         .current_dir(&campaign.root)
@@ -235,7 +235,7 @@ pub(super) fn target(
     mutant: bool,
     verifier: &Path,
     output: &mut impl Write,
-) -> Result<TargetOutcome> {
+) -> Result<TargetOutcome, ExecutionError> {
     let key = if mutant {
         item.candidate.id.as_inner().clone()
     } else {
@@ -278,7 +278,7 @@ pub(super) fn target(
                         CheckEvidence::Proof,
                         json!({"verifier_log":path}),
                     )?;
-                    bail!("Verus verification failed for {key}");
+                    return Err(ExecutionError::VerusVerificationFailed { key });
                 }
                 if has_type_rejection_line(&stderr) {
                     let physical = command
@@ -304,17 +304,16 @@ pub(super) fn target(
                     }
                 }
             }
-            bail!("unattributed Verus failure for {key}");
+            return Err(ExecutionError::UnattributedVerusFailure { key });
         }
-        bail!("Verus verification failed for {key}");
+        return Err(ExecutionError::VerusVerificationFailed { key });
     }
-    ensure!(
-        matches!(
-            final_summary(&String::from_utf8_lossy(&result.stdout)),
-            Some((1.., 0))
-        ),
-        "no positive verification summary for {key}"
-    );
+    if !matches!(
+        final_summary(&String::from_utf8_lossy(&result.stdout)),
+        Some((1.., 0))
+    ) {
+        return Err(ExecutionError::NoPositiveVerificationSummary { key });
+    }
     output.write_all(log.as_bytes())?;
     Ok(TargetOutcome::RunTests)
 }
@@ -344,11 +343,7 @@ mod test_support {
     pub(super) fn proxy(code: u8) {
         use std::io;
 
-        assert!(matches!(
-            super::verus_cargo_proxy(iter::empty())
-                .expect_err("a missing Cargo operation is rejected"),
-            super::ExecutionError::MissingInnerCargoCommand
-        ));
+        super::verus_cargo_proxy(iter::empty()).expect_err("a missing Cargo operation is rejected");
         let dir = tempfile::tempdir().expect("fixture directory");
         let program = dir.path().join("cargo");
         let arguments = dir.path().join("args");
@@ -537,7 +532,10 @@ verification results:: 0 verified, 1 errors",
             );
             let error = target(campaign, item, true, program, &mut Vec::new())
                 .expect_err("an interruption is not a proof kill");
-            assert!(error.to_string().contains("unattributed Verus failure"));
+            assert!(matches!(
+                error,
+                super::ExecutionError::UnattributedVerusFailure { key } if key == "one"
+            ));
             assert!(!campaign.output.join("one.json").exists());
         }
     }

@@ -1,14 +1,13 @@
 //! Build each selected Cargo test target and execute exact libtest names.
 
 use super::compiler::type_rejection;
-use super::{Campaign, Challenge, diagnostic, receipt};
+use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
 use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
-use anyhow::{Context as _, Result, bail, ensure};
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,10 +88,10 @@ impl Binary {
         package_name: &str,
         package_id: Option<&str>,
         records: &[Value],
-    ) -> Result<Self> {
+    ) -> Result<Self, ExecutionError> {
         let package = manifest_path
             .parent()
-            .context("manifest has no parent")?
+            .ok_or(ExecutionError::ManifestHasNoParent)?
             .to_owned();
         let target_dir =
             env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
@@ -138,26 +137,26 @@ fn dynamic_library_path(
     rustc: &OsStr,
     extra_linked_paths: &[PathBuf],
     existing: Option<&OsStr>,
-) -> Result<OsString> {
+) -> Result<OsString, ExecutionError> {
     let output = Command::new(rustc)
         .current_dir(root)
         .args(["--print", "target-libdir", "--print", "sysroot"])
         .output()?;
-    ensure!(
-        output.status.success(),
-        "rustc could not report library directories: {}",
-        diagnostic(&output)
-    );
+    if !output.status.success() {
+        return Err(ExecutionError::RustcLibraryDirsFailed {
+            diagnostic: diagnostic(&output),
+        });
+    }
     let text = str::from_utf8(&output.stdout)?;
     let mut lines = text.lines();
     let target_libdir = lines
         .next()
         .filter(|line| !line.is_empty())
-        .context("rustc returned an empty target-libdir")?;
+        .ok_or(ExecutionError::EmptyTargetLibdir)?;
     let sysroot = lines
         .next()
         .filter(|line| !line.is_empty())
-        .context("rustc returned an empty sysroot")?;
+        .ok_or(ExecutionError::EmptySysroot)?;
     let mut paths = Vec::new();
     if let Some(deps) = binary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         paths.push(deps.to_path_buf());
@@ -208,21 +207,26 @@ enum SuiteClass {
 /// Non-empty Cargo package specification ID reported by `cargo pkgid`.
 #[verin::domain(non_empty)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct PackageId(String);
+pub struct PackageId(String);
 
 /// Ask Cargo which opaque package identity it selected for this exact package specification.
-pub(super) fn package_id(root: &Path, cargo: &Path, package: &str) -> Result<PackageId> {
+pub(super) fn package_id(
+    root: &Path,
+    cargo: &Path,
+    package: &str,
+) -> Result<PackageId, ExecutionError> {
     let output = Command::new(cargo)
         .current_dir(root)
         .args(["pkgid", "--locked", "-p", package])
         .output()?;
-    ensure!(
-        output.status.success(),
-        "Cargo could not resolve package {package}: {}",
-        diagnostic(&output)
-    );
+    if !output.status.success() {
+        return Err(ExecutionError::PackageResolveFailed {
+            package: package.to_owned(),
+            diagnostic: diagnostic(&output),
+        });
+    }
     let id = str::from_utf8(&output.stdout)?.trim_end();
-    PackageId::try_new(id.to_owned()).context("Cargo returned an empty package ID")
+    PackageId::try_new(id.to_owned()).map_err(|source| ExecutionError::EmptyPackageId { source })
 }
 
 /// Record a Cargo invocation and read its structured diagnostics and build artifacts.
@@ -230,7 +234,7 @@ fn run_build(
     command: &mut Command,
     journal: &Journal,
     id: Option<&str>,
-) -> Result<(Output, Vec<Value>)> {
+) -> Result<(Output, Vec<Value>), ExecutionError> {
     let args = command
         .get_args()
         .map(|arg| arg.to_string_lossy())
@@ -346,30 +350,109 @@ fn build_diagnostic(output: &Output, records: &[Value]) -> String {
     }
 }
 
-/// Build the selected Cargo target and attribute supported type errors.
-fn build(
+/// Locate the unique compiled test executable artifact for a Cargo build.
+fn extract_binary(
+    root: &Path,
+    item: &Challenge,
+    target_name: &str,
+    expected_kind: &str,
+    records: &[Value],
+) -> Result<Binary, ExecutionError> {
+    let mut artifacts = records.iter().filter_map(|record| {
+        (record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+            && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
+            && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name)
+            && record
+                .pointer("/target/kind")
+                .and_then(Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind)))
+        .then(|| {
+            record
+                .get("executable")
+                .and_then(Value::as_str)
+                .map(|executable| (record, executable))
+        })
+        .flatten()
+    });
+    let (artifact, executable) = artifacts
+        .next()
+        .ok_or(ExecutionError::MissingTestExecutable)?;
+    if artifacts.next().is_some() {
+        return Err(ExecutionError::AmbiguousTestArtifact {
+            target: target_name.to_owned(),
+        });
+    }
+    let path = PathBuf::from(executable);
+    let manifest_path = Path::new(
+        artifact
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .ok_or(ExecutionError::MissingArtifactManifest)?,
+    );
+    let package_id = artifact.get("package_id").and_then(Value::as_str);
+    Binary::new(
+        root,
+        path,
+        manifest_path,
+        &item.candidate.package,
+        package_id,
+        records,
+    )
+}
+
+/// Build an unmutated baseline Cargo target (strict or lint-capped).
+fn build_original(
     root: &Path,
     cargo: &Path,
     item: &Challenge,
     target: BuildTarget<'_>,
-    mode: Mode,
+    strict: bool,
     journal: &Journal,
-) -> Result<Build> {
-    const SUCCESS_STATUS: i32 = 0;
+) -> Result<Binary, ExecutionError> {
+    let mode = if strict {
+        Mode::StrictOriginal
+    } else {
+        Mode::TestOriginal
+    };
     let (mut command, target_name, expected_kind) =
         prepare_build_command(root, cargo, &item.candidate.package, target, mode);
-    let id = matches!(mode, Mode::TestMutant).then_some(item.candidate.id.as_inner().as_str());
+    let (output, records) = run_build(&mut command, journal, None)?;
+    if !output.status.success() {
+        return Err(ExecutionError::TestBuildFailed {
+            target: target_name.to_owned(),
+            diagnostic: build_diagnostic(&output, &records),
+        });
+    }
+    artifacts::validate_cached_targets(root, &records)?;
+    extract_binary(root, item, target_name, expected_kind, &records)
+}
+
+/// Build the mutated Cargo target and attribute supported type errors.
+fn build_mutant(
+    root: &Path,
+    cargo: &Path,
+    item: &Challenge,
+    target: BuildTarget<'_>,
+    journal: &Journal,
+) -> Result<Build, ExecutionError> {
+    const SUCCESS_STATUS: i32 = 0;
+    let (mut command, target_name, expected_kind) = prepare_build_command(
+        root,
+        cargo,
+        &item.candidate.package,
+        target,
+        Mode::TestMutant,
+    );
+    let id = Some(item.candidate.id.as_inner().as_str());
     let (output, records) = run_build(&mut command, journal, id)?;
     if !output.status.success() {
-        let failure = || {
-            anyhow::anyhow!(
-                "building {target_name} tests failed: {}",
-                build_diagnostic(&output, &records)
-            )
+        let failure = || ExecutionError::TestBuildFailed {
+            target: target_name.to_owned(),
+            diagnostic: build_diagnostic(&output, &records),
         };
-        let (Mode::TestMutant, Some(_)) = (mode, output.status.code()) else {
+        if output.status.code().is_none() {
             return Err(failure());
-        };
+        }
         let selected_package = || package_id(root, cargo, &item.candidate.package);
         if type_rejection(root, item, &records, selected_package)?.is_some() {
             // Remapped diagnostic names can alias a different workspace file. Require
@@ -391,82 +474,55 @@ fn build(
                 None | Some(SUCCESS_STATUS) => None,
                 Some(_) => type_rejection(root, item, &diagnostics, selected_package)?,
             };
-            return confirmed.map(Build::Rejected).context(
-                "could not confirm the type error at the mutation's physical source path",
-            );
+            return confirmed
+                .map(Build::Rejected)
+                .ok_or(ExecutionError::UnconfirmedPhysicalTypeError);
         }
         return Err(failure());
     }
-    if !matches!(mode, Mode::TestMutant) {
-        artifacts::validate_cached_targets(root, &records)?;
-    }
-    let mut artifacts = records
-        .iter()
-        .filter(|record| {
-            record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-                && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
-                && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name)
-                && record
-                    .pointer("/target/kind")
-                    .and_then(Value::as_array)
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind))
-        })
-        .filter(|record| record.get("executable").and_then(Value::as_str).is_some());
-    let artifact = artifacts
-        .next()
-        .context("Cargo did not identify a selected test executable")?;
-    ensure!(
-        artifacts.next().is_none(),
-        "ambiguous Cargo test artifact for {target_name}"
-    );
-    let path = PathBuf::from(
-        artifact
-            .get("executable")
-            .and_then(Value::as_str)
-            .context("invalid Cargo executable")?,
-    );
-    let manifest_path = Path::new(
-        artifact
-            .get("manifest_path")
-            .and_then(Value::as_str)
-            .context("missing artifact manifest")?,
-    );
-    let package_id = artifact.get("package_id").and_then(Value::as_str);
-    Ok(Build::Ready(Binary::new(
+    Ok(Build::Ready(extract_binary(
         root,
-        path,
-        manifest_path,
-        &item.candidate.package,
-        package_id,
+        item,
+        target_name,
+        expected_kind,
         &records,
     )?))
 }
 
 /// List an artifact once, even if many selected functions share the same target.
-fn listing(binary: &Binary) -> Result<BTreeSet<String>> {
+fn listing(binary: &Binary) -> Result<BTreeSet<String>, ExecutionError> {
     let list = binary
         .command()
         .args(["--list", "--format", "terse"])
         .output()?;
-    ensure!(
-        list.status.success(),
-        "test listing failed: {}",
-        diagnostic(&list)
-    );
+    if !list.status.success() {
+        return Err(ExecutionError::TestListingFailed {
+            diagnostic: diagnostic(&list),
+        });
+    }
     let text = String::from_utf8(list.stdout)?;
     let mut tests = BTreeSet::new();
     for row in text.lines() {
         let (name, kind) = row
             .rsplit_once(": ")
-            .context("unrecognized libtest listing")?;
-        ensure!(!name.is_empty(), "empty libtest name");
+            .ok_or(ExecutionError::UnrecognizedLibtestListing)?;
+        if name.is_empty() {
+            return Err(ExecutionError::EmptyLibtestName);
+        }
         match kind {
-            "test" => ensure!(
-                tests.insert(name.to_owned()),
-                "duplicate libtest name {name}"
-            ),
+            "test" => {
+                if !tests.insert(name.to_owned()) {
+                    return Err(ExecutionError::DuplicateLibtestName {
+                        name: name.to_owned(),
+                    });
+                }
+            }
             "benchmark" => {}
-            _ => bail!("unexpected libtest listing kind {kind}"),
+            _ => {
+                return Err(ExecutionError::UnexpectedLibtestKind {
+                    kind: kind.to_owned(),
+                });
+            }
         }
     }
     Ok(tests)
@@ -533,7 +589,7 @@ pub(crate) fn has_result(body: &str, name: &str, status: &str) -> bool {
 }
 
 /// Require every selected test to pass on the original.
-fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<()> {
+fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), ExecutionError> {
     if names.is_empty() {
         return Ok(());
     }
@@ -550,19 +606,21 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<()> {
         .args(names)
         .output()?;
     let text = String::from_utf8_lossy(&output.stdout);
-    ensure!(
-        output.status.success()
-            && result_body(
-                &text,
-                &format!(
-                    "test result: ok. {} passed; 0 failed; 0 ignored;",
-                    names.len()
-                )
-            )
-            .is_some_and(|body| names.iter().all(|name| has_result(body, name, "ok"))),
-        "original tests did not all pass: {text} {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !(output.status.success()
+        && result_body(
+            &text,
+            &format!(
+                "test result: ok. {} passed; 0 failed; 0 ignored;",
+                names.len()
+            ),
+        )
+        .is_some_and(|body| names.iter().all(|name| has_result(body, name, "ok"))))
+    {
+        return Err(ExecutionError::BaselineTestsFailed {
+            stdout: text.into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
     Ok(())
 }
 
@@ -577,46 +635,56 @@ fn test_timeout() -> Duration {
 }
 
 /// Run one test subprocess with a wall-clock timeout, draining stdout and stderr without deadlock.
-fn run_with_timeout(command: &mut Command, limit: Duration) -> Result<Option<Output>> {
+fn run_with_timeout(
+    command: &mut Command,
+    limit: Duration,
+) -> Result<Option<Output>, ExecutionError> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut child_out = child.stdout.take().context("missing child stdout pipe")?;
-    let mut child_err = child.stderr.take().context("missing child stderr pipe")?;
+    let mut child_out = child
+        .stdout
+        .take()
+        .ok_or(ExecutionError::MissingChildStdoutPipe)?;
+    let mut child_err = child
+        .stderr
+        .take()
+        .ok_or(ExecutionError::MissingChildStderrPipe)?;
     let start = Instant::now();
     let mut status = None;
-    let (out_bytes, err_bytes) = thread::scope(|scope| -> Result<(Vec<u8>, Vec<u8>)> {
-        let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            let _read = child_out.read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-        let err_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            let _read = child_err.read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-        loop {
-            if let Some(exited) = child.try_wait()? {
-                status = Some(exited);
-                break;
+    let (out_bytes, err_bytes) =
+        thread::scope(|scope| -> Result<(Vec<u8>, Vec<u8>), ExecutionError> {
+            let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                let _read = child_out.read_to_end(&mut buf)?;
+                Ok(buf)
+            });
+            let err_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                let _read = child_err.read_to_end(&mut buf)?;
+                Ok(buf)
+            });
+            loop {
+                if let Some(exited) = child.try_wait()? {
+                    status = Some(exited);
+                    break;
+                }
+                if start.elapsed() >= limit {
+                    let _killed = child.kill();
+                    let _reaped = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
-            if start.elapsed() >= limit {
-                let _killed = child.kill();
-                let _reaped = child.wait();
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let stdout = out_handle
-            .join()
-            .map_err(|panic| anyhow::anyhow!("stdout reader panicked: {panic:?}"))??;
-        let stderr = err_handle
-            .join()
-            .map_err(|panic| anyhow::anyhow!("stderr reader panicked: {panic:?}"))??;
-        Ok((stdout, stderr))
-    })?;
+            let stdout = out_handle
+                .join()
+                .map_err(|_panic| ExecutionError::StdoutReaderPanicked)??;
+            let stderr = err_handle
+                .join()
+                .map_err(|_panic| ExecutionError::StderrReaderPanicked)??;
+            Ok((stdout, stderr))
+        })?;
     Ok(status.map(|exit_status| Output {
         status: exit_status,
         stdout: out_bytes,
@@ -625,7 +693,7 @@ fn run_with_timeout(command: &mut Command, limit: Duration) -> Result<Option<Out
 }
 
 /// Execute exact tests serially within one suite, recording the first failure.
-fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite> {
+fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite, ExecutionError> {
     use std::io::Write as _;
     let mut log = fs::File::create_new(path)?;
     let limit = test_timeout();
@@ -673,12 +741,11 @@ fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite
             suite.failure = Some(name.clone());
             break;
         }
-        bail!(
-            "{} returned {} without an attributable libtest result; see {}",
-            name,
-            output.status,
-            path.display()
-        );
+        return Err(ExecutionError::UnattributableTestResult {
+            name: name.clone(),
+            status: output.status.to_string(),
+            log: path.to_path_buf(),
+        });
     }
     Ok(suite)
 }
@@ -700,7 +767,7 @@ fn resolve_mutant_suite(
     suite_class: SuiteClass,
     external_target: Option<&str>,
     journal: &Journal,
-) -> Result<SuiteBuild> {
+) -> Result<SuiteBuild, ExecutionError> {
     let (prefixes, ext_prefixes) = match suite_class {
         SuiteClass::Unit => (
             item.unit_prefixes.as_slice(),
@@ -722,12 +789,11 @@ fn resolve_mutant_suite(
     let Some(ext_name) = external_target else {
         return Ok(SuiteBuild::Ready(None, matching_names(prod_list, prefixes)));
     };
-    let built = build(
+    let built = build_mutant(
         &campaign.root,
         cargo,
         item,
         BuildTarget::ExternalTest(ext_name),
-        Mode::TestMutant,
         journal,
     )?;
     let ext_binary = match built {
@@ -749,7 +815,7 @@ fn run_mutant_suites(
     prop_binary: &Binary,
     scope: &Names,
     journal: &Journal,
-) -> Result<(Suite, Suite)> {
+) -> Result<(Suite, Suite), ExecutionError> {
     let observed_suite = |suite_class: SuiteClass, bin: &Binary, names: &BTreeSet<String>| {
         let label = suite_class.as_str();
         let log = campaign.output.join(format!("{id}.{label}.log"));
@@ -773,9 +839,9 @@ fn run_mutant_suites(
         (unit.join(), property.join())
     });
     let unit =
-        unit_thread.map_err(|panic| anyhow::anyhow!("unit suite worker panicked: {panic:?}"))??;
+        unit_thread.map_err(|_panic| ExecutionError::SuiteWorkerPanicked { suite: "unit" })??;
     let property = property_thread
-        .map_err(|panic| anyhow::anyhow!("property suite worker panicked: {panic:?}"))??;
+        .map_err(|_panic| ExecutionError::SuiteWorkerPanicked { suite: "property" })??;
     Ok((unit, property))
 }
 
@@ -785,17 +851,10 @@ fn check_mutant(
     campaign: &Campaign,
     item: &Challenge,
     journal: &Journal,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     let id = item.candidate.id.as_inner().as_str();
     let prod_target = BuildTarget::Production(item.target_kind, &item.target_name);
-    let result = build(
-        &campaign.root,
-        cargo,
-        item,
-        prod_target,
-        Mode::TestMutant,
-        journal,
-    )?;
+    let result = build_mutant(&campaign.root, cargo, item, prod_target, journal)?;
     let binary = match result {
         Build::Ready(binary) => binary,
         Build::Rejected(reason) => {
@@ -839,7 +898,11 @@ fn check_mutant(
         unit_target: baseline.unit_target.clone(),
         property_target: baseline.property_target.clone(),
     };
-    ensure!(scope == baseline, "mutant changed test inventory for {id}");
+    if scope != baseline {
+        return Err(ExecutionError::MutantChangedTestInventory {
+            id: item.candidate.id.clone(),
+        });
+    }
     journal.record(
         "mutant_tests_built",
         Some(id),
@@ -849,12 +912,7 @@ fn check_mutant(
     let prop_binary = ext_prop_bin.as_ref().unwrap_or(&binary);
     let (unit, property) =
         run_mutant_suites(campaign, id, unit_binary, prop_binary, &scope, journal)?;
-    let equivalent_rule = if unit
-        .failure
-        .as_ref()
-        .or(property.failure.as_ref())
-        .is_none()
-    {
+    let equivalent_rule = if unit.failure.is_none() && property.failure.is_none() {
         equivalent::check(&campaign.root, cargo, &campaign.output, item)?
     } else {
         None
@@ -895,7 +953,7 @@ pub(super) fn check(
     selected: &[&Challenge],
     mutant: Option<&Challenge>,
     journal: &Journal,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     if let Some(item) = mutant {
         return check_mutant(cargo, campaign, item, journal);
     }
@@ -922,31 +980,11 @@ fn ensure_external_baseline<'cache>(
     item: &Challenge,
     ext_name: &str,
     journal: &Journal,
-) -> Result<&'cache mut ExternalBaseline> {
+) -> Result<&'cache mut ExternalBaseline, ExecutionError> {
     if !cache.contains_key(ext_name) {
         let ext_target = BuildTarget::ExternalTest(ext_name);
-        let Build::Ready(strict_binary) = build(
-            &campaign.root,
-            cargo,
-            item,
-            ext_target,
-            Mode::StrictOriginal,
-            journal,
-        )?
-        else {
-            bail!("strict original external test build rejected");
-        };
-        let Build::Ready(binary) = build(
-            &campaign.root,
-            cargo,
-            item,
-            ext_target,
-            Mode::TestOriginal,
-            journal,
-        )?
-        else {
-            bail!("original external test build rejected");
-        };
+        let strict_binary = build_original(&campaign.root, cargo, item, ext_target, true, journal)?;
+        let binary = build_original(&campaign.root, cargo, item, ext_target, false, journal)?;
         for original in [&strict_binary, &binary] {
             checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
         }
@@ -964,7 +1002,7 @@ fn ensure_external_baseline<'cache>(
     }
     cache
         .get_mut(ext_name)
-        .context("missing cached external test baseline")
+        .ok_or(ExecutionError::MissingExternalBaseline)
 }
 
 /// Resolve one suite's baseline names, falling back to an external `[[test]]` target when empty.
@@ -984,13 +1022,12 @@ fn resolve_baseline_suite(
     externals: &mut BTreeMap<String, ExternalBaseline>,
     prod_all: &mut BTreeSet<String>,
     journal: &Journal,
-) -> Result<(BTreeSet<String>, Option<String>)> {
+) -> Result<(BTreeSet<String>, Option<String>), ExecutionError> {
     let capped = matching_names(prod_capped, prefixes);
     let strict = matching_names(prod_strict, prefixes);
-    ensure!(
-        capped == strict,
-        "root lint cap changed the original test inventory"
-    );
+    if capped != strict {
+        return Err(ExecutionError::LintCapChangedInventory { external: false });
+    }
     if !capped.is_empty() {
         prod_all.extend(capped.iter().cloned());
         return Ok((capped, None));
@@ -1004,10 +1041,9 @@ fn resolve_baseline_suite(
         };
         let ext_capped = matching_names(&entry.capped_names, ext_slice);
         let ext_strict = matching_names(&entry.strict_names, ext_slice);
-        ensure!(
-            ext_capped == ext_strict,
-            "root lint cap changed the original external test inventory"
-        );
+        if ext_capped != ext_strict {
+            return Err(ExecutionError::LintCapChangedInventory { external: true });
+        }
         if !ext_capped.is_empty() {
             entry.tests.extend(ext_capped.iter().cloned());
             return Ok((ext_capped, Some(ext_name.to_owned())));
@@ -1022,35 +1058,15 @@ fn baseline_target_group(
     campaign: &Campaign,
     items: &[&Challenge],
     journal: &Journal,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     use core::iter;
     let first = items
         .first()
         .copied()
-        .context("empty selected Cargo target")?;
+        .ok_or(ExecutionError::EmptySelectedTarget)?;
     let prod_target = BuildTarget::Production(first.target_kind, &first.target_name);
-    let Build::Ready(strict_binary) = build(
-        &campaign.root,
-        cargo,
-        first,
-        prod_target,
-        Mode::StrictOriginal,
-        journal,
-    )?
-    else {
-        bail!("strict original build rejected");
-    };
-    let Build::Ready(binary) = build(
-        &campaign.root,
-        cargo,
-        first,
-        prod_target,
-        Mode::TestOriginal,
-        journal,
-    )?
-    else {
-        bail!("original build rejected")
-    };
+    let strict_binary = build_original(&campaign.root, cargo, first, prod_target, true, journal)?;
+    let binary = build_original(&campaign.root, cargo, first, prod_target, false, journal)?;
     for original in [&strict_binary, &binary] {
         checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
     }
@@ -1087,11 +1103,8 @@ fn baseline_target_group(
             &mut all,
             journal,
         )?;
-        if unit_target == property_target {
-            ensure!(
-                unit.is_disjoint(&property),
-                "unit and property scopes overlapped"
-            );
+        if unit_target == property_target && !unit.is_disjoint(&property) {
+            return Err(ExecutionError::OverlappingSuiteScopes);
         }
         scopes.push((
             &item.candidate.id,
@@ -1130,7 +1143,7 @@ fn baseline(
     campaign: &Campaign,
     selected: &[&Challenge],
     journal: &Journal,
-) -> Result<()> {
+) -> Result<(), ExecutionError> {
     let mut targets: BTreeMap<_, Vec<&Challenge>> = BTreeMap::new();
     for item in selected {
         targets
@@ -1449,8 +1462,9 @@ cat artifacts
                     _ => "miss",
                 };
                 fs::write(package.join("mode"), outcome).expect("configure original test outcome");
-                check(&program, &campaign, &[&item], None, &journal)
+                let err = check(&program, &campaign, &[&item], None, &journal)
                     .expect_err("failing original stops the run");
+                assert_baseline_rejection(mode, &err);
                 continue;
             }
             let original = if mode.starts_with("should-panic") {
@@ -1480,7 +1494,8 @@ cat artifacts
                     | "noisy-heading"
                     | "noisy-count"
             ) {
-                assert!(outcome.is_err());
+                let err = outcome.expect_err("invalid mutant mode must fail");
+                assert_mutant_rejection(mode, &err);
                 assert!(!output.join("one.json").exists());
                 continue;
             }
@@ -1522,6 +1537,55 @@ cat artifacts
         }
     }
 
+    /// Assert the exact typed error returned by each failing baseline fixture mode.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "test asserts variant identity without destructuring every payload field"
+    )]
+    fn assert_baseline_rejection(mode: &str, err: &super::ExecutionError) {
+        use crate::artifacts::ArtifactsError;
+
+        let matched = match mode {
+            "bad-base" | "noisy-ignored" => {
+                matches!(err, super::ExecutionError::BaselineTestsFailed { .. })
+            }
+            "foreign-dependency" => matches!(
+                err,
+                super::ExecutionError::Artifacts(ArtifactsError::CachedOutputForeignOrigin { .. })
+            ),
+            "malformed-list" => matches!(err, super::ExecutionError::UnrecognizedLibtestListing),
+            "duplicate-list" => matches!(err, super::ExecutionError::DuplicateLibtestName { .. }),
+            "unknown-kind" => matches!(err, super::ExecutionError::UnexpectedLibtestKind { .. }),
+            "empty-name" => matches!(err, super::ExecutionError::EmptyLibtestName),
+            _ => false,
+        };
+        assert!(
+            matched,
+            "unexpected baseline error for mode {mode}: {err:?}"
+        );
+    }
+
+    /// Assert the exact typed error returned by each failing mutant fixture mode.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "test asserts variant identity without destructuring every payload field"
+    )]
+    fn assert_mutant_rejection(mode: &str, err: &super::ExecutionError) {
+        let matched = match mode {
+            "row" | "wrong" | "exit" | "fake" | "noisy-other" | "noisy-heading" | "noisy-count" => {
+                matches!(err, super::ExecutionError::UnattributableTestResult { .. })
+            }
+            "foreign-package" => matches!(err, super::ExecutionError::TestBuildFailed { .. }),
+            "blank-id" => matches!(err, super::ExecutionError::EmptyPackageId { .. }),
+            "missing-id" => matches!(err, super::ExecutionError::PackageResolveFailed { .. }),
+            "remapped" | "retry-succeeded" | "scope-conflict" => {
+                matches!(err, super::ExecutionError::UnconfirmedPhysicalTypeError)
+            }
+            _ => false,
+        };
+        assert!(matched, "unexpected mutant error for mode {mode}: {err:?}");
+    }
+
     /// Exercise `package_id` success, argument forwarding, empty output, and nonzero exit.
     pub(super) fn package_id_contract(package: &str) {
         let dir = tempfile::tempdir().expect("pkgid fixture");
@@ -1542,11 +1606,28 @@ cat artifacts
         executable(&cargo, "#!/bin/sh\nset -eu\nprintf '\\n'\n");
         let empty =
             super::package_id(dir.path(), &cargo, package).expect_err("empty package id must fail");
-        assert!(empty.to_string().contains("empty package ID"));
+        assert!(matches!(
+            empty,
+            super::ExecutionError::EmptyPackageId {
+                source: super::PackageIdError::Empty
+            }
+        ));
+        let empty_chain = crate::format_error_chain(&empty);
+        assert_eq!(
+            empty_chain,
+            "Cargo returned an empty package ID: string must not be empty"
+        );
+        assert_eq!(empty_chain.matches("string must not be empty").count(), 1);
         executable(&cargo, "#!/bin/sh\necho bad >&2\nexit 1\n");
         let failed = super::package_id(dir.path(), &cargo, package)
             .expect_err("nonzero pkgid exit must fail");
-        assert!(failed.to_string().contains("could not resolve package"));
+        assert!(matches!(
+            failed,
+            super::ExecutionError::PackageResolveFailed {
+                package: failed_pkg,
+                diagnostic,
+            } if failed_pkg == package && diagnostic.contains("bad")
+        ));
     }
 
     /// Exercise `dynamic_library_path` ordering, parent filtering, inherited paths, and rustc failures.
@@ -1619,21 +1700,24 @@ cat artifacts
         let empty_libdir =
             super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), &[], None)
                 .expect_err("empty target-libdir must fail");
-        assert!(empty_libdir.to_string().contains("empty target-libdir"));
+        assert!(matches!(
+            empty_libdir,
+            super::ExecutionError::EmptyTargetLibdir
+        ));
         executable(&rustc, "#!/bin/sh\nset -eu\nprintf '/target-lib\\n\\n'\n");
         let empty_sysroot =
             super::dynamic_library_path(dir.path(), &binary, rustc.as_os_str(), &[], None)
                 .expect_err("empty sysroot must fail");
-        assert!(empty_sysroot.to_string().contains("empty sysroot"));
+        assert!(matches!(empty_sysroot, super::ExecutionError::EmptySysroot));
         executable(&rustc, "#!/bin/sh\necho bad >&2\nexit 1\n");
         let failed =
             super::dynamic_library_path(dir.path(), &binary, OsStr::new(&rustc), &[], None)
                 .expect_err("nonzero rustc exit must fail");
-        assert!(
-            failed
-                .to_string()
-                .contains("rustc could not report library directories")
-        );
+        assert!(matches!(
+            failed,
+            super::ExecutionError::RustcLibraryDirsFailed { diagnostic }
+                if diagnostic.contains("bad")
+        ));
     }
 
     /// Exercise real Cargo builds and mutant execution against standalone external `tests/unit`
