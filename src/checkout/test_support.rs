@@ -199,30 +199,7 @@ pub(super) fn capture_paths(name: &str) {
     let fixture = Fixture::create();
     let root = &fixture.paths.root;
     fixture.write(name, b"current");
-    for target in [
-        root.clone(),
-        root.parent().expect("parent").to_owned(),
-        root.join("target/../source"),
-        root.join(name),
-    ] {
-        assert!(
-            super::Checkout::capture(root, &target, &[])
-                .expect_err("invalid target")
-                .contains("target")
-        );
-    }
-    for seed in [
-        PathBuf::from("../proptest-regressions/lib.txt"),
-        root.join("proptest-regressions/lib.txt"),
-        PathBuf::from("proptest-regressions/other.log"),
-        PathBuf::from("missing/proptest-regressions/lib.txt"),
-    ] {
-        assert!(
-            super::Checkout::capture(root, Path::new("target"), &[seed])
-                .expect_err("invalid seed")
-                .contains("seed")
-        );
-    }
+    invalid_capture_inputs(root, name);
     let nested_seed = PathBuf::from("proptest-regressions/nested/module.txt");
     super::Checkout::capture(root, Path::new("target"), &[nested_seed])
         .expect("nested seed belongs to the root package");
@@ -288,6 +265,34 @@ pub(super) fn capture_paths(name: &str) {
         !external.path().join("verus-mutants").exists(),
         "rejected output escaped the checkout"
     );
+}
+
+/// Reject invalid target directories and regression seed paths before capture.
+fn invalid_capture_inputs(root: &Path, name: &str) {
+    for target in [
+        root.to_owned(),
+        root.parent().expect("parent").to_owned(),
+        root.join("target/../source"),
+        root.join(name),
+    ] {
+        assert!(
+            super::Checkout::capture(root, &target, &[])
+                .expect_err("invalid target")
+                .contains("target")
+        );
+    }
+    for seed in [
+        PathBuf::from("../proptest-regressions/lib.txt"),
+        root.join("proptest-regressions/lib.txt"),
+        PathBuf::from("proptest-regressions/other.log"),
+        PathBuf::from("missing/proptest-regressions/lib.txt"),
+    ] {
+        assert!(
+            super::Checkout::capture(root, Path::new("target"), &[seed])
+                .expect_err("invalid seed")
+                .contains("seed")
+        );
+    }
 }
 
 /// Require direct `.proptest-regressions` seeds to pair with a physical Rust source file.
