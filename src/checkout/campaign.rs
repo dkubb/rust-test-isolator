@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Checkout, Edit, error, git};
+use super::{Checkout, CheckoutError, Edit, error, git};
 
 /// Install the process-local cancellation hook before starting the watcher.
 pub(super) fn arm_interrupts() -> Result<&'static AtomicBool, String> {
@@ -57,7 +57,7 @@ const PHASES: [&str; 4] = ["prepare", "applied", "restoring", "restored"];
 pub fn lifecycle_callback<Args>(
     socket: Option<OsString>,
     mut args: Args,
-) -> Option<Result<(), String>>
+) -> Option<Result<(), CheckoutError>>
 where
     Args: Iterator<Item = String>,
 {
@@ -67,28 +67,21 @@ where
         return None;
     }
     Some((|| {
-        let id = args.next().ok_or("missing lifecycle mutant ID")?;
+        let id = args.next().ok_or(CheckoutError::LifecycleMissingMutantId)?;
         if args.next().is_some() {
-            return Err(String::from("unexpected lifecycle arguments"));
+            return Err(CheckoutError::LifecycleUnexpectedArgs);
         }
-        let stream = UnixStream::connect(address).map_err(error)?;
-        serde_json::to_writer(&stream, &[phase, id]).map_err(error)?;
-        stream.shutdown(Shutdown::Write).map_err(error)?;
+        let stream = UnixStream::connect(address)?;
+        serde_json::to_writer(&stream, &[phase, id])?;
+        stream.shutdown(Shutdown::Write)?;
         let mut response = String::new();
         // Allow both five-second filesystem fences before declaring the peer idle.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(MESSAGE_TIMEOUT_SECONDS)))
-            .map_err(error)?;
-        stream
-            .take(MESSAGE_LIMIT)
-            .read_to_string(&mut response)
-            .map_err(error)?;
+        stream.set_read_timeout(Some(Duration::from_secs(MESSAGE_TIMEOUT_SECONDS)))?;
+        stream.take(MESSAGE_LIMIT).read_to_string(&mut response)?;
         if response == "ok" {
             Ok(())
         } else {
-            Err(format!(
-                "lifecycle supervisor did not acknowledge: {response}"
-            ))
+            Err(CheckoutError::LifecycleNotAcknowledged { response })
         }
     })())
 }
@@ -1061,11 +1054,18 @@ pub(super) mod test_support {
         assert!(lifecycle_callback(None, args(&["prepare", name])).is_none());
         assert!(lifecycle_callback(socket.clone(), args(&["unknown", name])).is_none());
         assert!(lifecycle_callback(socket.clone(), args(&[])).is_none());
-        for invalid in [vec!["applied"], vec!["restoring", name, "extra"]] {
-            lifecycle_callback(socket.clone(), args(&invalid))
+        assert!(matches!(
+            lifecycle_callback(socket.clone(), args(&["applied"]))
                 .expect("recognized phase")
-                .expect_err("invalid arguments");
-        }
+                .expect_err("missing mutant id"),
+            super::CheckoutError::LifecycleMissingMutantId
+        ));
+        assert!(matches!(
+            lifecycle_callback(socket.clone(), args(&["restoring", name, "extra"]))
+                .expect("recognized phase")
+                .expect_err("unexpected arguments"),
+            super::CheckoutError::LifecycleUnexpectedArgs
+        ));
         let listener = UnixListener::bind(&file).expect("fixture socket");
         listener
             .set_nonblocking(true)
@@ -1105,10 +1105,16 @@ pub(super) mod test_support {
                     result.expect("acknowledged");
                 } else {
                     let retained = reply.get(..0x0001_0000).unwrap_or(reply);
+                    let err = result.expect_err("rejected");
                     assert_eq!(
-                        result.expect_err("rejected"),
+                        err.to_string(),
                         format!("lifecycle supervisor did not acknowledge: {retained}")
                     );
+                    assert!(matches!(
+                        err,
+                        super::CheckoutError::LifecycleNotAcknowledged { response }
+                            if response == retained
+                    ));
                 }
             });
         }
