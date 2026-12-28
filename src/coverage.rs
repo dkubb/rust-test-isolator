@@ -715,7 +715,7 @@ fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>> {
             }
         }
     }
-    let oids = hash_files(root, &files).map_err(anyhow::Error::msg)?;
+    let oids = hash_files(root, &files)?;
     Ok(rels.into_iter().zip(oids).collect())
 }
 
@@ -803,8 +803,7 @@ fn collect_rerun_blobs(
                     .any(|dir| resolved_link.starts_with(dir));
             if link_in_working_tree {
                 let (rel_link, link_target) =
-                    validate_checkout_symlink(root, checkout.tree(), rerun_path)
-                        .map_err(anyhow::Error::msg)?;
+                    validate_checkout_symlink(root, checkout.tree(), rerun_path)?;
                 let _link_prev = blobs.insert(format!("rerun-link:{rel_link}"), link_target);
             } else if let Ok(target) = fs::read_link(rerun_path) {
                 let _ext_link_prev = blobs.insert(
@@ -835,13 +834,12 @@ fn collect_rerun_blobs(
         if allow_external_hash {
             ext_rerun_paths.push(canon);
         } else {
-            let (rel, oid) = validate_checkout_file(root, checkout.tree(), rerun_path)
-                .map_err(anyhow::Error::msg)?;
+            let (rel, oid) = validate_checkout_file(root, checkout.tree(), rerun_path)?;
             let _tree_prev = blobs.insert(format!("rerun:{rel}"), oid);
         }
     }
     if !ext_rerun_paths.is_empty() {
-        let oids = hash_files(root, &ext_rerun_paths).map_err(anyhow::Error::msg)?;
+        let oids = hash_files(root, &ext_rerun_paths)?;
         for (canon, oid) in ext_rerun_paths.into_iter().zip(oids) {
             let _ext_prev = blobs.insert(format!("rerun-ext:{}", canon.display()), oid);
         }
@@ -990,11 +988,9 @@ fn validate_local_artifacts(
             &local.depfile,
             &local.rule_target,
             &allowed_out_dirs,
-        )
-        .map_err(anyhow::Error::msg)?;
+        )?;
         let (manifest_rel, manifest_oid) =
-            validate_checkout_file(root, checkout.tree(), &local.manifest_path)
-                .map_err(anyhow::Error::msg)?;
+            validate_checkout_file(root, checkout.tree(), &local.manifest_path)?;
         let _manifest_prev = inputs.insert(format!("manifest:{manifest_rel}"), manifest_oid);
         for (rerun_key, rerun_oid) in &extra_rerun_blobs {
             let _rerun_prev = inputs.insert(rerun_key.clone(), rerun_oid.clone());
@@ -1002,7 +998,7 @@ fn validate_local_artifacts(
         let mut outputs = BTreeMap::new();
         for file in local.filenames.iter().chain(&local.extra_outputs) {
             if file.is_file() {
-                let oid = hash_file(root, file).map_err(anyhow::Error::msg)?;
+                let oid = hash_file(root, file)?;
                 let _out_prev = outputs.insert(file.to_string_lossy().into_owned(), oid);
             }
         }
@@ -1130,10 +1126,7 @@ fn list_instrumented_tests(
     sentinel
         .env("LLVM_PROFILE_FILE", "/dev/null")
         .args(["--list", "--format", "terse", "--exact", "::"]);
-    let sentinel_out = match checkout
-        .run_with_timeout(&mut sentinel, budget)
-        .map_err(anyhow::Error::msg)?
-    {
+    let sentinel_out = match checkout.run_with_timeout(&mut sentinel, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
             anyhow::bail!(
@@ -1159,10 +1152,7 @@ fn list_instrumented_tests(
     command
         .env("LLVM_PROFILE_FILE", "/dev/null")
         .args(["--list", "--format", "terse"]);
-    let list_out = match checkout
-        .run_with_timeout(&mut command, budget)
-        .map_err(anyhow::Error::msg)?
-    {
+    let list_out = match checkout.run_with_timeout(&mut command, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
             anyhow::bail!(
@@ -1256,9 +1246,7 @@ fn run_cargo_test_build(
             (name, kind.as_str())
         }
     };
-    let output = checkout
-        .run(&mut command, &[])
-        .map_err(anyhow::Error::msg)?;
+    let output = checkout.run(&mut command, &[])?;
     if !output.status.success() {
         let detail = build_diagnostic(&output);
         let hint = match instrumentation {
@@ -1346,8 +1334,7 @@ fn build_test_binary(
         &path.with_added_extension("d"),
         &path,
         &allowed_out_dirs,
-    )
-    .map_err(anyhow::Error::msg)?;
+    )?;
     let manifest_path = Path::new(
         artifact
             .get("manifest_path")
@@ -1510,7 +1497,7 @@ fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Pa
         command.env("PROPTEST_RNG_SEED", "0");
     }
     let budget = batch_budget(tests.len());
-    let output = match run_bounded(&mut command, budget).map_err(anyhow::Error::msg)? {
+    let output = match run_bounded(&mut command, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
             anyhow::bail!(
@@ -3264,10 +3251,7 @@ pub(crate) fn run_tests(
                 }
                 command.args(&batch);
                 let budget = batch_budget(batch.len());
-                match checkout
-                    .run_with_timeout(&mut command, budget)
-                    .map_err(anyhow::Error::msg)?
-                {
+                match checkout.run_with_timeout(&mut command, budget)? {
                     TimedOutput::TimedOut(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let completed = completed_tests_in_output(&stdout, &batch);

@@ -4,10 +4,11 @@
     reason = "an invalid Git or filesystem fixture must fail its test"
 )]
 
-use super::InputPaths;
+use super::{CheckoutError, CheckoutFailure, InputPaths};
 use crate::mutation::MutantId;
 use crate::workspace::SourcePath;
 use crate::{EditSpan, SourceSubstitution};
+use core::slice::from_ref;
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,10 +151,17 @@ pub(super) fn captured_file(name: &str, source: &[u8]) {
     let image = checkout(&fixture);
     fixture.write(name, b"later save");
     assert_eq!(
-        image.working_file(Path::new(name)),
-        Ok(Some(source.to_vec()))
+        image
+            .working_file(Path::new(name))
+            .expect("captured working file"),
+        Some(source.to_vec())
     );
-    assert_eq!(image.working_file(Path::new("absent.rs")), Ok(None));
+    assert_eq!(
+        image
+            .working_file(Path::new("absent.rs"))
+            .expect("absent working file"),
+        None
+    );
     let _rejected = image
         .working_file(Path::new("../outside.rs"))
         .expect_err("outside the captured tree");
@@ -177,20 +185,59 @@ pub(super) fn captured_blob(name: &str, source: &[u8]) {
         ]
     };
     for result in fetch(Path::new(name)) {
-        assert_eq!(result, Ok(Some((hash.clone(), source.to_vec()))));
+        assert_eq!(
+            result.expect("captured blob"),
+            Some((hash.clone(), source.to_vec()))
+        );
     }
     for result in fetch(Path::new("absent.rs")) {
-        assert_eq!(result, Ok(None));
+        assert_eq!(result.expect("absent blob"), None);
     }
     for invalid in [Path::new(""), Path::new("../outside.rs")] {
         for result in fetch(invalid) {
-            assert!(
-                result
-                    .expect_err("invalid path")
-                    .contains("repository-relative")
-            );
+            assert!(matches!(
+                result.expect_err("invalid path"),
+                CheckoutError::ExpectedRelativeFile { path } if path == invalid
+            ));
         }
     }
+}
+
+/// Reject invalid target directories and regression seed paths before capture.
+fn invalid_capture_inputs(root: &Path, name: &str) {
+    for target in [root.to_owned(), root.parent().expect("parent").to_owned()] {
+        assert!(matches!(
+            super::Checkout::capture(root, &target, &[]).expect_err("distinct target"),
+            CheckoutError::CargoTargetDistinct
+        ));
+    }
+    assert!(matches!(
+        super::Checkout::capture(root, &root.join("target/../source"), &[])
+            .expect_err("unresolved parent target"),
+        CheckoutError::CargoTargetUnresolvedParent { path }
+            if path == root.join("target/../source")
+    ));
+    assert!(matches!(
+        super::Checkout::capture(root, &root.join(name), &[]).expect_err("in-checkout non-target"),
+        CheckoutError::CargoTargetAncestorNotDir { path } if path == root.join(name)
+    ));
+    for seed in [
+        PathBuf::from("../proptest-regressions/lib.txt"),
+        root.join("proptest-regressions/lib.txt"),
+        PathBuf::from("proptest-regressions/other.log"),
+    ] {
+        assert!(matches!(
+            super::Checkout::capture(root, Path::new("target"), from_ref(&seed))
+                .expect_err("invalid seed"),
+            CheckoutError::UnexpectedSeedPath { path } if path == seed
+        ));
+    }
+    let missing_manifest_seed = PathBuf::from("missing/proptest-regressions/lib.txt");
+    assert!(matches!(
+        super::Checkout::capture(root, Path::new("target"), from_ref(&missing_manifest_seed))
+            .expect_err("seed without manifest"),
+        CheckoutError::SeedMissingManifest { path } if path == missing_manifest_seed
+    ));
 }
 
 /// Enforce path and restoration restrictions before beginning a campaign.
@@ -208,13 +255,12 @@ pub(super) fn capture_paths(name: &str) {
     let inaccessible_parent = root.join(name).join("proptest-regressions");
     let original_error = inaccessible_parent
         .symlink_metadata()
-        .expect_err("file cannot contain a seed directory")
-        .to_string();
-    assert_eq!(
+        .expect_err("file cannot contain a seed directory");
+    assert!(matches!(
         super::Checkout::capture(root, Path::new("target"), &[blocked_seed])
             .expect_err("seed admission must preserve the filesystem error"),
-        original_error
-    );
+        CheckoutError::Io(err) if err.kind() == original_error.kind()
+    ));
     fixture.write(
         "member/Cargo.toml",
         b"[package]\nname='member'\nversion='0.0.0'\n",
@@ -229,70 +275,40 @@ pub(super) fn capture_paths(name: &str) {
     let seed_parent = root.join("proptest-regressions");
     fixture.write(".gitignore", b"/target/\n/proptest-regressions\n");
     symlink(external.path(), &seed_parent).expect("ignored seed directory redirect");
-    assert!(
+    assert!(matches!(
         super::Checkout::capture(
             root,
             Path::new("target"),
             &[PathBuf::from("proptest-regressions/lib.txt")]
         )
-        .expect_err("seed output would escape through ignored parent")
-        .contains("regression seed parent")
-    );
+        .expect_err("seed output would escape through ignored parent"),
+        CheckoutError::SeedParentNotDir { path } if path == Path::new("proptest-regressions")
+    ));
     fs::remove_file(&seed_parent).expect("remove seed link");
     external_cache(&fixture, external.path(), name);
     fixture.write("target/verus-mutants/in-place-original.json", b"record");
-    assert!(
-        super::Checkout::capture(root, Path::new("target"), &[])
-            .expect_err("outstanding backup")
-            .contains("recovery")
-    );
+    assert!(matches!(
+        super::Checkout::capture(root, Path::new("target"), &[]).expect_err("outstanding backup"),
+        CheckoutError::BackupRequiresRecovery { state }
+            if state == root.join("target/verus-mutants")
+    ));
     fs::remove_dir_all(root.join("target")).expect("clear fixture outputs");
     fixture.write("target/verus-mutants", b"regular file");
     let failure = fs::create_dir_all(root.join("target/verus-mutants"))
-        .expect_err("cannot create directory over a file")
-        .to_string();
+        .expect_err("cannot create directory over a file");
     let rejected = super::Checkout::capture(root, Path::new("target"), &[])
         .expect_err("preserve filesystem failure");
-    assert_eq!(rejected, failure);
+    assert!(matches!(rejected, CheckoutError::Io(err) if err.kind() == failure.kind()));
     fs::remove_dir_all(root.join("target")).expect("clear blocked output");
     symlink(external.path(), root.join("target")).expect("redirect state path");
-    assert!(
-        super::Checkout::capture(root, Path::new("target"), &[])
-            .expect_err("unsafe state path")
-            .contains("symlink")
-    );
+    assert!(matches!(
+        super::Checkout::capture(root, Path::new("target"), &[]).expect_err("unsafe state path"),
+        CheckoutError::MutationStateSymlink
+    ));
     assert!(
         !external.path().join("verus-mutants").exists(),
         "rejected output escaped the checkout"
     );
-}
-
-/// Reject invalid target directories and regression seed paths before capture.
-fn invalid_capture_inputs(root: &Path, name: &str) {
-    for target in [
-        root.to_owned(),
-        root.parent().expect("parent").to_owned(),
-        root.join("target/../source"),
-        root.join(name),
-    ] {
-        assert!(
-            super::Checkout::capture(root, &target, &[])
-                .expect_err("invalid target")
-                .contains("target")
-        );
-    }
-    for seed in [
-        PathBuf::from("../proptest-regressions/lib.txt"),
-        root.join("proptest-regressions/lib.txt"),
-        PathBuf::from("proptest-regressions/other.log"),
-        PathBuf::from("missing/proptest-regressions/lib.txt"),
-    ] {
-        assert!(
-            super::Checkout::capture(root, Path::new("target"), &[seed])
-                .expect_err("invalid seed")
-                .contains("seed")
-        );
-    }
 }
 
 /// Require direct `.proptest-regressions` seeds to pair with a physical Rust source file.
@@ -303,11 +319,11 @@ fn direct_seeds(fixture: &Fixture) {
     super::Checkout::capture(root, Path::new("target"), &[direct_seed])
         .expect("direct seed belongs to an existing Rust source file");
     let orphan_seed = PathBuf::from("src/missing.proptest-regressions");
-    assert!(
-        super::Checkout::capture(root, Path::new("target"), &[orphan_seed])
-            .expect_err("direct seed requires a physical Rust source file")
-            .contains("no physical Rust source")
-    );
+    assert!(matches!(
+        super::Checkout::capture(root, Path::new("target"), from_ref(&orphan_seed))
+            .expect_err("direct seed requires a physical Rust source file"),
+        CheckoutError::SeedMissingSource { path } if path == orphan_seed
+    ));
 }
 
 /// Exercise external Cargo cache resolution and forbidden redirects into source.
@@ -341,36 +357,37 @@ fn external_cache(fixture: &Fixture, external: &Path, name: &str) {
     super::Checkout::capture(root, Path::new(actual), &[])
         .expect("the actual target reported by Cargo");
     let through_file = root.join(name).join("child");
-    assert!(
+    assert!(matches!(
         super::Checkout::capture(root, &through_file, &[])
-            .expect_err("a file cannot be a cache ancestor")
-            .contains("cannot resolve Cargo target")
-    );
+            .expect_err("a file cannot be a cache ancestor"),
+        CheckoutError::CargoTargetResolve { path, source }
+            if path == through_file && !source.to_string().is_empty()
+    ));
     let unresolved = Path::new("missing-component/../target");
-    assert!(
-        super::Checkout::capture(root, unresolved, &[])
-            .expect_err("unresolved parent step")
-            .contains("unresolved parent")
-    );
+    assert!(matches!(
+        super::Checkout::capture(root, unresolved, &[]).expect_err("unresolved parent step"),
+        CheckoutError::CargoTargetUnresolvedParent { path } if path == root.join(unresolved)
+    ));
     fs::create_dir_all(root.join("source")).expect("source directory");
     symlink(root.join("source"), external.join("redirect")).expect("external link into source");
-    assert!(
+    assert!(matches!(
         super::Checkout::capture(root, &sibling.join("redirect/new"), &[])
-            .expect_err("would write to source")
-            .contains("under target")
-    );
+            .expect_err("would write to source"),
+        CheckoutError::CheckoutTargetNotUnderTarget
+    ));
     symlink(root, external.join("ancestor")).expect("external link to checkout root");
-    assert!(
+    assert!(matches!(
         super::Checkout::capture(root, &sibling.join("ancestor"), &[])
-            .expect_err("root cache alias")
-            .contains("ancestors")
-    );
+            .expect_err("root cache alias"),
+        CheckoutError::CargoTargetDistinct
+    ));
     symlink(external.join("absent"), external.join("dangling")).expect("dangling cache link");
-    assert!(
+    assert!(matches!(
         super::Checkout::capture(root, &sibling.join("dangling/new"), &[])
-            .expect_err("dangling cache prefix")
-            .contains("Cargo target")
-    );
+            .expect_err("dangling cache prefix"),
+        CheckoutError::CargoTargetResolve { path, source }
+            if path.ends_with("dangling") && !source.to_string().is_empty()
+    ));
 }
 
 /// Return the captured repository independent of caller-relative paths.
@@ -417,12 +434,21 @@ pub(super) fn foreign(name: &str) {
     fixture.write(name, b"original");
     let snapshot = checkout(&fixture);
     fixture.write(name, b"changed");
-    let reason = snapshot
+    let reason = if let CheckoutError::Failure(CheckoutFailure::Superseded(detail)) = snapshot
         .watch
         .boundary(None)
-        .expect_err("foreign write recognized");
+        .expect_err("foreign write recognized")
+    {
+        Some(detail)
+    } else {
+        None
+    }
+    .expect("expected CheckoutFailure::Superseded");
     assert!(reason.contains(name));
-    assert_eq!(snapshot.check().expect_err("latch must persist"), reason);
+    assert!(matches!(
+        snapshot.check().expect_err("latch must persist"),
+        CheckoutError::Failure(CheckoutFailure::Superseded(detail)) if detail == reason
+    ));
 }
 
 /// Final checks observe the runner backup and the permitted seed's complete history.
@@ -434,22 +460,26 @@ pub(super) fn finish(name: &str) {
     fixture.write(seed, format!("{name}\nnew").as_bytes());
     snapshot.finish().expect("seed append");
     fixture.write(seed, b"");
-    assert!(
-        snapshot
-            .finish()
-            .expect_err("lost regression")
-            .contains("regression seeds")
-    );
+    assert!(matches!(
+        snapshot.finish().expect_err("lost regression"),
+        CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+            if detail.contains("regression seeds")
+    ));
     fixture.write(seed, name.as_bytes());
     let backup = "target/verus-mutants/in-place-original.json";
     fixture.write(backup, b"pending");
-    let unfinished = snapshot.finish().expect_err("unfinished restoration");
-    assert!(unfinished.contains("incomplete restoration") && unfinished.contains(backup));
+    assert!(matches!(
+        snapshot.finish().expect_err("unfinished restoration"),
+        CheckoutError::Failure(CheckoutFailure::Incomplete(detail))
+            if detail.contains("incomplete restoration") && detail.contains(backup)
+    ));
     fixture.write("unexpected", name.as_bytes());
-    let superseded = snapshot
-        .finish()
-        .expect_err("external write during mutation");
-    assert!(superseded.starts_with("superseded:") && superseded.contains(backup));
+    assert!(matches!(
+        snapshot
+            .finish()
+            .expect_err("external write during mutation"),
+        CheckoutError::Failure(CheckoutFailure::Superseded(detail)) if detail.contains(backup)
+    ));
     assert_eq!(
         fs::read(fixture.paths.root.join("unexpected")).expect("newer edit"),
         name.as_bytes()
@@ -481,7 +511,9 @@ pub(super) fn attested(name: &str) {
     let unrelated = checkout(&fixture);
     unrelated
         .watch
-        .remember(Err::<(), _>(diagnostic.clone()))
+        .remember(Err::<(), _>(super::CheckoutError::Failure(Incomplete(
+            diagnostic.clone(),
+        ))))
         .expect_err("adapter failed");
     assert_eq!(unrelated.finish_attested(), Err(Incomplete(diagnostic)));
     let backup = "target/verus-mutants/in-place-original.json";
@@ -530,26 +562,38 @@ pub(super) fn command(name: &str) {
     let failed = snapshot
         .run(&mut runner, &[edit])
         .expect_err("runner omitted restoration");
-    assert!(failed.contains("restored bytes differ"));
+    let failed_text = crate::format_error_chain(&failed);
+    assert!(matches!(
+        failed,
+        CheckoutError::CampaignRecovered {
+            err,
+            record,
+            recovery: super::RecoveryOutcome::NotAttempted,
+        } if matches!(
+            err.as_ref(),
+            CheckoutError::IncompleteSourceBytes { detail }
+                if detail.contains("restored bytes differ")
+        ) && record.ends_with("in-place-original.json")
+    ));
     assert_eq!(
         fs::read(fixture.paths.root.join("input")).expect("remaining mutant"),
         b"mutated"
     );
-    assert!(failed.contains(&mutant_id));
-    assert_eq!(
+    assert!(failed_text.contains(&mutant_id));
+    assert!(matches!(
         snapshot.check().expect_err("failed session stays terminal"),
-        failed
-    );
-    assert_eq!(
+        CheckoutError::Failure(CheckoutFailure::Incomplete(detail)) if detail == failed_text
+    ));
+    assert!(matches!(
         snapshot
             .run(&mut Command::new("missing-second-command"), &[])
             .expect_err("no further command may launch"),
-        failed
-    );
-    assert_eq!(
+        CheckoutError::Failure(CheckoutFailure::Incomplete(detail)) if detail == failed_text
+    ));
+    assert!(matches!(
         snapshot.finish().expect_err("failed session cannot attest"),
-        failed
-    );
+        CheckoutError::Failure(CheckoutFailure::Incomplete(detail)) if detail == failed_text
+    ));
     foreign_write(name);
 }
 
@@ -578,15 +622,30 @@ fn foreign_write(name: &str) {
     let failed = snapshot
         .run(&mut runner, &[edit])
         .expect_err("runner wrote an unauthorized file");
-    let cause = snapshot.check().expect_err("superseded checkout");
-    assert!(cause.starts_with("superseded:") && cause.contains("other"));
-    assert!(failed.starts_with(&cause) && failed.contains(backup));
-    assert!(
-        snapshot
-            .finish()
-            .expect_err("recovery required")
-            .contains(backup)
-    );
+    let cause = if let CheckoutError::Failure(CheckoutFailure::Superseded(detail)) =
+        snapshot.check().expect_err("superseded checkout")
+    {
+        Some(detail)
+    } else {
+        None
+    }
+    .expect("expected superseded checkout failure");
+    assert!(cause.contains("other"));
+    assert!(matches!(
+        failed,
+        CheckoutError::CampaignRecovered {
+            err,
+            record,
+            recovery: super::RecoveryOutcome::Failed(_) | super::RecoveryOutcome::Restored,
+        } if matches!(
+            err.as_ref(),
+            CheckoutError::Failure(CheckoutFailure::Superseded(detail)) if *detail == cause
+        ) && record.ends_with(backup)
+    ));
+    assert!(matches!(
+        snapshot.finish().expect_err("recovery required"),
+        CheckoutError::Failure(CheckoutFailure::Superseded(detail)) if detail.contains(backup)
+    ));
 }
 
 /// A dirty owner is read at the before, selected and working endpoints even when only its external test changed.
@@ -696,11 +755,10 @@ fn reject_directory(comparison: &super::Comparison<'_>) {
         comparison.after(directory),
         comparison.working(directory),
     ] {
-        assert!(
-            result
-                .expect_err("directory lookup must not return its first child")
-                .contains("different path")
-        );
+        assert!(matches!(
+            result.expect_err("directory lookup must not return its first child"),
+            CheckoutError::DifferentGitPath { path } if path == directory
+        ));
     }
 }
 
@@ -731,7 +789,13 @@ pub(super) fn check_artifact(name: &str, contents: &[u8]) {
     fs::write(&source, changed).expect("change captured source");
     let rejection = validate_test_inputs(&root, &tree, &executable)
         .expect_err("changed input must invalidate the artifact");
-    assert!(rejection.contains(name));
+    assert!(matches!(
+        rejection,
+        CheckoutError::TestInputAbsentOrChanged {
+            path,
+            tree: found_tree,
+        } if path == source && found_tree == tree
+    ));
     fs::write(&source, contents).expect("restore captured source");
     fs::write(root.join("extra"), contents).expect("write untracked source");
     fs::write(
@@ -744,7 +808,13 @@ pub(super) fn check_artifact(name: &str, contents: &[u8]) {
     .expect("write second input in dependency rule");
     let missing = validate_test_inputs(&root, &tree, &executable)
         .expect_err("all reported inputs must be captured");
-    assert!(missing.contains("extra"));
+    assert!(matches!(
+        missing,
+        CheckoutError::TestInputAbsentOrChanged {
+            path,
+            tree: found_tree,
+        } if path == root.join("extra") && found_tree == tree
+    ));
     symlink(&source, root.join("alias")).expect("create uncaptured alias to tracked input");
     fs::write(
         &depfile,
@@ -753,9 +823,16 @@ pub(super) fn check_artifact(name: &str, contents: &[u8]) {
     .expect("write aliased input rule");
     let aliased = validate_test_inputs(&root, &tree, &executable)
         .expect_err("the compiler traversed an uncaptured symlink");
-    assert!(aliased.contains("symlink"));
+    assert!(matches!(
+        aliased,
+        CheckoutError::TestInputSymlink { path } if path == root.join("alias")
+    ));
     fs::write(&depfile, format!("{rule}{rule}")).expect("write ambiguous dependency rules");
     let ambiguous = validate_test_inputs(&root, &tree, &executable)
         .expect_err("exactly one rule must name this artifact");
-    assert!(ambiguous.contains("ambiguous"));
+    assert!(matches!(
+        ambiguous,
+        CheckoutError::DepfileAmbiguousRule { artifact }
+            if artifact == executable.to_string_lossy()
+    ));
 }

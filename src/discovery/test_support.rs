@@ -21,7 +21,7 @@ pub(crate) fn cases(cases: u32) -> Config {
 }
 
 use super::{Edit, Supervision, diagnostic, inventory, runner};
-use crate::checkout::GitTreeId;
+use crate::checkout::{CheckoutError, GitTreeId};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ use std::{
     reason = "sibling workflow fixtures inject the controlled child process"
 )]
 pub(crate) struct Stub<'source, F>(pub(crate) &'source Path, pub(crate) F);
-impl<F: Fn(&mut Command, &[Edit]) -> Result<Output, String>> Supervision for Stub<'_, F> {
+impl<F: Fn(&mut Command, &[Edit]) -> Result<Output, CheckoutError>> Supervision for Stub<'_, F> {
     fn source_root(&self) -> &Path {
         self.0
     }
@@ -49,7 +49,11 @@ impl<F: Fn(&mut Command, &[Edit]) -> Result<Output, String>> Supervision for Stu
             GitTreeId::try_new("0".repeat(40)).expect("canonical fixture source tree ID")
         })
     }
-    fn invoke_mutator(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
+    fn invoke_mutator(
+        &self,
+        command: &mut Command,
+        edits: &[Edit],
+    ) -> Result<Output, CheckoutError> {
         self.1(command, edits)
     }
 }

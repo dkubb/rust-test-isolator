@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str;
 
-use super::{Change, CheckoutFailure, GitBlobId, GitTreeId, InputPaths, error, git_command as git};
+use super::{
+    Change, CheckoutError, CheckoutFailure, GitBlobId, GitTreeId, InputPaths, git_command as git,
+};
 
 /// A Git tree entry admitted during capture or read from a tree snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,16 +38,18 @@ struct BatchReader {
 
 impl BatchReader {
     /// Start a single `git cat-file --batch` process for this repository.
-    fn spawn(root: &Path) -> Result<Self, String> {
+    fn spawn(root: &Path) -> Result<Self, CheckoutError> {
         let mut child = git(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-            .map_err(error)?;
-        let stdin = child.stdin.take().ok_or("missing Git batch stdin")?;
-        let stdout = child.stdout.take().ok_or("missing Git batch stdout")?;
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or(CheckoutError::BatchStdinMissing)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(CheckoutError::BatchStdoutMissing)?;
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -54,26 +58,34 @@ impl BatchReader {
     }
 
     /// Fetch the exact raw bytes of one Git blob object ID.
-    fn read_blob(&mut self, hash: &GitBlobId) -> Result<Vec<u8>, String> {
-        let input = self.stdin.as_mut().ok_or("closed Git batch reader")?;
-        writeln!(input, "{hash}").map_err(error)?;
-        input.flush().map_err(error)?;
+    fn read_blob(&mut self, hash: &GitBlobId) -> Result<Vec<u8>, CheckoutError> {
+        let input = self
+            .stdin
+            .as_mut()
+            .ok_or(CheckoutError::BatchReaderClosed)?;
+        writeln!(input, "{hash}")?;
+        input.flush()?;
         let mut header = String::new();
-        let read = self.stdout.read_line(&mut header).map_err(error)?;
+        let read = self.stdout.read_line(&mut header)?;
         if read == 0 {
-            return Err(format!("unexpected EOF reading Git blob {hash}"));
+            return Err(CheckoutError::UnexpectedBlobEof { hash: hash.clone() });
         }
         let parts: Vec<_> = header.split_whitespace().collect();
         let size = match parts.as_slice() {
-            [_, "blob", length] => length.parse::<usize>().map_err(error)?,
-            _ => return Err(format!("unexpected Git blob header for {hash}: {header}")),
+            [_, "blob", length] => length.parse::<usize>()?,
+            _ => {
+                return Err(CheckoutError::GitBlobHeader {
+                    hash: hash.clone(),
+                    header,
+                });
+            }
         };
         let mut bytes = vec![0; size];
-        self.stdout.read_exact(&mut bytes).map_err(error)?;
+        self.stdout.read_exact(&mut bytes)?;
         let mut terminator = [0; 1];
-        self.stdout.read_exact(&mut terminator).map_err(error)?;
+        self.stdout.read_exact(&mut terminator)?;
         if terminator != *b"\n" {
-            return Err(format!("unterminated Git blob payload for {hash}"));
+            return Err(CheckoutError::GitBlobUnterminated { hash: hash.clone() });
         }
         Ok(bytes)
     }
@@ -97,7 +109,7 @@ pub(super) struct BlobStore {
 
 impl BlobStore {
     /// Read one Git blob object ID, caching its bytes for repeated lookups.
-    pub(super) fn read(&self, root: &Path, hash: &GitBlobId) -> Result<Vec<u8>, String> {
+    pub(super) fn read(&self, root: &Path, hash: &GitBlobId) -> Result<Vec<u8>, CheckoutError> {
         if let Some(cached) = self.blobs.borrow().get(hash) {
             return Ok(cached.clone());
         }
@@ -107,7 +119,7 @@ impl BlobStore {
         }
         let bytes = batch
             .as_mut()
-            .ok_or("missing Git batch reader")?
+            .ok_or(CheckoutError::BatchReaderMissing)?
             .read_blob(hash)?;
         drop(batch);
         self.blobs.borrow_mut().insert(hash.clone(), bytes.clone());
@@ -147,7 +159,7 @@ impl<'checkout> TreeCache<'checkout> {
     }
 
     /// Index the tree once and return all entries.
-    fn entries(&self) -> Result<&HashMap<PathBuf, TreeEntry>, String> {
+    fn entries(&self) -> Result<&HashMap<PathBuf, TreeEntry>, CheckoutError> {
         if let Some(cached) = self.entries.get() {
             return Ok(cached);
         }
@@ -161,22 +173,25 @@ impl<'checkout> TreeCache<'checkout> {
             map.insert(path, parsed);
         }
         drop(self.entries.set(map));
-        self.entries
-            .get()
-            .ok_or_else(|| String::from("tree cache initialization failed"))
+        self.entries.get().ok_or(CheckoutError::TreeCacheInitFailed)
     }
 
     /// Look up one validated repository-relative regular file's bytes.
-    pub(super) fn blob(&self, store: &BlobStore, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    pub(super) fn blob(
+        &self,
+        store: &BlobStore,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, CheckoutError> {
         validate_relative_path(path)?;
         match self.entries()?.get(path) {
             None => Ok(None),
             Some(TreeEntry::Regular(_, hash)) => Ok(Some(store.read(self.root, hash)?)),
-            Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => Err(format!(
-                "unsupported Git object {} in {}",
-                path.display(),
-                self.oid
-            )),
+            Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => {
+                Err(CheckoutError::UnsupportedGitObject {
+                    oid: self.oid.clone(),
+                    path: path.to_path_buf(),
+                })
+            }
         }
     }
 
@@ -187,19 +202,19 @@ impl<'checkout> TreeCache<'checkout> {
         store: &BlobStore,
         path: &Path,
         checked_dirs: &mut HashSet<PathBuf>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, CheckoutError> {
         let Some(TreeEntry::Regular(executable, hash)) = self.entries()?.get(path) else {
             return Ok(None);
         };
         let file = self.root.join(path);
-        let metadata = fs::symlink_metadata(&file).map_err(error)?;
+        let metadata = fs::symlink_metadata(&file)?;
         if !metadata.is_file()
             || !parent_is_canonical(self.root, path, checked_dirs)?
             || *executable != (metadata.permissions().mode() & 0o111 != 0)
         {
             return Ok(None);
         }
-        if fs::read(&file).map_err(error)? == store.read(self.root, hash)? {
+        if fs::read(&file)? == store.read(self.root, hash)? {
             Ok(Some(hash.as_inner().to_owned()))
         } else {
             Ok(None)
@@ -210,29 +225,28 @@ impl<'checkout> TreeCache<'checkout> {
         &self,
         store: &BlobStore,
         path: &Path,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CheckoutError> {
         let Some(TreeEntry::Symlink(hash)) = self.entries()?.get(path) else {
             return Ok(false);
         };
         let file = self.root.join(path);
-        let metadata = fs::symlink_metadata(&file).map_err(error)?;
+        let metadata = fs::symlink_metadata(&file)?;
         if !metadata.file_type().is_symlink() {
             return Ok(false);
         }
-        let target = fs::read_link(&file).map_err(error)?;
+        let target = fs::read_link(&file)?;
         Ok(target.as_os_str().as_encoded_bytes() == store.read(self.root, hash)?.as_slice())
     }
 }
 
 /// Compute the Git blob hash of an arbitrary regular file without writing to the object database.
-pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, String> {
+pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, CheckoutError> {
     let raw = output(git(root).args(["hash-object", "--"]).arg(file))?;
-    let oid = str::from_utf8(&raw).map_err(error)?.trim().to_owned();
+    let oid = str::from_utf8(&raw)?.trim().to_owned();
     if oid.is_empty() {
-        return Err(format!(
-            "git hash-object returned empty hash for {}",
-            file.display()
-        ));
+        return Err(CheckoutError::GitHashEmpty {
+            path: file.to_path_buf(),
+        });
     }
     Ok(oid)
 }
@@ -242,7 +256,10 @@ pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, String> {
 ///
 /// Writes paths on a scoped worker thread while draining stdout/stderr concurrently so large
 /// file lists (thousands of `$OUT_DIR` files) never deadlock on OS pipe buffers.
-pub(super) fn hash_objects_batch(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+pub(super) fn hash_objects_batch(
+    root: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<String>, CheckoutError> {
     use std::io::Write as _;
     use std::process::Stdio;
     use std::thread;
@@ -269,38 +286,36 @@ pub(super) fn hash_objects_batch(root: &Path, files: &[PathBuf]) -> Result<Vec<S
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
+        .spawn()?;
     let stdin = child.stdin.take();
     let (write_result, output_result) = thread::scope(|scope| {
-        let writer = scope.spawn(move || -> Result<(), String> {
+        let writer = scope.spawn(move || -> Result<(), CheckoutError> {
             if let Some(mut handle) = stdin {
                 for line in &lines {
-                    writeln!(handle, "{line}").map_err(error)?;
+                    writeln!(handle, "{line}")?;
                 }
             }
             Ok(())
         });
-        let collected = child.wait_with_output().map_err(error);
+        let collected = child.wait_with_output().map_err(CheckoutError::Io);
         let written = writer
             .join()
-            .unwrap_or_else(|_| Err(String::from("git hash-object stdin writer panicked")));
+            .unwrap_or(Err(CheckoutError::GitHashBatchWriterPanicked));
         (written, collected)
     });
     let result = output_result?;
     if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(format!("git hash-object --stdin-paths failed: {stderr}"));
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        return Err(CheckoutError::GitHashBatchFailed { stderr });
     }
     write_result?;
-    let text = str::from_utf8(&result.stdout).map_err(error)?;
+    let text = str::from_utf8(&result.stdout)?;
     let oids: Vec<String> = text.lines().map(|row| row.trim().to_owned()).collect();
     if oids.len() != files.len() || oids.iter().any(String::is_empty) {
-        return Err(format!(
-            "git hash-object --stdin-paths returned {} hashes for {} files",
-            oids.len(),
-            files.len()
-        ));
+        return Err(CheckoutError::GitHashBatchCountMismatch {
+            files: files.len(),
+            hashes: oids.len(),
+        });
     }
     Ok(oids)
 }
@@ -320,7 +335,7 @@ impl WorkingCache {
         oid: &GitTreeId,
         store: &BlobStore,
         path: &Path,
-    ) -> Result<Option<(GitBlobId, Vec<u8>)>, String> {
+    ) -> Result<Option<(GitBlobId, Vec<u8>)>, CheckoutError> {
         validate_relative_path(path)?;
         let entries = if let Some(cached) = self.entries.get() {
             cached
@@ -337,16 +352,16 @@ impl WorkingCache {
             drop(self.entries.set(map));
             self.entries
                 .get()
-                .ok_or_else(|| String::from("working cache initialization failed"))?
+                .ok_or(CheckoutError::WorkingCacheInitFailed)?
         };
         let hash = match entries.get(path) {
             None => return Ok(None),
             Some(TreeEntry::Regular(_, hash)) => hash,
             Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => {
-                return Err(format!(
-                    "unsupported Git object {} in {oid}",
-                    path.display()
-                ));
+                return Err(CheckoutError::UnsupportedGitObject {
+                    oid: oid.to_string(),
+                    path: path.to_path_buf(),
+                });
             }
         };
         Ok(Some((hash.clone(), store.read(root, hash)?)))
@@ -354,43 +369,38 @@ impl WorkingCache {
 }
 
 /// Validate a repository-relative path with no parent, root, prefix, or trailing slash.
-fn validate_relative_path(path: &Path) -> Result<(), String> {
+fn validate_relative_path(path: &Path) -> Result<(), CheckoutError> {
     if path.as_os_str().is_empty()
         || !path
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
     {
-        return Err(format!(
-            "expected a repository-relative file: {}",
-            path.display()
-        ));
+        return Err(CheckoutError::ExpectedRelativeFile {
+            path: path.to_path_buf(),
+        });
     }
     if path.as_os_str().as_bytes().ends_with(b"/") {
-        return Err(format!(
-            "Git returned a different path for {}",
-            path.display()
-        ));
+        return Err(CheckoutError::DifferentGitPath {
+            path: path.to_path_buf(),
+        });
     }
     Ok(())
 }
 
 /// Parse one NUL-terminated `git ls-tree -z` record into its literal path and entry kind.
-fn parse_tree_record(record: &[u8]) -> Result<(PathBuf, TreeEntry), String> {
-    let mut parts = record.splitn(2, |byte| *byte == b'\t');
-    let header = parts.next().ok_or("missing Git tree entry")?;
-    let name = parts.next().ok_or("missing Git tree path")?;
-    let fields: Vec<_> = str::from_utf8(header)
-        .map_err(error)?
-        .split_whitespace()
-        .collect();
+fn parse_tree_record(record: &[u8]) -> Result<(PathBuf, TreeEntry), CheckoutError> {
+    let tab = record
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .ok_or(CheckoutError::GitTreePathMissing)?;
+    let (header, rest) = record.split_at(tab);
+    let name = rest.get(1..).ok_or(CheckoutError::GitTreePathMissing)?;
+    let fields: Vec<_> = str::from_utf8(header)?.split_whitespace().collect();
     let entry = match fields.as_slice() {
-        [mode @ ("100644" | "100755"), "blob", hash] => TreeEntry::Regular(
-            *mode == "100755",
-            GitBlobId::try_new((*hash).to_owned()).map_err(error)?,
-        ),
-        ["120000", "blob", hash] => {
-            TreeEntry::Symlink(GitBlobId::try_new((*hash).to_owned()).map_err(error)?)
+        [mode @ ("100644" | "100755"), "blob", hash] => {
+            TreeEntry::Regular(*mode == "100755", GitBlobId::try_new((*hash).to_owned())?)
         }
+        ["120000", "blob", hash] => TreeEntry::Symlink(GitBlobId::try_new((*hash).to_owned())?),
         _ => TreeEntry::Unsupported,
     };
     Ok((PathBuf::from(OsStr::from_bytes(name)), entry))
@@ -401,7 +411,7 @@ fn parent_is_canonical(
     root: &Path,
     path: &Path,
     checked_dirs: &mut HashSet<PathBuf>,
-) -> Result<bool, String> {
+) -> Result<bool, CheckoutError> {
     let Some(parent) = path.parent() else {
         return Ok(true);
     };
@@ -409,7 +419,7 @@ fn parent_is_canonical(
         return Ok(true);
     }
     let full_parent = root.join(parent);
-    if full_parent.canonicalize().map_err(error)? != full_parent {
+    if full_parent.canonicalize()? != full_parent {
         return Ok(false);
     }
     checked_dirs.insert(parent.to_owned());
@@ -417,21 +427,21 @@ fn parent_is_canonical(
 }
 
 /// Collect binary stdout only after Git reports success.
-fn output(command: &mut Command) -> Result<Vec<u8>, String> {
-    let result = command.output().map_err(error)?;
+fn output(command: &mut Command) -> Result<Vec<u8>, CheckoutError> {
+    let result = command.output()?;
     if result.status.success() {
         Ok(result.stdout)
     } else {
-        Err(format!(
-            "{command:?}: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ))
+        Err(CheckoutError::GitCommandFailed {
+            command: format!("{command:?}"),
+            stderr: String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+        })
     }
 }
 
 /// Read one UTF-8 response, removing its trailing line terminator.
-fn text(command: &mut Command) -> Result<String, String> {
-    let mut value = String::from_utf8(output(command)?).map_err(error)?;
+fn text(command: &mut Command) -> Result<String, CheckoutError> {
+    let mut value = String::from_utf8(output(command)?)?;
     if value.ends_with('\n') {
         value.pop();
     }
@@ -439,7 +449,7 @@ fn text(command: &mut Command) -> Result<String, String> {
 }
 
 /// Discover nested Cargo package target directories (`<pkg>/target`) from tracked or untracked manifests.
-pub(super) fn nested_target_dirs(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+pub(super) fn nested_target_dirs(root: &Path) -> Result<BTreeSet<PathBuf>, CheckoutError> {
     let listed = output(git(root).args([
         "ls-files",
         "--cached",
@@ -461,12 +471,12 @@ pub(super) fn nested_target_dirs(root: &Path) -> Result<BTreeSet<PathBuf>, Strin
 }
 
 /// Preserve the native bytes of the reported Git working-directory path.
-pub(super) fn root(from: &Path) -> Result<PathBuf, String> {
+pub(super) fn root(from: &Path) -> Result<PathBuf, CheckoutError> {
     let mut bytes = output(git(from).args(["rev-parse", "--show-toplevel"]))?;
     if bytes.ends_with(b"\n") {
         bytes.pop();
     }
-    fs::canonicalize(PathBuf::from(OsString::from_vec(bytes))).map_err(error)
+    Ok(fs::canonicalize(PathBuf::from(OsString::from_vec(bytes)))?)
 }
 
 /// Decode zero-terminated Git paths, including tabs and newlines.
@@ -479,10 +489,10 @@ fn paths(bytes: &[u8]) -> Vec<&Path> {
 }
 
 /// Supply binary Git input through an anonymous file without pipe backpressure.
-fn stdin(command: &mut Command, contents: &[u8]) -> Result<(), String> {
-    let mut input = tempfile::tempfile().map_err(error)?;
-    input.write_all(contents).map_err(error)?;
-    input.rewind().map_err(error)?;
+fn stdin(command: &mut Command, contents: &[u8]) -> Result<(), CheckoutError> {
+    let mut input = tempfile::tempfile()?;
+    input.write_all(contents)?;
+    input.rewind()?;
     command.stdin(Stdio::from(input));
     Ok(())
 }
@@ -491,9 +501,9 @@ fn stdin(command: &mut Command, contents: &[u8]) -> Result<(), String> {
 pub(super) fn capture(
     inputs: &InputPaths,
     mut observed: impl FnMut(&Path, &fs::Metadata),
-) -> Result<GitTreeId, String> {
+) -> Result<GitTreeId, CheckoutError> {
     let root = &inputs.root;
-    let index_dir = tempfile::tempdir().map_err(error)?;
+    let index_dir = tempfile::tempdir()?;
     let index = index_dir.path().join("index");
     let indexed = || {
         let mut command = git(root);
@@ -525,31 +535,28 @@ pub(super) fn capture(
         let metadata = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(error(err)),
+            Err(err) => return Err(CheckoutError::Io(err)),
         };
         if !parent_is_canonical(root, path, &mut checked_dirs)? {
-            return Err(format!(
-                "unsupported source path {} (symlink, submodule or special file)",
-                path.display()
-            ));
+            return Err(CheckoutError::UnsupportedSourcePath {
+                path: path.to_path_buf(),
+            });
         }
         if metadata.file_type().is_symlink() {
             if inputs.seeds.contains(path) {
-                return Err(format!(
-                    "unsupported source path {} (symlink, submodule or special file)",
-                    path.display()
-                ));
+                return Err(CheckoutError::UnsupportedSourcePath {
+                    path: path.to_path_buf(),
+                });
             }
-            let target = fs::read_link(&full).map_err(error)?;
+            let target = fs::read_link(&full)?;
             observed(path, &metadata);
             symlinks.push((path, target.into_os_string().into_vec()));
             continue;
         }
         if !metadata.is_file() {
-            return Err(format!(
-                "unsupported source path {} (symlink, submodule or special file)",
-                path.display()
-            ));
+            return Err(CheckoutError::UnsupportedSourcePath {
+                path: path.to_path_buf(),
+            });
         }
         observed(path, &metadata);
         let mode = if metadata.permissions().mode() & 0o111 != 0 {
@@ -568,10 +575,10 @@ pub(super) fn capture(
         )?;
         let hashes: Vec<_> = digest_output.lines().collect();
         if hashes.len() != chunk.len() {
-            return Err(String::from("incomplete Git hash inventory"));
+            return Err(CheckoutError::GitHashInventoryIncomplete);
         }
         for ((path, mode), hash) in chunk.iter().zip(hashes) {
-            write!(entries, "{mode} {hash}\t").map_err(error)?;
+            write!(entries, "{mode} {hash}\t")?;
             entries.extend(path.as_os_str().as_bytes());
             entries.push(0);
         }
@@ -581,7 +588,7 @@ pub(super) fn capture(
         command.args(["hash-object", "-w", "--stdin"]);
         stdin(&mut command, &target_bytes)?;
         let hash = text(&mut command)?;
-        write!(entries, "120000 {hash}\t").map_err(error)?;
+        write!(entries, "120000 {hash}\t")?;
         entries.extend(path.as_os_str().as_bytes());
         entries.push(0);
     }
@@ -589,11 +596,11 @@ pub(super) fn capture(
     update.args(["update-index", "-z", "--index-info"]);
     stdin(&mut update, &entries)?;
     output(&mut update)?;
-    GitTreeId::try_new(text(indexed().arg("write-tree"))?).map_err(error)
+    Ok(GitTreeId::try_new(text(indexed().arg("write-tree"))?)?)
 }
 
 /// Resolve a revision to a verified commit object ID.
-fn commit(root: &Path, reference: &str) -> Result<String, String> {
+fn commit(root: &Path, reference: &str) -> Result<String, CheckoutError> {
     text(git(root).args([
         "rev-parse",
         "--verify",
@@ -603,12 +610,16 @@ fn commit(root: &Path, reference: &str) -> Result<String, String> {
 }
 
 /// Create the empty tree for a root commit or unborn branch.
-fn empty_tree(root: &Path) -> Result<String, String> {
+fn empty_tree(root: &Path) -> Result<String, CheckoutError> {
     text(git(root).args(["mktree"]).stdin(Stdio::null()))
 }
 
 /// Choose comparison endpoints and reject ambiguous merge or shallow history.
-fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, String), String> {
+fn sides(
+    root: &Path,
+    tree: &str,
+    selector: Option<&str>,
+) -> Result<(String, String), CheckoutError> {
     match selector {
         None => {
             let base = match commit(root, "HEAD") {
@@ -618,8 +629,7 @@ fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, Str
                     let reference = text(git(root).args(["symbolic-ref", "-q", "HEAD"]))?;
                     let check = git(root)
                         .args(["show-ref", "--verify", "--quiet", &reference])
-                        .status()
-                        .map_err(error)?;
+                        .status()?;
                     if check.code() != Some(1) {
                         return Err(err);
                     }
@@ -629,13 +639,11 @@ fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, Str
             Ok((base, tree.to_owned()))
         }
         Some(range) if range.contains("..") => {
-            let (left, right) = range
-                .split_once("..")
-                .ok_or("missing comparison endpoints")?;
+            let Some((left, right)) = range.split_once("..") else {
+                return Err(CheckoutError::ComparisonRangeInvalid);
+            };
             if left.is_empty() || right.starts_with('.') || right.contains("..") {
-                return Err(String::from(
-                    "expected an explicit comparison A..B or open-ended A..",
-                ));
+                return Err(CheckoutError::ComparisonRangeInvalid);
             }
             let after = if right.is_empty() {
                 tree.to_owned()
@@ -656,17 +664,17 @@ fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, Str
                         .take_while(|line| !line.is_empty())
                         .any(|line| line.starts_with(b"parent "))
                     {
-                        return Err(format!(
-                            "parent of {reference} is missing from this shallow checkout"
-                        ));
+                        return Err(CheckoutError::ShallowParentMissing {
+                            reference: reference.to_owned(),
+                        });
                     }
                     empty_tree(root)?
                 }
                 [one] => (*one).to_owned(),
                 _ => {
-                    return Err(format!(
-                        "{reference} is a merge; choose an explicit parent using A..B"
-                    ));
+                    return Err(CheckoutError::MergeCommitRequiresRange {
+                        reference: reference.to_owned(),
+                    });
                 }
             };
             Ok((parent, id))
@@ -675,7 +683,7 @@ fn sides(root: &Path, tree: &str, selector: Option<&str>) -> Result<(String, Str
 }
 
 /// Read the Git mode and object ID for a literal tree path.
-fn entry(root: &Path, oid: &str, path: &Path) -> Result<Option<TreeEntry>, String> {
+fn entry(root: &Path, oid: &str, path: &Path) -> Result<Option<TreeEntry>, CheckoutError> {
     let listing = output(
         git(root)
             .arg("--literal-pathspecs")
@@ -689,26 +697,28 @@ fn entry(root: &Path, oid: &str, path: &Path) -> Result<Option<TreeEntry>, Strin
     // literal pathspecs. Only the exact requested file may supply its bytes.
     let record = listing
         .strip_suffix(&[0])
-        .ok_or("unterminated Git tree entry")?;
+        .ok_or(CheckoutError::GitTreeEntryUnterminated)?;
     let (found, parsed) = parse_tree_record(record)?;
     if found != path {
-        return Err(format!(
-            "Git returned a different path for {}",
-            path.display()
-        ));
+        return Err(CheckoutError::DifferentGitPath {
+            path: path.to_path_buf(),
+        });
     }
     match parsed {
         TreeEntry::Regular(_, _) | TreeEntry::Symlink(_) => Ok(Some(parsed)),
-        TreeEntry::Unsupported => Err(format!(
-            "unsupported Git object {} in {}",
-            path.display(),
-            oid
-        )),
+        TreeEntry::Unsupported => Err(CheckoutError::UnsupportedGitObject {
+            oid: oid.to_owned(),
+            path: path.to_path_buf(),
+        }),
     }
 }
 
 /// Read the exact source bytes of a regular file recorded in a Git tree.
-pub(super) fn blob(root: &Path, oid: &GitTreeId, path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn blob(
+    root: &Path,
+    oid: &GitTreeId,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, CheckoutError> {
     Ok(identified_blob(root, oid, path)?.map(|(_, bytes)| bytes))
 }
 
@@ -717,7 +727,7 @@ pub(super) fn identified_blob(
     root: &Path,
     oid: &GitTreeId,
     path: &Path,
-) -> Result<Option<(GitBlobId, Vec<u8>)>, String> {
+) -> Result<Option<(GitBlobId, Vec<u8>)>, CheckoutError> {
     validate_relative_path(path)?;
     match entry(root, oid.as_inner(), path)? {
         None => Ok(None),
@@ -725,10 +735,12 @@ pub(super) fn identified_blob(
             let bytes = output(git(root).args(["cat-file", "blob", hash.as_inner()]))?;
             Ok(Some((hash, bytes)))
         }
-        Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => Err(format!(
-            "unsupported Git object {} in {oid}",
-            path.display(),
-        )),
+        Some(TreeEntry::Symlink(_) | TreeEntry::Unsupported) => {
+            Err(CheckoutError::UnsupportedGitObject {
+                oid: oid.to_string(),
+                path: path.to_path_buf(),
+            })
+        }
     }
 }
 
@@ -738,12 +750,12 @@ pub(super) fn same_input(
     tree: &GitTreeId,
     path: &Path,
     expected: Option<&[u8]>,
-) -> Result<bool, String> {
+) -> Result<bool, CheckoutError> {
     let Some(recorded) = entry(root, tree.as_inner(), path)? else {
         return Ok(false);
     };
     let file = root.join(path);
-    let metadata = fs::symlink_metadata(&file).map_err(error)?;
+    let metadata = fs::symlink_metadata(&file)?;
     let mut checked_dirs = HashSet::new();
     if !parent_is_canonical(root, path, &mut checked_dirs)? {
         return Ok(false);
@@ -753,7 +765,7 @@ pub(super) fn same_input(
             if !metadata.is_file() || executable != (metadata.permissions().mode() & 0o111 != 0) {
                 return Ok(false);
             }
-            let bytes = fs::read(&file).map_err(error)?;
+            let bytes = fs::read(&file)?;
             match expected {
                 Some(mutated) => Ok(bytes == mutated),
                 None => Ok(bytes == output(git(root).args(["cat-file", "blob", hash.as_inner()]))?),
@@ -763,10 +775,7 @@ pub(super) fn same_input(
             if expected.is_some() || !metadata.file_type().is_symlink() {
                 return Ok(false);
             }
-            let target = fs::read_link(&file)
-                .map_err(error)?
-                .into_os_string()
-                .into_vec();
+            let target = fs::read_link(&file)?.into_os_string().into_vec();
             Ok(target == output(git(root).args(["cat-file", "blob", hash.as_inner()]))?)
         }
         TreeEntry::Unsupported => Ok(false),
@@ -779,7 +788,7 @@ pub(super) fn compare<'checkout>(
     tree: &'checkout GitTreeId,
     blobs: &'checkout BlobStore,
     selector: Option<&str>,
-) -> Result<super::Comparison<'checkout>, String> {
+) -> Result<super::Comparison<'checkout>, CheckoutError> {
     let root = &inputs.root;
     let tree_str = tree.as_inner().as_str();
     let (before, after) = sides(root, tree_str, selector)?;
@@ -814,10 +823,11 @@ pub(super) fn compare<'checkout>(
         });
     }
     if changes.is_empty() {
-        return Err(format!(
-            "empty diff for {} ({before} versus {after})",
-            selector.unwrap_or("HEAD versus working source")
-        ));
+        return Err(CheckoutError::EmptyDiff {
+            after,
+            before,
+            selection: selector.unwrap_or("HEAD versus working source").to_owned(),
+        });
     }
     Ok(super::Comparison {
         before_tree,
@@ -834,6 +844,7 @@ pub(super) fn validate_outputs(
     before: &GitTreeId,
     after: &GitTreeId,
 ) -> Result<(), CheckoutFailure> {
+    let incomplete = |err: CheckoutError| CheckoutFailure::Incomplete(err.to_string());
     let names = output(git(&inputs.root).args([
         "diff",
         "--no-ext-diff",
@@ -844,7 +855,7 @@ pub(super) fn validate_outputs(
         after.as_inner(),
         "--",
     ]))
-    .map_err(CheckoutFailure::Incomplete)?;
+    .map_err(incomplete)?;
     for path in paths(&names) {
         if !inputs.seeds.contains(path) {
             return Err(CheckoutFailure::Superseded(format!(
@@ -853,8 +864,8 @@ pub(super) fn validate_outputs(
             )));
         }
         let retained = match (
-            entry(&inputs.root, before.as_inner(), path).map_err(CheckoutFailure::Incomplete)?,
-            entry(&inputs.root, after.as_inner(), path).map_err(CheckoutFailure::Incomplete)?,
+            entry(&inputs.root, before.as_inner(), path).map_err(incomplete)?,
+            entry(&inputs.root, after.as_inner(), path).map_err(incomplete)?,
         ) {
             (None, Some(TreeEntry::Regular(true, _))) => {
                 return Err(CheckoutFailure::Superseded(format!(
@@ -875,7 +886,7 @@ pub(super) fn validate_outputs(
                 }
                 let contents = |oid: &GitBlobId| {
                     output(git(&inputs.root).args(["cat-file", "blob", oid.as_inner()]))
-                        .map_err(CheckoutFailure::Incomplete)
+                        .map_err(incomplete)
                 };
                 contents(&persisted)?.starts_with(&contents(&original)?)
             }
@@ -897,6 +908,7 @@ mod test_support {
         clippy::expect_used,
         reason = "identify unexpected fixture setup and Git outcomes"
     )]
+    use super::super::CheckoutError;
     use super::super::test_support::{Fixture, git};
     use super::{BlobStore, GitTreeId, blob, capture, compare, root, same_input, validate_outputs};
     use std::fs;
@@ -999,11 +1011,10 @@ mod test_support {
                 &format!("160000,{head},{nested}"),
             ],
         );
-        assert!(
-            capture(&fixture.paths, |_, _| ())
-                .expect_err("directories are unsupported inputs")
-                .contains("unsupported source path")
-        );
+        assert!(matches!(
+            capture(&fixture.paths, |_, _| ()).expect_err("directories are unsupported inputs"),
+            CheckoutError::UnsupportedSourcePath { path: found } if found == Path::new(nested)
+        ));
         git(
             &fixture.paths.root,
             &["update-index", "--force-remove", "--", nested],
@@ -1029,11 +1040,12 @@ mod test_support {
             with_link.as_inner(),
             &git(&fixture.paths.root, &["show", "-s", "--format=%T", "HEAD"])
         );
-        assert!(
+        assert!(matches!(
             blob(&fixture.paths.root, &with_link, Path::new(name))
-                .expect_err("symlinks are not readable source files")
-                .contains("unsupported Git object")
-        );
+                .expect_err("symlinks are not readable source files"),
+            CheckoutError::UnsupportedGitObject { oid, path: found }
+                if oid == with_link.as_inner().as_str() && found == Path::new(name)
+        ));
         assert!(
             same_input(&fixture.paths.root, &with_link, Path::new(name), None)
                 .expect("unchanged symlink")
@@ -1063,11 +1075,12 @@ mod test_support {
         )
         .expect("move dir");
         symlink("moved_dir", fixture.paths.root.join("real_dir")).expect("symlinked parent");
-        assert!(
+        assert!(matches!(
             capture(&fixture.paths, |_, _| ())
-                .expect_err("reject file beneath symlinked parent directory")
-                .contains("unsupported source path")
-        );
+                .expect_err("reject file beneath symlinked parent directory"),
+            CheckoutError::UnsupportedSourcePath { path: found }
+                if found == Path::new("real_dir/leaf")
+        ));
     }
 
     /// File lookup preserves content and rejects paths that name unsupported objects.
@@ -1086,11 +1099,10 @@ mod test_support {
             Path::new("../unrelated"),
             fixture.paths.root.as_path(),
         ] {
-            assert!(
-                blob(&fixture.paths.root, &head, invalid)
-                    .expect_err("invalid source path")
-                    .contains("repository-relative")
-            );
+            assert!(matches!(
+                blob(&fixture.paths.root, &head, invalid).expect_err("invalid source path"),
+                CheckoutError::ExpectedRelativeFile { path: found } if found == invalid
+            ));
         }
         let result = blob(&fixture.paths.root, &head, Path::new(&path)).expect("file in tree");
         assert_eq!(result.as_deref(), Some(bytes));
@@ -1098,16 +1110,17 @@ mod test_support {
             blob(&fixture.paths.root, &head, Path::new("absent")).expect("missing lookup"),
             None
         );
-        assert!(
+        assert!(matches!(
             blob(&fixture.paths.root, &head, Path::new("nested"))
-                .expect_err("directory is not source")
-                .contains("unsupported Git object")
-        );
-        assert!(
+                .expect_err("directory is not source"),
+            CheckoutError::UnsupportedGitObject { oid, path: found }
+                if oid == head.as_inner().as_str() && found == Path::new("nested")
+        ));
+        assert!(matches!(
             blob(&fixture.paths.root, &head, Path::new("nested/"))
-                .expect_err("a directory cannot supply the contents of its first child")
-                .contains("different path")
-        );
+                .expect_err("a directory cannot supply the contents of its first child"),
+            CheckoutError::DifferentGitPath { path: found } if found == Path::new("nested/")
+        ));
         let original = git(&fixture.paths.root, &["rev-parse", &format!("HEAD:{path}")]);
         let replacement = git(&fixture.paths.root, &["rev-parse", "HEAD:Cargo.toml"]);
         git(&fixture.paths.root, &["replace", &original, &replacement]);
@@ -1169,7 +1182,7 @@ mod test_support {
         fixture.write(name, b"one");
         let original = capture(&fixture.paths, |_, _| ()).expect("capture unborn tree");
         let blobs = BlobStore::default();
-        let change = |selector| {
+        let change = |selector: Option<&str>| {
             compare(&fixture.paths, &original, &blobs, selector)
                 .map(|comparison| comparison.changes)
         };
@@ -1180,11 +1193,14 @@ mod test_support {
                 .any(|entry| entry.path == Path::new(name) && entry.before.is_none())
         );
         fixture.commit();
-        assert!(
-            change(None)
-                .expect_err("empty checkout")
-                .contains("empty diff")
-        );
+        assert!(matches!(
+            change(None).expect_err("empty checkout"),
+            CheckoutError::EmptyDiff {
+                after,
+                before,
+                selection,
+            } if !after.is_empty() && !before.is_empty() && selection == "HEAD versus working source"
+        ));
         assert!(
             change(Some("HEAD"))
                 .expect("root commit")
@@ -1225,11 +1241,20 @@ mod test_support {
         assert_eq!(open_entry.before.as_deref(), Some(b"one".as_slice()));
         assert_eq!(open_entry.after.as_deref(), Some(bytes));
         assert_eq!(open_entry.working.as_deref(), Some(bytes));
+        comparison_errors(root, change);
+    }
+
+    /// Reject invalid comparison range syntax, ambiguous merges, and missing shallow parents.
+    fn comparison_errors(
+        root: &Path,
+        change: impl Fn(Option<&str>) -> Result<Vec<super::Change>, CheckoutError>,
+    ) {
         for invalid in ["..HEAD", "HEAD...HEAD", "HEAD..HEAD..HEAD"] {
             assert!(
-                change(Some(invalid))
-                    .expect_err("invalid range syntax")
-                    .contains("explicit comparison"),
+                matches!(
+                    change(Some(invalid)).expect_err("invalid range syntax"),
+                    CheckoutError::ComparisonRangeInvalid
+                ),
                 "{invalid}"
             );
         }
@@ -1248,17 +1273,15 @@ mod test_support {
                 "merge fixture",
             ],
         );
-        assert!(
-            change(Some(&merge))
-                .expect_err("ambiguous merge")
-                .contains("is a merge")
-        );
+        assert!(matches!(
+            change(Some(&merge)).expect_err("ambiguous merge"),
+            CheckoutError::MergeCommitRequiresRange { reference } if reference == merge
+        ));
         fs::write(root.join(".git/shallow"), format!("{head}\n")).expect("shallow history");
-        assert!(
-            change(Some("HEAD"))
-                .expect_err("missing shallow parent")
-                .contains("shallow checkout")
-        );
+        assert!(matches!(
+            change(Some("HEAD")).expect_err("missing shallow parent"),
+            CheckoutError::ShallowParentMissing { reference } if reference == "HEAD"
+        ));
     }
 
     /// Only a preserved or appended regression seed can change in the final working tree.

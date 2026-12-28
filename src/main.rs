@@ -53,9 +53,11 @@ fn main() -> cli::Invocation {
             let root = if options.mutate {
                 discovery::preflight()
                     .map_err(|err| format!("{err:#}"))
-                    .and_then(|_| checkout::root())
+                    .and_then(|_| {
+                        checkout::root().map_err(|err| format!("{:#}", anyhow::Error::from(err)))
+                    })
             } else {
-                checkout::root()
+                checkout::root().map_err(|err| format!("{:#}", anyhow::Error::from(err)))
             };
             driver::verify_with_options(
                 request,
@@ -65,9 +67,9 @@ fn main() -> cli::Invocation {
                     inventory: discovery::inventory,
                     foundation: |source, project| {
                         foundation::verify_with(source.root(), Some(project), |cmd| {
-                            source.run(cmd, &[]).map_err(|msg| {
-                                foundation::FoundationError::runner(io::Error::other(msg))
-                            })
+                            source
+                                .run(cmd, &[])
+                                .map_err(foundation::FoundationError::runner)
                         })
                     },
                     evaluate: execution::run,
@@ -75,9 +77,6 @@ fn main() -> cli::Invocation {
             )
         },
         execution::oracle,
-        || {
-            nominal::capture(&checkout::root().map_err(anyhow::Error::msg)?)
-                .map(checkout::GitBlobId::into_inner)
-        },
+        || nominal::capture(&checkout::root()?).map(checkout::GitBlobId::into_inner),
     ))
 }

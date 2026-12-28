@@ -948,8 +948,7 @@ fn ensure_external_baseline<'cache>(
             bail!("original external test build rejected");
         };
         for original in [&strict_binary, &binary] {
-            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
-                .map_err(anyhow::Error::msg)?;
+            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
         }
         let strict_names = listing(&strict_binary)?;
         let capped_names = listing(&binary)?;
@@ -1053,8 +1052,7 @@ fn baseline_target_group(
         bail!("original build rejected")
     };
     for original in [&strict_binary, &binary] {
-        checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)
-            .map_err(anyhow::Error::msg)?;
+        checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
     }
     let strict_names = listing(&strict_binary)?;
     let capped_names = listing(&binary)?;

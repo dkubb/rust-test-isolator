@@ -45,7 +45,6 @@ use core::str;
 use serde_json::{Value, json};
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -381,14 +380,14 @@ fn foreground(
     // A final source check is required even on tool failure. A superseding edit
     // invalidates observations collected earlier in the same invocation.
     // Compare the first Cargo metadata with the result observed under checkout supervision.
-    let observed = metadata(root, |command| adapter(checkout.run(command, &[])));
+    let observed = metadata(root, |command| Ok(checkout.run(command, &[])?));
     let targets_changed = observed.as_ref().is_ok_and(|value| value != &project);
     let result = observed.and_then(|_| {
         ensure!(
             !targets_changed,
             "superseded: Cargo targets changed while capturing working source"
         );
-        adapter(checkout.check())?;
+        checkout.check()?;
         assess(
             &checkout, &project, request, options, &dir, &journal, tools, report,
         )
@@ -520,7 +519,7 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     let targets = all_production_targets_at(root, project, &|path| {
         checkout
             .working_file(path)
-            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            .map_err(WorkspaceError::source_read)
     })?;
     let mut by_identity = BTreeMap::new();
     let mut sources = BTreeMap::new();
@@ -529,13 +528,14 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
         let functions = selection::all_functions_in_source(root, &relative, &target, &|path| {
             checkout
                 .working_file(path)
-                .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+                .map_err(SelectionError::source_read)
         })?;
         if functions.is_empty() {
             continue;
         }
         if let Entry::Vacant(entry) = sources.entry(relative.clone()) {
-            let bytes = adapter(checkout.working_file(&relative))?
+            let bytes = checkout
+                .working_file(&relative)?
                 .with_context(|| format!("{} missing in working source", relative.display()))?;
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
@@ -569,7 +569,7 @@ fn named_scope(
         .components()
         .collect::<PathBuf>();
     let file = normalized.as_path();
-    let source = adapter(checkout.working_file(file))?.with_context(|| {
+    let source = checkout.working_file(file)?.with_context(|| {
         format!(
             "{} is missing from the captured working tree",
             file.display()
@@ -578,7 +578,7 @@ fn named_scope(
     let targets = selection::source_targets_at(checkout.root(), file, project, &|path| {
         checkout
             .working_file(path)
-            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            .map_err(WorkspaceError::source_read)
     })?;
     let [target]: [Target; 1] = targets.try_into().map_err(|found: Vec<Target>| {
         anyhow::anyhow!(
@@ -590,7 +590,7 @@ fn named_scope(
     let function = selection::named_function(checkout.root(), file, &target, identity, &|path| {
         checkout
             .working_file(path)
-            .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+            .map_err(SelectionError::source_read)
     })?;
     Ok(Scope {
         owners: vec![Owner { target, function }],
@@ -645,14 +645,14 @@ fn resolve_rust_target(
     let targets = match selection::source_targets_at(root, path, project, &|file| {
         comparison
             .working(file)
-            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            .map_err(WorkspaceError::source_read)
     }) {
         Ok(targets) => targets,
         Err(target_error) if target_error.is_unclaimed_target() => {
             if let Some(reason) = non_production_rust_reason(root, path, project, &|file| {
                 comparison
                     .working(file)
-                    .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+                    .map_err(WorkspaceError::source_read)
             })? {
                 skipped.push(SkippedFile {
                     path: path.to_owned(),
@@ -722,20 +722,12 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             root,
             path,
             &target,
-            &|file| {
-                comparison
-                    .before(file)
-                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
-            },
-            &|file| {
-                comparison
-                    .after(file)
-                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
-            },
+            &|file| comparison.before(file).map_err(SelectionError::source_read),
+            &|file| comparison.after(file).map_err(SelectionError::source_read),
             &|file| {
                 comparison
                     .working(file)
-                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+                    .map_err(SelectionError::source_read)
             },
         )?;
         if result.declarations_changed || result.functions.is_empty() {
@@ -766,7 +758,8 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
     for owner in &owners {
         let file = owner.function.file.as_path();
         if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
-            let bytes = adapter(comparison.working(file))?
+            let bytes = comparison
+                .working(file)?
                 .with_context(|| format!("{} missing in working source", file.display()))?;
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
@@ -1117,7 +1110,7 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
     let targets = selection::source_targets_at(root, candidate.file.as_path(), project, &|path| {
         checkout
             .working_file(path)
-            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            .map_err(WorkspaceError::source_read)
     })?;
     let mut matching = targets
         .into_iter()
@@ -1130,7 +1123,7 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
         "ambiguous Cargo targets for policy mutation {}",
         candidate.id
     );
-    let bytes = adapter(read(candidate.file.as_path()))?
+    let bytes = read(candidate.file.as_path())?
         .context("policy source missing from the captured checkout")?;
     let working = str::from_utf8(&bytes)?;
     let function = selection::resolve_edit_at(
@@ -1139,7 +1132,7 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
         &target,
         working,
         candidate.start..candidate.end,
-        &|path| read(path).map_err(|msg| SelectionError::source_read(io::Error::other(msg))),
+        &|path| read(path).map_err(SelectionError::source_read),
     )?;
     let campaign = if function.verus {
         MutationCampaign::Exec
@@ -1523,7 +1516,7 @@ fn target_collisions_for_keys(
     let targets = all_production_targets_at(root, project, &|path| {
         checkout
             .working_file(path)
-            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            .map_err(WorkspaceError::source_read)
     })?;
     let relevant: Vec<_> = targets
         .into_iter()
@@ -1538,7 +1531,7 @@ fn target_collisions_for_keys(
         &|path| {
             checkout
                 .working_file(path)
-                .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+                .map_err(SelectionError::source_read)
         },
     )?)
 }
@@ -1665,7 +1658,7 @@ fn run_mutations(
     for item in &selected {
         let file = item.candidate.file.as_path();
         if let Entry::Vacant(entry) = sources.entry(file.to_owned())
-            && let Some(bytes) = adapter(checkout.working_file(file))?
+            && let Some(bytes) = checkout.working_file(file)?
             && let Ok(text) = String::from_utf8(bytes)
         {
             let _inserted = entry.insert(text);
@@ -1706,7 +1699,7 @@ fn assess(
     let (scope, changes, parent) = match request {
         Request::AllFunctions => (all_functions_scope(checkout, project)?, [].as_slice(), None),
         Request::Diff(reference) => {
-            comparison = adapter(checkout.comparison(reference))?;
+            comparison = checkout.comparison(reference)?;
             (
                 scope(root, &comparison, project)?,
                 comparison.changes(),
@@ -1743,7 +1736,7 @@ fn assess(
         checks.extend(nominal);
         report["foundation_checks"] = json!(checks);
         journal.record("foundation_passed", None, &report["foundation_checks"])?;
-        adapter(checkout.check())?;
+        checkout.check()?;
     }
     let policy_change = changes
         .iter()

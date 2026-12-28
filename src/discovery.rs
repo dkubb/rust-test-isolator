@@ -22,7 +22,7 @@
 
 #[cfg(test)]
 pub(crate) mod test_support;
-use crate::checkout::{Checkout, Edit, GitTreeId};
+use crate::checkout::{Checkout, CheckoutError, Edit, GitTreeId};
 use crate::mutation::Candidate;
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeSet;
@@ -43,7 +43,11 @@ pub trait Supervision {
     ///
     /// # Errors
     /// Returns an error on unexpected writes or an unconfirmed restoration.
-    fn invoke_mutator(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String>;
+    fn invoke_mutator(
+        &self,
+        command: &mut Command,
+        edits: &[Edit],
+    ) -> Result<Output, CheckoutError>;
 }
 
 impl Supervision for Checkout {
@@ -56,7 +60,11 @@ impl Supervision for Checkout {
         Self::tree(self)
     }
     #[inline]
-    fn invoke_mutator(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
+    fn invoke_mutator(
+        &self,
+        command: &mut Command,
+        edits: &[Edit],
+    ) -> Result<Output, CheckoutError> {
         Self::run(self, command, edits)
     }
 }
@@ -225,12 +233,10 @@ where
     fs::create_dir_all(&area)?;
     let temp = tempfile::tempdir_in(area)?;
     let config = write_config(&root, temp.path())?;
-    let output = checkout
-        .invoke_mutator(
-            &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"))?,
-            &[],
-        )
-        .map_err(anyhow::Error::msg)?;
+    let output = checkout.invoke_mutator(
+        &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"))?,
+        &[],
+    )?;
     ensure!(
         output.status.success(),
         "listing mutants: {}",
@@ -368,6 +374,7 @@ mod tests {
                 Edit, inventory,
                 test_support::{Stub, challenge},
             };
+            use crate::checkout::CheckoutError;
             use crate::mutation::MutantId;
             use serde_json::json;
             use std::process::Command;
@@ -388,7 +395,7 @@ mod tests {
                     Command::new("sh")
                         .args(["-c", r#"printf '%s' "$1""#, "fixture", &payload])
                         .output()
-                        .map_err(|error| error.to_string())
+                        .map_err(CheckoutError::Io)
                 });
                 let error = inventory(&child).err().map(|error| error.to_string());
                 assert_eq!(

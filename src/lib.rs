@@ -23,7 +23,7 @@ pub mod selection;
 /// Cargo target ownership for Rust source files.
 pub mod workspace;
 
-use core::ops::Range;
+use core::{error::Error, ops::Range};
 pub use parser::ParseError;
 
 /// A single run's append-only JSON Lines journal.
@@ -397,3 +397,15 @@ verin::verus! {
         *function.start() <= *edit.start() && *edit.end() <= *function.end()
     }
 } // verus!
+
+/// Render an error and its full `.source()` chain as a single `": "`-delimited string.
+pub(crate) fn format_error_chain(error: &dyn Error) -> String {
+    let mut rendered = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        rendered.push_str(": ");
+        rendered.push_str(&source.to_string());
+        current = source.source();
+    }
+    rendered
+}

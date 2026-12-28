@@ -560,14 +560,10 @@ pub fn changed_at(
     after: Option<&str>,
     inventory: &[super::mutation::Candidate],
 ) -> Result<Vec<PolicyCase>> {
-    let policy = checkout
-        .working_file(Path::new(CONFIG))
-        .map_err(anyhow::Error::msg)?;
+    let policy = checkout.working_file(Path::new(CONFIG))?;
     let working = policy.as_deref().map(str::from_utf8).transpose()?;
     replay(before, after, working, inventory, |candidate, expected| {
-        let source = checkout
-            .working_blob(candidate.file.as_path())
-            .map_err(anyhow::Error::msg)?;
+        let source = checkout.working_blob(candidate.file.as_path())?;
         Ok(source.is_some_and(|(id, bytes)| {
             &id == expected
                 && bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())

@@ -40,7 +40,6 @@ use crate::SourceSubstitution;
 use crate::mutation::MutantId;
 use crate::workspace::SourcePath;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +52,7 @@ pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
     reason = "CheckoutError is the public module error type"
 )]
 pub use error::CheckoutError;
+pub use error::RecoveryOutcome;
 pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.
@@ -106,11 +106,6 @@ pub(crate) fn git_command(root: &Path) -> Command {
     command
 }
 
-/// Render an I/O or tool error for the CLI.
-fn error(err: impl Display) -> String {
-    err.to_string()
-}
-
 /// A selected Git path and its contents on both sides and in the checkout.
 #[derive(Debug)]
 #[expect(
@@ -162,7 +157,7 @@ impl Comparison<'_> {
     /// # Errors
     /// Fails on invalid paths, unsupported Git entries or unreadable objects.
     #[inline]
-    pub fn before(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    pub fn before(&self, path: &Path) -> Result<Option<Vec<u8>>, CheckoutError> {
         self.before_tree.blob(self.blobs, path)
     }
 
@@ -171,7 +166,7 @@ impl Comparison<'_> {
     /// # Errors
     /// Fails on invalid paths, unsupported Git entries or unreadable objects.
     #[inline]
-    pub fn after(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    pub fn after(&self, path: &Path) -> Result<Option<Vec<u8>>, CheckoutError> {
         self.after_tree.blob(self.blobs, path)
     }
 
@@ -180,7 +175,7 @@ impl Comparison<'_> {
     /// # Errors
     /// Fails on invalid paths, unsupported Git entries or unreadable objects.
     #[inline]
-    pub fn working(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    pub fn working(&self, path: &Path) -> Result<Option<Vec<u8>>, CheckoutError> {
         self.working_tree.as_ref().map_or_else(
             || self.after_tree.blob(self.blobs, path),
             |tree| tree.blob(self.blobs, path),
@@ -204,7 +199,7 @@ pub struct Edit {
 }
 
 /// Resolve an existing Cargo cache, including a new suffix underneath a real directory.
-fn target_directory(root: &Path, configured: &Path) -> Result<PathBuf, String> {
+fn target_directory(root: &Path, configured: &Path) -> Result<PathBuf, CheckoutError> {
     let requested = root.join(configured);
     let mut ancestor = requested.as_path();
     loop {
@@ -213,35 +208,32 @@ fn target_directory(root: &Path, configured: &Path) -> Result<PathBuf, String> {
             Err(err) if matches!(err.kind(), ErrorKind::NotFound) => {
                 ancestor = ancestor
                     .parent()
-                    .ok_or("Cargo target has no existing ancestor")?;
+                    .ok_or(CheckoutError::CargoTargetNoAncestor)?;
             }
-            Err(err) => {
-                return Err(format!(
-                    "cannot resolve Cargo target {}: {err}",
-                    requested.display()
-                ));
+            Err(source) => {
+                return Err(CheckoutError::CargoTargetResolve {
+                    path: requested,
+                    source,
+                });
             }
         }
     }
 
-    let suffix = requested.strip_prefix(ancestor).map_err(error)?;
+    let suffix = requested.strip_prefix(ancestor)?;
     if suffix
         .components()
         .any(|part| matches!(part, Component::ParentDir))
     {
-        return Err(format!(
-            "Cargo target has an unresolved parent step: {}",
-            requested.display()
-        ));
+        return Err(CheckoutError::CargoTargetUnresolvedParent { path: requested });
     }
     let physical = ancestor
         .canonicalize()
-        .map_err(|err| format!("cannot resolve Cargo target {}: {err}", ancestor.display()))?;
+        .map_err(|source| CheckoutError::CargoTargetResolve {
+            path: ancestor.to_path_buf(),
+            source,
+        })?;
     if !physical.is_dir() {
-        return Err(format!(
-            "Cargo target ancestor is not a directory: {}",
-            physical.display()
-        ));
+        return Err(CheckoutError::CargoTargetAncestorNotDir { path: physical });
     }
     Ok(physical.join(suffix))
 }
@@ -271,19 +263,17 @@ impl InputPaths {
         checkout_root: &Path,
         cargo_target: &Path,
         seeds: &[PathBuf],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CheckoutError> {
         let root = git::root(checkout_root)?;
         let target = target_directory(&root, cargo_target)?;
         if root.starts_with(&target) {
-            return Err(String::from(
-                "Cargo target must be distinct from the checkout and its ancestors",
-            ));
+            return Err(CheckoutError::CargoTargetDistinct);
         }
         if target
             .strip_prefix(&root)
             .is_ok_and(|local| !local.starts_with("target"))
         {
-            return Err(String::from("checkout target must be under target/"));
+            return Err(CheckoutError::CheckoutTargetNotUnderTarget);
         }
         for seed in seeds {
             let direct = seed
@@ -294,22 +284,18 @@ impl InputPaths {
                 .all(|component| matches!(component, Component::Normal(_)))
                 || (!direct && seed.extension().is_none_or(|ext| ext != "txt"))
             {
-                return Err(format!(
-                    "unexpected regression seed path {}",
-                    seed.display()
-                ));
+                return Err(CheckoutError::UnexpectedSeedPath { path: seed.clone() });
             }
             for parent in seed.ancestors().skip(1) {
                 match root.join(parent).symlink_metadata() {
                     Ok(metadata) if metadata.is_dir() => (),
                     Err(err) if err.kind() == ErrorKind::NotFound => (),
                     Ok(_) => {
-                        return Err(format!(
-                            "regression seed parent is not a physical directory: {}",
-                            parent.display()
-                        ));
+                        return Err(CheckoutError::SeedParentNotDir {
+                            path: parent.to_path_buf(),
+                        });
                     }
-                    Err(err) => return Err(error(err)),
+                    Err(err) => return Err(CheckoutError::Io(err)),
                 }
             }
             let location = if direct {
@@ -318,10 +304,7 @@ impl InputPaths {
                     .symlink_metadata()
                     .is_ok_and(|metadata| metadata.is_file())
                 {
-                    return Err(format!(
-                        "regression seed has no physical Rust source: {}",
-                        seed.display()
-                    ));
+                    return Err(CheckoutError::SeedMissingSource { path: seed.clone() });
                 }
                 seed.parent()
             } else {
@@ -334,16 +317,13 @@ impl InputPaths {
                     })
                     .and_then(Path::parent)
             }
-            .ok_or("invalid seed path")?;
+            .ok_or(CheckoutError::InvalidSeedPath)?;
             if !root.join(location).is_dir()
                 || !location
                     .ancestors()
                     .any(|directory| root.join(directory).join("Cargo.toml").is_file())
             {
-                return Err(format!(
-                    "seed path has no crate manifest: {}",
-                    seed.display()
-                ));
+                return Err(CheckoutError::SeedMissingManifest { path: seed.clone() });
             }
         }
         let nested_targets = git::nested_target_dirs(&root)?;
@@ -360,7 +340,7 @@ impl InputPaths {
 /// # Errors
 /// Fails when the working directory is outside a Git checkout or Git cannot resolve it.
 #[inline]
-pub fn root() -> Result<PathBuf, String> {
+pub fn root() -> Result<PathBuf, CheckoutError> {
     git::root(Path::new("."))
 }
 
@@ -385,8 +365,10 @@ impl Checkout {
     /// # Errors
     /// Fails if an input cannot be captured, an old mutation needs recovery, or supervision cannot start.
     #[inline]
-    pub fn capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, String> {
-        Self::capture_attested(root, target, seeds).map_err(|failure| failure.to_string())
+    pub fn capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, CheckoutError> {
+        let checkout = Self::begin_capture(root, target, seeds)?;
+        checkout.watch.boundary(None)?;
+        Ok(checkout)
     }
 
     /// Preserve the observer verdict when the first source fence detects a save.
@@ -395,36 +377,29 @@ impl Checkout {
         target: &Path,
         seeds: &[PathBuf],
     ) -> Result<Self, CheckoutFailure> {
-        let checkout =
-            Self::begin_capture(root, target, seeds).map_err(CheckoutFailure::Incomplete)?;
+        let checkout = Self::begin_capture(root, target, seeds)
+            .map_err(|err| CheckoutFailure::Incomplete(crate::format_error_chain(&err)))?;
         checkout
             .watch
             .boundary(None)
-            .map_err(|message| checkout.watch.failure(message))?;
+            .map_err(|err| checkout.watch.failure(crate::format_error_chain(&err)))?;
         Ok(checkout)
     }
 
     /// Read the working tree while the observer is already registered.
-    fn begin_capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, String> {
+    fn begin_capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, CheckoutError> {
         campaign::arm_interrupts()?;
         let paths = InputPaths::resolve(root, target, seeds)?;
         let mut state = paths.root.clone();
         for directory in ["target", "verus-mutants"] {
             state.push(directory);
-            fs::create_dir_all(&state).map_err(error)?;
-            if state.canonicalize().map_err(error)? != state {
-                return Err(String::from("mutation state directory traverses a symlink"));
+            fs::create_dir_all(&state)?;
+            if state.canonicalize()? != state {
+                return Err(CheckoutError::MutationStateSymlink);
             }
         }
-        if state
-            .join("in-place-original.json")
-            .try_exists()
-            .map_err(error)?
-        {
-            return Err(format!(
-                "previous mutation backup requires recovery at {}/in-place-original.json",
-                state.display()
-            ));
+        if state.join("in-place-original.json").try_exists()? {
+            return Err(CheckoutError::BackupRequiresRecovery { state });
         }
         let watch = watch::Watch::start(&paths, &state)?;
         let tree = git::capture(&paths, |path, meta| watch.capture_file(path, meta))?;
@@ -452,12 +427,15 @@ impl Checkout {
     }
 
     /// Read a repository-relative file from the immutable source captured for this run.
-    pub(crate) fn working_file(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn working_file(&self, path: &Path) -> Result<Option<Vec<u8>>, CheckoutError> {
         Ok(self.working_blob(path)?.map(|(_, bytes)| bytes))
     }
 
     /// Return the stored blob ID and bytes pinned at capture.
-    pub(crate) fn working_blob(&self, path: &Path) -> Result<Option<(GitBlobId, Vec<u8>)>, String> {
+    pub(crate) fn working_blob(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(GitBlobId, Vec<u8>)>, CheckoutError> {
         self.cache
             .identified_blob(self.root(), self.tree(), &self.blobs, path)
     }
@@ -467,7 +445,7 @@ impl Checkout {
     /// # Errors
     /// Fails on invalid or empty comparisons and unexpected input writes.
     #[inline]
-    pub fn compare(&self, selector: Option<&str>) -> Result<Vec<Change>, String> {
+    pub fn compare(&self, selector: Option<&str>) -> Result<Vec<Change>, CheckoutError> {
         Ok(self.comparison(selector)?.changes)
     }
 
@@ -476,7 +454,7 @@ impl Checkout {
     /// # Errors
     /// Fails on invalid or empty comparisons and unexpected input writes.
     #[inline]
-    pub fn comparison(&self, selector: Option<&str>) -> Result<Comparison<'_>, String> {
+    pub fn comparison(&self, selector: Option<&str>) -> Result<Comparison<'_>, CheckoutError> {
         let comparison = git::compare(&self.paths, &self.tree, &self.blobs, selector)?;
         self.check()?;
         Ok(comparison)
@@ -487,7 +465,7 @@ impl Checkout {
     /// # Errors
     /// Returns the first unexpected source write, OS notification error or interruption.
     #[inline]
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), CheckoutError> {
         self.watch.check(None)
     }
 
@@ -496,8 +474,8 @@ impl Checkout {
     /// # Errors
     /// Fails if a source write was unexpected, a seed was replaced, or a mutation backup remains.
     #[inline]
-    pub fn finish(&self) -> Result<(), String> {
-        self.finish_attested().map_err(error)
+    pub fn finish(&self) -> Result<(), CheckoutError> {
+        Ok(self.finish_attested()?)
     }
 
     /// Drain pending writes and distinguish observed source changes from inconclusive checks.
@@ -509,12 +487,12 @@ impl Checkout {
         let boundary = || {
             self.watch
                 .boundary(None)
-                .map_err(|message| self.watch.failure(message))
+                .map_err(|err| self.watch.failure(crate::format_error_chain(&err)))
         };
         let inputs = (|| {
             boundary()?;
-            let actual =
-                git::capture(&self.paths, |_, _| ()).map_err(CheckoutFailure::Incomplete)?;
+            let actual = git::capture(&self.paths, |_, _| ())
+                .map_err(|err| CheckoutFailure::Incomplete(crate::format_error_chain(&err)))?;
             boundary()?;
             if actual != self.tree {
                 git::validate_outputs(&self.paths, &self.tree, &actual)?;
@@ -526,7 +504,7 @@ impl Checkout {
             .join("target/verus-mutants/in-place-original.json");
         if backup
             .try_exists()
-            .map_err(|err| CheckoutFailure::Incomplete(error(err)))?
+            .map_err(|err| CheckoutFailure::Incomplete(crate::format_error_chain(&err)))?
         {
             let mut reason = inputs.err().unwrap_or_else(|| {
                 CheckoutFailure::Incomplete(String::from("incomplete restoration"))
@@ -545,7 +523,7 @@ impl Checkout {
     /// # Errors
     /// Fails if the process cannot run or any expected mutation transition cannot be confirmed.
     #[inline]
-    pub fn run(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, String> {
+    pub fn run(&self, command: &mut Command, edits: &[Edit]) -> Result<Output, CheckoutError> {
         self.blobs.close();
         campaign::run(self, command, edits)
     }
@@ -555,7 +533,7 @@ impl Checkout {
         &self,
         command: &mut Command,
         budget: TimeoutBudget,
-    ) -> Result<TimedOutput, String> {
+    ) -> Result<TimedOutput, CheckoutError> {
         self.blobs.close();
         campaign::run_with_timeout(self, command, budget)
     }
@@ -570,7 +548,7 @@ pub fn validate_test_inputs(
     root: &Path,
     tree: &GitTreeId,
     executable: &Path,
-) -> Result<(), String> {
+) -> Result<(), CheckoutError> {
     validate_rustc_inputs(
         root,
         tree,
@@ -585,7 +563,7 @@ pub(crate) fn validate_rustc_inputs(
     tree: &GitTreeId,
     depfile: &Path,
     output: &Path,
-) -> Result<(), String> {
+) -> Result<(), CheckoutError> {
     let _blobs = validate_rustc_inputs_with_out_dirs(root, tree, depfile, output, &[])?;
     Ok(())
 }
@@ -637,7 +615,7 @@ fn resolve_checked_path(
     tree: &GitTreeId,
     path: &Path,
     follow_final: bool,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, CheckoutError> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::path::Component;
@@ -688,26 +666,22 @@ fn resolve_checked_path(
             }
             Step::Normal(part) => {
                 cur.push(&part);
-                let meta = fs::symlink_metadata(&cur).map_err(error)?;
+                let meta = fs::symlink_metadata(&cur)?;
                 if meta.file_type().is_symlink() {
                     if cur.starts_with(root) && !cur.starts_with(&git_dir) {
-                        let rel = cur.strip_prefix(root).map_err(error)?;
+                        let rel = cur.strip_prefix(root)?;
                         if !snapshot.symlink_input_matches(&blobs, rel)? {
-                            return Err(format!(
-                                "test input traverses an uncaptured symlink: {}",
-                                cur.display()
-                            ));
+                            return Err(CheckoutError::TestInputUncapturedSymlink { path: cur });
                         }
                     }
                     if follow_final || !queue.is_empty() {
                         hops = hops.wrapping_add(1);
                         if hops > MAX_SYMLINK_HOPS {
-                            return Err(format!(
-                                "test input exceeded symlink depth limit: {}",
-                                path.display()
-                            ));
+                            return Err(CheckoutError::TestInputSymlinkDepth {
+                                path: path.to_path_buf(),
+                            });
                         }
-                        let target = fs::read_link(&cur).map_err(error)?;
+                        let target = fs::read_link(&cur)?;
                         if target.is_absolute() {
                             cur = PathBuf::new();
                         } else {
@@ -728,18 +702,18 @@ pub(crate) fn validate_checkout_symlink(
     root: &Path,
     tree: &GitTreeId,
     symlink_path: &Path,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), CheckoutError> {
     let resolved_link = resolve_checked_path(root, tree, symlink_path, false)?;
-    let rel_symlink = resolved_link.strip_prefix(root).map_err(|err| {
-        format!(
-            "test input traverses a symlink outside checkout {}: {err}",
-            symlink_path.display()
-        )
+    let rel_symlink = resolved_link.strip_prefix(root).map_err(|source| {
+        CheckoutError::TestInputSymlinkOutsideCheckout {
+            path: symlink_path.to_path_buf(),
+            source,
+        }
     })?;
     if fs::metadata(symlink_path).is_ok() {
         let _expanded = resolve_checked_path(root, tree, symlink_path, true)?;
     }
-    let target = fs::read_link(&resolved_link).map_err(error)?;
+    let target = fs::read_link(&resolved_link)?;
     Ok((
         rel_symlink.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
@@ -754,34 +728,35 @@ pub(crate) fn validate_checkout_file(
     root: &Path,
     tree: &GitTreeId,
     file: &Path,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), CheckoutError> {
     let resolved = resolve_checked_path(root, tree, file, true)?;
-    let canonical = resolved.canonicalize().map_err(error)?;
-    let relative = canonical.strip_prefix(root).map_err(|err| {
-        format!(
-            "test input {} is outside the captured checkout: {err}",
-            file.display()
-        )
-    })?;
+    let canonical = resolved.canonicalize()?;
+    let relative =
+        canonical
+            .strip_prefix(root)
+            .map_err(|source| CheckoutError::TestInputOutsideCheckout {
+                path: file.to_path_buf(),
+                source,
+            })?;
     let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
     let blobs = git::BlobStore::default();
     let mut checked_dirs = HashSet::new();
     let Some(oid) = snapshot.regular_input_blob(&blobs, relative, &mut checked_dirs)? else {
-        return Err(format!(
-            "test input {} is absent from or differs from the captured working tree {tree}",
-            file.display()
-        ));
+        return Err(CheckoutError::TestInputAbsentOrChanged {
+            path: file.to_path_buf(),
+            tree: tree.clone(),
+        });
     };
     Ok((relative.to_string_lossy().into_owned(), oid))
 }
 
 /// Compute the deterministic Git blob OID of an on-disk regular file (used for artifact output verification).
-pub(crate) fn hash_file(root: &Path, file: &Path) -> Result<String, String> {
+pub(crate) fn hash_file(root: &Path, file: &Path) -> Result<String, CheckoutError> {
     git::hash_object(root, file)
 }
 
 /// Compute deterministic Git blob OIDs for multiple regular files in one batched Git invocation.
-pub(crate) fn hash_files(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, String> {
+pub(crate) fn hash_files(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, CheckoutError> {
     git::hash_objects_batch(root, files)
 }
 
@@ -793,20 +768,26 @@ pub(crate) fn validate_rustc_inputs_with_out_dirs(
     depfile: &Path,
     output: &Path,
     allowed_out_dirs: &[PathBuf],
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, String>, CheckoutError> {
     // rustc and Cargo use the physical output path literally on the left, even when it contains spaces.
-    let artifact = output.to_str().ok_or("non-UTF8 test artifact path")?;
-    let data = fs::read_to_string(depfile)
-        .map_err(|err| format!("reading dep-info {}: {err}", depfile.display()))?;
+    let artifact = output.to_str().ok_or(CheckoutError::NonUtf8TestArtifact)?;
+    let data = fs::read_to_string(depfile).map_err(|source| CheckoutError::DepfileRead {
+        path: depfile.to_path_buf(),
+        source,
+    })?;
     let mut rules = data
         .lines()
         .filter_map(|line| line.strip_prefix(artifact)?.strip_prefix(": "));
     let names = rules
         .next()
         .filter(|list| !list.is_empty())
-        .ok_or_else(|| format!("missing rustc dependency rule for {artifact}"))?;
+        .ok_or_else(|| CheckoutError::DepfileMissingRule {
+            artifact: artifact.to_owned(),
+        })?;
     if rules.next().is_some() {
-        return Err(format!("ambiguous rustc dependency rule for {artifact}"));
+        return Err(CheckoutError::DepfileAmbiguousRule {
+            artifact: artifact.to_owned(),
+        });
     }
     // Each prerequisite emitted by rustc also has an empty rule. Cargo's top-level binary `.d`
     // file emits a single `<bin>: <inputs>` line without empty rules.
@@ -824,9 +805,9 @@ pub(crate) fn validate_rustc_inputs_with_out_dirs(
             .map(|entry| entry.replace("\\ ", " "))
             .collect()
     } else {
-        return Err(format!(
-            "unsupported rustc dependency listing for {artifact}"
-        ));
+        return Err(CheckoutError::DepfileUnsupportedListing {
+            artifact: artifact.to_owned(),
+        });
     };
     let snapshot = git::TreeCache::new(root, tree.as_inner().to_owned());
     let blobs = git::BlobStore::default();
@@ -834,44 +815,42 @@ pub(crate) fn validate_rustc_inputs_with_out_dirs(
     let mut verified = BTreeMap::new();
     for input in inputs {
         let file = root.join(input);
-        let canonical = file.canonicalize().map_err(error)?;
+        let canonical = file.canonicalize()?;
         if let Some(out_dir) = allowed_out_dirs
             .iter()
             .find(|dir| canonical.starts_with(dir))
         {
             for ancestor in file.ancestors().take_while(|ancestor| *ancestor != out_dir) {
-                if fs::symlink_metadata(ancestor).map_err(error)?.is_symlink() {
-                    return Err(format!(
-                        "generated test input traverses a symlink: {}",
-                        ancestor.display()
-                    ));
+                if fs::symlink_metadata(ancestor)?.is_symlink() {
+                    return Err(CheckoutError::GeneratedInputSymlink {
+                        path: ancestor.to_path_buf(),
+                    });
                 }
             }
             let oid = git::hash_object(root, &canonical)?;
             let _prev = verified.insert(canonical.to_string_lossy().into_owned(), oid);
             continue;
         }
-        let relative = canonical.strip_prefix(root).map_err(|err| {
-            format!(
-                "test input {} is outside the captured checkout: {err}",
-                file.display()
-            )
+        let relative = canonical.strip_prefix(root).map_err(|source| {
+            CheckoutError::TestInputOutsideCheckout {
+                path: file.clone(),
+                source,
+            }
         })?;
         // rustc retains ../ in paths such as include_bytes!("../README.md").
         // Every traversed component must still refer to the physical checkout.
         for ancestor in file.ancestors().take_while(|ancestor| *ancestor != root) {
-            if fs::symlink_metadata(ancestor).map_err(error)?.is_symlink() {
-                return Err(format!(
-                    "test input traverses a symlink: {}",
-                    ancestor.display()
-                ));
+            if fs::symlink_metadata(ancestor)?.is_symlink() {
+                return Err(CheckoutError::TestInputSymlink {
+                    path: ancestor.to_path_buf(),
+                });
             }
         }
         let Some(oid) = snapshot.regular_input_blob(&blobs, relative, &mut checked_dirs)? else {
-            return Err(format!(
-                "test input {} is absent from or differs from the captured working tree {tree}",
-                file.display()
-            ));
+            return Err(CheckoutError::TestInputAbsentOrChanged {
+                path: file,
+                tree: tree.clone(),
+            });
         };
         let _prev = verified.insert(relative.to_string_lossy().into_owned(), oid);
     }

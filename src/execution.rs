@@ -143,9 +143,7 @@ where
         directory.join("campaign.json"),
         serde_json::to_vec(&campaign)?,
     )?;
-    let report = checkout
-        .invoke_mutator(&mut command, &edits)
-        .map_err(anyhow::Error::msg)?;
+    let report = checkout.invoke_mutator(&mut command, &edits)?;
     fs::write(directory.join("runner.stdout"), &report.stdout)?;
     fs::write(directory.join("runner.stderr"), &report.stderr)?;
     validate_report(&report, &directory, selected, &journal, observations)
