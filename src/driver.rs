@@ -1843,57 +1843,64 @@ mod tests {
         }
 
         #[test]
-        fn runs_fast_aggregate_test_mode_end_to_end() -> anyhow::Result<()> {
+        fn runs_fast_aggregate_test_mode_end_to_end() -> super::super::test_support::TestResult {
             super::super::test_support::fast_aggregate_test_mode()
         }
 
         #[test]
-        fn enforces_attestation_out_dir_freshness_and_external_prefixes() -> anyhow::Result<()> {
+        fn enforces_attestation_out_dir_freshness_and_external_prefixes()
+        -> super::super::test_support::TestResult {
             super::super::test_support::fast_mode_attestation_and_external_guards()
         }
 
         #[test]
-        fn enforces_bin_depfile_mixed_cache_and_scoped_external_guards() -> anyhow::Result<()> {
+        fn enforces_bin_depfile_mixed_cache_and_scoped_external_guards()
+        -> super::super::test_support::TestResult {
             super::super::test_support::round3_regression_guards()
         }
     }
     mod verify {
-        use anyhow::Result;
+        use super::super::test_support::TestResult;
         #[test]
-        fn preserves_a_completed_explicit_survivor() -> Result<()> {
+        fn preserves_a_completed_explicit_survivor() -> TestResult {
             super::super::test_support::named_request("parser", false)
         }
 
         #[test]
-        fn stays_mutation_only_while_options_default_enables_coverage_and_mutate() -> Result<()> {
+        fn stays_mutation_only_while_options_default_enables_coverage_and_mutate() -> TestResult {
             super::super::test_support::verify_runs_mutation_only()
         }
     }
     mod run {
         use super::super::{git_command, project_regression_paths, regression_paths, test_support};
-        use anyhow::{Result, ensure};
         use core::iter::once;
         use serde_json::json;
         use std::{
             fs,
             path::{Path, PathBuf},
         };
+        use test_support::{TestResult, ensure_ok};
 
         #[test]
-        fn ignores_default_seed_outside_the_checkout_root() -> Result<()> {
+        fn ignores_default_seed_outside_the_checkout_root() -> TestResult {
             let sources = once((PathBuf::new(), PathBuf::new())).collect();
             let inputs = [Path::new("lib.rs"), Path::new("parser.rs")]
                 .into_iter()
                 .collect();
-            ensure!(project_regression_paths(sources, &inputs)?.is_empty());
-            Ok(())
+            ensure_ok(
+                project_regression_paths(sources, &inputs)?.is_empty(),
+                "expected no regression paths outside checkout root",
+            )
         }
 
         #[test]
-        fn includes_new_rust_sources_and_ignores_generated_files() -> Result<()> {
+        fn includes_new_rust_sources_and_ignores_generated_files() -> TestResult {
             let fixture = tempfile::tempdir()?;
             let root = fixture.path().canonicalize()?;
-            ensure!(git_command(&root).arg("init").output()?.status.success());
+            ensure_ok(
+                git_command(&root).arg("init").output()?.status.success(),
+                "git init failed",
+            )?;
             fs::create_dir_all(root.join("src"))?;
             fs::write(root.join(".gitignore"), "src/generated.rs\n")?;
             fs::write(root.join("src/new_module.rs"), "")?;
@@ -1914,23 +1921,26 @@ mod tests {
                     ]},
                 ]
             });
-            ensure!(
+            ensure_ok(
                 regression_paths(&root, &project)?
                     == [
                         PathBuf::from("member/proptest-regressions/lib.txt"),
                         PathBuf::from("proptest-regressions/inner.txt"),
                         PathBuf::from("proptest-regressions/lib.txt"),
                         PathBuf::from("proptest-regressions/new_module.txt"),
-                    ]
-            );
-            Ok(())
+                    ],
+                "unexpected regression paths",
+            )
         }
 
         #[test]
-        fn projects_custom_target_regression_paths() -> Result<()> {
+        fn projects_custom_target_regression_paths() -> TestResult {
             let fixture = tempfile::tempdir()?;
             let root = fixture.path().canonicalize()?;
-            ensure!(git_command(&root).arg("init").output()?.status.success());
+            ensure_ok(
+                git_command(&root).arg("init").output()?.status.success(),
+                "git init failed",
+            )?;
             fs::create_dir_all(root.join("custom/probe"))?;
             fs::create_dir_all(root.join("other"))?;
             for path in ["custom/lib.rs", "custom/probe/case.rs", "other/entry.rs"] {
@@ -1952,16 +1962,22 @@ mod tests {
                 "proptest-regressions/probe/case.txt",
                 "other/entry.proptest-regressions",
             ] {
-                ensure!(seeds.contains(&PathBuf::from(seed)));
+                ensure_ok(
+                    seeds.contains(&PathBuf::from(seed)),
+                    format!("missing seed {seed}"),
+                )?;
             }
             Ok(())
         }
 
         #[test]
-        fn ignores_ineligible_targets_and_normalizes_target_sources() -> Result<()> {
+        fn ignores_ineligible_targets_and_normalizes_target_sources() -> TestResult {
             let fixture = tempfile::tempdir()?;
             let root = fixture.path().canonicalize()?;
-            ensure!(git_command(&root).arg("init").output()?.status.success());
+            ensure_ok(
+                git_command(&root).arg("init").output()?.status.success(),
+                "git init failed",
+            )?;
             fs::create_dir_all(root.join("crates/app/src"))?;
             fs::create_dir_all(root.join("crates/app/custom"))?;
             fs::create_dir_all(root.join("fuzz"))?;
@@ -1999,48 +2015,62 @@ mod tests {
                 ]
             });
             let seeds = regression_paths(&root, &project)?;
-            ensure!(seeds.contains(&PathBuf::from("crates/app/proptest-regressions/lib.txt")));
-            ensure!(seeds.contains(&PathBuf::from(
-                "crates/app/custom/entry.proptest-regressions"
-            )));
-            ensure!(!seeds.contains(&PathBuf::from("unrelated.proptest-regressions")));
-            ensure!(!seeds.contains(&PathBuf::from("demo.proptest-regressions")));
-            ensure!(!seeds.contains(&PathBuf::from("fuzz/wire_input.proptest-regressions")));
-            Ok(())
+            ensure_ok(
+                seeds.contains(&PathBuf::from("crates/app/proptest-regressions/lib.txt")),
+                "missing default lib seed",
+            )?;
+            ensure_ok(
+                seeds.contains(&PathBuf::from(
+                    "crates/app/custom/entry.proptest-regressions",
+                )),
+                "missing normalized custom entry seed",
+            )?;
+            ensure_ok(
+                !seeds.contains(&PathBuf::from("unrelated.proptest-regressions")),
+                "unexpected excluded package seed",
+            )?;
+            ensure_ok(
+                !seeds.contains(&PathBuf::from("demo.proptest-regressions")),
+                "unexpected example target seed",
+            )?;
+            ensure_ok(
+                !seeds.contains(&PathBuf::from("fuzz/wire_input.proptest-regressions")),
+                "unexpected feature-gated bin seed",
+            )
         }
 
         #[test]
-        fn rejects_nominal_drift_in_a_committed_selection() -> Result<()> {
+        fn rejects_nominal_drift_in_a_committed_selection() -> TestResult {
             test_support::nominal_drift()
         }
 
         #[test]
-        fn checks_committed_and_dirty_type_bindings() -> Result<()> {
+        fn checks_committed_and_dirty_type_bindings() -> TestResult {
             test_support::nominal_changes("Record")
         }
 
         #[test]
-        fn binds_declarations_to_the_verified_package_and_source() -> Result<()> {
+        fn binds_declarations_to_the_verified_package_and_source() -> TestResult {
             test_support::declarations("inspect", true, u8::MAX)
         }
 
         #[test]
-        fn qualifies_multi_hop_module_routers() -> Result<()> {
+        fn qualifies_multi_hop_module_routers() -> TestResult {
             test_support::nested_module_routers("zeta")
         }
 
         #[test]
-        fn skips_non_production_diff_files_and_rejects_src_orphans() -> Result<()> {
+        fn skips_non_production_diff_files_and_rejects_src_orphans() -> TestResult {
             test_support::skips_non_production_diff_files()
         }
 
         #[test]
-        fn passes_with_explicit_evidence_when_selected_function_has_zero_mutants() -> Result<()> {
+        fn passes_with_explicit_evidence_when_selected_function_has_zero_mutants() -> TestResult {
             test_support::zero_mutant_function()
         }
 
         #[test]
-        fn verifies_selected_source_and_reports_independent_outcomes() -> Result<()> {
+        fn verifies_selected_source_and_reports_independent_outcomes() -> TestResult {
             test_support::campaign("parse", 0, false)?;
             test_support::campaign("encode", u8::MAX, true)
         }
