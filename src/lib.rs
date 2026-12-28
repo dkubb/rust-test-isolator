@@ -38,7 +38,7 @@ pub struct Journal {
 /// Independent test suite class executed against each target or mutant.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) enum SuiteClass {
+pub enum SuiteClass {
     /// Property-based test suite.
     #[verin(wire = "property")]
     Property,
