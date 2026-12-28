@@ -197,9 +197,12 @@ impl Watch {
 
     /// Bind working-source metadata after the private index is complete.
     pub(super) fn bind_tree(&self, tree: &GitTreeId) -> Result<(), String> {
-        self.source_tree
-            .set(tree.clone())
-            .map_err(|previous| format!("source already captured as {previous}"))
+        if let Some(previous) = self.source_tree.get() {
+            return Err(format!("source already captured as {previous}"));
+        }
+        // Preceding `get()` confirmed the single-threaded cell is still empty.
+        let _inserted = self.source_tree.set(tree.clone());
+        Ok(())
     }
 
     /// Retain the inode clocks sampled by a successful lifecycle confirmation.
@@ -634,11 +637,9 @@ mod test_support {
         let other = super::GitTreeId::try_new("0".repeat(40)).expect("other canonical tree ID");
         let (watch, _send) = stream(&fixture);
         watch.bind_tree(&first).expect("initial tree");
-        assert!(
-            watch
-                .bind_tree(&other)
-                .expect_err("tree rebound")
-                .contains("source already captured")
+        assert_eq!(
+            watch.bind_tree(&other).expect_err("tree rebound"),
+            format!("source already captured as {first}")
         );
     }
     /// Check native registration and deadline behavior using the real checkout.
