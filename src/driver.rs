@@ -38,7 +38,7 @@ use crate::workspace::{
         workspace_member_packages, workspace_relative,
     },
 };
-use crate::{Journal, contains_edit, format_error_chain};
+use crate::{Journal, SuiteClass, contains_edit, format_error_chain};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -1276,16 +1276,22 @@ impl Owner {
                 .external_prefixes
                 .get(idx)
                 .map_or("", String::as_str);
-            for prefix in
-                coverage::allowed_external_prefixes(unit_prefix, shorthand, collisions, true)?
-            {
+            for prefix in coverage::allowed_external_prefixes(
+                unit_prefix,
+                shorthand,
+                collisions,
+                SuiteClass::Unit,
+            )? {
                 if !external_unit_prefixes.contains(&prefix) {
                     external_unit_prefixes.push(prefix);
                 }
             }
-            for prefix in
-                coverage::allowed_external_prefixes(prop_prefix, shorthand, collisions, false)?
-            {
+            for prefix in coverage::allowed_external_prefixes(
+                prop_prefix,
+                shorthand,
+                collisions,
+                SuiteClass::Property,
+            )? {
                 if !external_property_prefixes.contains(&prefix) {
                     external_property_prefixes.push(prefix);
                 }

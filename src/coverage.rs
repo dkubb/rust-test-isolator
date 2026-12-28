@@ -23,7 +23,7 @@ use crate::checkout::{
 use crate::execution::{LibtestStatus, has_result, result_body};
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
 use crate::workspace::TargetKind;
-use crate::{FunctionSpan, Journal};
+use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use alloc::string::FromUtf8Error;
 use core::fmt;
@@ -3103,7 +3103,7 @@ pub(crate) fn allowed_external_prefixes(
     canonical: &str,
     shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
-    is_unit: bool,
+    suite: SuiteClass,
 ) -> Result<Vec<String>, CoverageError> {
     if let Some(entry) = collisions {
         if entry.ambiguous_canonicals.contains(canonical) {
@@ -3129,10 +3129,9 @@ pub(crate) fn allowed_external_prefixes(
     let mut prefixes = vec![canonical.to_owned()];
     let blocked = collisions.is_some_and(|entry| {
         entry.incomplete
-            || if is_unit {
-                entry.unit.contains(shorthand)
-            } else {
-                entry.property.contains(shorthand)
+            || match suite {
+                SuiteClass::Unit => entry.unit.contains(shorthand),
+                SuiteClass::Property => entry.property.contains(shorthand),
             }
     });
     if !shorthand.is_empty() && shorthand != "::" && shorthand != canonical && !blocked {
@@ -3148,10 +3147,10 @@ fn resolve_suite_binary<'bin>(
     canonical_prefix: &str,
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
-    is_unit: bool,
+    suite: SuiteClass,
 ) -> Result<(&'bin InstrumentedBinary, Vec<String>), CoverageError> {
     let prefixes =
-        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
+        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, suite)?;
     let inline_tests = indexed_tests(production, &[canonical_prefix.to_owned()]);
     if !inline_tests.is_empty() {
         return Ok((production, inline_tests));
@@ -3190,7 +3189,7 @@ fn measure_client(
         unit_prefix,
         external_shorthand,
         collisions,
-        true,
+        SuiteClass::Unit,
     )?;
     let (prop_binary, prop_tests) = resolve_suite_binary(
         binary,
@@ -3198,7 +3197,7 @@ fn measure_client(
         prop_prefix,
         external_shorthand,
         collisions,
-        false,
+        SuiteClass::Property,
     )?;
 
     let mut unit_collapsed = Vec::new();
@@ -3783,10 +3782,10 @@ fn resolve_suite_entries<'item>(
     canonical_prefix: &str,
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
-    is_unit: bool,
+    suite: SuiteClass,
 ) -> Result<Vec<SuiteGroup<'item>>, CoverageError> {
     let prefixes =
-        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
+        allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, suite)?;
     let mut resolved = Vec::new();
     let prod = binaries
         .get(&prod_key)
@@ -3986,7 +3985,7 @@ fn plan_aggregate_tests<'item>(
                     unit_prefix,
                     ext_shorthand,
                     target_collisions,
-                    true,
+                    SuiteClass::Unit,
                 )?;
                 let prop_groups = resolve_suite_entries(
                     binaries,
@@ -3995,7 +3994,7 @@ fn plan_aggregate_tests<'item>(
                     prop_prefix,
                     ext_shorthand,
                     target_collisions,
-                    false,
+                    SuiteClass::Property,
                 )?;
                 let pair = (
                     record_suite_groups(unit_groups, &mut plan.unit_tests, &mut plan.by_binary),
@@ -4910,6 +4909,36 @@ mod tests {
             assert_eq!(
                 matching_tests(&all, &prefixes),
                 vec!["m::tests::r#type::leaf_a".to_owned()]
+            );
+        }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "valid test collision table")]
+        fn allowed_external_prefixes_isolates_unit_and_property_collisions() {
+            use super::super::allowed_external_prefixes;
+            use crate::SuiteClass;
+            use crate::selection::TargetExternalCollisions;
+
+            let mut collisions = TargetExternalCollisions::default();
+            collisions.unit.insert(String::from("m::f::"));
+            let unit_prefixes = allowed_external_prefixes(
+                "m::tests::f::",
+                "m::f::",
+                Some(&collisions),
+                SuiteClass::Unit,
+            )
+            .expect("unit prefixes");
+            let prop_prefixes = allowed_external_prefixes(
+                "m::proptests::f::",
+                "m::f::",
+                Some(&collisions),
+                SuiteClass::Property,
+            )
+            .expect("property prefixes");
+            assert_eq!(unit_prefixes, vec![String::from("m::tests::f::")]);
+            assert_eq!(
+                prop_prefixes,
+                vec![String::from("m::proptests::f::"), String::from("m::f::")]
             );
         }
     }
