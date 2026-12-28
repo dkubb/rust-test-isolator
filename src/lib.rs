@@ -1,4 +1,8 @@
 //! Decision rules for Rust Test Isolator.
+#![expect(
+    clippy::pub_use,
+    reason = "re-export ParseError so public module error enums can expose it as a typed source"
+)]
 
 pub mod artifacts;
 pub mod checkout;
@@ -20,6 +24,7 @@ pub mod selection;
 pub mod workspace;
 
 use core::ops::Range;
+pub use parser::ParseError;
 
 /// A single run's append-only JSON Lines journal.
 #[derive(Clone)]
