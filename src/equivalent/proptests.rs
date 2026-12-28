@@ -442,4 +442,27 @@ mod changed_at {
         }
         Ok(())
     }
+
+    use proptest::test_runner::Config as ProptestConfig;
+
+    proptest::proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn dylint_library_validation_matches_nonblank_nul_free_paths(
+            library in "[ \t\n\0a-z0-9_./-]{0,16}",
+        ) {
+            let result = super::super::PolicyLint::parse(
+                String::from("positive_bound"),
+                Some(library.clone()),
+            );
+            let valid = !library.trim().is_empty() && !library.contains('\0');
+            proptest::prop_assert_eq!(result.is_ok(), valid);
+            if !valid {
+                proptest::prop_assert!(matches!(
+                    result,
+                    Err(super::super::EquivalentError::InvalidDylintLibrary)
+                ));
+            }
+        }
+    }
 }

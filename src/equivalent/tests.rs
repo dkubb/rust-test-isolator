@@ -410,6 +410,111 @@ mod changed_at {
         )?;
         Ok(())
     }
+
+    #[test]
+    fn validates_active_lints_and_allows_fixing_or_removing_historical_rules() -> TestResult {
+        let trial = Trial::new()?;
+        let root = trial.root();
+        let document = fs::read_to_string(root.join(".rti-equivalents.toml"))?;
+        let live = from_ref(trial.candidate());
+
+        let missing_clippy_prefix = document.replace("clippy::bool_comparison", "not_clippy");
+        fs::write(root.join(".rti-equivalents.toml"), &missing_clippy_prefix)?;
+        let missing_prefix_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        ensure(
+            matches!(
+                changed_at(
+                    &missing_prefix_checkout,
+                    None,
+                    Some(&missing_clippy_prefix),
+                    live
+                ),
+                Err(super::super::EquivalentError::ExpectedClippyLint)
+            ),
+            "missing clippy:: prefix must fail replay validation",
+        )?;
+        let bad_clippy_lint = document.replace("clippy::bool_comparison", "clippy::bad-name");
+        fs::write(root.join(".rti-equivalents.toml"), &bad_clippy_lint)?;
+        let bad_clippy_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        ensure(
+            matches!(
+                changed_at(&bad_clippy_checkout, None, Some(&bad_clippy_lint), live),
+                Err(super::super::EquivalentError::InvalidPolicyLintName {
+                    source: super::super::LintSegmentError::InvalidChar {
+                        byte_offset: 3,
+                        ch: '-',
+                    },
+                })
+            ),
+            "invalid clippy lint segment must fail replay validation",
+        )?;
+        let bad_dylint_lint = format!(
+            "{}dylint_library='rule.dylib'\n",
+            document.replace("clippy::bool_comparison", "bad-dylint")
+        );
+        fs::write(root.join(".rti-equivalents.toml"), &bad_dylint_lint)?;
+        let bad_dylint_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        ensure(
+            matches!(
+                changed_at(&bad_dylint_checkout, None, Some(&bad_dylint_lint), live),
+                Err(super::super::EquivalentError::InvalidPolicyLintName {
+                    source: super::super::LintSegmentError::InvalidChar {
+                        byte_offset: 3,
+                        ch: '-',
+                    },
+                })
+            ),
+            "invalid dylint lint segment must fail replay validation",
+        )?;
+        for bad_lib in ["", "   \t", "rule\\u0000.dylib"] {
+            let bad_dylint_lib = format!(
+                "{}dylint_library=\"{bad_lib}\"\n",
+                document.replace("clippy::bool_comparison", "positive_bound")
+            );
+            fs::write(root.join(".rti-equivalents.toml"), &bad_dylint_lib)?;
+            let bad_lib_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+            ensure(
+                matches!(
+                    changed_at(&bad_lib_checkout, None, Some(&bad_dylint_lib), live),
+                    Err(super::super::EquivalentError::InvalidDylintLibrary)
+                ),
+                format!("bad dylint_library `{bad_lib}` must fail replay validation"),
+            )?;
+        }
+        let valid_dylint_lib = format!(
+            "{}dylint_library='rule.dylib'\n",
+            document.replace("clippy::bool_comparison", "positive_bound")
+        );
+        fs::write(root.join(".rti-equivalents.toml"), &valid_dylint_lib)?;
+        let valid_dylint_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        let valid_dylint_cases =
+            changed_at(&valid_dylint_checkout, None, Some(&valid_dylint_lib), live)?;
+        ensure(
+            matches!(valid_dylint_cases.as_slice(), [case] if case.expects_lint),
+            "valid dylint_library path must pass replay validation",
+        )?;
+        // Fixing or deleting a historical rule with a malformed lint name must still succeed.
+        fs::write(root.join(".rti-equivalents.toml"), &document)?;
+        let fixed_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        let corrected = changed_at(
+            &fixed_checkout,
+            Some(&bad_clippy_lint),
+            Some(&document),
+            live,
+        )?;
+        ensure(
+            matches!(corrected.as_slice(), [case] if case.expects_lint),
+            "correcting an invalid historical lint name must produce a replay case",
+        )?;
+        fs::remove_file(root.join(".rti-equivalents.toml"))?;
+        let removed_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        let removed = changed_at(&removed_checkout, Some(&bad_clippy_lint), None, live)?;
+        ensure(
+            matches!(removed.as_slice(), [case] if !case.expects_lint),
+            "removing an invalid historical lint name must produce a non-lint replay case",
+        )?;
+        Ok(())
+    }
 }
 
 mod equivalent_error {
