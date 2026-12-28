@@ -20,7 +20,7 @@ use crate::checkout::{
     Checkout, CheckoutError, TimedOutput, TimeoutBudget, hash_file, hash_files, run_bounded,
     validate_checkout_file, validate_checkout_symlink, validate_rustc_inputs_with_out_dirs,
 };
-use crate::execution::{has_result, result_body};
+use crate::execution::{LibtestStatus, has_result, result_body};
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
 use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal};
@@ -3947,8 +3947,11 @@ fn verify_libtest_output(stdout: &str, expected: &[&str]) -> bool {
         "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured;",
         expected.len()
     );
-    result_body(stdout, &summary_prefix)
-        .is_some_and(|body| expected.iter().all(|name| has_result(body, name, "ok")))
+    result_body(stdout, &summary_prefix).is_some_and(|body| {
+        expected
+            .iter()
+            .all(|name| has_result(body, name, LibtestStatus::Ok))
+    })
 }
 
 /// Parse `(passed, failed)` counts from a libtest final `test result: ...` summary line.
