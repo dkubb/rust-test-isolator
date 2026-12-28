@@ -1,0 +1,45 @@
+id: no-non-exhaustive
+valid:
+  - |
+    pub enum Status {
+        Open,
+        Closed,
+    }
+  - |
+    pub struct Config {
+        pub jobs: usize,
+    }
+  - |
+    #[derive(Debug, Clone)]
+    pub enum Error {
+        Invalid,
+    }
+  - |
+    const DOC: &str = "#[non_exhaustive]";
+  - |
+    // #[non_exhaustive]
+    pub struct Plain;
+invalid:
+  - |
+    #[non_exhaustive]
+    pub enum Status {
+        Open,
+    }
+  - |
+    #[non_exhaustive]
+    pub struct Config {
+        pub jobs: usize,
+    }
+  - |
+    pub enum Event {
+        #[non_exhaustive]
+        Updated { id: u64 },
+    }
+  - |
+    #[cfg_attr(all(), non_exhaustive)]
+    pub enum Conditional {
+        One,
+    }
+  - |
+    #[cfg_attr(feature = "extra", derive(Debug), non_exhaustive)]
+    pub struct MultiAttr(u8);
