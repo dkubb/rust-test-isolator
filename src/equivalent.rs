@@ -158,7 +158,7 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>> {
         "ambiguous equivalence claim for {}",
         candidate.id
     );
-    candidate.validate().map_err(anyhow::Error::msg)?;
+    candidate.validate()?;
     ensure!(
         rule.file == candidate.file
             && rule.start == candidate.start
@@ -620,7 +620,7 @@ fn replay(
             "ambiguous reviewed mutant {}",
             rule.id
         );
-        entry.validate().map_err(anyhow::Error::msg)?;
+        entry.validate()?;
         ensure!(
             entry.file == rule.file
                 && entry.start == rule.start

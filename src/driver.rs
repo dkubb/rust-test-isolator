@@ -1034,7 +1034,7 @@ fn challenges(
     let edits = candidates
         .iter()
         .map(|candidate| {
-            let span = adapter(candidate.validate())?;
+            let span = candidate.validate()?;
             if let Some(working) = working_files.get(candidate.file.as_path()) {
                 ensure!(
                     working.and_then(|bytes| bytes.get(candidate.start..candidate.end))

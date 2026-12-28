@@ -124,7 +124,7 @@ where
         .args(["--in-place", "--jobs", "1"]);
     for item in selected {
         let candidate = &item.candidate;
-        let substitution = candidate.substitution().map_err(anyhow::Error::msg)?;
+        let substitution = candidate.substitution()?;
         ensure!(
             !directory
                 .join(format!("{}.json", candidate.id))

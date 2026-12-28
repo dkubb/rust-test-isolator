@@ -240,7 +240,7 @@ where
         .with_context(|| format!("parsing mutant inventory: {}", diagnostic(&output)))?;
     let mut ids = BTreeSet::new();
     for candidate in &list {
-        candidate.validate().map_err(anyhow::Error::msg)?;
+        candidate.validate()?;
         ensure!(
             ids.insert(&candidate.id),
             "duplicate inventory entry {}",
