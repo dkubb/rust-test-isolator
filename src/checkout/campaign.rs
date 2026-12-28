@@ -157,6 +157,20 @@ impl Phase {
 }
 }
 
+/// RAII guard for `in-place.lock` that explicitly unlocks the open file description on drop.
+///
+/// Simply closing a `File` leaves an `flock` lock held if a concurrent `fork()` briefly
+/// duplicated the descriptor before `execve()`; calling `unlock()` releases the OFD lock
+/// immediately regardless of inherited pre-exec descriptors.
+#[derive(Debug)]
+struct RecoveryLock(File);
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        let _unlocked = self.0.unlock();
+    }
+}
+
 /// Complete original and mutant bytes for the currently authorized edit.
 struct Active<'source> {
     /// Mutation identity, path and expected replaced span.
@@ -231,12 +245,13 @@ impl Active<'_> {
     }
 
     /// Hold the runner lock across the entire recovery whenever its state exists.
-    fn lock_recovery(state: &File) -> Result<File, CheckoutError> {
+    fn lock_recovery(state: &File) -> Result<RecoveryLock, CheckoutError> {
         let name = "in-place.lock";
         let lock = Self::open_recovery_descriptor(state, name, OFlags::RDWR.union(OFlags::CREATE))?;
         lock.try_lock()?;
-        Self::confirm_recovery_descriptor(state, name, &lock)?;
-        Ok(lock)
+        let guard = RecoveryLock(lock);
+        Self::confirm_recovery_descriptor(state, name, &guard.0)?;
+        Ok(guard)
     }
 
     /// Open only a regular runner state file.
@@ -963,6 +978,7 @@ pub(super) mod test_support {
     use crate::mutation::MutantId;
     use crate::workspace::SourcePath;
     use crate::{EditSpan, SourceSubstitution, SourceSubstitutionError};
+    use std::fs::TryLockError;
     use std::io::{Read as _, Write as _};
     use std::os::fd::OwnedFd;
     use std::path::Path;
@@ -1705,19 +1721,19 @@ pub(super) mod test_support {
         let input = checkout.root().join(&active.edit.path);
         fs::write(&input, &active.mutated).expect("apply fixture mutation");
         lock.try_lock().expect("simulated runner still owns lock");
-        assert!(active.restore_active(checkout).is_err());
+        let locked = active.restore_active(checkout);
+        assert!(matches!(
+            locked,
+            Err(super::CheckoutError::TryLock(TryLockError::WouldBlock))
+        ));
+        assert_eq!(fs::read(&input).expect("locked source"), active.mutated);
         assert_eq!(
-            fs::read(&input).expect("locked source preserved"),
-            active.mutated
-        );
-        assert_eq!(
-            fs::read_to_string(&record).expect("record still locked"),
+            fs::read_to_string(&record).expect("locked record"),
             matching
         );
+        lock.unlock().expect("release simulated runner lock");
         drop(lock);
-        active
-            .restore_active(checkout)
-            .expect("clear matching record");
+        active.restore_active(checkout).expect("clear record");
         assert!(!record.exists());
     }
 
@@ -1923,6 +1939,32 @@ mod tests {
         #[test]
         fn enforces_its_contract() {
             super::super::test_support::protocol("mutant-with-hyphens");
+        }
+
+        /// Dropping `RecoveryLock` must unlock the OFD even while a duplicated descriptor stays open.
+        #[test]
+        #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+        fn releases_recovery_lock_despite_inherited_descriptor() {
+            use crate::checkout::CheckoutError;
+            use crate::checkout::test_support::{Fixture, checkout};
+            use std::fs::TryLockError;
+
+            let fixture = Fixture::create();
+            let snapshot = checkout(&fixture);
+            let directory = super::super::Active::open_recovery_directory(snapshot.root())
+                .expect("open recovery state")
+                .expect("recovery state exists");
+            let held = super::super::Active::lock_recovery(&directory)
+                .expect("acquire initial recovery lock");
+            let inherited = held.0.try_clone().expect("duplicate open file description");
+            assert!(matches!(
+                super::super::Active::lock_recovery(&directory),
+                Err(CheckoutError::TryLock(TryLockError::WouldBlock))
+            ));
+            drop(held);
+            let reacquired = super::super::Active::lock_recovery(&directory)
+                .expect("drop must unlock flock despite duplicated open file description");
+            drop((reacquired, inherited));
         }
     }
 }
