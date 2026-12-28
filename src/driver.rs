@@ -38,7 +38,7 @@ use crate::workspace::{
         workspace_member_packages, workspace_relative,
     },
 };
-use crate::{Journal, SuiteClass, contains_edit, format_error_chain};
+use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -1452,12 +1452,19 @@ fn policy_owner(
     }
     let bytes = read(candidate.file.as_path())?.ok_or(DriverError::PolicySourceMissing)?;
     let working = str::from_utf8(&bytes)?;
+    let edit_span = EditSpan::new(candidate.start, candidate.end).ok_or_else(|| {
+        SelectionError::InvalidEditSpan {
+            end: candidate.end,
+            path: candidate.file.as_path().to_path_buf(),
+            start: candidate.start,
+        }
+    })?;
     let function = selection::resolve_edit_at(
         root,
         candidate.file.as_path(),
         &target,
         working,
-        candidate.start..candidate.end,
+        edit_span,
         &|path| read(path).map_err(SelectionError::source_read),
     )?;
     let campaign = if function.verus {
