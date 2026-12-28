@@ -1454,24 +1454,7 @@ pub(super) mod test_support {
         active
             .confirm(&checkout, super::SourceImage::EitherKnown, "at runner exit")
             .expect("known mutant at runner exit");
-        let timeout = "incomplete: filesystem watcher boundary: timed out waiting on channel";
-        let incomplete = super::recover_after_failure(&checkout, Some(&active), false, timeout);
-        assert!(incomplete.starts_with(timeout) && !incomplete.contains("restored active mutant"));
-        assert_eq!(
-            fs::read(&input).expect("mutation retained"),
-            name.as_bytes()
-        );
-        for phase in [
-            super::Phase::Applying,
-            super::Phase::Checking,
-            super::Phase::Restoring,
-        ] {
-            active.phase = phase;
-            fixture.write("input", name.as_bytes());
-            let recovered = super::recover_after_failure(&checkout, Some(&active), true, timeout);
-            assert!(recovered.starts_with(timeout) && recovered.contains("restored active mutant"));
-            assert_eq!(fs::read(&input).expect("source restored"), b"original");
-        }
+        check_recovery_phases(&fixture, &checkout, &mut active, &input, name);
         recovery_record(&checkout, &active);
         let unchanged = active
             .confirm(&checkout, super::SourceImage::Mutated, "applied")
@@ -1496,6 +1479,31 @@ pub(super) mod test_support {
             Err(CheckoutFailure::Superseded(_))
         ));
         confirm_path_changes(name);
+    }
+
+    /// Verify un-reaped vs reaped recovery behavior across all active mutation phases.
+    fn check_recovery_phases(
+        fixture: &Fixture,
+        checkout: &super::Checkout,
+        active: &mut super::Active<'_>,
+        input: &Path,
+        name: &str,
+    ) {
+        let timeout = "incomplete: filesystem watcher boundary: timed out waiting on channel";
+        let incomplete = super::recover_after_failure(checkout, Some(active), false, timeout);
+        assert!(incomplete.starts_with(timeout) && !incomplete.contains("restored active mutant"));
+        assert_eq!(fs::read(input).expect("mutation retained"), name.as_bytes());
+        for phase in [
+            super::Phase::Applying,
+            super::Phase::Checking,
+            super::Phase::Restoring,
+        ] {
+            active.phase = phase;
+            fixture.write("input", name.as_bytes());
+            let recovered = super::recover_after_failure(checkout, Some(active), true, timeout);
+            assert!(recovered.starts_with(timeout) && recovered.contains("restored active mutant"));
+            assert_eq!(fs::read(input).expect("source restored"), b"original");
+        }
     }
 
     /// Distinguish inode replacement, non-directory parents, and symlink loops during confirmation.

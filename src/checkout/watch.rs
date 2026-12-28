@@ -1406,23 +1406,37 @@ mod test_support {
         let first = watch.check(None).expect_err("new bytes");
         assert!(first.contains(name));
         assert_eq!(watch.check(None).expect_err("latched"), first);
+        unexpected_writes(&fixture, &path, rel, &seed_dir, data, metadata);
+        checking(&fixture, name, &snap);
+        rescan(&fixture);
+    }
+
+    /// Reject unexpected data, creation, metadata, and removal events across file and directory paths.
+    fn unexpected_writes(
+        fixture: &Fixture,
+        path: &Path,
+        rel: &Path,
+        seed_dir: &Path,
+        data: EventKind,
+        metadata: EventKind,
+    ) {
         for (kind, file, owned) in [
-            (data, path.clone(), None),
-            (data, seed_dir, None),
+            (data, path.to_owned(), None),
+            (data, seed_dir.to_owned(), None),
             (
                 EventKind::Create(CreateKind::Folder),
-                path.clone(),
+                path.to_owned(),
                 Some(Access::Write(rel)),
             ),
             (metadata, fixture.paths.root.join("unknown"), None),
             (
                 EventKind::Remove(RemoveKind::File),
-                path.clone(),
+                path.to_owned(),
                 Some(Access::Write(rel)),
             ),
-            (EventKind::Create(CreateKind::File), path, None),
+            (EventKind::Create(CreateKind::File), path.to_owned(), None),
         ] {
-            let (rejecting, tx) = stream(&fixture);
+            let (rejecting, tx) = stream(fixture);
             tx.send(Ok(Event::new(kind).add_path(file)))
                 .expect("foreign event");
             assert!(
@@ -1432,8 +1446,6 @@ mod test_support {
                     .contains("superseded")
             );
         }
-        checking(&fixture, name, &snap);
-        rescan(&fixture);
     }
 
     /// A kernel queue overflow invalidates the stream independently of file contents.
