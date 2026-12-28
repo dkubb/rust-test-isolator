@@ -767,7 +767,11 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
         reported
     };
     let same_file = location.canonicalize().is_ok_and(|actual| actual == file);
-    let Some((lo, hi)) = span["byte_start"].as_u64().zip(span["byte_end"].as_u64()) else {
+    let Some(diagnostic) = span["byte_start"]
+        .as_u64()
+        .zip(span["byte_end"].as_u64())
+        .and_then(|(lo, hi)| crate::DiagnosticSpan::try_new(lo, hi).ok())
+    else {
         return false;
     };
     // A runner may replace an entire expression. Attribute the lint to the bytes that differ.
@@ -807,11 +811,14 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
     else {
         return false;
     };
+    let Ok(edit) = crate::EditRange::try_new(start, end) else {
+        return false;
+    };
     // Expansion metadata can already contain paths remapped when a dependency was compiled.
     span["is_primary"] == true
         && span.get("expansion").is_some_and(Value::is_null)
         && same_file
-        && crate::diagnostic_overlaps(lo, hi, start, end)
+        && crate::diagnostic_overlaps(diagnostic, edit)
 }
 
 /// Return evidence only when this exact mutant triggers the approved diagnostic on the edited bytes.
