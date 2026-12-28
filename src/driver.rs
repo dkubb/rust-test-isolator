@@ -1433,7 +1433,12 @@ fn nominal_check(
         None,
         &json!({"left_endpoint":comparison.left_endpoint(),"names":names}),
     )?;
-    nominal::qualify(checkout, comparison.left_endpoint(), &names, project)
+    Ok(nominal::qualify(
+        checkout,
+        comparison.left_endpoint(),
+        &names,
+        project,
+    )?)
 }
 
 /// Project every owner in `scope` to a `TargetItem` using pre-resolved external test targets.

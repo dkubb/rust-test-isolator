@@ -65,3 +65,79 @@ mod qualify {
         super::super::test_support::qualify_contract("FreshType");
     }
 }
+mod nominal_error {
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture setup and controlled error extraction must succeed"
+    )]
+    fn displays_context_and_source_chain_without_duplication() {
+        use super::super::{BTreeSet, NominalError};
+        use core::error::Error as _;
+        use std::io;
+        use std::path::Path;
+
+        let nested = NominalError::ExpansionCheckFailed {
+            names: BTreeSet::from([String::from("Token")]),
+            phase: super::super::ExpansionPhase::Library,
+            source: Box::new(NominalError::IntroducedNameAlreadyExists {
+                name: String::from("Token"),
+            }),
+        };
+        assert_eq!(
+            nested.to_string(),
+            "checking {\"Token\"} against the parent library expansion"
+        );
+        assert!(nested.source().is_some());
+        let nested_chain = crate::format_error_chain(&nested);
+        assert_eq!(
+            nested_chain,
+            "checking {\"Token\"} against the parent library expansion: existing source or macro expansion contains introduced name Token"
+        );
+
+        let outside = NominalError::CargoInputOutsideCheckout {
+            source: Path::new("/other/file.rs")
+                .strip_prefix(Path::new("/root"))
+                .expect_err("disjoint prefix must fail"),
+        };
+        assert_eq!(
+            outside.to_string(),
+            "parent expansion depends on mutable paths outside the captured checkout"
+        );
+        assert!(outside.source().is_some());
+        assert_eq!(
+            crate::format_error_chain(&outside)
+                .matches("prefix")
+                .count(),
+            1
+        );
+
+        let missing_binding = NominalError::MissingLocalEnvironmentBinding {
+            source: io::Error::new(io::ErrorKind::NotFound, "missing binding file"),
+        };
+        assert_eq!(
+            missing_binding.to_string(),
+            "missing local environment binding for this parent capture"
+        );
+        assert_eq!(
+            crate::format_error_chain(&missing_binding),
+            "missing local environment binding for this parent capture: missing binding file"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).expect("temp file");
+        let persist_err = temp
+            .persist(dir.path())
+            .expect_err("persisting over existing directory must fail");
+        let os_text = persist_err.error.to_string();
+        let persisted = NominalError::PersistTemporaryFile {
+            source: persist_err.error,
+        };
+        let persisted_chain = crate::format_error_chain(&persisted);
+        assert_eq!(
+            persisted_chain,
+            format!("failed to persist temporary file: {os_text}")
+        );
+        assert_eq!(persisted_chain.matches(&os_text).count(), 1);
+    }
+}

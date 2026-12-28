@@ -2,7 +2,10 @@
 #![expect(clippy::expect_used, reason = "a malformed fixture must fail its test")]
 
 use super::BTreeSet;
-use super::{Checkout, GitTreeId, Receipt, capture, enforced, expand_verus, git, object, store};
+use super::{
+    Checkout, CheckoutError, GitTreeId, NominalError, Receipt, capture, enforced, expand_verus,
+    git, object, store,
+};
 use core::iter;
 use proptest::test_runner::{Config, FileFailurePersistence};
 use std::ffi::OsString;
@@ -100,7 +103,10 @@ fn contents(root: &Path, receipt: &Receipt) {
     for (phase, identity) in &receipt.expansions {
         let bytes = git(root, &["cat-file", "blob", identity.as_inner()]).expect("expansion");
         let text = str::from_utf8(&bytes).expect("Rust source");
-        assert_eq!(text.contains("harness_only_witness"), phase == "tests");
+        assert_eq!(
+            text.contains("harness_only_witness"),
+            *phase == super::ExpansionPhase::Tests
+        );
     }
     for name in [
         "RUSTFLAGS",
@@ -128,6 +134,24 @@ fn contents(root: &Path, receipt: &Receipt) {
     }
 }
 
+/// Assert `ParentEvidenceRequired` carries the expected fields and actionable `--capture-parent` guidance.
+fn assert_parent_evidence_required(
+    err: NominalError,
+    expected_treeish: &str,
+    expected_names: &BTreeSet<String>,
+) {
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains(&format!("run rti --capture-parent at {expected_treeish}")),
+        "{rendered}"
+    );
+    assert!(matches!(
+        err,
+        NominalError::ParentEvidenceRequired { before_treeish, names }
+            if before_treeish == expected_treeish && &names == expected_names
+    ));
+}
+
 /// Create the exact previous candidate tree without depending on system Git author settings.
 pub(super) fn receipt(name: &str, word: &str) {
     use core::mem::replace;
@@ -141,21 +165,17 @@ pub(super) fn receipt(name: &str, word: &str) {
     assert_eq!(&receipt.tree, checkout.tree());
     contents(&root, &receipt);
     assert_eq!(
-        receipt
-            .expansions
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["library", "tests"]
+        receipt.expansions.keys().copied().collect::<Vec<_>>(),
+        [super::ExpansionPhase::Library, super::ExpansionPhase::Tests]
     );
     let names = BTreeSet::from([String::from("NovelCandidate")]);
     let outside = serde_json::json!({"workspace_root": root.parent().expect("ancestor")});
     let outside_error = super::qualify(&checkout, "HEAD", &names, &outside)
         .expect_err("an external workspace cannot qualify the checkout");
-    assert_eq!(
-        outside_error.to_string(),
-        "Cargo workspace is outside the checkout root"
-    );
+    assert!(matches!(
+        outside_error,
+        NominalError::WorkspaceOutsideCheckout
+    ));
     let supplied = |evidence| enforced(&checkout, "HEAD", &names, evidence);
     assert!(
         supplied(Some(id.as_inner()))
@@ -163,73 +183,67 @@ pub(super) fn receipt(name: &str, word: &str) {
             .expect("supplied check")
             .contains(id.as_inner().as_str())
     );
-    assert!(
-        supplied(None)
-            .expect_err("opaque source needs its parent compiler")
-            .to_string()
-            .contains("capture-parent")
+    assert_parent_evidence_required(
+        supplied(None).expect_err("opaque source needs its parent compiler"),
+        "HEAD",
+        &names,
     );
-    assert!(
-        enforced(
-            &checkout,
-            "HEAD",
-            &BTreeSet::from([word.to_owned()]),
-            Some(id.as_inner())
-        )
-        .expect_err("already present name")
-        .to_string()
-        .contains(word)
-    );
+    assert!(matches!(
+        enforced(&checkout, "HEAD", &BTreeSet::from([word.to_owned()]), Some(id.as_inner()))
+            .expect_err("already present name"),
+        NominalError::ExpansionCheckFailed { phase, source: inner, names: req }
+            if matches!(phase, super::ExpansionPhase::Library | super::ExpansionPhase::Tests)
+                && req.contains(word)
+                && matches!(
+                    &*inner,
+                    NominalError::IntroducedNameAlreadyExists { name: hit } if hit == word
+                )
+    ));
     assert_eq!(
         enforced(&checkout, "HEAD", &BTreeSet::new(), None).expect("no new names"),
         None
     );
-    let binding = super::local_binding(&root, &id).expect("private environment marker");
+    let (_, binding) = super::local_binding(&root, &id).expect("private environment marker");
     let fingerprint = fs::read(&binding).expect("capture stored one opaque binding");
     fs::write(&binding, b"other environment").expect("replace input fingerprint");
-    assert!(
-        supplied(Some(id.as_inner()))
-            .expect_err("changed compiler environment")
-            .to_string()
-            .contains("compiler environment changed")
-    );
+    assert!(matches!(
+        supplied(Some(id.as_inner())).expect_err("changed compiler environment"),
+        NominalError::CompilerEnvironmentChanged
+    ));
     fs::write(&binding, fingerprint).expect("restore local binding");
-    assert!(
+    assert!(matches!(
         enforced(
             &checkout,
             "HEAD",
             &BTreeSet::from([String::from("\u{212a}")]),
             Some(id.as_inner())
         )
-        .expect_err("Rust normalizes the Kelvin sign to the ASCII identifier K")
-        .to_string()
-        .contains("normalized")
-    );
+        .expect_err("Rust normalizes the Kelvin sign to the ASCII identifier K"),
+        NominalError::UnicodeNormalizationRequired
+    ));
     let wrong = GitTreeId::try_new("0".repeat(checkout.tree().as_inner().len()))
         .expect("valid tree spelling");
     let initial = replace(&mut receipt.tree, wrong);
     let invalid =
         store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("wrong receipt");
-    assert!(
-        supplied(Some(invalid.as_inner()))
-            .expect_err("incorrect tree")
-            .to_string()
-            .contains("different source tree")
-    );
+    assert!(matches!(
+        supplied(Some(invalid.as_inner())).expect_err("incorrect tree"),
+        NominalError::DifferentSourceTree
+    ));
     receipt.tree = initial;
-    receipt.expansions.remove("tests");
+    receipt.expansions.remove(&super::ExpansionPhase::Tests);
     let missing =
         store(&root, &serde_json::to_vec(&receipt).expect("encoding")).expect("incomplete receipt");
-    assert!(
-        supplied(Some(missing.as_inner()))
-            .expect_err("incomplete targets")
-            .to_string()
-            .contains("incomplete parent compiler")
-    );
+    assert!(matches!(
+        supplied(Some(missing.as_inner())).expect_err("incomplete targets"),
+        NominalError::IncompleteEvidence
+    ));
     checkout.finish().expect("complete");
     fs::write(root.join("src/lib.rs"), format!("{source}\n")).expect("unsaved parent commit");
-    let error = capture(&root).expect_err("dirty capture").to_string();
-    assert!(error.contains("checked-out HEAD"), "{error}");
+    assert!(matches!(
+        capture(&root).expect_err("dirty capture"),
+        NominalError::CheckoutNotHead
+    ));
 }
 
 /// Both configured Rust targets must draw their input paths from the checkout.
@@ -263,12 +277,11 @@ pub(super) fn outside_input(name: &str) {
         ],
     )
     .expect("commit");
-    assert!(
-        capture(&repo)
-            .expect_err("external library capture")
-            .to_string()
-            .contains("outside the captured checkout")
-    );
+    assert!(matches!(
+        capture(&repo).expect_err("external library capture"),
+        NominalError::Checkout(CheckoutError::TestInputOutsideCheckout { path, source })
+            if path.ends_with("upstream.rs") && !source.to_string().is_empty()
+    ));
     let dependency = base.path().join("dependency");
     previous(&dependency, "outside", "u32");
     let manifest = repo.join("Cargo.toml");
@@ -301,12 +314,10 @@ pub(super) fn outside_input(name: &str) {
         ],
     )
     .expect("commit");
-    assert!(
-        capture(&repo)
-            .expect_err("external manifest")
-            .to_string()
-            .contains("mutable paths outside the captured checkout")
-    );
+    assert!(matches!(
+        capture(&repo).expect_err("external manifest"),
+        NominalError::CargoInputOutsideCheckout { source } if !source.to_string().is_empty()
+    ));
 }
 
 /// Rust expansions can only certify fresh names when their identifier normalization is understood.
@@ -331,12 +342,10 @@ pub(super) fn unsupported_identifier(name: &str) {
         ],
     )
     .expect("commit");
-    assert!(
-        capture(&repo)
-            .expect_err("unavailable Unicode normalization")
-            .to_string()
-            .contains("normalized parent evidence")
-    );
+    assert!(matches!(
+        capture(&repo).expect_err("unavailable Unicode normalization"),
+        NominalError::UnicodeNormalizationRequired
+    ));
 }
 
 /// Validate the verifier bundle and empty-`CARGO_HOME` fallback inside the isolated child process.
@@ -543,7 +552,7 @@ pub(super) fn proxy(word: &str) {
             .any(|line| line == expected)
     );
     let absent = expand_verus(temp.path(), iter::empty()).expect_err("missing compiler");
-    assert!(absent.to_string().contains("omitted rustc"));
+    assert!(matches!(absent, NominalError::CargoOmittedRustc));
     let misleading = expand_verus(
         temp.path(),
         [
@@ -555,7 +564,7 @@ pub(super) fn proxy(word: &str) {
         .map(OsString::from),
     )
     .expect_err("only extern flags name vstd");
-    assert!(misleading.to_string().contains("did not select vstd"));
+    assert!(matches!(misleading, NominalError::MissingVstdSelection));
     let duplicate = expand_verus(
         temp.path(),
         [
@@ -569,7 +578,7 @@ pub(super) fn proxy(word: &str) {
         .map(OsString::from),
     )
     .expect_err("an ambiguous vstd invalidates the capture");
-    assert!(duplicate.to_string().contains("ambiguous vstd externs"));
+    assert!(matches!(duplicate, NominalError::AmbiguousVstdExterns));
     let missing = expand_verus(
         temp.path(),
         [
@@ -579,7 +588,7 @@ pub(super) fn proxy(word: &str) {
         .map(OsString::from),
     )
     .expect_err("missing prelude");
-    assert!(missing.to_string().contains("did not select vstd"));
+    assert!(matches!(missing, NominalError::MissingVstdSelection));
 }
 
 /// Build a single committed tree from relative path/content pairs and return its Git tree ID.
@@ -712,11 +721,13 @@ fn qualify_child(root: &Path, name: &str, mode: &str) {
     } else {
         let err = super::qualify(&checkout, "HEAD", &names, &project)
             .expect_err("configured cargo or env must require explicit parent evidence");
-        assert!(
-            err.to_string()
-                .contains("require explicit parent compiler evidence"),
-            "{err:#}"
-        );
+        assert!(matches!(
+            err,
+            NominalError::ParentEvidenceRequired {
+                before_treeish,
+                names: required_names,
+            } if before_treeish == "HEAD" && required_names == names
+        ));
     }
     checkout.finish().expect("source intact");
 }

@@ -25,10 +25,9 @@ fn main() -> cli::Invocation {
     use std::path::Path;
 
     if let Some(bundle) = env::var_os("RTI_NOMINAL_VERUS_EXPANSION") {
-        return cli::Invocation(nominal::expand_verus(
-            Path::new(&bundle),
-            env::args_os().skip(1),
-        ));
+        return cli::Invocation(
+            nominal::expand_verus(Path::new(&bundle), env::args_os().skip(1)).map_err(Into::into),
+        );
     }
     if env::var_os("RTI_VERUS_CARGO_PROXY").is_some() {
         return cli::Invocation(execution::verus_cargo_proxy(env::args_os().skip(1)));
@@ -77,6 +76,6 @@ fn main() -> cli::Invocation {
             )
         },
         execution::oracle,
-        || nominal::capture(&checkout::root()?).map(checkout::GitBlobId::into_inner),
+        || Ok(nominal::capture(&checkout::root()?)?.into_inner()),
     ))
 }
