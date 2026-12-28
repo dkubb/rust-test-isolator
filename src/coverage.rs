@@ -2284,12 +2284,100 @@ pub(crate) fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec
         .collect()
 }
 
-/// Convert a UTF-8 byte span into inclusive 1-based `(start_line, end_line)`.
+/// Verified inclusive 1-based source line span (`1 <= start <= end`).
+#[verin::model]
+#[verin::check(
+    InvalidRange,
+    "line span must satisfy 1 <= start <= end",
+    exec = Self::check_bounds,
+    spec = Self::spec_bounds
+)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct LineSpan {
+    /// First inclusive 1-based line number.
+    start: usize,
+    /// Last inclusive 1-based line number.
+    end: usize,
+}
+
+verin::verus! {
+    impl LineSpan {
+        /// Specification predicate enforcing `1 <= start <= end`.
+        pub(crate) open spec fn spec_bounds(start: usize, end: usize) -> bool {
+            vstd::prelude::SpecOrd::spec_le(1usize, start)
+                && vstd::prelude::SpecOrd::spec_le(start, end)
+        }
+
+        /// Enforce `1 <= start <= end`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_bounds(start: &usize, end: &usize) -> (out: bool)
+            ensures
+                out == Self::spec_bounds(*start, *end),
+        {
+            *start >= 1 && *start <= *end
+        }
+
+        /// Construct a valid inclusive 1-based line span by normalizing `start >= 1` and `end >= start`.
+        #[must_use]
+        #[expect(
+            clippy::option_if_let_else,
+            reason = "Verus proof block requires an explicit match arm on Result"
+        )]
+        pub(crate) fn from_clamped(start: usize, end: usize) -> (result: Self)
+            ensures
+                vstd::prelude::SpecOrd::spec_le(1usize, result.spec_start()),
+                vstd::prelude::SpecOrd::spec_le(result.spec_start(), result.spec_end()),
+        {
+            let lo = if start == 0 { 1 } else { start };
+            let hi = if end < lo { lo } else { end };
+            match Self::try_new(lo, hi) {
+                Ok(span) => span,
+                Err(_) => {
+                    proof {
+                        assert(false);
+                    }
+                    #[expect(
+                        clippy::unreachable,
+                        reason = "Verus proves 1 <= lo <= hi so try_new(lo, hi) is always Ok"
+                    )]
+                    {
+                        unreachable!()
+                    }
+                }
+            }
+        }
+
+        /// Whether 1-based `line` lies inside `[start, end]`.
+        #[must_use]
+        pub(crate) const fn contains_line(self, line: usize) -> (inside: bool)
+            ensures
+                inside == (vstd::prelude::SpecOrd::spec_le(self.spec_start(), line)
+                    && vstd::prelude::SpecOrd::spec_le(line, self.spec_end())),
+        {
+            *self.start() <= line && line <= *self.end()
+        }
+
+        /// Whether a verified LLVM region [`LineSpan`] fits inside `[start, end]`.
+        #[must_use]
+        pub(crate) const fn contains_region(self, region: Self) -> (inside: bool)
+            ensures
+                inside == (vstd::prelude::SpecOrd::spec_le(self.spec_start(), region.spec_start())
+                    && vstd::prelude::SpecOrd::spec_le(region.spec_end(), self.spec_end())),
+        {
+            *self.start() <= *region.start() && *region.end() <= *self.end()
+        }
+    }
+}
+
+/// Convert a UTF-8 byte span into a verified inclusive 1-based [`LineSpan`].
 #[expect(
     clippy::redundant_pub_crate,
     reason = "exposed within the crate for unit and property verification"
 )]
-pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
+pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> LineSpan {
     let range = span.range();
     let start_prefix = source.get(..range.start).unwrap_or_default();
     let end_offset = range
@@ -2307,7 +2395,7 @@ pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
         reason = "line counts saturate at usize::MAX"
     )]
     let end_line = end_prefix.matches('\n').count().saturating_add(1);
-    (start_line, end_line)
+    LineSpan::from_clamped(start_line, end_line)
 }
 
 /// Run exact test names against an instrumented binary and write a `.profraw` file.
@@ -2426,7 +2514,7 @@ fn collect_function_branches(
     func: &Value,
     filenames: &[&str],
     target_name: &str,
-    spans: &[(usize, usize)],
+    spans: &[LineSpan],
     matched: &[bool],
     unions: &mut [FunctionUnion],
 ) {
@@ -2462,10 +2550,11 @@ fn collect_function_branches(
         if kind != 4 || filenames.get(fid).copied() != Some(target_name) {
             continue;
         }
-        for ((&(start_line, end_line), &flag), union) in
-            spans.iter().zip(matched.iter()).zip(unions.iter_mut())
-        {
-            if flag && ls >= start_line && le <= end_line {
+        let Ok(region_span) = LineSpan::try_new(ls, le) else {
+            continue;
+        };
+        for ((&span, &flag), union) in spans.iter().zip(matched.iter()).zip(unions.iter_mut()) {
+            if flag && span.contains_region(region_span) {
                 let entry = union.branches.entry((ls, cs, le, ce)).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(t_count);
                 entry.1 = entry.1.saturating_add(f_count);
@@ -2482,7 +2571,7 @@ fn collect_function_branches(
 fn collect_function_unions(
     data: &Value,
     target_name: &str,
-    spans: &[(usize, usize)],
+    spans: &[LineSpan],
 ) -> Vec<FunctionUnion> {
     let mut unions: Vec<FunctionUnion> = repeat_with(FunctionUnion::default)
         .take(spans.len())
@@ -2517,10 +2606,13 @@ fn collect_function_unions(
                 if filenames.get(fid).copied() != Some(target_name) {
                     continue;
                 }
-                for ((&(start_line, end_line), flag), union) in
+                let Ok(region_span) = LineSpan::try_new(ls, le) else {
+                    continue;
+                };
+                for ((&span, flag), union) in
                     spans.iter().zip(matched.iter_mut()).zip(unions.iter_mut())
                 {
-                    if ls >= start_line && le <= end_line {
+                    if span.contains_region(region_span) {
                         *flag = true;
                         any_matched = true;
                         if kind == 0 {
@@ -2550,7 +2642,7 @@ fn collect_function_unions(
 fn collect_line_counts(
     data: &Value,
     target_name: &str,
-    spans: &[(usize, usize)],
+    spans: &[LineSpan],
 ) -> Vec<BTreeMap<usize, u64>> {
     let mut maps: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); spans.len()];
     let Some(files) = data.get("files").and_then(Value::as_array) else {
@@ -2576,8 +2668,8 @@ fn collect_line_counts(
                 if !has_count || is_gap {
                     continue;
                 }
-                for (&(start_line, end_line), line_counts) in spans.iter().zip(maps.iter_mut()) {
-                    if line >= start_line && line <= end_line {
+                for (&span, line_counts) in spans.iter().zip(maps.iter_mut()) {
+                    if span.contains_line(line) {
                         let entry = line_counts.entry(line).or_insert(0);
                         if count > *entry {
                             *entry = count;
@@ -2590,16 +2682,12 @@ fn collect_line_counts(
     maps
 }
 
-/// Compute source-level-union metrics for every `(start_line, end_line)` span in `abs_file` in one pass.
+/// Compute source-level-union metrics for every [`LineSpan`] in `abs_file` in one pass.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "exposed within the crate for unit and property verification"
 )]
-pub(crate) fn measure_spans(
-    export: &Value,
-    abs_file: &Path,
-    spans: &[(usize, usize)],
-) -> Vec<Metrics> {
+pub(crate) fn measure_spans(export: &Value, abs_file: &Path, spans: &[LineSpan]) -> Vec<Metrics> {
     if spans.is_empty() {
         return Vec::new();
     }
@@ -2897,7 +2985,7 @@ fn symbol_matches_identity(symbol: &str, identity: &str) -> bool {
 /// mapped a matching symbol in the same file to a single collapsed proc-macro line outside `[start, end]`.
 fn check_proc_macro_span_collapse(
     item: &TargetItem<'_>,
-    lines: (usize, usize),
+    lines: LineSpan,
     metric: Option<Metrics>,
     collapsed: &[(String, usize)],
 ) -> Result<(), CoverageError> {
@@ -2907,16 +2995,15 @@ fn check_proc_macro_span_collapse(
     if !measured.is_unobserved_empty() {
         return Ok(());
     }
-    let span_range = lines.0..=lines.1;
     if let Some(entry) = collapsed.iter().find(|entry| {
-        !span_range.contains(&entry.1) && symbol_matches_identity(&entry.0, item.identity)
+        !lines.contains_line(entry.1) && symbol_matches_identity(&entry.0, item.identity)
     }) {
         return Err(CoverageError::ProcMacroSpanCollapse {
             collapsed_line: entry.1,
-            end_line: lines.1,
+            end_line: *lines.end(),
             file: item.file.to_path_buf(),
             identity: item.identity.to_owned(),
-            start_line: lines.0,
+            start_line: *lines.start(),
             symbol: entry.0.clone(),
         });
     }
@@ -3045,7 +3132,7 @@ fn measure_client(
     collisions: Option<&TargetExternalCollisions>,
     id: usize,
     abs_file: &Path,
-    spans: &[(usize, usize)],
+    spans: &[LineSpan],
     unit_prefix: &str,
     prop_prefix: &str,
     external_shorthand: &str,
@@ -3146,16 +3233,16 @@ fn measure_client(
 
 /// Deduplicated span table per absolute source file and each item's slot index.
 struct FileSpanIndex {
-    /// Per-file list of unique `(start_line, end_line)` spans.
-    by_file: BTreeMap<PathBuf, Vec<(usize, usize)>>,
+    /// Per-file list of unique [`LineSpan`] entries.
+    by_file: BTreeMap<PathBuf, Vec<LineSpan>>,
     /// For each `TargetItem` index, its slot inside `by_file[&abs_file]`.
     item_slots: Vec<usize>,
 }
 
 /// Index unique line spans per absolute source file for every selected `TargetItem`.
 fn index_file_spans(root: &Path, items: &[TargetItem<'_>]) -> FileSpanIndex {
-    let mut by_file: BTreeMap<PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
-    let mut slot_lookup: BTreeMap<(PathBuf, (usize, usize)), usize> = BTreeMap::new();
+    let mut by_file: BTreeMap<PathBuf, Vec<LineSpan>> = BTreeMap::new();
+    let mut slot_lookup: BTreeMap<(PathBuf, LineSpan), usize> = BTreeMap::new();
     let mut item_slots = Vec::with_capacity(items.len());
     for item in items {
         let abs_file = root.join(item.file);
@@ -3448,7 +3535,7 @@ fn measure_public_item(
         "visibility": "public",
         "package": item.package,
         "target": item.target_name,
-        "span_lines": [lines.0, lines.1],
+        "span_lines": [*lines.start(), *lines.end()],
         "passed": passed,
         "combined_passed": combined_ok,
         "unit": unit_json,
@@ -3532,7 +3619,7 @@ fn measure_private_item(
         "visibility": "private",
         "package": item.package,
         "target": item.target_name,
-        "span_lines": [lines.0, lines.1],
+        "span_lines": [*lines.start(), *lines.end()],
         "passed": passed,
         "combined_passed": combined_passed,
         "covering_clients": covering_clients,
@@ -4782,49 +4869,64 @@ mod tests {
 
     mod span_lines {
         #![expect(clippy::expect_used, reason = "fixed test spans are valid")]
-        use super::super::span_lines;
+        use super::super::{LineSpan, LineSpanError, span_lines};
         use crate::FunctionSpan;
 
         #[test]
         fn computes_inclusive_one_based_line_numbers() {
+            assert_eq!(LineSpan::try_new(0, 1), Err(LineSpanError::InvalidRange));
+            assert_eq!(LineSpan::try_new(3, 2), Err(LineSpanError::InvalidRange));
             let src = "line1\nline2\nline3\n";
             let span = FunctionSpan::new(6, 17).expect("span");
-            assert_eq!(span_lines(src, span), (2, 3));
+            assert_eq!(
+                span_lines(src, span),
+                LineSpan::try_new(2, 3).expect("2..=3")
+            );
             let single = FunctionSpan::new(0, 1).expect("single");
-            assert_eq!(span_lines(src, single), (1, 1));
+            assert_eq!(
+                span_lines(src, single),
+                LineSpan::try_new(1, 1).expect("1..=1")
+            );
         }
     }
 
     mod measure_spans {
         #![expect(
             clippy::expect_used,
-            reason = "fixed test axis counts satisfy missed <= total"
+            reason = "fixed test axis counts and line spans are valid"
         )]
         #![expect(
             clippy::indexing_slicing,
             reason = "test assertions verify exact output length before indexing"
         )]
         use super::super::test_support::sample_export;
-        use super::super::{AxisCoverage, FunctionHit, Metrics, measure_spans};
+        use super::super::{AxisCoverage, FunctionHit, LineSpan, Metrics, measure_spans};
         use serde_json::json;
         use std::path::Path;
 
         #[test]
+        #[expect(
+            clippy::default_numeric_fallback,
+            reason = "synthetic llvm-cov JSON arrays use compact untyped integer literals"
+        )]
         fn measures_multiple_spans_and_handles_missing_sections() {
+            let s1_3 = LineSpan::try_new(1, 3).expect("1..=3");
+            let s2_4 = LineSpan::try_new(2, 4).expect("2..=4");
+            let s20_22 = LineSpan::try_new(20, 22).expect("20..=22");
+            let s30_35 = LineSpan::try_new(30, 35).expect("30..=35");
             assert_eq!(
                 measure_spans(&json!({}), Path::new("/a.rs"), &[]),
                 Vec::new()
             );
-            let missing_data = measure_spans(&json!({}), Path::new("/a.rs"), &[(1, 3)]);
+            let missing_data = measure_spans(&json!({}), Path::new("/a.rs"), &[s1_3]);
             assert_eq!(missing_data.len(), 1);
             assert!(!missing_data[0].is_complete());
 
-            let no_arrays = measure_spans(&json!({"data": [{}]}), Path::new("/a.rs"), &[(1, 3)]);
+            let no_arrays = measure_spans(&json!({"data": [{}]}), Path::new("/a.rs"), &[s1_3]);
             assert_eq!(no_arrays[0].function, FunctionHit::Missed);
 
             let export = sample_export("/a.rs", 2, 2, 1, 1, 2);
-            let measured =
-                measure_spans(&export, Path::new("/a.rs"), &[(2, 4), (20, 22), (30, 35)]);
+            let measured = measure_spans(&export, Path::new("/a.rs"), &[s2_4, s20_22, s30_35]);
             assert_eq!(measured.len(), 3);
             assert_eq!(
                 measured[0],
@@ -4840,11 +4942,27 @@ mod tests {
             assert_eq!(measured[2].function, FunctionHit::Missed);
 
             let missed = sample_export("/a.rs", 0, 0, 1, 0, 0);
-            let measured_missed = measure_spans(&missed, Path::new("/a.rs"), &[(2, 4)]);
+            let measured_missed = measure_spans(&missed, Path::new("/a.rs"), &[s2_4]);
             assert_eq!(measured_missed[0].function, FunctionHit::Missed);
             assert_eq!(*measured_missed[0].regions.missed(), 1);
             assert_eq!(*measured_missed[0].branches.missed(), 1);
             assert_eq!(*measured_missed[0].lines.missed(), 1);
+
+            // Inverted LLVM regions (start > end) or line 0 regions must be ignored, not matched.
+            let inverted = json!({
+                "data": [{
+                    "functions": [{
+                        "name": "bad",
+                        "count": 1,
+                        "filenames": ["/a.rs"],
+                        "regions": [[9, 1, 0, 2, 1, 0, 0, 0]],
+                        "branches": [[9, 1, 0, 2, 1, 1, 0, 0, 4]]
+                    }]
+                }]
+            });
+            let measured_inverted = measure_spans(&inverted, Path::new("/a.rs"), &[s2_4]);
+            assert_eq!(measured_inverted[0], Metrics::unobserved());
+            assert!(!measured_inverted[0].is_complete());
         }
     }
 
@@ -4855,8 +4973,8 @@ mod tests {
         )]
         use super::super::test_support::{check_end_to_end, check_external_blackbox_targets};
         use super::super::{
-            Metrics, TargetItem, check_proc_macro_span_collapse, collect_collapsed_macro_symbols,
-            symbol_matches_identity,
+            LineSpan, Metrics, TargetItem, check_proc_macro_span_collapse,
+            collect_collapsed_macro_symbols, symbol_matches_identity,
         };
         use crate::{FunctionSpan, workspace::TargetKind};
         use serde_json::json;
@@ -4953,8 +5071,10 @@ mod tests {
                 unit_prefixes: &empty_prefixes,
             };
             let missed_empty = Metrics::unobserved();
+            let target_lines = LineSpan::try_new(229, 236).expect("229..=236");
+            let macro_lines = LineSpan::try_new(240, 250).expect("240..=250");
             let err =
-                check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &collapsed)
+                check_proc_macro_span_collapse(&item, target_lines, Some(missed_empty), &collapsed)
                     .expect_err("collapsed symbol outside span must fail closed");
             let rendered = err.to_string();
             assert!(rendered.contains("proc-macro span collapse"), "{rendered}");
@@ -4968,11 +5088,11 @@ mod tests {
             ));
 
             // A collapsed symbol inside the function's own line range must not trigger.
-            check_proc_macro_span_collapse(&item, (240, 250), Some(missed_empty), &collapsed)
+            check_proc_macro_span_collapse(&item, macro_lines, Some(missed_empty), &collapsed)
                 .expect("in-span single-line function is not a macro collapse");
 
             // A normal missed function with no collapsed match returns Ok(()).
-            check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &[])
+            check_proc_macro_span_collapse(&item, target_lines, Some(missed_empty), &[])
                 .expect("normal uncovered function without collapsed symbol");
         }
     }
@@ -5941,7 +6061,7 @@ mod proptests {
             clippy::expect_used,
             reason = "non-empty lines yield a valid byte span"
         )]
-        use super::super::span_lines;
+        use super::super::{LineSpan, span_lines};
         use crate::FunctionSpan;
         use proptest::collection::vec as prop_vec;
         use proptest::prelude::*;
@@ -5954,20 +6074,26 @@ mod proptests {
                 let source = format!("{}\n", lines.join("\n"));
                 let len = source.len();
                 let span = FunctionSpan::new(0, len).expect("full span");
-                let (start, end) = span_lines(&source, span);
-                assert_eq!(start, 1);
-                assert_eq!(end, lines.len());
+                let line_span = span_lines(&source, span);
+                assert_eq!(*line_span.start(), 1);
+                assert_eq!(*line_span.end(), lines.len());
+            }
+
+            #[test]
+            fn line_span_enforces_one_based_order(start in 0usize..32, end in 0usize..32) {
+                assert_eq!(LineSpan::try_new(start, end).is_ok(), start >= 1 && start <= end);
             }
         }
     }
 
     mod measure_spans {
+        #![expect(clippy::expect_used, reason = "fixed test line spans are valid")]
         #![expect(
             clippy::indexing_slicing,
             reason = "test asserts single-element output before indexing"
         )]
-        use super::super::measure_spans;
         use super::super::test_support::sample_export;
+        use super::super::{LineSpan, measure_spans};
         use proptest::prelude::*;
         use proptest::test_runner::Config;
         use serde_json::json;
@@ -5983,12 +6109,15 @@ mod proptests {
                 f_c in 0u64..3,
                 line_c in 0u64..3,
             ) {
+                let s1_2 = LineSpan::try_new(1, 2).expect("1..=2");
+                let s2_4 = LineSpan::try_new(2, 4).expect("2..=4");
+                let s30_35 = LineSpan::try_new(30, 35).expect("30..=35");
                 assert_eq!(measure_spans(&json!({}), Path::new("/p.rs"), &[]), Vec::new());
-                let missing = measure_spans(&json!({}), Path::new("/p.rs"), &[(1, 2)]);
+                let missing = measure_spans(&json!({}), Path::new("/p.rs"), &[s1_2]);
                 assert_eq!(missing.len(), 1);
                 assert!(!missing[0].is_complete());
                 let export = sample_export("/p.rs", fn_c, reg_c, t_c, f_c, line_c);
-                let out = measure_spans(&export, Path::new("/p.rs"), &[(2, 4), (30, 35)]);
+                let out = measure_spans(&export, Path::new("/p.rs"), &[s2_4, s30_35]);
                 assert_eq!(out.len(), 2);
                 let expected = fn_c > 0 && reg_c > 0 && t_c > 0 && f_c > 0 && line_c > 0;
                 assert_eq!(out[0].is_complete(), expected);
