@@ -6,7 +6,7 @@ use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
 use crate::workspace::TargetKind;
-use crate::{CheckEvidence, Journal, PropertyOutcome, UnitOutcome};
+use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
@@ -190,18 +190,6 @@ enum Mode {
     TestOriginal,
     /// Compile an applied mutant while allowing only located type rejections.
     TestMutant,
-}
-
-/// Independent test suite class executed against each mutant.
-#[verin::closed_set]
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum SuiteClass {
-    /// Boundary unit test suite.
-    #[verin(wire = "unit")]
-    Unit,
-    /// Property-based test suite.
-    #[verin(wire = "property")]
-    Property,
 }
 
 /// Non-empty Cargo package specification ID reported by `cargo pkgid`.
