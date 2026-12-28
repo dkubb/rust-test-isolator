@@ -631,7 +631,7 @@ impl Index {
 
     /// Index source without expanding arbitrary user macros or executing build code.
     pub(super) fn parse(module: &[String], source: &str) -> Result<Self, String> {
-        let parsed = parse_file(source)?;
+        let parsed = parse_file(source).map_err(|error| error.to_string())?;
         Self::from_source(module, source, parsed)
     }
 
