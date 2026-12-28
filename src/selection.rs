@@ -892,7 +892,14 @@ pub fn resolve_edit(
     span: Range<usize>,
 ) -> Result<Function, SelectionError> {
     let (canonical, relative) = regular_relative_path(root, path)?;
-    resolve_edit_at(&canonical, &relative, target, working, span, &|file| {
+    let Some(edit_span) = EditSpan::new(span.start, span.end) else {
+        return Err(SelectionError::InvalidEditSpan {
+            end: span.end,
+            path: relative,
+            start: span.start,
+        });
+    };
+    resolve_edit_at(&canonical, &relative, target, working, edit_span, &|file| {
         external::working_file(&canonical, &relative, working, file)
     })
 }
@@ -903,25 +910,18 @@ pub(crate) fn resolve_edit_at(
     path: &Path,
     target: &Target,
     working: &str,
-    span: Range<usize>,
+    edit_span: EditSpan,
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
 ) -> Result<Function, SelectionError> {
     let (canonical, relative) = captured_relative_path(root, path)?;
-    let Some(edit_span) = EditSpan::new(span.start, span.end) else {
-        return Err(SelectionError::InvalidEditSpan {
-            end: span.end,
-            path: path.to_path_buf(),
-            start: span.start,
-        });
-    };
     if target.source().file() != canonical.join(&relative)
         || target.owner().is_some()
         || working.get(edit_span.range()).is_none()
     {
         return Err(SelectionError::InvalidEditSpan {
-            end: span.end,
+            end: *edit_span.end(),
             path: path.to_path_buf(),
-            start: span.start,
+            start: *edit_span.start(),
         });
     }
     let index = external::parse(target.source(), &canonical, &relative, read)?;
@@ -1241,6 +1241,47 @@ mod tests {
         #[test]
         fn resolves_only_an_edit_entirely_inside_its_declared_function() {
             super::super::test_support::policy_edits("one");
+        }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "deterministic temp crate fixture")]
+        fn reports_normalized_relative_path_on_empty_edit_span() {
+            use super::super::{SelectionError, resolve_edit, source_targets};
+            use serde_json::json;
+            use std::fs;
+            use std::path::Path;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            fs::create_dir_all(root.join("src")).expect("src");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("Cargo.toml");
+            let src = "pub fn demo() -> u8 { 1 }\n";
+            fs::write(root.join("src/lib.rs"), src).expect("lib.rs");
+            let metadata = json!({
+                "workspace_members": ["demo"],
+                "packages": [{
+                    "id": "demo",
+                    "name": "demo",
+                    "targets": [{"name": "demo", "kind": ["lib"], "src_path": root.join("src/lib.rs")}]
+                }]
+            });
+            let targets =
+                source_targets(root, Path::new("src/lib.rs"), &metadata).expect("targets");
+            let target = targets.first().expect("lib target");
+            let err = resolve_edit(root, Path::new("./src/lib.rs"), target, src, 4..4)
+                .expect_err("empty edit must fail");
+            assert!(matches!(
+                err,
+                SelectionError::InvalidEditSpan {
+                    end: 4,
+                    path,
+                    start: 4,
+                } if path == Path::new("src/lib.rs")
+            ));
         }
     }
     /// Scope derived from a requested before/after source comparison.
@@ -1771,12 +1812,13 @@ mod test_support {
         let target = targets.first().expect("owner");
         let body = module.find(name).expect("public function");
         let end = body.checked_add(name.len()).expect("bounded public name");
+        let public_span = crate::EditSpan::new(body, end).expect("nonempty public edit span");
         let test_file = Path::new("src/tests.rs");
         let test_targets =
             source_targets_at(root, test_file, &metadata, &read_ws).expect("test graph");
         let test_target = test_targets.first().expect("external test target");
         assert_eq!(
-            resolve_edit_at(root, path, target, &module, body..end, &read)
+            resolve_edit_at(root, path, target, &module, public_span, &read)
                 .expect("captured public owner")
                 .name,
             name
@@ -1787,7 +1829,7 @@ mod test_support {
                 Path::new("./src/lib.rs"),
                 target,
                 &module,
-                body..end,
+                public_span,
                 &read
             )
             .expect("normalized captured path")
@@ -1800,7 +1842,7 @@ mod test_support {
                 Path::new("src/sub/../lib.rs"),
                 target,
                 &module,
-                body..end,
+                public_span,
                 &read
             )
             .is_err()
@@ -1811,19 +1853,21 @@ mod test_support {
                 path,
                 target,
                 &module,
-                body..end,
+                public_span,
                 &read
             )
             .is_err()
         );
+        assert!(crate::EditSpan::new(body, body).is_none());
+        let oob = crate::EditSpan::new(body, usize::MAX).expect("out-of-bounds edit span");
+        let one_two = crate::EditSpan::new(1, 2).expect("nonempty edit span");
         for (file, candidate, source, span) in [
-            (path, target, module.as_str(), body..body),
-            (path, target, module.as_str(), body..usize::MAX),
-            (test_file, target, tests, 1..2),
-            (test_file, test_target, tests, 1..2),
+            (path, target, module.as_str(), oob),
+            (test_file, target, tests, one_two),
+            (test_file, test_target, tests, one_two),
         ] {
-            let expected_start = span.start;
-            let expected_end = span.end;
+            let expected_start = *span.start();
+            let expected_end = *span.end();
             assert!(matches!(
                 resolve_edit_at(root, file, candidate, source, span, &read)
                     .expect_err("invalid captured production edit"),
@@ -1837,7 +1881,8 @@ mod test_support {
             ));
         }
         let offset = module.find("helper").expect("helper");
-        let span = offset..offset.checked_add(1).expect("valid edit");
+        let span = crate::EditSpan::new(offset, offset.checked_add(1).expect("valid edit"))
+            .expect("nonempty helper edit span");
         assert!(matches!(
             resolve_edit_at(root, path, target, &module, span, &read).expect_err("private owner"),
             super::SelectionError::PrivateDirectTestModule { identity } if identity == "helper"
@@ -2093,8 +2138,9 @@ mod test_support {
         let live_src = after.get(file).expect("verus source");
         let start = live_src.find(name).expect("fn offset");
         let end = start.checked_add(name.len()).expect("bounded fn offset");
+        let edit_span = crate::EditSpan::new(start, end).expect("nonempty edit span");
         assert_eq!(
-            resolve_edit_at(live_root, file, live_target, live_src, start..end, &|req| {
+            resolve_edit_at(live_root, file, live_target, live_src, edit_span, &|req| {
                 read_map(after, req)
             })
             .expect("captured edit on live root without disk file")
