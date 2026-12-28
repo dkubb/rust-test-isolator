@@ -398,7 +398,7 @@ fn build(
         return Err(failure());
     }
     if !matches!(mode, Mode::TestMutant) {
-        artifacts::validate_cached_targets(root, &records).map_err(anyhow::Error::msg)?;
+        artifacts::validate_cached_targets(root, &records)?;
     }
     let mut artifacts = records
         .iter()

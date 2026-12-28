@@ -11,6 +11,60 @@ use std::path::{Path, PathBuf, StripPrefixError};
     reason = "ArtifactsError is the public module error type"
 )]
 pub enum ArtifactsError {
+    /// Cargo artifact filename has no parent directory.
+    #[error("Cargo artifact has no directory")]
+    ArtifactDirectoryMissing,
+    /// Cargo compiler-artifact record omitted its `filenames` field.
+    #[error("Cargo omitted the artifact filenames")]
+    ArtifactFilenamesMissing,
+    /// Cargo compiler-artifact record omitted its `fresh` boolean.
+    #[error("Cargo omitted artifact freshness")]
+    ArtifactFreshnessMissing,
+    /// Cargo artifact filename had no valid UTF-8 file stem.
+    #[error("invalid Cargo artifact stem")]
+    ArtifactStemInvalid,
+    /// Build-script artifact directory did not contain exactly one `.d` file.
+    #[error("expected one build-script dependency file in {}", dir.display())]
+    BuildScriptDepfileAmbiguous {
+        /// Build-script output directory inspected for `.d` files.
+        dir: PathBuf,
+    },
+    /// Canonicalized build-script `OUT_DIR` had no parent directory.
+    #[error("build-script OUT_DIR has no parent directory: {}", path.display())]
+    BuildScriptOutDirMissingParent {
+        /// Canonical `OUT_DIR` path.
+        path: PathBuf,
+    },
+    /// Failed to canonicalize a build-script `OUT_DIR`.
+    #[error("cannot resolve build-script OUT_DIR {}", path.display())]
+    BuildScriptOutDirResolve {
+        /// Reported build-script `OUT_DIR`.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to read build-script `run/stdout` or `output` file.
+    #[error("cannot read build-script output under {}", dir.display())]
+    BuildScriptOutputRead {
+        /// Build-script unit directory.
+        dir: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Cached compiler-artifact record omitted its `filenames` field.
+    #[error("Cargo omitted the cached filenames")]
+    CachedFilenamesMissing,
+    /// Cached local Cargo artifact dependency file points to a foreign target directory.
+    #[error(
+        "cached local Cargo output belongs to a different target at {}; choose an empty Cargo target and rerun RTI",
+        depfile.display()
+    )]
+    CachedOutputForeignOrigin {
+        /// Dependency file whose recorded origin disagreed with this target.
+        depfile: PathBuf,
+    },
     /// Failed to create the configured Cargo target directory.
     #[error("cannot create Cargo target {}", path.display())]
     CargoTargetCreate {
@@ -33,6 +87,87 @@ pub enum ArtifactsError {
     #[error("invalid checkout {}", path.display())]
     CheckoutInvalid {
         /// Checkout path supplied by the caller.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to read a rustc or Cargo `.d` dependency file.
+    #[error("cannot read compiler origins from {}", path.display())]
+    DepfileRead {
+        /// Dependency file path.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to read a directory entry while walking build artifacts or inputs.
+    #[error(transparent)]
+    DirEntryRead {
+        /// Underlying filesystem error.
+        source: io::Error,
+    },
+    /// Failed to read a build-script directory.
+    #[error("cannot read {}", path.display())]
+    DirRead {
+        /// Directory path that could not be listed.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// No hashed compiler artifact or matching top-level binary depfile was found.
+    #[error("Cargo omitted the hashed compiler output for a cached local target")]
+    HashedOutputMissing,
+    /// An entry in Cargo's `filenames` array was not a string.
+    #[error("invalid Cargo artifact filename")]
+    InvalidArtifactFilename,
+    /// Cargo `filenames` value for a local artifact was not a JSON array.
+    #[error("Cargo omitted the local artifact filenames")]
+    LocalFilenamesMissing,
+    /// Cargo compiler-artifact record omitted its `manifest_path` string.
+    #[error("Cargo omitted the compiled manifest path")]
+    ManifestPathMissing,
+    /// Cargo compiler-artifact record reported a non-absolute `manifest_path`.
+    #[error("Cargo reported a relative compiled manifest path: {manifest}")]
+    ManifestPathRelative {
+        /// Raw relative `manifest_path` string from Cargo.
+        manifest: String,
+    },
+    /// Failed to canonicalize a compiled package manifest path.
+    #[error("cannot resolve compiled manifest {manifest}")]
+    ManifestResolve {
+        /// Raw `manifest_path` string from Cargo.
+        manifest: String,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Cargo reported no compiler-artifact record belonging to this checkout.
+    #[error("Cargo reported no compiled target for this checkout")]
+    NoCompiledLocalTarget,
+    /// Failed to canonicalize a directory discovered during `rerun-if-changed` traversal.
+    #[error("cannot resolve {}", path.display())]
+    PathResolve {
+        /// Directory path that could not be canonicalized.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to stat a file or directory during `rerun-if-changed` traversal.
+    #[error("cannot stat {}", path.display())]
+    PathStat {
+        /// Path whose metadata could not be read.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to read a `cargo:rerun-if-changed` directory.
+    #[error("cannot read rerun-if-changed directory {}", path.display())]
+    RerunDirRead {
+        /// Directory declared via `cargo:rerun-if-changed`.
         path: PathBuf,
         /// Underlying filesystem error.
         #[source]
@@ -225,24 +360,32 @@ fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
     clippy::question_mark_used,
     reason = "isolate Cargo filename conventions and retain the failing path"
 )]
-fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinDep, String> {
+fn artifact_depfile_and_target(
+    paths: &[serde_json::Value],
+) -> Result<TopLevelBinDep, ArtifactsError> {
     use std::fs;
 
-    let paths = files
-        .as_array()
-        .ok_or("Cargo omitted the local artifact filenames")?;
     for filename in paths {
-        let path = Path::new(filename.as_str().ok_or("invalid Cargo artifact filename")?);
-        let parent = path.parent().ok_or("Cargo artifact has no directory")?;
+        let path = Path::new(
+            filename
+                .as_str()
+                .ok_or(ArtifactsError::InvalidArtifactFilename)?,
+        );
+        let parent = path
+            .parent()
+            .ok_or(ArtifactsError::ArtifactDirectoryMissing)?;
         if path
             .file_stem()
             .is_some_and(|name| name == "build-script-build")
         {
             let mut candidates = Vec::new();
-            for entry in fs::read_dir(parent)
-                .map_err(|err| format!("cannot read {}: {err}", parent.display()))?
-            {
-                let file = entry.map_err(|err| err.to_string())?.path();
+            for entry in fs::read_dir(parent).map_err(|source| ArtifactsError::DirRead {
+                path: parent.to_path_buf(),
+                source,
+            })? {
+                let file = entry
+                    .map_err(|source| ArtifactsError::DirEntryRead { source })?
+                    .path();
                 if file.extension().is_some_and(|ext| ext == "d") {
                     candidates.push(file);
                 }
@@ -250,10 +393,9 @@ fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinD
             let mut found = candidates.into_iter();
             return match (found.next(), found.next()) {
                 (Some(file), None) => Ok((file.clone(), file, Vec::new(), false)),
-                _ => Err(format!(
-                    "expected one build-script dependency file in {}",
-                    parent.display()
-                )),
+                _ => Err(ArtifactsError::BuildScriptDepfileAmbiguous {
+                    dir: parent.to_path_buf(),
+                }),
             };
         }
         if parent
@@ -263,7 +405,7 @@ fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinD
             let stem = path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .ok_or("invalid Cargo artifact stem")?;
+                .ok_or(ArtifactsError::ArtifactStemInvalid)?;
             let name = if path.extension().is_some() {
                 stem.strip_prefix("lib").unwrap_or(stem)
             } else {
@@ -275,12 +417,16 @@ fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinD
         }
     }
     for filename in paths {
-        let path = Path::new(filename.as_str().ok_or("invalid Cargo artifact filename")?);
+        let path = Path::new(
+            filename
+                .as_str()
+                .ok_or(ArtifactsError::InvalidArtifactFilename)?,
+        );
         if let Some(found) = find_top_level_bin_depfile(path) {
             return Ok(found);
         }
     }
-    Err("Cargo omitted the hashed compiler output for a cached local target".into())
+    Err(ArtifactsError::HashedOutputMissing)
 }
 
 /// Find rustc's dependency file for a hashed crate artifact, top-level binary, or local build script.
@@ -289,8 +435,11 @@ fn artifact_depfile_and_target(files: &serde_json::Value) -> Result<TopLevelBinD
     clippy::single_call_fn,
     reason = "isolate Cargo filename conventions and retain the failing path"
 )]
-pub(crate) fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, String> {
-    Ok(artifact_depfile_and_target(files)?.0)
+pub(crate) fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, ArtifactsError> {
+    let paths = files
+        .as_array()
+        .ok_or(ArtifactsError::LocalFilenamesMissing)?;
+    Ok(artifact_depfile_and_target(paths)?.0)
 }
 
 /// Compare two paths literally or via canonicalization when absolute.
@@ -327,10 +476,13 @@ fn dependency_origin_matches(dependency_file: &Path, data: &str) -> bool {
 pub(crate) fn local_artifacts(
     root: &Path,
     records: &[serde_json::Value],
-) -> Result<Vec<LocalArtifact>, String> {
+) -> Result<Vec<LocalArtifact>, ArtifactsError> {
     let checkout = root
         .canonicalize()
-        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+        .map_err(|source| ArtifactsError::CheckoutInvalid {
+            path: root.to_path_buf(),
+            source,
+        })?;
     let mut found = Vec::new();
     for row in records {
         if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
@@ -339,37 +491,41 @@ pub(crate) fn local_artifacts(
         let manifest = row
             .get("manifest_path")
             .and_then(serde_json::Value::as_str)
-            .ok_or("Cargo omitted the compiled manifest path")?;
+            .ok_or(ArtifactsError::ManifestPathMissing)?;
         let manifest_path = Path::new(manifest);
         if !manifest_path.is_absolute() {
-            return Err(format!(
-                "Cargo reported a relative compiled manifest path: {manifest}"
-            ));
+            return Err(ArtifactsError::ManifestPathRelative {
+                manifest: manifest.to_owned(),
+            });
         }
-        let canonical_manifest = manifest_path
-            .canonicalize()
-            .map_err(|err| format!("cannot resolve compiled manifest {manifest}: {err}"))?;
+        let canonical_manifest =
+            manifest_path
+                .canonicalize()
+                .map_err(|source| ArtifactsError::ManifestResolve {
+                    manifest: manifest.to_owned(),
+                    source,
+                })?;
         if !canonical_manifest.starts_with(&checkout) {
             continue;
         }
         let fresh = row
             .get("fresh")
             .and_then(serde_json::Value::as_bool)
-            .ok_or("Cargo omitted artifact freshness")?;
-        let files = row
+            .ok_or(ArtifactsError::ArtifactFreshnessMissing)?;
+        let paths = row
             .get("filenames")
-            .ok_or("Cargo omitted the artifact filenames")?;
-        let (depfile, rule_target, extra_outputs, depfile_missing) =
-            artifact_depfile_and_target(files)?;
-        let filenames = files
+            .ok_or(ArtifactsError::ArtifactFilenamesMissing)?
             .as_array()
-            .ok_or("Cargo omitted the artifact filenames array")?
+            .ok_or(ArtifactsError::LocalFilenamesMissing)?;
+        let (depfile, rule_target, extra_outputs, depfile_missing) =
+            artifact_depfile_and_target(paths)?;
+        let filenames = paths
             .iter()
             .map(|entry| {
                 entry
                     .as_str()
                     .map(PathBuf::from)
-                    .ok_or_else(|| String::from("invalid Cargo artifact filename"))
+                    .ok_or(ArtifactsError::InvalidArtifactFilename)
             })
             .collect::<Result<Vec<_>, _>>()?;
         found.push(LocalArtifact {
@@ -394,13 +550,16 @@ pub(crate) fn local_artifacts(
     clippy::std_instead_of_alloc,
     reason = "walk declared cargo:rerun-if-changed directories fail-closed with cycle detection"
 )]
-fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ArtifactsError> {
     use std::collections::BTreeSet;
     use std::fs;
 
     let mut visited = BTreeSet::new();
     if fs::symlink_metadata(dir)
-        .map_err(|err| format!("cannot stat {}: {err}", dir.display()))?
+        .map_err(|source| ArtifactsError::PathStat {
+            path: dir.to_path_buf(),
+            source,
+        })?
         .file_type()
         .is_symlink()
     {
@@ -412,27 +571,36 @@ fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let mut children = Vec::new();
-        for entry in fs::read_dir(&current).map_err(|err| {
-            format!(
-                "cannot read rerun-if-changed directory {}: {err}",
-                current.display()
-            )
+        for entry in fs::read_dir(&current).map_err(|source| ArtifactsError::RerunDirRead {
+            path: current.clone(),
+            source,
         })? {
-            children.push(entry.map_err(|err| err.to_string())?.path());
+            children.push(
+                entry
+                    .map_err(|source| ArtifactsError::DirEntryRead { source })?
+                    .path(),
+            );
         }
         children.sort();
         for child in children {
-            let link_meta = fs::symlink_metadata(&child)
-                .map_err(|err| format!("cannot stat {}: {err}", child.display()))?;
+            let link_meta =
+                fs::symlink_metadata(&child).map_err(|source| ArtifactsError::PathStat {
+                    path: child.clone(),
+                    source,
+                })?;
             let is_symlink = link_meta.file_type().is_symlink();
             if is_symlink {
                 out.push(child.clone());
             }
             match fs::metadata(&child) {
                 Ok(meta) if meta.is_dir() => {
-                    let canon = child
-                        .canonicalize()
-                        .map_err(|err| format!("cannot resolve {}: {err}", child.display()))?;
+                    let canon =
+                        child
+                            .canonicalize()
+                            .map_err(|source| ArtifactsError::PathResolve {
+                                path: child.clone(),
+                                source,
+                            })?;
                     if visited.insert(canon) {
                         stack.push(child);
                     }
@@ -445,7 +613,12 @@ fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 Err(_) if is_symlink => {
                     // Dangling, self-referencing, or non-directory symlink was already collected above.
                 }
-                Err(err) => return Err(format!("cannot stat {}: {err}", child.display())),
+                Err(source) => {
+                    return Err(ArtifactsError::PathStat {
+                        path: child,
+                        source,
+                    });
+                }
             }
         }
     }
@@ -463,19 +636,23 @@ pub(crate) fn build_script_rerun_inputs(
     root: &Path,
     target_dir: &Path,
     records: &[serde_json::Value],
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>, ArtifactsError> {
     use std::collections::BTreeMap;
     use std::fs;
 
     let checkout = root
         .canonicalize()
-        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
-    let canonical_target = target_dir.canonicalize().map_err(|err| {
-        format!(
-            "cannot resolve Cargo target {}: {err}",
-            target_dir.display()
-        )
-    })?;
+        .map_err(|source| ArtifactsError::CheckoutInvalid {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    let canonical_target =
+        target_dir
+            .canonicalize()
+            .map_err(|source| ArtifactsError::CargoTargetResolve {
+                path: target_dir.to_path_buf(),
+                source,
+            })?;
     let mut pkg_dirs: BTreeMap<&str, PathBuf> = BTreeMap::new();
     for row in records {
         if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
@@ -505,25 +682,25 @@ pub(crate) fn build_script_rerun_inputs(
         let Some(out_dir) = row.get("out_dir").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        let canonical_out = Path::new(out_dir)
-            .canonicalize()
-            .map_err(|err| format!("cannot resolve build-script OUT_DIR {out_dir}: {err}"))?;
+        let canonical_out = Path::new(out_dir).canonicalize().map_err(|source| {
+            ArtifactsError::BuildScriptOutDirResolve {
+                path: PathBuf::from(out_dir),
+                source,
+            }
+        })?;
         if !canonical_out.starts_with(&canonical_target) {
             continue;
         }
         let build_dir = canonical_out.parent().ok_or_else(|| {
-            format!(
-                "build-script OUT_DIR has no parent directory: {}",
-                canonical_out.display()
-            )
+            ArtifactsError::BuildScriptOutDirMissingParent {
+                path: canonical_out.clone(),
+            }
         })?;
         let raw_output = fs::read_to_string(build_dir.join("run").join("stdout"))
             .or_else(|_| fs::read_to_string(build_dir.join("output")))
-            .map_err(|err| {
-                format!(
-                    "cannot read build-script output under {}: {err}",
-                    build_dir.display()
-                )
+            .map_err(|source| ArtifactsError::BuildScriptOutputRead {
+                dir: build_dir.to_path_buf(),
+                source,
             })?;
         for line in raw_output.lines() {
             let trimmed = line.trim();
@@ -556,18 +733,22 @@ pub(crate) fn build_script_out_dirs(
     root: &Path,
     target_dir: &Path,
     records: &[serde_json::Value],
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>, ArtifactsError> {
     use std::collections::BTreeSet;
 
     let checkout = root
         .canonicalize()
-        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
-    let canonical_target = target_dir.canonicalize().map_err(|err| {
-        format!(
-            "cannot resolve Cargo target {}: {err}",
-            target_dir.display()
-        )
-    })?;
+        .map_err(|source| ArtifactsError::CheckoutInvalid {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    let canonical_target =
+        target_dir
+            .canonicalize()
+            .map_err(|source| ArtifactsError::CargoTargetResolve {
+                path: target_dir.to_path_buf(),
+                source,
+            })?;
     let mut local_pkg_ids: BTreeSet<&str> = BTreeSet::new();
     for row in records {
         if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
@@ -620,12 +801,18 @@ pub(crate) fn build_script_out_dirs(
     clippy::question_mark_used,
     reason = "propagate incomplete Cargo evidence"
 )]
-pub fn validate_cached_targets(root: &Path, records: &[serde_json::Value]) -> Result<(), String> {
+pub fn validate_cached_targets(
+    root: &Path,
+    records: &[serde_json::Value],
+) -> Result<(), ArtifactsError> {
     use std::fs;
 
     let checkout = root
         .canonicalize()
-        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+        .map_err(|source| ArtifactsError::CheckoutInvalid {
+            path: root.to_path_buf(),
+            source,
+        })?;
     let mut compiled_local_target = false;
     for row in records {
         if row.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-artifact") {
@@ -634,16 +821,20 @@ pub fn validate_cached_targets(root: &Path, records: &[serde_json::Value]) -> Re
         let manifest = row
             .get("manifest_path")
             .and_then(serde_json::Value::as_str)
-            .ok_or("Cargo omitted the compiled manifest path")?;
+            .ok_or(ArtifactsError::ManifestPathMissing)?;
         let manifest_path = Path::new(manifest);
         if !manifest_path.is_absolute() {
-            return Err(format!(
-                "Cargo reported a relative compiled manifest path: {manifest}"
-            ));
+            return Err(ArtifactsError::ManifestPathRelative {
+                manifest: manifest.to_owned(),
+            });
         }
-        let canonical_manifest = manifest_path
-            .canonicalize()
-            .map_err(|err| format!("cannot resolve compiled manifest {manifest}: {err}"))?;
+        let canonical_manifest =
+            manifest_path
+                .canonicalize()
+                .map_err(|source| ArtifactsError::ManifestResolve {
+                    manifest: manifest.to_owned(),
+                    source,
+                })?;
         if !canonical_manifest.starts_with(&checkout) {
             continue;
         }
@@ -651,31 +842,29 @@ pub fn validate_cached_targets(root: &Path, records: &[serde_json::Value]) -> Re
         if !row
             .get("fresh")
             .and_then(serde_json::Value::as_bool)
-            .ok_or("Cargo omitted artifact freshness")?
+            .ok_or(ArtifactsError::ArtifactFreshnessMissing)?
         {
             continue;
         }
         let files = row
             .get("filenames")
-            .ok_or("Cargo omitted the cached filenames")?;
+            .ok_or(ArtifactsError::CachedFilenamesMissing)?;
         let dependency_file = artifact_dependencies(files)?;
-        let data = fs::read_to_string(&dependency_file).map_err(|err| {
-            format!(
-                "cannot read compiler origins from {}: {err}",
-                dependency_file.display()
-            )
-        })?;
+        let data =
+            fs::read_to_string(&dependency_file).map_err(|source| ArtifactsError::DepfileRead {
+                path: dependency_file.clone(),
+                source,
+            })?;
         if !dependency_origin_matches(&dependency_file, &data) {
-            return Err(format!(
-                "cached local Cargo output belongs to a different target at {}; choose an empty Cargo target and rerun RTI",
-                dependency_file.display()
-            ));
+            return Err(ArtifactsError::CachedOutputForeignOrigin {
+                depfile: dependency_file,
+            });
         }
     }
     if compiled_local_target {
         Ok(())
     } else {
-        Err("Cargo reported no compiled target for this checkout".into())
+        Err(ArtifactsError::NoCompiledLocalTarget)
     }
 }
 
@@ -704,15 +893,13 @@ mod test_support {
         fs::write(&manifest, "").expect("physical manifest");
         let checkout_alias = temp.path().join("alias");
         symlink(&root, &checkout_alias).expect("checkout alias");
-        assert_eq!(
-            super::validate_cached_targets(
-                &root,
-                &[
-                    json!({"reason":"compiler-artifact","manifest_path":checkout_alias.join("Cargo.toml"),"fresh":false})
-                ],
-            ),
-            Ok(())
-        );
+        super::validate_cached_targets(
+            &root,
+            &[
+                json!({"reason":"compiler-artifact","manifest_path":checkout_alias.join("Cargo.toml"),"fresh":false}),
+            ],
+        )
+        .expect("aliased checkout manifest");
         let rmeta = deps.join(format!("lib{name}-hash.rmeta"));
         let exe = deps.join(format!("{name}-hash"));
         let dep = deps.join(format!("{name}-hash.d"));
@@ -725,15 +912,17 @@ mod test_support {
         };
         let row = |names: Value| json!({"reason":"compiler-artifact","fresh":true,"manifest_path":manifest,"filenames":names});
         let check = |item| super::validate_cached_targets(&root, &[item]);
-        assert_ne!(check(json!({"reason":"build-finished"})), Ok(()));
-        assert_ne!(
+        assert!(matches!(
+            check(json!({"reason":"build-finished"})),
+            Err(super::ArtifactsError::NoCompiledLocalTarget)
+        ));
+        assert!(matches!(
             check(json!({"reason":"compiler-artifact","manifest_path":"external/Cargo.toml"})),
-            Ok(())
-        );
-        assert_eq!(
-            check(json!({"reason":"compiler-artifact","manifest_path":manifest,"fresh":false})),
-            Ok(())
-        );
+            Err(super::ArtifactsError::ManifestPathRelative { manifest: raw })
+                if raw == "external/Cargo.toml"
+        ));
+        check(json!({"reason":"compiler-artifact","manifest_path":manifest,"fresh":false}))
+            .expect("non-fresh artifact");
         for bad in [
             json!({"reason":"compiler-artifact"}),
             json!({"reason":"compiler-artifact","manifest_path":manifest}),
@@ -747,32 +936,33 @@ mod test_support {
             row(json!([rmeta])),
             row(json!([script])),
         ] {
-            assert_ne!(check(bad), Ok(()));
+            let _err = check(bad).expect_err("invalid artifact record");
         }
         for filename in [&dep, &script_dep] {
             declare(filename);
         }
         for file in [&rmeta, &exe, &script] {
-            assert_eq!(check(row(json!([file]))), Ok(()));
+            check(row(json!([file]))).expect("same-checkout cached target");
         }
-        assert_eq!(
-            check(row(json!([root.join("target/debug/example.rlib"), rmeta]))),
-            Ok(())
-        );
+        check(row(json!([root.join("target/debug/example.rlib"), rmeta])))
+            .expect("mixed local filenames");
         fs::write(&dep, "/foreign/debug/deps/old.d: src/lib.rs\n").expect("foreign origin");
-        assert_ne!(check(row(json!([rmeta]))), Ok(()));
+        assert!(matches!(
+            check(row(json!([rmeta]))),
+            Err(super::ArtifactsError::CachedOutputForeignOrigin { depfile }) if depfile == dep
+        ));
         let output = modern.join(format!("lib{name}-hash.rmeta"));
         let modern_dep = modern.join(format!("{name}-hash.d"));
         declare(&modern_dep);
-        assert_eq!(check(row(json!([output]))), Ok(()));
+        check(row(json!([output]))).expect("modern cargo layout");
         let spelling = modern.join("alias");
         symlink(&modern, &spelling).expect("equivalent directory spelling");
         let alias = spelling.join(format!("{name}-hash.d"));
         fs::write(&modern_dep, format!("{}: src/lib.rs\n", alias.display())).expect("alias origin");
-        assert_eq!(check(row(json!([output]))), Ok(()));
+        check(row(json!([output]))).expect("aliased origin");
         fs::write(&modern_dep, format!("{}: src/lib.rs\n", dep.display()))
             .expect("other existing origin");
-        assert!(check(row(json!([output]))).is_err());
+        let _err = check(row(json!([output]))).expect_err("other existing origin rejected");
         for invalid in [
             "",
             "not-a-rule",
@@ -780,10 +970,14 @@ mod test_support {
             "/missing/file.d: src/lib.rs",
         ] {
             fs::write(&modern_dep, invalid).expect("unsupported origins");
-            assert!(check(row(json!([output]))).is_err());
+            let _unsupported_err =
+                check(row(json!([output]))).expect_err("unsupported origin rejected");
         }
         declare(&build.join("other.d"));
-        assert_ne!(check(row(json!([script]))), Ok(()));
+        assert!(matches!(
+            check(row(json!([script]))),
+            Err(super::ArtifactsError::BuildScriptDepfileAmbiguous { dir }) if dir == build
+        ));
     }
 
     /// Resolve one shared cache for two independent repositories and a local Cargo subdirectory.
@@ -858,6 +1052,50 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    /// Formatting and error-chain rendering for `ArtifactsError` variants.
+    mod artifacts_error {
+        use super::super::ArtifactsError;
+        use std::{io, path::PathBuf};
+
+        #[test]
+        fn formats_messages_without_duplicating_causes() {
+            let foreign = ArtifactsError::CachedOutputForeignOrigin {
+                depfile: PathBuf::from("target/debug/deps/lib.d"),
+            };
+            assert_eq!(
+                foreign.to_string(),
+                "cached local Cargo output belongs to a different target at target/debug/deps/lib.d; choose an empty Cargo target and rerun RTI"
+            );
+
+            let dep_read = ArtifactsError::DepfileRead {
+                path: PathBuf::from("target/debug/deps/lib.d"),
+                source: io::Error::other("disk failure"),
+            };
+            assert_eq!(
+                dep_read.to_string(),
+                "cannot read compiler origins from target/debug/deps/lib.d"
+            );
+            let chain = format!("{:#}", anyhow::Error::from(dep_read));
+            assert_eq!(
+                chain,
+                "cannot read compiler origins from target/debug/deps/lib.d: disk failure"
+            );
+            assert_eq!(chain.matches("disk failure").count(), 1);
+
+            let entry_read = ArtifactsError::DirEntryRead {
+                source: io::Error::other("entry failure"),
+            };
+            assert_eq!(entry_read.to_string(), "entry failure");
+            let entry_chain = format!("{:#}", anyhow::Error::from(entry_read));
+            assert_eq!(entry_chain, "entry failure");
+            assert_eq!(entry_chain.matches("entry failure").count(), 1);
+
+            assert_eq!(
+                ArtifactsError::NoCompiledLocalTarget.to_string(),
+                "Cargo reported no compiled target for this checkout"
+            );
+        }
+    }
     /// Same-checkout, absent and foreign compiler dependencies.
     mod validate_cached_targets {
         #[test]

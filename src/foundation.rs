@@ -2307,7 +2307,7 @@ where
                 .into_iter::<serde_json::Value>()
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| format!("invalid Cargo Clippy artifact record: {err}"))?;
-            validate_cached_targets(root, &records)?;
+            validate_cached_targets(root, &records).map_err(|err| err.to_string())?;
         }
         checks.push(format!("cargo {}", args.join(" ")));
         if args.first() == Some(&"doc") {
