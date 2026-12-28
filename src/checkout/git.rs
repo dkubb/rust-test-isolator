@@ -202,7 +202,7 @@ impl<'checkout> TreeCache<'checkout> {
         store: &BlobStore,
         path: &Path,
         checked_dirs: &mut HashSet<PathBuf>,
-    ) -> Result<Option<String>, CheckoutError> {
+    ) -> Result<Option<GitBlobId>, CheckoutError> {
         let Some(TreeEntry::Regular(executable, hash)) = self.entries()?.get(path) else {
             return Ok(None);
         };
@@ -215,7 +215,7 @@ impl<'checkout> TreeCache<'checkout> {
             return Ok(None);
         }
         if fs::read(&file)? == store.read(self.root, hash)? {
-            Ok(Some(hash.as_inner().to_owned()))
+            Ok(Some(hash.clone()))
         } else {
             Ok(None)
         }
@@ -240,7 +240,7 @@ impl<'checkout> TreeCache<'checkout> {
 }
 
 /// Compute the Git blob hash of an arbitrary regular file without writing to the object database.
-pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, CheckoutError> {
+pub(super) fn hash_object(root: &Path, file: &Path) -> Result<GitBlobId, CheckoutError> {
     let raw = output(git(root).args(["hash-object", "--"]).arg(file))?;
     let oid = str::from_utf8(&raw)?.trim().to_owned();
     if oid.is_empty() {
@@ -248,7 +248,7 @@ pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, CheckoutEr
             path: file.to_path_buf(),
         });
     }
-    Ok(oid)
+    Ok(GitBlobId::try_new(oid)?)
 }
 
 /// Compute Git blob hashes for a slice of regular files in a single `git hash-object --stdin-paths`
@@ -259,7 +259,7 @@ pub(super) fn hash_object(root: &Path, file: &Path) -> Result<String, CheckoutEr
 pub(super) fn hash_objects_batch(
     root: &Path,
     files: &[PathBuf],
-) -> Result<Vec<String>, CheckoutError> {
+) -> Result<Vec<GitBlobId>, CheckoutError> {
     use std::io::Write as _;
     use std::process::Stdio;
     use std::thread;
@@ -310,14 +310,17 @@ pub(super) fn hash_objects_batch(
     }
     write_result?;
     let text = str::from_utf8(&result.stdout)?;
-    let oids: Vec<String> = text.lines().map(|row| row.trim().to_owned()).collect();
-    if oids.len() != files.len() || oids.iter().any(String::is_empty) {
+    let raw_oids: Vec<&str> = text.lines().map(str::trim).collect();
+    if raw_oids.len() != files.len() || raw_oids.iter().any(|row| row.is_empty()) {
         return Err(CheckoutError::GitHashBatchCountMismatch {
             files: files.len(),
-            hashes: oids.len(),
+            hashes: raw_oids.len(),
         });
     }
-    Ok(oids)
+    raw_oids
+        .into_iter()
+        .map(|row| GitBlobId::try_new(row.to_owned()).map_err(CheckoutError::from))
+        .collect()
 }
 
 /// Lifetime-free tree index owned by a live `Checkout` for repeated working-tree lookups.
