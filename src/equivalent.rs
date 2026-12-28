@@ -112,6 +112,9 @@ pub enum EquivalentError {
         /// Observed process exit status code.
         code: i32,
     },
+    /// Policy Dylint rule specified an empty, whitespace-only, or NUL-containing library path.
+    #[error("invalid Dylint library path")]
+    InvalidDylintLibrary,
     /// Diagnostic JSON record lacked a usable `manifest_path` directory.
     #[error("invalid lint manifest")]
     InvalidLintManifest,
@@ -225,18 +228,18 @@ const CLIPPY_ERROR: i32 = 101;
 /// Dylint's exit code for a rejected lint build.
 const DYLINT_ERROR: i32 = 1;
 
-/// Reviewed entries scoped to individual runner candidates.
+/// Raw TOML policy table parsed before domain validation.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Policies {
-    /// Approved equivalent substitutions.
-    equivalent: Vec<Rule>,
+struct RawPolicies {
+    /// Approved equivalent substitutions as written in `.rti-equivalents.toml`.
+    equivalent: Vec<RawRule>,
 }
 
-/// A policy for one exact substitution against one exact source blob.
-#[derive(Deserialize, Eq, PartialEq)]
+/// Raw TOML policy entry parsed before lint validation.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Rule {
+struct RawRule {
     /// Runner candidate identifier.
     id: MutantId,
     /// Workspace-relative source path.
@@ -255,6 +258,174 @@ struct Rule {
     lint: String,
     /// Compiled library for a Dylint rule. Clippy rules have no library.
     dylint_library: Option<String>,
+}
+
+/// Common substitution identity fields shared by historical raw rules and validated active rules.
+struct ClaimRef<'rule> {
+    /// Reviewed source path.
+    file: &'rule SourcePath,
+    /// Mutant identifier.
+    id: &'rule MutantId,
+    /// Reviewed justification prose.
+    justification: &'rule str,
+    /// Original source fragment.
+    original: &'rule str,
+    /// Replacement source fragment.
+    replacement: &'rule str,
+    /// Original file Git blob OID.
+    source_blob: &'rule GitBlobId,
+    /// Original byte offset.
+    start: usize,
+}
+
+impl RawRule {
+    /// Borrow the substitution identity fields shared with validated active rules.
+    const fn claim(&self) -> ClaimRef<'_> {
+        ClaimRef {
+            file: &self.file,
+            id: &self.id,
+            justification: self.justification.as_str(),
+            original: self.original.as_str(),
+            replacement: self.replacement.as_str(),
+            source_blob: &self.source_blob,
+            start: self.start,
+        }
+    }
+
+    /// Whether this historical raw rule matches every field of a validated active `Rule`.
+    fn matches_rule(&self, rule: &Rule) -> bool {
+        self.id == rule.id
+            && self.file == rule.file
+            && self.source_blob == rule.source_blob
+            && self.start == rule.start
+            && self.original == rule.original
+            && self.replacement == rule.replacement
+            && self.justification == rule.justification
+            && self.lint == rule.lint.code()
+            && self.dylint_library.as_deref() == rule.lint.dylint_library()
+    }
+}
+
+/// Validated Clippy or Dylint lint target for one equivalence policy rule.
+#[derive(Eq, PartialEq)]
+enum PolicyLint {
+    /// Named Clippy lint (`clippy::<segment>`).
+    Clippy(LintSegment),
+    /// Named Dylint lint backed by a compiled lint library path.
+    Dylint(String, LintSegment),
+}
+
+impl PolicyLint {
+    /// Validate a policy rule's raw lint code and optional Dylint library path.
+    fn parse(lint: String, dylint_library: Option<String>) -> Result<Self, EquivalentError> {
+        if let Some(library) = dylint_library {
+            if library.trim().is_empty() || library.contains('\0') {
+                return Err(EquivalentError::InvalidDylintLibrary);
+            }
+            let segment = LintSegment::try_new(lint)
+                .map_err(|source| EquivalentError::InvalidPolicyLintName { source })?;
+            Ok(Self::Dylint(library, segment))
+        } else {
+            let raw_segment = lint
+                .strip_prefix("clippy::")
+                .ok_or(EquivalentError::ExpectedClippyLint)?;
+            let segment = LintSegment::try_new(raw_segment.to_owned())
+                .map_err(|source| EquivalentError::InvalidPolicyLintName { source })?;
+            Ok(Self::Clippy(segment))
+        }
+    }
+
+    /// Exact rustc JSON diagnostic code emitted by this lint.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow enum fields cleanly without ref patterns"
+    )]
+    fn code(&self) -> String {
+        match self {
+            Self::Clippy(segment) => format!("clippy::{}", segment.as_inner()),
+            Self::Dylint(_, segment) => segment.as_inner().to_owned(),
+        }
+    }
+
+    /// Compiled library path when backed by Dylint.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow enum fields cleanly without ref patterns"
+    )]
+    const fn dylint_library(&self) -> Option<&str> {
+        match self {
+            Self::Clippy(_) => None,
+            Self::Dylint(library, _) => Some(library.as_str()),
+        }
+    }
+
+    /// Expected non-zero process exit code when this lint rejects a mutant.
+    const fn expected_exit_code(&self) -> i32 {
+        match *self {
+            Self::Clippy(_) => CLIPPY_ERROR,
+            Self::Dylint(_, _) => DYLINT_ERROR,
+        }
+    }
+}
+
+/// A validated policy for one exact substitution against one exact source blob.
+#[derive(Eq, PartialEq)]
+struct Rule {
+    /// Runner candidate identifier.
+    id: MutantId,
+    /// Workspace-relative source path.
+    file: SourcePath,
+    /// Unfiltered Git blob ID of the entire original file.
+    source_blob: GitBlobId,
+    /// Byte offset of the original fragment.
+    start: usize,
+    /// Original fragment at the specified offset.
+    original: String,
+    /// Bytes substituted for the original fragment.
+    replacement: String,
+    /// Reviewed argument that all valid inputs have equivalent behavior.
+    justification: String,
+    /// Validated Clippy or Dylint lint specification.
+    lint: PolicyLint,
+}
+
+impl Rule {
+    /// Borrow the substitution identity fields shared with historical raw rules.
+    const fn claim(&self) -> ClaimRef<'_> {
+        ClaimRef {
+            file: &self.file,
+            id: &self.id,
+            justification: self.justification.as_str(),
+            original: self.original.as_str(),
+            replacement: self.replacement.as_str(),
+            source_blob: &self.source_blob,
+            start: self.start,
+        }
+    }
+}
+
+impl TryFrom<RawRule> for Rule {
+    type Error = EquivalentError;
+
+    fn try_from(raw: RawRule) -> Result<Self, Self::Error> {
+        let lint = PolicyLint::parse(raw.lint, raw.dylint_library)?;
+        Ok(Self {
+            id: raw.id,
+            file: raw.file,
+            source_blob: raw.source_blob,
+            start: raw.start,
+            original: raw.original,
+            replacement: raw.replacement,
+            justification: raw.justification,
+            lint,
+        })
+    }
+}
+
+/// Parse and validate every policy rule in a `.rti-equivalents.toml` document.
+fn parse_policies(document: &str) -> Result<Vec<Rule>, EquivalentError> {
+    let raw: RawPolicies = toml::from_str(document)?;
+    raw.equivalent.into_iter().map(Rule::try_from).collect()
 }
 
 /// Identify the literal bytes using the repository’s Git object format.
@@ -323,12 +494,9 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>, EquivalentError
     if !root.join(CONFIG).try_exists()? {
         return Ok(None);
     }
-    let config: Policies = toml::from_str(&fs::read_to_string(root.join(CONFIG))?)?;
+    let rules = parse_policies(&fs::read_to_string(root.join(CONFIG))?)?;
     let candidate = &item.candidate;
-    let mut matching = config
-        .equivalent
-        .into_iter()
-        .filter(|rule| rule.id == candidate.id);
+    let mut matching = rules.into_iter().filter(|rule| rule.id == candidate.id);
     let Some(rule) = matching.next() else {
         return Ok(None);
     };
@@ -360,24 +528,25 @@ struct Invocation {
 }
 
 /// Build the same Cargo command for the original and mutated target.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow PolicyLint fields cleanly without ref patterns"
+)]
 fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation, EquivalentError> {
-    let (mut args, name) = if let Some(lib) = rule.dylint_library.as_deref() {
-        (vec!["dylint", "--lib-path", lib, "--"], rule.lint.as_str())
-    } else {
-        (
-            vec!["clippy"],
-            rule.lint
-                .strip_prefix("clippy::")
-                .ok_or(EquivalentError::ExpectedClippyLint)?,
-        )
+    let mut args = match &rule.lint {
+        PolicyLint::Dylint(library, _) => vec![
+            String::from("dylint"),
+            String::from("--lib-path"),
+            library.clone(),
+            String::from("--"),
+        ],
+        PolicyLint::Clippy(_) => vec![String::from("clippy")],
     };
-    let _segment = LintSegment::try_new(name.to_owned())
-        .map_err(|source| EquivalentError::InvalidPolicyLintName { source })?;
     args.extend([
-        "--locked",
-        "--message-format=json",
-        "-p",
-        &item.candidate.package,
+        String::from("--locked"),
+        String::from("--message-format=json"),
+        String::from("-p"),
+        item.candidate.package.clone(),
     ]);
     match item.target_kind {
         TargetKind::Lib
@@ -385,23 +554,34 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation, EquivalentErr
         | TargetKind::Rlib
         | TargetKind::Staticlib
         | TargetKind::Cdylib
-        | TargetKind::Dylib => args.push("--lib"),
-        TargetKind::Bin => args.extend(["--bin", &item.target_name]),
+        | TargetKind::Dylib => args.push(String::from("--lib")),
+        TargetKind::Bin => args.extend([String::from("--bin"), item.target_name.clone()]),
     }
-    let dylint_flags = if rule.dylint_library.is_some() {
-        use std::env;
+    let dylint_flags = match &rule.lint {
+        PolicyLint::Dylint(_, segment) => {
+            use std::env;
 
-        let configured = env::var_os("DYLINT_RUSTFLAGS").unwrap_or_default();
-        let flags = configured
-            .to_str()
-            .ok_or(EquivalentError::DylintRustflagsNotUtf8)?;
-        Some(format!("{flags} -D {name} {DIAGNOSTIC_PATHS}"))
-    } else {
-        args.extend(["--", "-D", &rule.lint, DIAGNOSTIC_PATHS]);
-        None
+            let configured = env::var_os("DYLINT_RUSTFLAGS").unwrap_or_default();
+            let flags = configured
+                .to_str()
+                .ok_or(EquivalentError::DylintRustflagsNotUtf8)?;
+            Some(format!(
+                "{flags} -D {} {DIAGNOSTIC_PATHS}",
+                segment.as_inner()
+            ))
+        }
+        PolicyLint::Clippy(_) => {
+            args.extend([
+                String::from("--"),
+                String::from("-D"),
+                rule.lint.code(),
+                String::from(DIAGNOSTIC_PATHS),
+            ]);
+            None
+        }
     };
     Ok(Invocation {
-        arguments: args.into_iter().map(str::to_owned).collect(),
+        arguments: args,
         dylint_flags,
     })
 }
@@ -415,8 +595,8 @@ fn configuration(root: &Path, rule: &Rule, command: &Invocation) -> Result<Value
     let mut evidence = json!({
         "policy_blob": blob(root, Path::new(CONFIG))?,
         "dylint_library_blob": rule
-            .dylint_library
-            .as_deref()
+            .lint
+            .dylint_library()
             .map(|path| blob(root, Path::new(path)))
             .transpose()?,
         "cargo_arguments": command.arguments
@@ -525,11 +705,12 @@ pub fn baseline(
     let config = configuration(root, &rule, &args)?;
     let stem = format!("{}.policy-original", rule.id);
     let checked = run(root, cargo, output, &stem, &args)?;
+    let lint_code = rule.lint.code();
     if checked.code != SUCCESS
         || checked.records.iter().any(|record| {
             diagnostic(record)
                 || (record["reason"] == "compiler-message"
-                    && record["message"]["code"]["code"] == rule.lint)
+                    && record["message"]["code"]["code"] == lint_code)
         })
     {
         return Err(EquivalentError::OriginalLintFailed { id: rule.id });
@@ -678,17 +859,14 @@ pub fn check(
         }
         return Ok(None);
     }
-    let expected_code = if rule.dylint_library.is_some() {
-        DYLINT_ERROR
-    } else {
-        CLIPPY_ERROR
-    };
+    let expected_code = rule.lint.expected_exit_code();
     if checked.code != expected_code {
         return Err(EquivalentError::UnexpectedLintExit { code: checked.code });
     }
     if errors.is_empty() {
         return Err(EquivalentError::LintFailedWithoutError);
     }
+    let lint_code = rule.lint.code();
     for record in &errors {
         let manifest = record["manifest_path"]
             .as_str()
@@ -696,7 +874,7 @@ pub fn check(
             .ok_or(EquivalentError::InvalidLintManifest)?;
         if !(record["package_id"] == baseline["package_id"]
             && selected_target(record, item)
-            && record["message"]["code"]["code"] == rule.lint
+            && record["message"]["code"]["code"] == lint_code
             && record["message"]["spans"].as_array().is_some_and(|spans| {
                 spans
                     .iter()
@@ -707,7 +885,7 @@ pub fn check(
         }
     }
     Ok(Some(
-        json!({"id":id,"lint":rule.lint,"justification":rule.justification, "source_blob":rule.source_blob,
+        json!({"id":id,"lint":lint_code,"justification":rule.justification, "source_blob":rule.source_blob,
         "baseline":baseline, "diagnostics":errors, "exit":checked.code}),
     ))
 }
@@ -762,6 +940,74 @@ pub fn changed_at(
     })
 }
 
+/// Parse historical `before` entries without rejecting malformed lint names being fixed or removed.
+fn raw_policy_entries(text: Option<&str>) -> Result<BTreeMap<MutantId, RawRule>, EquivalentError> {
+    let mut rules = BTreeMap::new();
+    if let Some(document) = text {
+        for rule in toml::from_str::<RawPolicies>(document)?.equivalent {
+            let id = rule.id.clone();
+            if rules.insert(id, rule).is_some() {
+                return Err(EquivalentError::DuplicatePolicyId);
+            }
+        }
+    }
+    Ok(rules)
+}
+
+/// Parse and strictly validate active `after` entries, rejecting duplicate IDs and malformed lint rules.
+fn active_policy_entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>, EquivalentError> {
+    let mut rules = BTreeMap::new();
+    if let Some(document) = text {
+        for rule in parse_policies(document)? {
+            let id = rule.id.clone();
+            if rules.insert(id, rule).is_some() {
+                return Err(EquivalentError::DuplicatePolicyId);
+            }
+        }
+    }
+    Ok(rules)
+}
+
+/// Bind a policy claim to its unique live substitution and verify its source blob and justification.
+fn bind_policy_claim(
+    claim: &ClaimRef<'_>,
+    inventory: &[super::mutation::Candidate],
+    matches_source: &impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
+) -> Result<super::mutation::Candidate, EquivalentError> {
+    let mut matches = inventory.iter().filter(|entry| &entry.id == claim.id);
+    let entry = matches
+        .next()
+        .ok_or_else(|| EquivalentError::ReviewedMutantAbsent {
+            id: claim.id.clone(),
+        })?;
+    if matches.next().is_some() {
+        return Err(EquivalentError::AmbiguousReviewedMutant {
+            id: claim.id.clone(),
+        });
+    }
+    entry.validate()?;
+    if !(&entry.file == claim.file
+        && entry.start == claim.start
+        && entry.original == claim.original
+        && entry.replacement == claim.replacement)
+    {
+        return Err(EquivalentError::ReviewedSubstitutionMismatch {
+            id: claim.id.clone(),
+        });
+    }
+    if !matches_source(entry, claim.source_blob)? {
+        return Err(EquivalentError::StaleSourceBlob {
+            id: claim.id.clone(),
+        });
+    }
+    if claim.justification.trim().is_empty() {
+        return Err(EquivalentError::MissingJustification {
+            id: claim.id.clone(),
+        });
+    }
+    Ok(entry.clone())
+}
+
 /// Join both ends of every changed claim using the caller's source of Git identities.
 fn replay(
     before: Option<&str>,
@@ -770,83 +1016,27 @@ fn replay(
     inventory: &[super::mutation::Candidate],
     matches_source: impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
 ) -> Result<Vec<PolicyCase>, EquivalentError> {
-    use super::mutation::Candidate;
-
-    /// Reject duplicate identifiers before comparing the two sets of reviewed claims.
-    fn entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>, EquivalentError> {
-        let mut rules = BTreeMap::new();
-        if let Some(document) = text {
-            for rule in toml::from_str::<Policies>(document)?.equivalent {
-                let id = rule.id.clone();
-                if rules.insert(id, rule).is_some() {
-                    return Err(EquivalentError::DuplicatePolicyId);
-                }
-            }
-        }
-        Ok(rules)
-    }
-
-    /// A stale or reused ID must never silently retarget an old review decision.
-    fn bind(
-        rule: &Rule,
-        inventory: &[Candidate],
-        matches_source: &impl Fn(&Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
-    ) -> Result<Candidate, EquivalentError> {
-        let mut matches = inventory.iter().filter(|entry| entry.id == rule.id);
-        let entry = matches
-            .next()
-            .ok_or_else(|| EquivalentError::ReviewedMutantAbsent {
-                id: rule.id.clone(),
-            })?;
-        if matches.next().is_some() {
-            return Err(EquivalentError::AmbiguousReviewedMutant {
-                id: rule.id.clone(),
-            });
-        }
-        entry.validate()?;
-        if !(entry.file == rule.file
-            && entry.start == rule.start
-            && entry.original == rule.original
-            && entry.replacement == rule.replacement)
-        {
-            return Err(EquivalentError::ReviewedSubstitutionMismatch {
-                id: rule.id.clone(),
-            });
-        }
-        if !matches_source(entry, &rule.source_blob)? {
-            return Err(EquivalentError::StaleSourceBlob {
-                id: rule.id.clone(),
-            });
-        }
-        if rule.justification.trim().is_empty() {
-            return Err(EquivalentError::MissingJustification {
-                id: rule.id.clone(),
-            });
-        }
-        Ok(entry.clone())
-    }
-
     if after != working {
         return Err(EquivalentError::WorkingPolicyDiffers);
     }
-    let mut old = entries(before)?;
+    let mut old = raw_policy_entries(before)?;
     let mut cases = Vec::new();
-    for (id, rule) in entries(after)? {
+    for (id, rule) in active_policy_entries(after)? {
         if let Some(prior) = old.remove(&id) {
-            if prior == rule {
+            if prior.matches_rule(&rule) {
                 continue;
             }
             // A changed rationale/tool must still address the exact substitution reviewed previously.
-            bind(&prior, inventory, &matches_source)?;
+            bind_policy_claim(&prior.claim(), inventory, &matches_source)?;
         }
         cases.push(PolicyCase {
-            candidate: bind(&rule, inventory, &matches_source)?,
+            candidate: bind_policy_claim(&rule.claim(), inventory, &matches_source)?,
             expects_lint: true,
         });
     }
     for rule in old.into_values() {
         cases.push(PolicyCase {
-            candidate: bind(&rule, inventory, &matches_source)?,
+            candidate: bind_policy_claim(&rule.claim(), inventory, &matches_source)?,
             expects_lint: false,
         });
     }
