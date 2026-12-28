@@ -1,6 +1,6 @@
 //! Resolve separately stored test modules through the owning production file.
 
-use super::index::Index;
+use super::{SelectionError, index::Index};
 use crate::{
     foundation::is_verus_wrapper,
     parser::parse_file,
@@ -18,21 +18,18 @@ pub(super) fn parse(
     owner: &ModuleFile,
     root: &Path,
     wanted: &Path,
-    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized),
-) -> Result<Index, String> {
+    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized),
+) -> Result<Index, SelectionError> {
     use core::str::from_utf8;
-    let file = owner
-        .file()
-        .strip_prefix(root)
-        .map_err(|error| error.to_string())?;
+    let file = owner.file().strip_prefix(root)?;
     let requested_exists = read(wanted)?.is_some();
     let code = read(file)?.unwrap_or_default();
-    let source = from_utf8(&code).map_err(|error| format!("{}: {error}", file.display()))?;
-    let mut syntax = parse_file(source).map_err(|error| error.to_string())?;
-    let directory = owner
-        .directory()
-        .strip_prefix(root)
-        .map_err(|error| error.to_string())?;
+    let source = from_utf8(&code).map_err(|source| SelectionError::Utf8AtPath {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    let mut syntax = parse_file(source)?;
+    let directory = owner.directory().strip_prefix(root)?;
     let attribute_base = file.parent().unwrap_or_else(|| Path::new(""));
     let mut found = wanted == file;
     let mut chain = vec![file.to_owned()];
@@ -47,14 +44,15 @@ pub(super) fn parse(
         read,
     )?;
     if requested_exists && !found {
-        return Err(format!(
-            "{} is outside the declared test modules of {}",
-            wanted.display(),
-            file.display()
-        ));
+        return Err(SelectionError::OutsideDeclaredTestModules {
+            owner: file.to_path_buf(),
+            wanted: wanted.to_path_buf(),
+        });
     }
-    Index::from_source(owner.module(), source, syntax)
-        .map_err(|error| format!("{}: {error}", file.display()))
+    Index::from_source(owner.module(), source, syntax).map_err(|err| SelectionError::FileContext {
+        path: file.to_path_buf(),
+        source: Box::new(err),
+    })
 }
 
 /// Read the captured working bytes and rooted regular files for a policy edit.
@@ -63,29 +61,38 @@ pub(super) fn working_file(
     supplied: &Path,
     source: &str,
     requested: &Path,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, SelectionError> {
     use std::io::ErrorKind;
     if supplied == requested {
         return Ok(Some(source.as_bytes().to_vec()));
     }
     let path: PathBuf = root.join(requested);
     if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(format!("{} is not a regular source path", path.display()));
+        return Err(SelectionError::NonRegularSourcePath { path });
     }
     match path.canonicalize() {
-        Ok(real) if real == path => fs::read(real).map(Some).map_err(|error| error.to_string()),
-        Ok(_) => Err(format!("{} is not a regular source path", path.display())),
+        Ok(real) if real == path => Ok(Some(fs::read(real)?)),
+        Ok(_) => Err(SelectionError::NonRegularSourcePath { path }),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+        Err(error) => Err(SelectionError::IoAtPath {
+            path,
+            source: error,
+        }),
     }
 }
 
 /// Resolve a relative explicit `#[path = "..."]` inside the captured repository.
-fn relative_custom_path(attribute_base: &Path, name: &str, path: &str) -> Result<PathBuf, String> {
+fn relative_custom_path(
+    attribute_base: &Path,
+    name: &str,
+    path: &str,
+) -> Result<PathBuf, SelectionError> {
     if Path::new(path).is_absolute() {
-        return Err(format!("absolute module path on {name} is unsupported"));
+        return Err(SelectionError::AbsoluteModulePath {
+            name: name.to_owned(),
+        });
     }
-    resolve_module_path(attribute_base, path).map_err(|error| error.to_string())
+    Ok(resolve_module_path(attribute_base, path)?)
 }
 
 /// Load an out-of-line test module file along with its child and attribute directories.
@@ -98,15 +105,12 @@ fn external_test_file(
     attribute_base: &Path,
     name: &str,
     custom: Option<&str>,
-    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized),
-) -> Result<(PathBuf, Vec<u8>, PathBuf, PathBuf), String> {
+    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized),
+) -> Result<(PathBuf, Vec<u8>, PathBuf, PathBuf), SelectionError> {
     if let Some(path) = custom {
         let route = relative_custom_path(attribute_base, name, path)?;
-        let bytes = read(&route)?.ok_or_else(|| {
-            format!(
-                "expected one source file for external test module {}",
-                route.display()
-            )
+        let bytes = read(&route)?.ok_or_else(|| SelectionError::ExpectedOneExternalTestFile {
+            path: route.clone(),
         })?;
         let base = route.parent().map_or_else(PathBuf::new, Path::to_path_buf);
         return Ok((route, bytes, base.clone(), base));
@@ -117,10 +121,7 @@ fn external_test_file(
         (Some(bytes), None) => (flat, bytes),
         (None, Some(bytes)) => (nested, bytes),
         _ => {
-            return Err(format!(
-                "expected one source file for external test module {}",
-                child.display()
-            ));
+            return Err(SelectionError::ExpectedOneExternalTestFile { path: child });
         }
     };
     let attr_base = file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
@@ -140,15 +141,15 @@ fn expand(
     wanted: &Path,
     found: &mut bool,
     chain: &mut Vec<PathBuf>,
-    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized),
-) -> Result<(), String> {
+    read: &(impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized),
+) -> Result<(), SelectionError> {
     use core::str::from_utf8;
     use verus_syn::ext::IdentExt as _;
     for item in items {
         if let Item::Macro(mac) = item {
             if is_verus_wrapper(mac) {
                 let mut file = verus_syn::parse2::<verus_syn::File>(mac.mac.tokens.clone())
-                    .map_err(|error| format!("Verus macro parse failed: {error}"))?;
+                    .map_err(SelectionError::VerusMacroParse)?;
                 expand(
                     &mut file.items,
                     directory,
@@ -170,8 +171,7 @@ fn expand(
         if !test && module.content.is_none() {
             continue;
         }
-        let custom =
-            explicit_module_path(&module.attrs, &name).map_err(|error| error.to_string())?;
+        let custom = explicit_module_path(&module.attrs, &name)?;
         if let Some((_, body)) = &mut module.content {
             let inline_dir = match custom.as_deref() {
                 Some(path) => relative_custom_path(attribute_base, &name, path)?,
@@ -192,12 +192,17 @@ fn expand(
         let (file, bytes, next_dir, next_attr_base) =
             external_test_file(child, attribute_base, &name, custom.as_deref(), read)?;
         if chain.contains(&file) {
-            return Err(format!("recursive module includes {}", file.display()));
+            return Err(SelectionError::RecursiveModule { path: file });
         }
         *found |= file == wanted;
-        let content = from_utf8(&bytes).map_err(|error| format!("{}: {error}", file.display()))?;
-        let mut parsed =
-            parse_file(content).map_err(|error| format!("{}: {error}", file.display()))?;
+        let content = from_utf8(&bytes).map_err(|source| SelectionError::Utf8AtPath {
+            path: file.clone(),
+            source,
+        })?;
+        let mut parsed = parse_file(content).map_err(|source| SelectionError::ParseAtPath {
+            path: file.clone(),
+            source,
+        })?;
         chain.push(file);
         expand(
             &mut parsed.items,
@@ -270,10 +275,7 @@ mod test_support {
     };
     use alloc::collections::BTreeMap;
     use serde_json::json;
-    use std::{
-        io,
-        path::{Path, PathBuf},
-    };
+    use std::path::{Path, PathBuf};
 
     /// Distinguish supplied bytes, disk bytes, missing files, and symbolic links.
     pub(super) fn current_source(name: &str) {
@@ -296,39 +298,42 @@ mod test_support {
             working_file(&root, &file, "captured", Path::new("missing.rs")).expect("missing"),
             None
         );
-        assert_ne!(
+        assert!(matches!(
             working_file(&root, &file, "captured", Path::new("")).expect_err("directory read"),
-            ""
-        );
+            super::SelectionError::Io(_)
+        ));
         let beneath_file = other.join(&file);
         let error = working_file(&root, &file, "captured", &beneath_file)
             .expect_err("a regular file cannot contain a source file");
-        assert!(error.contains(beneath_file.to_string_lossy().as_ref()));
+        assert!(matches!(
+            error,
+            super::SelectionError::IoAtPath { path, source }
+                if path == root.join(&beneath_file) && !source.to_string().is_empty()
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
             let alias = Path::new("link.rs");
             symlink(root.join(other), root.join(alias)).expect("link");
-            assert!(
-                working_file(&root, &file, "captured", alias)
-                    .expect_err("symlink")
-                    .contains("regular source")
-            );
+            assert!(matches!(
+                working_file(&root, &file, "captured", alias).expect_err("symlink"),
+                super::SelectionError::NonRegularSourcePath { path } if path == root.join(alias)
+            ));
             let dangling = Path::new("dangling.rs");
             symlink("missing.rs", root.join(dangling)).expect("dangling link");
-            assert!(
-                working_file(&root, &file, "captured", dangling)
-                    .expect_err("dangling symlink")
-                    .contains("regular source")
-            );
+            assert!(matches!(
+                working_file(&root, &file, "captured", dangling).expect_err("dangling symlink"),
+                super::SelectionError::NonRegularSourcePath { path } if path == root.join(dangling)
+            ));
             fs::create_dir_all(root.join("real_sub")).expect("real subdir");
             fs::write(root.join("real_sub/mod.rs"), "sub").expect("real subdir mod");
             symlink("real_sub", root.join("sub_link")).expect("symlinked subdir");
-            assert!(
+            assert!(matches!(
                 working_file(&root, &file, "captured", Path::new("sub_link/mod.rs"))
-                    .expect_err("file inside symlinked directory")
-                    .contains("regular source")
-            );
+                    .expect_err("file inside symlinked directory"),
+                super::SelectionError::NonRegularSourcePath { path }
+                    if path == root.join("sub_link/mod.rs")
+            ));
         }
     }
 
@@ -352,8 +357,7 @@ mod test_support {
                 .map(|source| source.as_bytes().to_vec()))
         };
         let targets = source_targets_at(root, lib, &metadata, &|requested| {
-            read_from(&image, requested)
-                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            read_from(&image, requested).map_err(WorkspaceError::source_read)
         })
         .expect("captured library target");
         let owner = targets.first().expect("one owner").source();
@@ -380,29 +384,30 @@ mod test_support {
                 .any(|body| body.contains("original"))
         );
         verus_image.insert(lib.to_owned(), "::vstd::prelude::verus! { fn }".into());
-        assert!(
-            snapshot(&verus_image, lib)
-                .expect_err("malformed verus block")
-                .contains("Verus macro parse failed")
-        );
+        assert!(matches!(
+            snapshot(&verus_image, lib).expect_err("malformed verus block"),
+            super::SelectionError::VerusMacroParse(_)
+        ));
         image.insert(suite.clone(), "#[test] fn historical(){}".into());
         let old = snapshot(&image, &suite).expect("historical image");
         assert!(old.suites.values().any(|body| body.contains("historical")));
         assert!(old.suites.values().all(|body| !body.contains("original")));
         image.insert(PathBuf::from("outside.rs"), String::new());
-        assert!(
-            snapshot(&image, Path::new("outside.rs"))
-                .expect_err("outside")
-                .contains("outside")
-        );
+        assert!(matches!(
+            snapshot(&image, Path::new("outside.rs")).expect_err("outside"),
+            super::SelectionError::OutsideDeclaredTestModules {
+                owner: found_owner,
+                wanted,
+            } if found_owner == lib && wanted == Path::new("outside.rs")
+        ));
         reject_invalid_path_attributes(root, lib, owner, &image);
         load_explicit_path_modules(name, root, lib, &metadata, owner);
         image.insert(PathBuf::from("tests/mod.rs"), String::new());
-        assert!(
-            snapshot(&image, lib)
-                .expect_err("ambiguous modules")
-                .contains("expected one source")
-        );
+        assert!(matches!(
+            snapshot(&image, lib).expect_err("ambiguous modules"),
+            super::SelectionError::ExpectedOneExternalTestFile { path }
+                if path == Path::new("tests")
+        ));
     }
 
     /// Reject conditional and absolute `#[path]` attributes on external and inline test modules.
@@ -421,32 +426,39 @@ mod test_support {
                 .get(requested)
                 .map(|source| source.as_bytes().to_vec()))
         };
-        for (source, expected) in [
-            (
-                "#[cfg_attr(test,path=\"alias.rs\")] #[cfg(test)] mod tests;",
-                "conditional module path",
-            ),
-            (
-                "#[cfg_attr(test,path=\"alias.rs\")] mod inline { #[cfg(test)] mod tests; }",
-                "conditional module path",
-            ),
-            (
-                "#[path=\"/abs.rs\"] #[cfg(test)] mod tests;",
-                "absolute module path",
-            ),
-            (
-                "#[path=\"/abs\"] mod inline { #[cfg(test)] mod tests; }",
-                "absolute module path",
-            ),
+        for source in [
+            "#[cfg_attr(test,path=\"alias.rs\")] #[cfg(test)] mod tests;",
+            "#[cfg_attr(test,path=\"alias.rs\")] mod inline { #[cfg(test)] mod tests; }",
         ] {
             let mut custom = image.clone();
             custom.insert(lib.to_owned(), source.into());
             assert!(
-                parse(owner, root, lib, &|requested| {
-                    read_from(&custom, requested)
-                })
-                .expect_err(source)
-                .contains(expected),
+                matches!(
+                    parse(owner, root, lib, &|requested| {
+                        read_from(&custom, requested)
+                    })
+                    .expect_err(source),
+                    super::SelectionError::Workspace(WorkspaceError::ConditionalModulePath {
+                        name,
+                    }) if !name.is_empty()
+                ),
+                "{source}"
+            );
+        }
+        for source in [
+            "#[path=\"/abs.rs\"] #[cfg(test)] mod tests;",
+            "#[path=\"/abs\"] mod inline { #[cfg(test)] mod tests; }",
+        ] {
+            let mut custom = image.clone();
+            custom.insert(lib.to_owned(), source.into());
+            assert!(
+                matches!(
+                    parse(owner, root, lib, &|requested| {
+                        read_from(&custom, requested)
+                    })
+                    .expect_err(source),
+                    super::SelectionError::AbsoluteModulePath { name } if !name.is_empty()
+                ),
                 "{source}"
             );
         }
@@ -488,8 +500,7 @@ mod test_support {
             (nested_sub, "#[test] fn nested_helper_test() {}".into()),
         ]);
         let sibling_targets = source_targets_at(root, &nested_test, metadata, &|requested| {
-            read_from(&sibling_image, requested)
-                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            read_from(&sibling_image, requested).map_err(WorkspaceError::source_read)
         })
         .expect("target for explicit #[path] test file");
         let sibling_owner = sibling_targets
@@ -509,24 +520,26 @@ mod test_support {
                 .any(|body| body.contains(&format!("checks_{name}")))
         );
         sibling_image.remove(&nested_test);
-        assert!(
+        assert!(matches!(
             parse(sibling_owner, root, &nested_owner, &|requested| {
                 read_from(&sibling_image, requested)
             })
-            .expect_err("missing explicit test file")
-            .contains("expected one source")
-        );
+            .expect_err("missing explicit test file"),
+            super::SelectionError::ExpectedOneExternalTestFile { path }
+                if path == Path::new("client/generate_test.rs")
+        ));
         sibling_image.insert(
             nested_test,
             "#[path = \"generate_test.rs\"] mod loop_back;".into(),
         );
-        assert!(
+        assert!(matches!(
             parse(sibling_owner, root, &nested_owner, &|requested| {
                 read_from(&sibling_image, requested)
             })
-            .expect_err("recursive explicit test module")
-            .contains("recursive module")
-        );
+            .expect_err("recursive explicit test module"),
+            super::SelectionError::RecursiveModule { path }
+                if path == Path::new("client/generate_test.rs")
+        ));
         let inline_test = PathBuf::from("custom/tests.rs");
         let inline_image = BTreeMap::from([
             (
