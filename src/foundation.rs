@@ -1539,7 +1539,10 @@ fn extends_private_imports(original: &File, revised: &File) -> bool {
 fn require_parent_names(before: Option<&str>, after: Option<&str>) -> Result<(), String> {
     if let (Some(left), Some(right)) = (before, after) {
         use crate::parser::parse_file;
-        let names = introduced_nominal_syntax(parse_file(left)?, parse_file(right)?)?;
+        let names = introduced_nominal_syntax(
+            parse_file(left).map_err(|error| error.to_string())?,
+            parse_file(right).map_err(|error| error.to_string())?,
+        )?;
         if !names.is_empty() {
             return Err(format!(
                 "new nominal declarations {names:?} require parent name-resolution evidence"
@@ -1622,8 +1625,8 @@ pub(crate) fn classify_source(
     verified: bool,
 ) -> Result<bool, String> {
     use crate::parser::parse_file;
-    let old = parse_file(before.unwrap_or_default())?;
-    let new = parse_file(after.unwrap_or_default())?;
+    let old = parse_file(before.unwrap_or_default()).map_err(|error| error.to_string())?;
+    let new = parse_file(after.unwrap_or_default()).map_err(|error| error.to_string())?;
     let attributes = |file: &File| {
         file.attrs
             .iter()

@@ -28,7 +28,7 @@ pub(super) fn parse(
     let requested_exists = read(wanted)?.is_some();
     let code = read(file)?.unwrap_or_default();
     let source = from_utf8(&code).map_err(|error| format!("{}: {error}", file.display()))?;
-    let mut syntax = parse_file(source)?;
+    let mut syntax = parse_file(source).map_err(|error| error.to_string())?;
     let directory = owner
         .directory()
         .strip_prefix(root)

@@ -134,7 +134,7 @@ impl VerusVisitMut for RestoreKeywords {
     clippy::redundant_pub_crate,
     reason = "the parser is shared within this crate only"
 )]
-pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, String> {
+pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, ParseError> {
     use crate::foundation::bind_verus_wrappers;
     let source_error = match verus_syn::parse_file(source) {
         Ok(mut file) => {
@@ -143,16 +143,15 @@ pub(crate) fn parse_file(source: &str) -> Result<verus_syn::File, String> {
         }
         Err(error) => error,
     };
-    let mut plain = syn::parse_file(source).map_err(|ordinary_error| {
-        format!(
-            "source parse failed at {}:{}: {source_error}; ordinary Rust: {ordinary_error}",
-            source_error.span().start().line,
-            source_error.span().start().column
-        )
+    let mut plain = syn::parse_file(source).map_err(|ordinary| ParseError::Syntax {
+        column: source_error.span().start().column,
+        line: source_error.span().start().line,
+        ordinary,
+        verus: source_error,
     })?;
     EscapeKeywords.visit_file_mut(&mut plain);
-    let mut parsed: verus_syn::File = verus_syn::parse2(plain.to_token_stream())
-        .map_err(|error| format!("ordinary Rust conversion failed: {error}"))?;
+    let mut parsed: verus_syn::File =
+        verus_syn::parse2(plain.to_token_stream()).map_err(ParseError::Conversion)?;
     parsed.shebang = plain.shebang;
     VerusVisitMut::visit_file_mut(&mut RestoreKeywords, &mut parsed);
     bind_verus_wrappers(&mut parsed.items);
@@ -263,9 +262,37 @@ mod tests {
     }
 
     mod parse_file {
+        use super::super::{ParseError, parse_file};
+
         #[test]
         fn preserves_ordinary_and_explicit_raw_spelling() {
             super::super::test_support::preserves_spelling("read");
+        }
+
+        #[test]
+        fn reports_structured_syntax_error_with_location() {
+            let error = parse_file("fn broken(").err();
+            let text = error.as_ref().map(ToString::to_string);
+            let details = match error {
+                Some(ParseError::Syntax {
+                    column,
+                    line,
+                    ordinary,
+                    verus,
+                }) => Some((line, column, verus.to_string(), ordinary.to_string())),
+                Some(ParseError::Conversion(_)) | None => None,
+            };
+            assert!(details.is_some());
+            if let Some((line, column, verus, ordinary)) = details {
+                assert_eq!(line, 1);
+                assert!(column > 0);
+                assert_ne!(verus, "");
+                assert_ne!(ordinary, "");
+            }
+            if let Some(rendered) = text {
+                assert!(rendered.starts_with("source parse failed at 1:"));
+                assert!(rendered.contains(" (ordinary Rust: "));
+            }
         }
     }
 }
@@ -301,11 +328,29 @@ mod proptests {
     }
 
     mod parse_file {
+        use super::super::{ParseError, parse_file};
+
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases())]
             #[test]
             fn preserves_spelling_inside_each_generated_owner(name in "read_[a-z]{1,8}") {
                 super::super::test_support::preserves_spelling(&name);
+                let broken = format!("fn {name}(");
+                let syntax_ok = match parse_file(&broken) {
+                    Ok(_) | Err(ParseError::Conversion(_)) => false,
+                    Err(ParseError::Syntax {
+                        column,
+                        line,
+                        ordinary,
+                        verus,
+                    }) => {
+                        line == 1
+                            && column > 0
+                            && !ordinary.to_string().is_empty()
+                            && !verus.to_string().is_empty()
+                    }
+                };
+                proptest::prop_assert!(syntax_ok);
             }
         }
     }

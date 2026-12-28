@@ -274,13 +274,19 @@ where
 /// Require the same scoped nominal bindings in the selected and working file.
 pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, String> {
     use crate::{foundation::nominal_bindings, parser::parse_file};
-    Ok(nominal_bindings(parse_file(selected)?)? == nominal_bindings(parse_file(working)?)?)
+    Ok(
+        nominal_bindings(parse_file(selected).map_err(|error| error.to_string())?)?
+            == nominal_bindings(parse_file(working).map_err(|error| error.to_string())?)?,
+    )
 }
 
 /// Compare nominal declarations using the same Rust/Verus parser as executable selection.
 pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<String>, String> {
     use crate::{foundation::introduced_nominal_syntax, parser::parse_file};
-    introduced_nominal_syntax(parse_file(before)?, parse_file(after)?)
+    introduced_nominal_syntax(
+        parse_file(before).map_err(|error| error.to_string())?,
+        parse_file(after).map_err(|error| error.to_string())?,
+    )
 }
 
 /// Collect per-target external test shorthands and canonical prefix ambiguities in `tests/unit`
