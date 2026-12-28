@@ -2700,17 +2700,44 @@ mod test_support {
                 }
             }
         }
+        clippy_provenance_errors(&root, &project);
+    }
+
+    /// Reject malformed, empty, or filename-omitting Cargo Clippy JSON artifact streams.
+    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+    fn clippy_provenance_errors(root: &Path, project: &serde_json::Value) {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{ExitStatus, Output};
         for (records, required) in [
-            (String::from("invalid"), "invalid Cargo Clippy artifact record"),
-            (serde_json::json!({"reason":"build-finished"}).to_string(), "no compiled target for this checkout"),
-            (serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":true}).to_string(), "omitted the cached filenames"),
+            (
+                String::from("invalid"),
+                "invalid Cargo Clippy artifact record",
+            ),
+            (
+                serde_json::json!({"reason":"build-finished"}).to_string(),
+                "no compiled target for this checkout",
+            ),
+            (
+                serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":true}).to_string(),
+                "omitted the cached filenames",
+            ),
         ] {
-            let result = super::verify_with(&root, Some(&project), |command| {
-                assert_ne!(command.get_args().next().and_then(|arg| arg.to_str()), Some("metadata"));
-                let clippy = command.get_args().next().is_some_and(|action| action == "clippy");
+            let result = super::verify_with(root, Some(project), |command| {
+                assert_ne!(
+                    command.get_args().next().and_then(|arg| arg.to_str()),
+                    Some("metadata")
+                );
+                let clippy = command
+                    .get_args()
+                    .next()
+                    .is_some_and(|action| action == "clippy");
                 Ok(Output {
                     status: ExitStatus::from_raw(0),
-                    stdout: if clippy { records.as_bytes().to_vec() } else { project.to_string().into_bytes() },
+                    stdout: if clippy {
+                        records.as_bytes().to_vec()
+                    } else {
+                        project.to_string().into_bytes()
+                    },
                     stderr: Vec::new(),
                 })
             });
