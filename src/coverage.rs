@@ -2736,9 +2736,52 @@ pub(crate) fn measure_spans(export: &Value, abs_file: &Path, spans: &[LineSpan])
         .collect()
 }
 
+/// Line location where all LLVM regions of a proc-macro-collapsed symbol landed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CollapsedLine {
+    /// Positive 1-based source line number.
+    Line(NonZeroUsize),
+    /// Synthetic/unmapped LLVM line `0` (always outside any 1-based [`LineSpan`]).
+    UnmappedZero,
+}
+
+impl CollapsedLine {
+    /// Decode a raw LLVM line coordinate into a typed collapsed line.
+    const fn from_raw(line: usize) -> Self {
+        match NonZeroUsize::new(line) {
+            Some(nonzero) => Self::Line(nonzero),
+            None => Self::UnmappedZero,
+        }
+    }
+
+    /// Raw numeric line coordinate reported in diagnostics (`0` for unmapped synthetic spans).
+    const fn as_usize(self) -> usize {
+        match self {
+            Self::Line(line) => line.get(),
+            Self::UnmappedZero => 0,
+        }
+    }
+
+    /// Whether this collapsed line lies within the 1-based function span `lines`.
+    const fn inside(self, lines: LineSpan) -> bool {
+        match self {
+            Self::Line(line) => lines.contains_line(line.get()),
+            Self::UnmappedZero => false,
+        }
+    }
+}
+
+/// LLVM symbol whose regions collapsed onto a single line in the target file.
+struct CollapsedSymbol {
+    /// Single line location (1-based or unmapped line `0`) where all mapped regions landed.
+    line: CollapsedLine,
+    /// Mangled or demangled LLVM function symbol name.
+    symbol: String,
+}
+
 /// Collect symbols in `abs_file` whose LLVM regions all collapsed onto a single line
 /// (typical of proc-macros that emit call-site spans instead of preserving token spans).
-fn collect_collapsed_macro_symbols(export: &Value, abs_file: &Path) -> Vec<(String, usize)> {
+fn collect_collapsed_macro_symbols(export: &Value, abs_file: &Path) -> Vec<CollapsedSymbol> {
     let target_name = abs_file.to_string_lossy();
     let Some(functions) = export
         .get("data")
@@ -2761,7 +2804,7 @@ fn collect_collapsed_macro_symbols(export: &Value, abs_file: &Path) -> Vec<(Stri
         let Some(regions) = func.get("regions").and_then(Value::as_array) else {
             continue;
         };
-        let mut single_line: Option<usize> = None;
+        let mut single_line: Option<CollapsedLine> = None;
         let mut multi_line = false;
         for region in regions {
             let Some(arr) = region.as_array() else {
@@ -2781,17 +2824,21 @@ fn collect_collapsed_macro_symbols(export: &Value, abs_file: &Path) -> Vec<(Stri
                 multi_line = true;
                 break;
             }
+            let collapsed_line = CollapsedLine::from_raw(ls);
             if let Some(prev) = single_line {
-                if prev != ls {
+                if prev != collapsed_line {
                     multi_line = true;
                     break;
                 }
             } else {
-                single_line = Some(ls);
+                single_line = Some(collapsed_line);
             }
         }
         if !multi_line && let Some(line) = single_line {
-            collapsed.push((name.to_owned(), line));
+            collapsed.push(CollapsedSymbol {
+                line,
+                symbol: name.to_owned(),
+            });
         }
     }
     collapsed
@@ -2987,7 +3034,7 @@ fn check_proc_macro_span_collapse(
     item: &TargetItem<'_>,
     lines: LineSpan,
     metric: Option<Metrics>,
-    collapsed: &[(String, usize)],
+    collapsed: &[CollapsedSymbol],
 ) -> Result<(), CoverageError> {
     let Some(measured) = metric else {
         return Ok(());
@@ -2996,15 +3043,15 @@ fn check_proc_macro_span_collapse(
         return Ok(());
     }
     if let Some(entry) = collapsed.iter().find(|entry| {
-        !lines.contains_line(entry.1) && symbol_matches_identity(&entry.0, item.identity)
+        !entry.line.inside(lines) && symbol_matches_identity(&entry.symbol, item.identity)
     }) {
         return Err(CoverageError::ProcMacroSpanCollapse {
-            collapsed_line: entry.1,
+            collapsed_line: entry.line.as_usize(),
             end_line: *lines.end(),
             file: item.file.to_path_buf(),
             identity: item.identity.to_owned(),
             start_line: *lines.start(),
-            symbol: entry.0.clone(),
+            symbol: entry.symbol.clone(),
         });
     }
     Ok(())
@@ -3017,11 +3064,11 @@ struct ClientMetrics {
     /// Property suite metrics indexed by file span slot and executed test names.
     property: (Vec<String>, Option<Vec<Metrics>>),
     /// Collapsed single-line symbols observed in the property suite LLVM export.
-    property_collapsed: Vec<(String, usize)>,
+    property_collapsed: Vec<CollapsedSymbol>,
     /// Unit suite metrics indexed by file span slot and executed test names.
     unit: (Vec<String>, Option<Vec<Metrics>>),
     /// Collapsed single-line symbols observed in the unit suite LLVM export.
-    unit_collapsed: Vec<(String, usize)>,
+    unit_collapsed: Vec<CollapsedSymbol>,
 }
 
 impl ClientMetrics {
@@ -5094,6 +5141,64 @@ mod tests {
             // A normal missed function with no collapsed match returns Ok(()).
             check_proc_macro_span_collapse(&item, target_lines, Some(missed_empty), &[])
                 .expect("normal uncovered function without collapsed symbol");
+        }
+
+        #[test]
+        #[expect(
+            clippy::default_numeric_fallback,
+            reason = "synthetic llvm-cov JSON arrays use compact untyped integer literals"
+        )]
+        fn detects_proc_macro_span_collapse_on_unmapped_line_zero() {
+            let path = Path::new("/repo/crates/symbiote-babl/src/domain.rs");
+            let line_zero_export = json!({
+                "data": [{
+                    "functions": [{
+                        "name": "_RNvMs2o_NtCsjhl7Jbf5obo_13symbiote_babl6domainNtB6_6GitOid7is_sha1",
+                        "count": 1,
+                        "filenames": ["/repo/crates/symbiote-babl/src/domain.rs"],
+                        "regions": [[0, 0, 0, 0, 1, 0, 0, 0]]
+                    }]
+                }]
+            });
+            let zero_collapsed = collect_collapsed_macro_symbols(&line_zero_export, path);
+            assert_eq!(zero_collapsed.len(), 1);
+            let empty_prefixes: Vec<String> = Vec::new();
+            let item = TargetItem {
+                external_prefixes: &empty_prefixes,
+                external_property_target: None,
+                external_unit_target: None,
+                file: Path::new("crates/symbiote-babl/src/domain.rs"),
+                identity: "domain::GitOid::is_sha1",
+                package: "symbiote-babl",
+                property_prefixes: &empty_prefixes,
+                public: true,
+                source: "pub fn is_sha1(&self) -> bool { true }",
+                span: FunctionSpan::new(0, 38).expect("valid span"),
+                target_kind: TargetKind::Lib,
+                target_name: "symbiote_babl",
+                unit_prefixes: &empty_prefixes,
+            };
+            let target_lines = LineSpan::try_new(229, 236).expect("229..=236");
+            let zero_err = check_proc_macro_span_collapse(
+                &item,
+                target_lines,
+                Some(Metrics::unobserved()),
+                &zero_collapsed,
+            )
+            .expect_err("line-0 collapsed symbol must still trigger diagnostic");
+            assert!(matches!(
+                zero_err,
+                super::super::CoverageError::ProcMacroSpanCollapse {
+                    collapsed_line: 0,
+                    end_line: 236,
+                    file,
+                    identity,
+                    start_line: 229,
+                    symbol,
+                } if file == Path::new("crates/symbiote-babl/src/domain.rs")
+                    && identity == "domain::GitOid::is_sha1"
+                    && symbol.contains("GitOid7is_sha1")
+            ));
         }
     }
 
