@@ -66,6 +66,10 @@ pub(super) fn type_rejection(
         .start
         .checked_add(candidate.replacement.len())
         .ok_or(ExecutionError::MutationEndOverflow)?;
+    let edit_range = u64::try_from(candidate.start)
+        .ok()
+        .zip(u64::try_from(end).ok())
+        .and_then(|(start, stop)| crate::EditRange::try_new(start, stop).ok());
     let mut evidence = Vec::new();
     let mut owner = None;
     for record in records {
@@ -122,18 +126,15 @@ pub(super) fn type_rejection(
                             .get("file_name")
                             .and_then(Value::as_str)
                             .is_some_and(|path| diagnostic_file(root, &package, &file, path));
-                        let overlaps = span
-                            .get("byte_start")
-                            .and_then(Value::as_u64)
-                            .zip(span.get("byte_end").and_then(Value::as_u64))
-                            .is_some_and(|(start, stop)| {
-                                u64::try_from(candidate.start)
-                                    .ok()
-                                    .zip(u64::try_from(end).ok())
-                                    .is_some_and(|(lo, hi)| {
-                                        crate::diagnostic_overlaps(start, stop, lo, hi)
-                                    })
-                            });
+                        let overlaps = edit_range.is_some_and(|edit| {
+                            span.get("byte_start")
+                                .and_then(Value::as_u64)
+                                .zip(span.get("byte_end").and_then(Value::as_u64))
+                                .and_then(|(lo, hi)| crate::DiagnosticSpan::try_new(lo, hi).ok())
+                                .is_some_and(|diagnostic| {
+                                    crate::diagnostic_overlaps(diagnostic, edit)
+                                })
+                        });
                         span.get("is_primary").and_then(Value::as_bool) == Some(true)
                             && span.get("expansion").is_some_and(Value::is_null)
                             && site_matches

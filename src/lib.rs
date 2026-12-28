@@ -87,6 +87,46 @@ pub enum CheckEvidence {
     Suites(UnitOutcome, PropertyOutcome),
 }
 
+/// Non-empty half-open byte span (`lo < hi`) of a compiler diagnostic.
+#[verin::model]
+#[verin::check(
+    EmptyOrInverted,
+    "diagnostic span must satisfy lo < hi",
+    exec = Self::check_nonempty,
+    spec = Self::spec_nonempty
+)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "span fields stay in (lo, hi) order for derived Ord and try_new"
+)]
+pub struct DiagnosticSpan {
+    /// First byte offset reported by the diagnostic.
+    lo: u64,
+    /// Exclusive end byte offset reported by the diagnostic.
+    hi: u64,
+}
+
+/// Ordered half-open byte range (`start <= end`) of an edit or point deletion.
+#[verin::model]
+#[verin::check(
+    Inverted,
+    "edit range must satisfy start <= end",
+    exec = Self::check_ordered,
+    spec = Self::spec_ordered
+)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "range fields stay in (start, end) order for derived Ord and try_new"
+)]
+pub struct EditRange {
+    /// First byte offset of the edit or point deletion.
+    start: u64,
+    /// Exclusive end byte offset (`end == start` for a point deletion).
+    end: u64,
+}
+
 /// Half-open byte range replaced by a mutation in its source file.
 #[verin::model]
 #[verin::check(
@@ -156,6 +196,44 @@ pub struct SourceSubstitution {
 }
 
 verin::verus! {
+    impl DiagnosticSpan {
+        /// Specification predicate enforcing `lo < hi`.
+        pub open spec fn spec_nonempty(lo: u64, hi: u64) -> bool {
+            vstd::prelude::SpecOrd::spec_lt(lo, hi)
+        }
+
+        /// Enforce `lo < hi`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_nonempty(lo: &u64, hi: &u64) -> (out: bool)
+            ensures
+                out == Self::spec_nonempty(*lo, *hi),
+        {
+            *lo < *hi
+        }
+    }
+
+    impl EditRange {
+        /// Specification predicate enforcing `start <= end`.
+        pub open spec fn spec_ordered(start: u64, end: u64) -> bool {
+            vstd::prelude::SpecOrd::spec_le(start, end)
+        }
+
+        /// Enforce `start <= end`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_ordered(start: &u64, end: &u64) -> (out: bool)
+            ensures
+                out == Self::spec_ordered(*start, *end),
+        {
+            *start <= *end
+        }
+    }
+
     impl SourceSubstitution {
         /// Specification predicate enforcing `original@ != replacement@`.
         pub open spec fn spec_changed(
@@ -379,16 +457,24 @@ verin::verus! {
     }
 
     /// Match a nonempty primary diagnostic to changed bytes or to the location of a deletion.
-    pub(crate) const fn diagnostic_overlaps(lo: u64, hi: u64, start: u64, end: u64) -> (matches: bool)
+    pub(crate) const fn diagnostic_overlaps(
+        diagnostic: DiagnosticSpan,
+        edit: EditRange,
+    ) -> (matches: bool)
         ensures
-            matches == (vstd::prelude::SpecOrd::spec_lt(lo, hi) && if start == end {
-                vstd::prelude::SpecOrd::spec_le(lo, start) && vstd::prelude::SpecOrd::spec_lt(start, hi)
+            matches == if edit.spec_start() == edit.spec_end() {
+                vstd::prelude::SpecOrd::spec_le(diagnostic.spec_lo(), edit.spec_start())
+                    && vstd::prelude::SpecOrd::spec_lt(edit.spec_start(), diagnostic.spec_hi())
             } else {
-                vstd::prelude::SpecOrd::spec_lt(start, end) && vstd::prelude::SpecOrd::spec_lt(lo, end)
-                    && vstd::prelude::SpecOrd::spec_lt(start, hi)
-            }),
+                vstd::prelude::SpecOrd::spec_lt(diagnostic.spec_lo(), edit.spec_end())
+                    && vstd::prelude::SpecOrd::spec_lt(edit.spec_start(), diagnostic.spec_hi())
+            },
     {
-        start <= end && lo < hi && start < hi && (lo < end || lo == start)
+        let lo = *diagnostic.lo();
+        let hi = *diagnostic.hi();
+        let start = *edit.start();
+        let end = *edit.end();
+        start < hi && (lo < end || lo == start)
     }
 
     /// Whether a nonempty mutation span fits entirely within a function.
@@ -466,6 +552,55 @@ mod format_error_chain_fixture {
 
 #[cfg(test)]
 mod tests {
+    mod diagnostic_overlaps {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test spans satisfy ordering bounds"
+        )]
+        use super::super::{
+            DiagnosticSpan, DiagnosticSpanError, EditRange, EditRangeError, diagnostic_overlaps,
+        };
+
+        #[test]
+        fn rejects_invalid_spans_and_matches_overlap_and_point_deletion() {
+            assert_eq!(
+                DiagnosticSpan::try_new(5, 5),
+                Err(DiagnosticSpanError::EmptyOrInverted)
+            );
+            assert_eq!(
+                DiagnosticSpan::try_new(6, 5),
+                Err(DiagnosticSpanError::EmptyOrInverted)
+            );
+            assert_eq!(EditRange::try_new(6, 5), Err(EditRangeError::Inverted));
+
+            let diag = DiagnosticSpan::try_new(8, 10).expect("8 < 10");
+            assert!(diagnostic_overlaps(
+                diag,
+                EditRange::try_new(8, 8).expect("point deletion")
+            ));
+            assert!(diagnostic_overlaps(
+                diag,
+                EditRange::try_new(9, 9).expect("interior deletion")
+            ));
+            assert!(!diagnostic_overlaps(
+                diag,
+                EditRange::try_new(10, 10).expect("past-end deletion")
+            ));
+            assert!(!diagnostic_overlaps(
+                diag,
+                EditRange::try_new(6, 8).expect("adjacent left")
+            ));
+            assert!(!diagnostic_overlaps(
+                diag,
+                EditRange::try_new(10, 12).expect("adjacent right")
+            ));
+            assert!(diagnostic_overlaps(
+                diag,
+                EditRange::try_new(7, 9).expect("overlapping")
+            ));
+        }
+    }
+
     mod format_error_chain {
         use super::super::format_error_chain;
         use super::super::format_error_chain_fixture::build_chain;
