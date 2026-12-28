@@ -42,7 +42,6 @@ pub use graph::{Target, TargetKind, source_targets_at};
 
 /// Failure resolving Cargo workspace targets or Rust module graphs.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 #[expect(
     clippy::module_name_repetitions,
     reason = "WorkspaceError is the public module error type"

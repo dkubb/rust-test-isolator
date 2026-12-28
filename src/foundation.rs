@@ -42,7 +42,6 @@ enum BareVerusImport {
 
 /// Failure classifying declarations or running project qualification checks.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 #[expect(
     clippy::module_name_repetitions,
     reason = "FoundationError is the public module error type"

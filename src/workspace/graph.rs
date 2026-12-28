@@ -139,7 +139,6 @@ pub enum TargetKind {
 
 /// A Cargo target that includes the source file, with its crate-relative module path.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[non_exhaustive]
 #[expect(
     clippy::arbitrary_source_item_ordering,
     reason = "preserve derived ordering of existing Target fields"

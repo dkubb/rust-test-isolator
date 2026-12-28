@@ -46,7 +46,6 @@ use index::{Definition, Index};
 
 /// Failure selecting changed production functions or attributing test modules.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 #[expect(
     clippy::module_name_repetitions,
     reason = "SelectionError is the public module error type"
@@ -344,7 +343,6 @@ impl SelectionError {
 
 /// An executable declaration anchored in the working source under test.
 #[derive(Debug, Eq, PartialEq)]
-#[non_exhaustive]
 pub struct Function {
     /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
     pub external_prefixes: Vec<String>,
@@ -387,7 +385,6 @@ pub(crate) type ExternalShorthandTable =
 
 /// Scope selected by this file comparison.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Selection {
     /// Whether the selection is nonempty and covers every postimage and working executable.
     pub all_functions_selected: bool,
