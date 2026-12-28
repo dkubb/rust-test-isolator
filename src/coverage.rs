@@ -865,7 +865,7 @@ fn validate_local_artifacts(
     let canonical_checkout = root.canonicalize()?;
     let git_dir = canonical_checkout.join(".git");
     let canonical_target = effective_target.canonicalize()?;
-    let locals = artifacts::local_artifacts(root, records).map_err(anyhow::Error::msg)?;
+    let locals = artifacts::local_artifacts(root, records)?;
     if locals.iter().any(|local| local.depfile_missing) {
         let mut stale = Vec::new();
         for local in &locals {
@@ -875,11 +875,9 @@ fn validate_local_artifacts(
         }
         return Ok((Vec::new(), stale));
     }
-    validate_cached_targets(root, records).map_err(anyhow::Error::msg)?;
-    let allowed_out_dirs = artifacts::build_script_out_dirs(root, effective_target, records)
-        .map_err(anyhow::Error::msg)?;
-    let rerun_inputs = artifacts::build_script_rerun_inputs(root, effective_target, records)
-        .map_err(anyhow::Error::msg)?;
+    validate_cached_targets(root, records)?;
+    let allowed_out_dirs = artifacts::build_script_out_dirs(root, effective_target, records)?;
+    let rerun_inputs = artifacts::build_script_rerun_inputs(root, effective_target, records)?;
     let extra_rerun_blobs = collect_rerun_blobs(
         checkout,
         &canonical_checkout,

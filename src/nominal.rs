@@ -587,7 +587,7 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
     let records: Vec<Value> = serde_json::Deserializer::from_slice(&raw)
         .into_iter()
         .collect::<Result<_, _>>()?;
-    validate_cached_targets(checkout.root(), &records).map_err(anyhow::Error::msg)?;
+    validate_cached_targets(checkout.root(), &records)?;
     let mut executables = records.iter().filter_map(|row| {
         if row.get("reason")?.as_str()? != "compiler-artifact" {
             return None;
