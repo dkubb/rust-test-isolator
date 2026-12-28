@@ -13,6 +13,8 @@ pub mod equivalent;
 mod events;
 pub mod execution;
 pub mod foundation;
+#[cfg(test)]
+mod hygiene;
 pub mod mutation;
 pub mod nominal;
 mod parser;
