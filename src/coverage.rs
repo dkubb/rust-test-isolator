@@ -518,47 +518,214 @@ struct InstrumentedBinary {
     path: PathBuf,
 }
 
+/// Function-entry coverage outcome for one selected function span.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "exposed within the crate for unit and property verification"
+)]
+pub(crate) enum FunctionHit {
+    /// At least one monomorphization of the function executed.
+    Hit,
+    /// No monomorphization of the function executed or mapped into the span.
+    Missed,
+}
+
+impl FunctionHit {
+    /// Whether the function executed at least once.
+    pub(crate) const fn is_hit(self) -> bool {
+        matches!(self, Self::Hit)
+    }
+
+    /// Missed function count (`0` when hit, `1` when missed).
+    pub(crate) const fn missed(self) -> usize {
+        match self {
+            Self::Hit => 0,
+            Self::Missed => 1,
+        }
+    }
+}
+
+/// Verified coverage counts for one axis (`missed <= total`).
+#[verin::model]
+#[verin::check(
+    MissedExceedsTotal,
+    "missed coverage count must not exceed total",
+    exec = Self::check_bounds,
+    spec = Self::spec_bounds
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AxisCoverage {
+    /// Uncovered items observed on this axis.
+    missed: usize,
+    /// Total items observed on this axis.
+    total: usize,
+}
+
+verin::verus! {
+    impl AxisCoverage {
+        /// Specification predicate enforcing `missed <= total`.
+        pub(crate) open spec fn spec_bounds(missed: usize, total: usize) -> bool {
+            vstd::prelude::SpecOrd::spec_le(missed, total)
+        }
+
+        /// Enforce `missed <= total`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_bounds(missed: &usize, total: &usize) -> (out: bool)
+            ensures
+                out == Self::spec_bounds(*missed, *total),
+        {
+            *missed <= *total
+        }
+
+        /// Empty axis with zero observed and zero missed items.
+        #[must_use]
+        #[expect(
+            clippy::option_if_let_else,
+            reason = "Verus proof block requires an explicit match arm on Result"
+        )]
+        pub(crate) fn zero() -> (result: Self)
+            ensures
+                result.spec_missed() == 0,
+                result.spec_total() == 0,
+        {
+            match Self::try_new(0, 0) {
+                Ok(axis) => axis,
+                Err(_) => {
+                    proof {
+                        assert(false);
+                    }
+                    #[expect(
+                        clippy::unreachable,
+                        reason = "Verus proves 0 <= 0 so try_new(0, 0) is always Ok"
+                    )]
+                    {
+                        unreachable!()
+                    }
+                }
+            }
+        }
+
+        /// Record one observed item (`covered == true` when hit, `false` when missed).
+        ///
+        /// Both counters saturate independently at `usize::MAX` while preserving `missed <= total`,
+        /// so recording a miss at `total == usize::MAX` still increments `missed` whenever `missed < usize::MAX`.
+        #[must_use]
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "guarded by explicit < usize::MAX bounds and verified invariant missed <= total"
+        )]
+        #[expect(
+            clippy::option_if_let_else,
+            reason = "Verus proof block requires an explicit match arm on Result"
+        )]
+        pub(crate) fn record(self, covered: bool) -> (result: Self)
+            ensures
+                vstd::prelude::SpecOrd::spec_le(result.spec_missed(), result.spec_total()),
+                result.spec_total() == if self.spec_total() == usize::MAX {
+                    usize::MAX
+                } else {
+                    (self.spec_total() + 1) as usize
+                },
+                result.spec_missed() == if covered || self.spec_missed() == usize::MAX {
+                    self.spec_missed()
+                } else {
+                    (self.spec_missed() + 1) as usize
+                },
+        {
+            let missed = *self.missed();
+            let total = *self.total();
+            let next_total = if total == usize::MAX {
+                usize::MAX
+            } else {
+                total + 1
+            };
+            let next_missed = if covered || missed == usize::MAX {
+                missed
+            } else {
+                missed + 1
+            };
+            match Self::try_new(next_missed, next_total) {
+                Ok(axis) => axis,
+                Err(_) => {
+                    proof {
+                        assert(false);
+                    }
+                    #[expect(
+                        clippy::unreachable,
+                        reason = "Verus proves missed <= total implies next_missed <= next_total under independent saturation"
+                    )]
+                    {
+                        unreachable!()
+                    }
+                }
+            }
+        }
+
+        /// Whether every observed item on this axis was covered.
+        #[must_use]
+        pub(crate) const fn is_complete(self) -> (complete: bool)
+            ensures
+                complete == (self.spec_missed() == 0),
+        {
+            *self.missed() == 0
+        }
+    }
+}
+
 /// Per-axis coverage counts for one function's source span.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "exposed within the crate for unit and property verification"
 )]
 pub(crate) struct Metrics {
-    /// Branch edges missed (`true` or `false` count equal to zero).
-    pub branches_missed: usize,
-    /// Total branch edges (2 per branch region).
-    pub branches_total: usize,
-    /// Monomorphized function groups missed.
-    pub functions_missed: usize,
-    /// Monomorphized function groups observed in span (at least 1).
-    pub functions_total: usize,
-    /// Executable lines missed.
-    pub lines_missed: usize,
+    /// Branch edges (`2` per branch region).
+    pub branches: AxisCoverage,
+    /// Function-entry coverage outcome (`total` is always `1` for a selected function).
+    pub function: FunctionHit,
     /// Executable lines observed in span.
-    pub lines_total: usize,
-    /// Code regions missed.
-    pub regions_missed: usize,
+    pub lines: AxisCoverage,
     /// Code regions observed in span.
-    pub regions_total: usize,
+    pub regions: AxisCoverage,
 }
 
 impl Metrics {
+    /// Unobserved metrics for a function span with no mapped execution data (`is_complete() == false`).
+    pub(crate) fn unobserved() -> Self {
+        let zero = AxisCoverage::zero();
+        Self {
+            branches: zero,
+            function: FunctionHit::Missed,
+            lines: zero,
+            regions: zero,
+        }
+    }
+
+    /// Whether the function missed execution with zero mapped lines and regions.
+    pub(crate) const fn is_unobserved_empty(self) -> bool {
+        !self.function.is_hit() && *self.lines.total() == 0 && *self.regions.total() == 0
+    }
+
     /// Whether every measured axis has zero misses.
     pub(crate) const fn is_complete(self) -> bool {
-        self.functions_missed == 0
-            && self.lines_missed == 0
-            && self.regions_missed == 0
-            && self.branches_missed == 0
+        self.function.is_hit()
+            && self.lines.is_complete()
+            && self.regions.is_complete()
+            && self.branches.is_complete()
     }
 
     /// Render the four coverage axes as JSON.
     pub(crate) fn to_json(self) -> Value {
+        let one: usize = 1;
         json!({
-            "functions": {"total": self.functions_total, "missed": self.functions_missed},
-            "lines": {"total": self.lines_total, "missed": self.lines_missed},
-            "regions": {"total": self.regions_total, "missed": self.regions_missed},
-            "branches": {"total": self.branches_total, "missed": self.branches_missed},
+            "functions": {"total": one, "missed": self.function.missed()},
+            "lines": {"total": *self.lines.total(), "missed": *self.lines.missed()},
+            "regions": {"total": *self.regions.total(), "missed": *self.regions.missed()},
+            "branches": {"total": *self.branches.total(), "missed": *self.branches.missed()},
         })
     }
 }
@@ -2186,14 +2353,7 @@ pub(crate) fn measure_spans(
         .and_then(Value::as_array)
         .and_then(|rows| rows.first())
     else {
-        return vec![
-            Metrics {
-                functions_total: 1,
-                functions_missed: 1,
-                ..Metrics::default()
-            };
-            spans.len()
-        ];
+        return vec![Metrics::unobserved(); spans.len()];
     };
 
     let unions = collect_function_unions(data, target_name.as_ref(), spans);
@@ -2203,41 +2363,30 @@ pub(crate) fn measure_spans(
         .into_iter()
         .zip(line_maps)
         .map(|(union, line_counts)| {
-            let (functions_total, functions_missed) = if union.matched_functions == 0 {
-                (1, 1)
+            let function = if union.matched_functions == 0 || union.function_hits == 0 {
+                FunctionHit::Missed
             } else {
-                (1, usize::from(union.function_hits == 0))
+                FunctionHit::Hit
             };
-            let regions_total = union.regions.len();
-            let regions_missed = union.regions.values().filter(|&&count| count == 0).count();
-            let lines_total = line_counts.len();
-            let lines_missed = line_counts.values().filter(|&&count| count == 0).count();
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "branch counts saturate at usize::MAX"
-            )]
-            let branches_total = union.branches.len().saturating_add(union.branches.len());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "branch miss counts saturate at usize::MAX"
-            )]
-            let branches_missed = union
+            let regions = union
+                .regions
+                .values()
+                .fold(AxisCoverage::zero(), |axis, &count| axis.record(count > 0));
+            let lines = line_counts
+                .values()
+                .fold(AxisCoverage::zero(), |axis, &count| axis.record(count > 0));
+            let branches = union
                 .branches
                 .values()
-                .map(|&(t_count, f_count)| {
-                    usize::from(t_count == 0).saturating_add(usize::from(f_count == 0))
-                })
-                .sum();
+                .fold(AxisCoverage::zero(), |axis, &(t_count, f_count)| {
+                    axis.record(t_count > 0).record(f_count > 0)
+                });
 
             Metrics {
-                branches_missed,
-                branches_total,
-                functions_missed,
-                functions_total,
-                lines_missed,
-                lines_total,
-                regions_missed,
-                regions_total,
+                branches,
+                function,
+                lines,
+                regions,
             }
         })
         .collect()
@@ -2499,11 +2648,7 @@ fn check_proc_macro_span_collapse(
     let Some(measured) = metric else {
         return Ok(());
     };
-    if !(measured.functions_missed == 1
-        && measured.functions_total == 1
-        && measured.lines_total == 0
-        && measured.regions_total == 0)
-    {
+    if !measured.is_unobserved_empty() {
         return Ok(());
     }
     let span_range = lines.0..=lines.1;
@@ -4238,50 +4383,71 @@ mod tests {
     //! Unit tests for isolated coverage calculation and execution.
 
     mod metrics {
-        //! Unit tests for `Metrics` completeness and JSON serialization.
-        use super::super::Metrics;
+        //! Unit tests for `AxisCoverage`, `FunctionHit`, and `Metrics`.
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test axis counts satisfy missed <= total"
+        )]
+        use super::super::{AxisCoverage, AxisCoverageError, FunctionHit, Metrics};
         use serde_json::json;
 
         mod is_complete {
-            use super::Metrics;
+            use super::{AxisCoverage, AxisCoverageError, FunctionHit, Metrics};
 
             #[test]
             fn complete_iff_all_missed_counts_are_zero() {
+                assert_eq!(
+                    AxisCoverage::try_new(3, 2),
+                    Err(AxisCoverageError::MissedExceedsTotal)
+                );
+                let near_max =
+                    AxisCoverage::try_new(0, usize::MAX.checked_sub(1).expect("MAX - 1"))
+                        .expect("0 <= usize::MAX - 1");
+                let at_max = near_max.record(true);
+                assert_eq!(*at_max.total(), usize::MAX);
+                assert!(at_max.is_complete());
+                let missed_at_max = at_max.record(false);
+                assert_eq!(*missed_at_max.total(), usize::MAX);
+                assert_eq!(*missed_at_max.missed(), 1);
+                assert!(!missed_at_max.is_complete());
+                let all_missed_max =
+                    AxisCoverage::try_new(usize::MAX, usize::MAX).expect("MAX <= MAX");
+                assert_eq!(all_missed_max.record(false), all_missed_max);
+                assert!(!Metrics::unobserved().is_complete());
+                assert!(Metrics::unobserved().is_unobserved_empty());
+
                 let clean = Metrics {
-                    branches_missed: 0,
-                    branches_total: 4,
-                    functions_missed: 0,
-                    functions_total: 1,
-                    lines_missed: 0,
-                    lines_total: 3,
-                    regions_missed: 0,
-                    regions_total: 5,
+                    branches: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                    regions: AxisCoverage::try_new(0, 5).expect("0 <= 5"),
                 };
                 assert!(clean.is_complete());
+                assert!(!clean.is_unobserved_empty());
                 assert!(
                     !Metrics {
-                        functions_missed: 1,
+                        function: FunctionHit::Missed,
                         ..clean
                     }
                     .is_complete()
                 );
                 assert!(
                     !Metrics {
-                        lines_missed: 1,
+                        lines: AxisCoverage::try_new(1, 3).expect("1 <= 3"),
                         ..clean
                     }
                     .is_complete()
                 );
                 assert!(
                     !Metrics {
-                        regions_missed: 1,
+                        regions: AxisCoverage::try_new(1, 5).expect("1 <= 5"),
                         ..clean
                     }
                     .is_complete()
                 );
                 assert!(
                     !Metrics {
-                        branches_missed: 1,
+                        branches: AxisCoverage::try_new(1, 4).expect("1 <= 4"),
                         ..clean
                     }
                     .is_complete()
@@ -4290,19 +4456,15 @@ mod tests {
         }
 
         mod to_json {
-            use super::{Metrics, json};
+            use super::{AxisCoverage, FunctionHit, Metrics, json};
 
             #[test]
             fn renders_all_four_axes() {
                 let metrics = Metrics {
-                    branches_missed: 1,
-                    branches_total: 2,
-                    functions_missed: 0,
-                    functions_total: 1,
-                    lines_missed: 2,
-                    lines_total: 4,
-                    regions_missed: 3,
-                    regions_total: 6,
+                    branches: AxisCoverage::try_new(1, 2).expect("1 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(2, 4).expect("2 <= 4"),
+                    regions: AxisCoverage::try_new(3, 6).expect("3 <= 6"),
                 };
                 let one: usize = 1;
                 let zero: usize = 0;
@@ -4376,11 +4538,15 @@ mod tests {
 
     mod measure_spans {
         #![expect(
+            clippy::expect_used,
+            reason = "fixed test axis counts satisfy missed <= total"
+        )]
+        #![expect(
             clippy::indexing_slicing,
             reason = "test assertions verify exact output length before indexing"
         )]
         use super::super::test_support::sample_export;
-        use super::super::{Metrics, measure_spans};
+        use super::super::{AxisCoverage, FunctionHit, Metrics, measure_spans};
         use serde_json::json;
         use std::path::Path;
 
@@ -4395,7 +4561,7 @@ mod tests {
             assert!(!missing_data[0].is_complete());
 
             let no_arrays = measure_spans(&json!({"data": [{}]}), Path::new("/a.rs"), &[(1, 3)]);
-            assert_eq!(no_arrays[0].functions_missed, 1);
+            assert_eq!(no_arrays[0].function, FunctionHit::Missed);
 
             let export = sample_export("/a.rs", 2, 2, 1, 1, 2);
             let measured =
@@ -4404,26 +4570,22 @@ mod tests {
             assert_eq!(
                 measured[0],
                 Metrics {
-                    branches_missed: 0,
-                    branches_total: 2,
-                    functions_missed: 0,
-                    functions_total: 1,
-                    lines_missed: 0,
-                    lines_total: 2,
-                    regions_missed: 0,
-                    regions_total: 1,
+                    branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
                 }
             );
             assert!(measured[0].is_complete());
-            assert_eq!(measured[1].functions_missed, 0);
-            assert_eq!(measured[2].functions_missed, 1);
+            assert_eq!(measured[1].function, FunctionHit::Hit);
+            assert_eq!(measured[2].function, FunctionHit::Missed);
 
             let missed = sample_export("/a.rs", 0, 0, 1, 0, 0);
             let measured_missed = measure_spans(&missed, Path::new("/a.rs"), &[(2, 4)]);
-            assert_eq!(measured_missed[0].functions_missed, 1);
-            assert_eq!(measured_missed[0].regions_missed, 1);
-            assert_eq!(measured_missed[0].branches_missed, 1);
-            assert_eq!(measured_missed[0].lines_missed, 1);
+            assert_eq!(measured_missed[0].function, FunctionHit::Missed);
+            assert_eq!(*measured_missed[0].regions.missed(), 1);
+            assert_eq!(*measured_missed[0].branches.missed(), 1);
+            assert_eq!(*measured_missed[0].lines.missed(), 1);
         }
     }
 
@@ -4531,16 +4693,7 @@ mod tests {
                 target_name: "symbiote_babl",
                 unit_prefixes: &empty_prefixes,
             };
-            let missed_empty = Metrics {
-                branches_missed: 0,
-                branches_total: 0,
-                functions_missed: 1,
-                functions_total: 1,
-                lines_missed: 0,
-                lines_total: 0,
-                regions_missed: 0,
-                regions_total: 0,
-            };
+            let missed_empty = Metrics::unobserved();
             let err =
                 check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &collapsed)
                     .expect_err("collapsed symbol outside span must fail closed");
@@ -4954,8 +5107,12 @@ mod proptests {
     )]
 
     mod metrics {
-        //! Property tests for `Metrics`.
-        use super::super::Metrics;
+        //! Property tests for `AxisCoverage` and `Metrics`.
+        #![expect(
+            clippy::expect_used,
+            reason = "proptest strategies generate total = missed + extra so missed <= total"
+        )]
+        use super::super::{AxisCoverage, FunctionHit, Metrics};
         use proptest::prelude::*;
         use proptest::test_runner::Config;
 
@@ -4964,65 +5121,71 @@ mod proptests {
                 clippy::disallowed_methods,
                 reason = "synthetic totals stay bounded above missed counts"
             )]
-            use super::{Config, Metrics, proptest};
+            use super::{AxisCoverage, Config, FunctionHit, Metrics, any, proptest};
 
             proptest! {
                 #![proptest_config(Config::with_cases(64))]
                 #[test]
                 fn matches_zero_miss_conjunction(
-                    fm in 0usize..3,
+                    hit in any::<bool>(),
                     lm in 0usize..3,
                     rm in 0usize..3,
                     bm in 0usize..3,
                 ) {
+                    let function = if hit { FunctionHit::Hit } else { FunctionHit::Missed };
                     let metrics = Metrics {
-                        branches_missed: bm,
-                        branches_total: bm.saturating_add(2),
-                        functions_missed: fm,
-                        functions_total: 1,
-                        lines_missed: lm,
-                        lines_total: lm.saturating_add(2),
-                        regions_missed: rm,
-                        regions_total: rm.saturating_add(2),
+                        branches: AxisCoverage::try_new(bm, bm.saturating_add(2)).expect("valid"),
+                        function,
+                        lines: AxisCoverage::try_new(lm, lm.saturating_add(2)).expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rm.saturating_add(2)).expect("valid"),
                     };
-                    assert_eq!(metrics.is_complete(), fm == 0 && lm == 0 && rm == 0 && bm == 0);
+                    assert_eq!(metrics.is_complete(), hit && lm == 0 && rm == 0 && bm == 0);
+                }
+
+                #[test]
+                fn axis_coverage_enforces_missed_le_total(missed in 0usize..32, total in 0usize..32) {
+                    let built = AxisCoverage::try_new(missed, total);
+                    assert_eq!(built.is_ok(), missed <= total);
                 }
             }
         }
 
         mod to_json {
             #![expect(
+                clippy::disallowed_methods,
+                reason = "synthetic totals stay bounded above missed counts"
+            )]
+            #![expect(
                 clippy::indexing_slicing,
                 reason = "JSON object keys are verified against emitted schema"
             )]
-            use super::{Config, Metrics, proptest};
+            use super::{AxisCoverage, Config, FunctionHit, Metrics, any, proptest};
 
             proptest! {
                 #![proptest_config(Config::with_cases(64))]
                 #[test]
                 fn preserves_all_counts(
-                    ft in 0usize..10,
-                    fm in 0usize..10,
-                    lt in 0usize..10,
+                    hit in any::<bool>(),
                     lm in 0usize..10,
-                    rt in 0usize..10,
+                    lextra in 0usize..10,
                     rm in 0usize..10,
-                    bt in 0usize..10,
+                    rextra in 0usize..10,
                     bm in 0usize..10,
+                    bextra in 0usize..10,
                 ) {
+                    let lt = lm.saturating_add(lextra);
+                    let rt = rm.saturating_add(rextra);
+                    let bt = bm.saturating_add(bextra);
+                    let function = if hit { FunctionHit::Hit } else { FunctionHit::Missed };
                     let metrics = Metrics {
-                        branches_missed: bm,
-                        branches_total: bt,
-                        functions_missed: fm,
-                        functions_total: ft,
-                        lines_missed: lm,
-                        lines_total: lt,
-                        regions_missed: rm,
-                        regions_total: rt,
+                        branches: AxisCoverage::try_new(bm, bt).expect("valid"),
+                        function,
+                        lines: AxisCoverage::try_new(lm, lt).expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rt).expect("valid"),
                     };
                     let value = metrics.to_json();
-                    assert_eq!(value["functions"]["total"], ft);
-                    assert_eq!(value["functions"]["missed"], fm);
+                    assert_eq!(value["functions"]["total"], 1usize);
+                    assert_eq!(value["functions"]["missed"], usize::from(!hit));
                     assert_eq!(value["lines"]["total"], lt);
                     assert_eq!(value["lines"]["missed"], lm);
                     assert_eq!(value["regions"]["total"], rt);
