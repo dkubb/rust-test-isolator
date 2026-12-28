@@ -2,7 +2,7 @@
 
 use super::{baseline, check};
 use crate::mutation::{Candidate, Challenge};
-use anyhow::Result;
+use core::error::Error;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -11,19 +11,31 @@ use std::{
     process::Command,
 };
 
+/// Test helper error type.
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Return an error when a test condition fails without panicking inside a `Result`-returning test.
+pub(super) fn ensure(condition: bool, message: impl Into<Box<dyn Error>>) -> TestResult {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
 const ORIGINAL: &str = "prefix abc suffix";
 const EDIT_START: usize = 7;
 
 /// Replace one hex digit of `source_blob` at `offset` while keeping its exact digest length.
-pub(super) fn stale_source_blob(document: &str, offset: usize) -> Result<String> {
+pub(super) fn stale_source_blob(document: &str, offset: usize) -> TestResult<String> {
     let Some((prefix, rest)) = document.split_once("source_blob='") else {
-        anyhow::bail!("missing source_blob in policy document");
+        return Err("missing source_blob in policy document".into());
     };
     let Some((head, after)) = rest.split_at_checked(offset) else {
-        anyhow::bail!("source_blob shorter than offset");
+        return Err("source_blob shorter than offset".into());
     };
     let Some((digit, tail)) = after.split_at_checked(1) else {
-        anyhow::bail!("source_blob missing digit at offset");
+        return Err("source_blob missing digit at offset".into());
     };
     let flipped = if digit == "0" { "1" } else { "0" };
     Ok(format!("{prefix}source_blob='{head}{flipped}{tail}"))
@@ -43,17 +55,17 @@ fn git(root: &Path) -> Command {
 }
 
 /// Run one existing public policy witness from a process bound to a different Git repository.
-pub(super) fn redirected(test: &str, variables: &[&str]) -> Result<()> {
+pub(super) fn redirected(test: &str, variables: &[&str]) -> TestResult {
     use std::env::current_exe;
 
     let other = tempfile::tempdir()?;
-    anyhow::ensure!(
+    ensure(
         git(other.path())
             .args(["init", "--quiet", "--bare", "--object-format=sha1"])
             .status()?
             .success(),
-        "could not initialize SHA-1 caller"
-    );
+        "could not initialize SHA-1 caller",
+    )?;
     let mut command = Command::new(current_exe()?);
     for variable in variables {
         let path = if *variable == "GIT_OBJECT_DIRECTORY" {
@@ -67,13 +79,13 @@ pub(super) fn redirected(test: &str, variables: &[&str]) -> Result<()> {
         .args(["--exact", test, "--test-threads=1"])
         .output()?;
     let observed = String::from_utf8(output.stdout)?;
-    anyhow::ensure!(
+    ensure(
         output.status.success()
             && observed
                 .lines()
                 .any(|line| line == format!("test {test} ... ok")),
-        "{variables:?}: {observed}"
-    );
+        format!("{variables:?}: {observed}"),
+    )?;
     Ok(())
 }
 
@@ -85,16 +97,16 @@ pub(super) struct Trial {
 }
 
 impl Trial {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new() -> TestResult<Self> {
         let root = tempfile::tempdir()?;
         let path = root.path();
-        anyhow::ensure!(
+        ensure(
             git(path)
                 .args(["init", "--quiet", "--object-format=sha256"])
                 .status()?
                 .success(),
-            "could not initialize SHA-256 fixture"
-        );
+            "could not initialize SHA-256 fixture",
+        )?;
         fs::create_dir_all(path.join("src"))?;
         fs::create_dir_all(path.join("evidence"))?;
         fs::write(path.join("Cargo.toml"), "[package]\nname = 'subject'\n")?;
@@ -139,22 +151,23 @@ impl Trial {
             "target":{"name":"subject","kind":["lib"]},"message":{"level":"error","code":{"code":"clippy::bool_comparison"},
               "spans":[{"is_primary":true,"expansion":null,"file_name":"src/lib.rs","byte_start":8,"byte_end":9}]}})
     }
-    pub(super) fn reply(&self, records: &[Value], exit: i32, success: bool) -> Result<()> {
+    pub(super) fn reply(&self, records: &[Value], exit: i32, success: bool) -> TestResult {
         let mut lines = records.iter().map(Value::to_string).collect::<Vec<_>>();
         lines.push(json!({"reason":"build-finished","success":success}).to_string());
         fs::write(self.root().join("messages"), lines.join("\n"))?;
         fs::write(self.root().join("code"), exit.to_string())?;
         Ok(())
     }
-    pub(super) fn baseline(&self) -> Result<()> {
+    pub(super) fn baseline(&self) -> TestResult {
         baseline(
             self.root(),
             &self.command,
             &self.root().join("evidence"),
             &self.challenge,
-        )
+        )?;
+        Ok(())
     }
-    pub(super) fn prepare(&self) -> Result<()> {
+    pub(super) fn prepare(&self) -> TestResult {
         self.reply(&[self.artifact()], 0, true)?;
         self.baseline()?;
         fs::write(self.root().join("src/lib.rs"), "prefix aXc suffix")?;
@@ -165,7 +178,7 @@ impl Trial {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    pub(super) fn member_diagnostic(&self) -> Result<Value> {
+    pub(super) fn member_diagnostic(&self) -> TestResult<Value> {
         let manifest = self.root().join("src/Cargo.toml");
         fs::copy(self.root().join("Cargo.toml"), &manifest)?;
         let mut artifact = self.artifact();
@@ -184,7 +197,7 @@ impl Trial {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    pub(super) fn dylint_flags(&self, rule: &str) -> Result<String> {
+    pub(super) fn dylint_flags(&self, rule: &str) -> TestResult<String> {
         let path = self.root().join(".rti-equivalents.toml");
         let config = fs::read_to_string(&path)?.replace("clippy::bool_comparison", rule);
         fs::write(path, format!("{config}dylint_library='rule.dylib'\n"))?;
@@ -192,12 +205,15 @@ impl Trial {
         self.reply(&[self.artifact()], 0, true)?;
         self.baseline()?;
         let observed = fs::read_to_string(self.root().join("dylint_flags"))?;
-        anyhow::ensure!(self.receipt()?["configuration"]["dylint_rustflags"] == observed);
+        ensure(
+            self.receipt()?["configuration"]["dylint_rustflags"] == observed,
+            "recorded dylint_rustflags disagreed with observed flags",
+        )?;
         Ok(observed)
     }
 
     /// Set the reviewed and actual replacement text for a single source.
-    pub(super) fn substitute(&mut self, replacement: &str) -> Result<()> {
+    pub(super) fn substitute(&mut self, replacement: &str) -> TestResult {
         replacement.clone_into(&mut self.challenge.candidate.replacement);
         let policy = self.root().join(".rti-equivalents.toml");
         let document = fs::read_to_string(&policy)?
@@ -207,7 +223,7 @@ impl Trial {
     }
 
     /// Change both the asserted original and its claim while leaving the actual source in place.
-    pub(super) fn claim_original(&mut self, original: &str) -> Result<()> {
+    pub(super) fn claim_original(&mut self, original: &str) -> TestResult {
         let previous = &self.challenge.candidate.original;
         let policy = self.root().join(".rti-equivalents.toml");
         let document = fs::read_to_string(&policy)?.replace(
@@ -219,22 +235,22 @@ impl Trial {
         Ok(())
     }
 
-    pub(super) fn delete_middle(&mut self) -> Result<()> {
+    pub(super) fn delete_middle(&mut self) -> TestResult {
         self.substitute("ac")?;
         self.reply(&[self.artifact()], 0, true)?;
         self.baseline()?;
         fs::write(self.root().join("src/lib.rs"), "prefix ac suffix")?;
         Ok(())
     }
-    pub(super) fn check(&self) -> Result<Option<Value>> {
-        check(
+    pub(super) fn check(&self) -> TestResult<Option<Value>> {
+        Ok(check(
             self.root(),
             &self.command,
             &self.root().join("evidence"),
             &self.challenge,
-        )
+        )?)
     }
-    pub(super) fn receipt(&self) -> Result<Value> {
+    pub(super) fn receipt(&self) -> TestResult<Value> {
         Ok(serde_json::from_slice(&fs::read(
             self.root().join("evidence/M1.policy-original.json"),
         )?)?)
