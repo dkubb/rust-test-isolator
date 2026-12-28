@@ -883,10 +883,12 @@ fn run_mutant_suites(
             threads.spawn(|| observed_suite(SuiteClass::Property, prop_binary, &scope.property));
         (unit.join(), property.join())
     });
-    let unit =
-        unit_thread.map_err(|_panic| ExecutionError::SuiteWorkerPanicked { suite: "unit" })??;
-    let property = property_thread
-        .map_err(|_panic| ExecutionError::SuiteWorkerPanicked { suite: "property" })??;
+    let unit = unit_thread.map_err(|_panic| ExecutionError::SuiteWorkerPanicked {
+        suite: SuiteClass::Unit,
+    })??;
+    let property = property_thread.map_err(|_panic| ExecutionError::SuiteWorkerPanicked {
+        suite: SuiteClass::Property,
+    })??;
     Ok((unit, property))
 }
 

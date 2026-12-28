@@ -1,6 +1,7 @@
 //! Typed error hierarchy for mutation campaign execution, harness, and verification.
 
 use super::harness::PackageIdError;
+use crate::SuiteClass;
 use crate::artifacts::ArtifactsError;
 use crate::checkout::CheckoutError;
 use crate::discovery::DiscoveryError;
@@ -290,8 +291,8 @@ pub enum ExecutionError {
     /// Worker thread running one of the mutant test suites panicked.
     #[error("{suite} suite worker panicked")]
     SuiteWorkerPanicked {
-        /// Suite label (`"unit"` or `"property"`).
-        suite: &'static str,
+        /// Suite class whose worker thread panicked.
+        suite: SuiteClass,
     },
     /// Building the selected Cargo test target failed without an attributable structural rejection.
     #[error("building {target} tests failed: {diagnostic}")]
