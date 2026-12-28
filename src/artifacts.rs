@@ -1,6 +1,53 @@
 //! Checkout ownership of compiled Cargo artifacts.
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Path, PathBuf, StripPrefixError};
+
+/// Failure resolving Cargo target directories or validating cached local Cargo artifacts.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "ArtifactsError is the public module error type"
+)]
+pub enum ArtifactsError {
+    /// Failed to create the configured Cargo target directory.
+    #[error("cannot create Cargo target {}", path.display())]
+    CargoTargetCreate {
+        /// Target directory path that could not be created.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to canonicalize a Cargo target directory.
+    #[error("cannot resolve Cargo target {}", path.display())]
+    CargoTargetResolve {
+        /// Target directory path that could not be resolved.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Failed to canonicalize the checkout root directory.
+    #[error("invalid checkout {}", path.display())]
+    CheckoutInvalid {
+        /// Checkout path supplied by the caller.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Canonical checkout path could not be stripped of its root prefix for cache partitioning.
+    #[error("cannot name target cache for {}", path.display())]
+    TargetCacheName {
+        /// Canonical checkout path.
+        path: PathBuf,
+        /// Underlying prefix-strip error.
+        #[source]
+        source: StripPrefixError,
+    },
+}
 
 /// Candidate `(depfile, rule_target, companion_outputs, depfile_missing)` for a top-level binary.
 type TopLevelBinDep = (PathBuf, PathBuf, Vec<PathBuf>, bool);
@@ -29,37 +76,43 @@ pub(crate) struct LocalArtifact {
 ///
 /// # Errors
 ///
-/// Returns a filesystem error when the root or configured target cannot be resolved.
+/// Returns [`ArtifactsError`] when the root or configured target cannot be resolved.
 #[inline]
 #[expect(
     clippy::question_mark_used,
     reason = "preserve the filesystem error and its path for the caller"
 )]
-pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf), ArtifactsError> {
     use std::fs;
 
     let checkout = root
         .canonicalize()
-        .map_err(|err| format!("invalid checkout {}: {err}", root.display()))?;
+        .map_err(|source| ArtifactsError::CheckoutInvalid {
+            path: root.to_path_buf(),
+            source,
+        })?;
     let configured_path = checkout.join(configured);
-    fs::create_dir_all(&configured_path).map_err(|err| {
-        format!(
-            "cannot create Cargo target {}: {err}",
-            configured_path.display()
-        )
+    fs::create_dir_all(&configured_path).map_err(|source| ArtifactsError::CargoTargetCreate {
+        path: configured_path.clone(),
+        source,
     })?;
-    let resolved = configured_path.canonicalize().map_err(|err| {
-        format!(
-            "cannot resolve Cargo target {}: {err}",
-            configured_path.display()
-        )
-    })?;
+    let resolved =
+        configured_path
+            .canonicalize()
+            .map_err(|source| ArtifactsError::CargoTargetResolve {
+                path: configured_path,
+                source,
+            })?;
     let effective = if resolved.starts_with(checkout.join("target")) {
         resolved.clone()
     } else {
-        let relative = checkout
-            .strip_prefix("/")
-            .map_err(|err| format!("cannot name target cache for {}: {err}", checkout.display()))?;
+        let relative =
+            checkout
+                .strip_prefix("/")
+                .map_err(|source| ArtifactsError::TargetCacheName {
+                    path: checkout.clone(),
+                    source,
+                })?;
         resolved.join("rti-checkouts").join(relative)
     };
     Ok((resolved, effective))
@@ -739,6 +792,7 @@ mod test_support {
         reason = "temporary cache fixture paths must exist"
     )]
     pub(super) fn target_directories(root_name: &str) {
+        use core::error::Error as _;
         let dir = tempfile::tempdir().expect("fixture");
         let folder = dir.path().canonicalize().expect("fixture path");
         let left = folder.join(root_name);
@@ -748,13 +802,13 @@ mod test_support {
             fs::create_dir_all(repo).expect("checkout");
             let local = repo.join("target/subdir");
             assert_eq!(
-                super::cargo_target(repo, Path::new("target/subdir")),
-                Ok((local.clone(), local))
+                super::cargo_target(repo, Path::new("target/subdir")).ok(),
+                Some((local.clone(), local))
             );
             let prefix = repo.strip_prefix("/").expect("absolute checkout");
             assert_eq!(
-                super::cargo_target(repo, &shared),
-                Ok((shared.clone(), shared.join("rti-checkouts").join(prefix)))
+                super::cargo_target(repo, &shared).ok(),
+                Some((shared.clone(), shared.join("rti-checkouts").join(prefix)))
             );
         }
         let prefix_neighbor = left.join("target-foreign");
@@ -762,21 +816,43 @@ mod test_support {
             .join("rti-checkouts")
             .join(left.strip_prefix("/").expect("absolute checkout"));
         assert_eq!(
-            super::cargo_target(&left, &prefix_neighbor),
-            Ok((prefix_neighbor, expected))
+            super::cargo_target(&left, &prefix_neighbor).ok(),
+            Some((prefix_neighbor, expected))
         );
-        assert!(
-            super::cargo_target(&folder.join("missing"), &shared)
-                .expect_err("missing checkout")
-                .contains("invalid checkout")
+        let missing = folder.join("missing");
+        let missing_err = super::cargo_target(&missing, &shared).expect_err("missing checkout");
+        let source_msg = missing_err
+            .source()
+            .expect("checkout invalid source")
+            .to_string();
+        assert_eq!(
+            missing_err.to_string(),
+            format!("invalid checkout {}", missing.display())
         );
+        assert!(matches!(
+            missing_err,
+            super::ArtifactsError::CheckoutInvalid { path, source }
+                if path == missing && !source.to_string().is_empty()
+        ));
+        let missing_chain = format!(
+            "{:#}",
+            anyhow::Error::from(
+                super::cargo_target(&missing, &shared).expect_err("missing checkout")
+            )
+        );
+        assert_eq!(missing_chain.matches(&source_msg).count(), 1);
         let ordinary = folder.join("file");
         fs::write(&ordinary, "source").expect("fixture file");
-        assert!(
-            super::cargo_target(&left, &ordinary)
-                .expect_err("plain target file")
-                .contains("cannot create Cargo target")
+        let create_err = super::cargo_target(&left, &ordinary).expect_err("plain target file");
+        assert_eq!(
+            create_err.to_string(),
+            format!("cannot create Cargo target {}", ordinary.display())
         );
+        assert!(matches!(
+            create_err,
+            super::ArtifactsError::CargoTargetCreate { path, source }
+                if path == ordinary && !source.to_string().is_empty()
+        ));
     }
 }
 

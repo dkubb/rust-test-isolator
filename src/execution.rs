@@ -111,8 +111,7 @@ where
     let mut edits = Vec::new();
     let config = write_config(&campaign.root, &directory)?;
     let mut command = runner(&campaign.root, "run", &config, env::var_os("RTI_MUTANTS"))?;
-    let (resolved_target, target) =
-        artifacts::cargo_target(&campaign.root, cargo_target).map_err(anyhow::Error::msg)?;
+    let (resolved_target, target) = artifacts::cargo_target(&campaign.root, cargo_target)?;
     journal.record(
         "cargo_target_selected",
         None,
