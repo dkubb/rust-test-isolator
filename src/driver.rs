@@ -23,8 +23,10 @@ extern crate alloc;
 
 use crate::Journal;
 use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
+use crate::contains_edit;
 use crate::coverage::{self, TargetItem};
 use crate::execution::Observation;
+use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, Target};
 use crate::workspace::{
@@ -35,7 +37,6 @@ use crate::workspace::{
         workspace_member_packages, workspace_relative,
     },
 };
-use crate::{contains_edit, foundation};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use anyhow::{Context as _, Result, ensure};
@@ -66,7 +67,7 @@ pub struct Verification {
     /// Discover the native mutations in this working tree.
     pub inventory: fn(&Checkout) -> Result<Vec<Candidate>>,
     /// Verify declarative changes with the project's tools.
-    pub foundation: fn(&Checkout, &Value) -> Result<Vec<String>, String>,
+    pub foundation: fn(&Checkout, &Value) -> Result<Vec<String>, FoundationError>,
     /// Run the selected campaign and return its independently recorded observations.
     pub evaluate: Evaluate,
 }
@@ -438,7 +439,7 @@ fn package_verifies(project: &Value, package_name: &str) -> Result<bool> {
         .into_iter()
         .find(|package| package["name"].as_str() == Some(package_name))
         .context("missing Verus owner package")?;
-    adapter(foundation::verifier_enabled(package))
+    Ok(foundation::verifier_enabled(package)?)
 }
 
 /// Ghost declarations require both a local Verus owner and an actual package verification.
@@ -627,7 +628,7 @@ fn classify_non_rust_change(
     };
     match foundation::classify(path, before_text, after_text) {
         Ok(()) => declarations.push(path.to_owned()),
-        Err(error) if strict_config => return adapter(Err(error)),
+        Err(error) if strict_config => return Err(error.into()),
         Err(_) => skipped.push(SkippedFile {
             path: path.to_owned(),
             reason: "auxiliary non-Rust file",
@@ -831,16 +832,16 @@ fn qualify_declarations(
         pending = remaining;
         last_errors = errors;
     }
-    if let Some(failure) = last_errors
+    let failure_idx = last_errors
         .iter()
-        .find(|candidate| {
+        .position(|candidate| {
             !last_errors
                 .iter()
                 .any(|other| other.0 != candidate.0 && other.0.starts_with(&candidate.1))
         })
-        .or_else(|| last_errors.first())
-    {
-        adapter(Err(failure.2.clone()))?;
+        .or_else(|| (!last_errors.is_empty()).then_some(0));
+    if let Some(index) = failure_idx {
+        return Err(last_errors.swap_remove(index).2.into());
     }
     declarations.extend(unresolved_paths);
     Ok(())
@@ -886,11 +887,11 @@ fn qualify_manifests(
             .filter(|owner| Some(owner.target.package.as_str()) == package)
             .filter_map(|owner| owner.function.file.strip_prefix(parent).ok())
             .collect();
-        adapter(foundation::classify_manifest(
+        foundation::classify_manifest(
             source(&change.path, change.before.as_deref())?,
             source(&change.path, change.after.as_deref())?,
             &in_package,
-        ))?;
+        )?;
         declarations.push(change.path.clone());
     }
     Ok(())
@@ -1724,7 +1725,7 @@ fn assess(
     }
     journal.record("scope_selected", None, &selected_scope)?;
     if !scope.declarations.is_empty() {
-        let mut checks = adapter((tools.foundation)(checkout, project))?;
+        let mut checks = (tools.foundation)(checkout, project)?;
         ensure!(!checks.is_empty(), "empty foundation receipt");
         checks.extend(nominal);
         report["foundation_checks"] = json!(checks);

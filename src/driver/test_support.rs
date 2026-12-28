@@ -6,13 +6,14 @@
 )]
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use crate::foundation::FoundationError;
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use anyhow::{Context as _, Result, ensure};
 use core::str;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, io, path::Path, process::Command};
 
 /// Run a setup command and surface its diagnostic in the test failure.
 fn command(root: &Path, program: &str, args: &[&str]) -> Result<String> {
@@ -169,7 +170,11 @@ pub(super) fn named_request(name: &str, closed: bool) -> Result<()> {
     let tools = Verification {
         inventory,
         evaluate,
-        foundation: |_, _| Err("unexpected declaration verification".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
     };
     let requested_path = "./src//lib.rs";
     let report = verify(
@@ -250,7 +255,11 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> Result<()> {
     let tools = Verification {
         inventory,
         evaluate,
-        foundation: |_, _| Err("unexpected declaration verification".to_owned()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
     };
     check_root_errors(name, &tools)?;
     let temp = tempfile::tempdir()?;
@@ -1211,7 +1220,11 @@ pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -
     let tools = Verification {
         inventory: |_| anyhow::bail!("reached inventory"),
         evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant execution"),
-        foundation: |_, _| Err("reached foundation".to_owned()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "reached foundation",
+            )))
+        },
     };
     let check = |expected: &str| -> Result<Value> {
         let report = run(None, Ok(root.clone()), &tools);
@@ -1562,7 +1575,11 @@ pub(super) fn zero_mutant_function() -> Result<()> {
 
     let tools = Verification {
         inventory: |_| Ok(Vec::new()),
-        foundation: |_, _| Err("unexpected declaration verification".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
         evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected empty evaluation")),
     };
     let temp = tempfile::tempdir()?;
@@ -1618,7 +1635,11 @@ pub(super) fn fast_aggregate_test_mode() -> Result<()> {
 
     let tools = Verification {
         inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
-        foundation: |_, _| Err("unexpected declaration verification".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
         evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
     };
     let fast = Options {
@@ -1801,7 +1822,11 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> Result<()> {
 
     let tools = Verification {
         inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
-        foundation: |_, _| Err("unexpected declaration verification".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
         evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
     };
     let fast = Options {
@@ -2360,7 +2385,11 @@ pub(super) fn round3_regression_guards() -> Result<()> {
 
     let tools = Verification {
         inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
-        foundation: |_, _| Err("unexpected declaration verification".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
         evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
     };
     let fast = Options {
@@ -2736,7 +2765,11 @@ pub(super) fn verify_runs_mutation_only() -> Result<()> {
     ensure!(defaults.coverage && defaults.mutate);
     let tools = Verification {
         inventory: |_| Ok(Vec::new()),
-        foundation: |_, _| Err("unexpected foundation".into()),
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected foundation",
+            )))
+        },
         evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected evaluation")),
     };
     let temp = tempfile::tempdir()?;
