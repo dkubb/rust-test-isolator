@@ -8,6 +8,7 @@ use crate::coverage::{
 use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
+use core::num::NonZeroU64;
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ use std::thread;
 use std::time::Instant;
 
 /// Default per-test timeout (seconds) when evaluating a mutated test executable.
-const DEFAULT_TEST_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_TEST_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).expect("10 > 0");
 
 /// Conventional exit status for a libtest assertion failure.
 const FAILED_TEST: i32 = 101;
@@ -57,13 +58,31 @@ enum BuildTarget<'target> {
     Production(TargetKind, &'target str),
 }
 
+/// Attributable failure cause recorded when a mutant test suite kills a mutant.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SuiteFailure {
+    /// A libtest test exited with a failing assertion.
+    AssertionFailed {
+        /// Exact failing test name.
+        test: String,
+    },
+    /// A libtest test exceeded its wall-clock timeout budget.
+    TimedOut {
+        /// Positive wall-clock timeout limit in seconds.
+        limit_secs: NonZeroU64,
+        /// Exact test name that timed out.
+        test: String,
+    },
+}
+
 /// Observed results of executing one suite until its first kill.
 #[derive(Debug, Serialize)]
 struct Suite {
     /// Exact names that actually executed.
     tests_run: Vec<String>,
     /// First attributable failing test, when present.
-    failure: Option<String>,
+    failure: Option<SuiteFailure>,
 }
 
 /// Outcomes of building one selected test artifact.
@@ -639,14 +658,12 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), Execu
     Ok(())
 }
 
-/// Resolve the per-test timeout for mutated test runs.
-fn test_timeout() -> Duration {
-    let secs = env::var("RTI_TEST_TIMEOUT_SECS")
+/// Resolve the positive per-test timeout (in seconds) for mutated test runs.
+fn test_timeout_secs() -> NonZeroU64 {
+    env::var("RTI_TEST_TIMEOUT_SECS")
         .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .filter(|&value| value > 0)
-        .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
-    Duration::from_secs(secs)
+        .and_then(|raw| raw.parse::<NonZeroU64>().ok())
+        .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS)
 }
 
 /// Run one test subprocess with a wall-clock timeout, draining stdout and stderr without deadlock.
@@ -709,9 +726,19 @@ fn run_with_timeout(
 
 /// Execute exact tests serially within one suite, recording the first failure.
 fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite, ExecutionError> {
+    suite_with_timeout(binary, names, path, test_timeout_secs())
+}
+
+/// Execute exact tests serially within one suite under an explicit positive per-test timeout.
+fn suite_with_timeout(
+    binary: &Binary,
+    names: &BTreeSet<String>,
+    path: &Path,
+    limit_secs: NonZeroU64,
+) -> Result<Suite, ExecutionError> {
     use std::io::Write as _;
     let mut log = fs::File::create_new(path)?;
-    let limit = test_timeout();
+    let limit = Duration::from_secs(limit_secs.get());
     let mut suite = Suite {
         tests_run: Vec::new(),
         failure: None,
@@ -729,12 +756,11 @@ fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite
         ]);
         suite.tests_run.push(name.clone());
         let Some(output) = run_with_timeout(&mut command, limit)? else {
-            writeln!(
-                log,
-                "[rti] test {name} timed out after {}s",
-                limit.as_secs()
-            )?;
-            suite.failure = Some(format!("{name} (timeout)"));
+            writeln!(log, "[rti] test {name} timed out after {limit_secs}s")?;
+            suite.failure = Some(SuiteFailure::TimedOut {
+                limit_secs,
+                test: name.clone(),
+            });
             break;
         };
         let text = String::from_utf8_lossy(&output.stdout);
@@ -757,7 +783,7 @@ fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite
                 "test result: FAILED. 0 passed; 1 failed; 0 ignored;",
             )
         {
-            suite.failure = Some(name.clone());
+            suite.failure = Some(SuiteFailure::AssertionFailed { test: name.clone() });
             break;
         }
         return Err(ExecutionError::UnattributableTestResult {
@@ -1870,6 +1896,108 @@ mod tests {
             let inline_panic = "running 1 test\ntest a::panic - should panic ... ok\n";
             assert!(has_result(inline_panic, "a::panic", LibtestStatus::Ok));
             assert!(!has_result(inline_panic, "a::panic", LibtestStatus::Failed));
+        }
+    }
+    mod suite_failure {
+        //! Suite records execute and serialize passed, assertion, and timeout outcomes distinctly.
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed positive timeout and temp fixture paths are deterministic"
+        )]
+        use super::super::{Binary, suite_with_timeout};
+        use core::num::NonZeroU64;
+        use serde_json::json;
+        use std::collections::BTreeSet;
+        use std::ffi::OsString;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[test]
+        fn suite_execution_distinguishes_passed_assertion_and_timeout_receipts() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let fake_bin = root.join("fake-libtest");
+            fs::write(
+                &fake_bin,
+                "#!/bin/sh\n\
+                 case \"$2\" in\n\
+                   m::tests::f::passes)\n\
+                     printf 'running 1 test\\ntest m::tests::f::passes ... ok\\n\\nsuccesses:\\n    m::tests::f::passes\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   m::tests::f::kills)\n\
+                     printf 'running 1 test\\ntest m::tests::f::kills ... FAILED\\n\\nfailures:\\n    m::tests::f::kills\\n\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\\n'\n\
+                     exit 101\n\
+                     ;;\n\
+                   m::tests::f::hangs)\n\
+                     exec sleep 5\n\
+                     ;;\n\
+                 esac\n",
+            )
+            .expect("write fake binary");
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake binary");
+            let binary = Binary {
+                path: fake_bin,
+                package: root.to_path_buf(),
+                library_path: OsString::new(),
+                cargo_env: Vec::new(),
+            };
+            let ten_secs = NonZeroU64::new(10).expect("10 > 0");
+            let one_sec = NonZeroU64::new(1).expect("1 > 0");
+            let one_u64: u64 = 1;
+
+            let passed = suite_with_timeout(
+                &binary,
+                &BTreeSet::from([String::from("m::tests::f::passes")]),
+                &root.join("pass.log"),
+                ten_secs,
+            )
+            .expect("passing suite");
+            assert_eq!(
+                serde_json::to_value(&passed).ok(),
+                Some(json!({
+                    "tests_run": ["m::tests::f::passes"],
+                    "failure": null,
+                }))
+            );
+
+            let assertion = suite_with_timeout(
+                &binary,
+                &BTreeSet::from([String::from("m::tests::f::kills")]),
+                &root.join("fail.log"),
+                ten_secs,
+            )
+            .expect("failing suite");
+            assert_eq!(
+                serde_json::to_value(&assertion).ok(),
+                Some(json!({
+                    "tests_run": ["m::tests::f::kills"],
+                    "failure": {
+                        "kind": "assertion_failed",
+                        "test": "m::tests::f::kills",
+                    },
+                }))
+            );
+
+            let timeout = suite_with_timeout(
+                &binary,
+                &BTreeSet::from([String::from("m::tests::f::hangs")]),
+                &root.join("timeout.log"),
+                one_sec,
+            )
+            .expect("timed-out suite");
+            assert_eq!(
+                serde_json::to_value(&timeout).ok(),
+                Some(json!({
+                    "tests_run": ["m::tests::f::hangs"],
+                    "failure": {
+                        "kind": "timed_out",
+                        "limit_secs": one_u64,
+                        "test": "m::tests::f::hangs",
+                    },
+                }))
+            );
         }
     }
     mod package_id {
