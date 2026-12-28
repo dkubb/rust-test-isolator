@@ -323,8 +323,7 @@ mod changed_at {
     fn uses_the_original_blob_after_the_checkout_is_edited() -> Result<()> {
         let trial = Trial::new()?;
         let root = trial.root();
-        let checkout =
-            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        let checkout = Checkout::capture(root, &root.join("target"), &[])?;
         let document = fs::read_to_string(root.join(".rti-equivalents.toml"))?;
         let live = from_ref(trial.candidate());
         fs::write(root.join("src/lib.rs"), "later edit")?;
@@ -336,15 +335,13 @@ mod changed_at {
         let wrong_hash = document.replace("source_blob='", "source_blob='0");
         fs::write(root.join(".rti-equivalents.toml"), &wrong_hash)?;
         fs::write(root.join("src/lib.rs"), "prefix abc suffix")?;
-        let wrong_checkout =
-            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        let wrong_checkout = Checkout::capture(root, &root.join("target"), &[])?;
         ensure!(changed_at(&wrong_checkout, None, Some(&wrong_hash), live).is_err());
         let mut invalid = trial.candidate().clone();
         invalid.original = "xyz".to_owned();
         let forged = document.replace("abc", "xyz");
         fs::write(root.join(".rti-equivalents.toml"), &forged)?;
-        let forged_checkout =
-            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        let forged_checkout = Checkout::capture(root, &root.join("target"), &[])?;
         ensure!(changed_at(&forged_checkout, None, Some(&forged), from_ref(&invalid)).is_err());
         Ok(())
     }

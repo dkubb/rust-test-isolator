@@ -252,10 +252,7 @@ fn tree_id(root: &Path, treeish: &str) -> Result<GitTreeId> {
 /// Observe the configured executable through the same running checkout.
 fn observed(checkout: &Checkout, command: &mut Command, phase: &str) -> Result<Vec<u8>> {
     command.current_dir(checkout.root());
-    success(
-        checkout.run(command, &[]).map_err(anyhow::Error::msg)?,
-        phase,
-    )
+    success(checkout.run(command, &[])?, phase)
 }
 
 /// Identify a binary or configuration file by its actual bytes.
@@ -512,8 +509,7 @@ fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> 
     let dependency = scratch.path().canonicalize()?.join("expanded.d");
     command.arg(format!("--emit=dep-info={}", dependency.display()));
     let bytes = observed(checkout, &mut command, "expand the parent target")?;
-    validate_rustc_inputs(checkout.root(), checkout.tree(), &dependency, &dependency)
-        .map_err(anyhow::Error::msg)?;
+    validate_rustc_inputs(checkout.root(), checkout.tree(), &dependency, &dependency)?;
     ensure!(!bytes.is_empty(), "Cargo omitted the {phase} expansion");
     identifiers(str::from_utf8(&bytes)?)?;
     store(checkout.root(), &bytes)
@@ -604,8 +600,11 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
         executables.next().is_none(),
         "ambiguous parent compiler inputs"
     );
-    validate_test_inputs(checkout.root(), checkout.tree(), Path::new(executable))
-        .map_err(anyhow::Error::msg)
+    Ok(validate_test_inputs(
+        checkout.root(),
+        checkout.tree(),
+        Path::new(executable),
+    )?)
 }
 
 /// Resolve the precise default library and reject target configurations this capture cannot cover.
@@ -665,7 +664,7 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
             .and_then(Value::as_str)
             .context("missing Cargo target directory")?,
     );
-    let checkout = Checkout::capture(&root, configured, &[]).map_err(anyhow::Error::msg)?;
+    let checkout = Checkout::capture(&root, configured, &[])?;
     let head = tree_id(&root, "HEAD")?;
     ensure!(
         &head == checkout.tree(),
@@ -722,7 +721,7 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
         project: store(&root, &raw)?,
         expansions,
     };
-    checkout.finish().map_err(anyhow::Error::msg)?;
+    checkout.finish()?;
     let id = store(&root, &serde_json::to_vec(&receipt)?)?;
     let binding = local_binding(&root, &id)?;
     let binding_directory = binding

@@ -18,26 +18,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Checkout, CheckoutError, Edit, error, git};
+#[cfg(test)]
+use super::CheckoutFailure;
+use super::{Checkout, CheckoutError, Edit, RecoveryOutcome, git};
 
 /// Install the process-local cancellation hook before starting the watcher.
-pub(super) fn arm_interrupts() -> Result<&'static AtomicBool, String> {
+pub(super) fn arm_interrupts() -> Result<&'static AtomicBool, CheckoutError> {
     /// A signal latches process-wide cancellation for every observer.
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
     /// Register the OS handler exactly once.
     static HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
-    HANDLER
-        .get_or_init(|| {
-            ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release)).map_err(error)
-        })
-        .clone()?;
+    if let Err(err) = HANDLER.get_or_init(|| {
+        ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Release))
+            .map_err(|cause| cause.to_string())
+    }) {
+        return Err(CheckoutError::InterruptHandler(err.clone()));
+    }
     Ok(&INTERRUPTED)
 }
 
 /// Return an incomplete outcome when a terminal or supervisor cancels the run.
-pub(super) fn interruption() -> Result<(), String> {
+pub(super) fn interruption() -> Result<(), CheckoutError> {
     if arm_interrupts()?.load(Ordering::Acquire) {
-        Err(String::from("incomplete: RTI interrupted"))
+        Err(CheckoutError::Interrupted)
     } else {
         Ok(())
     }
@@ -179,29 +182,27 @@ impl Active<'_> {
     }
 
     /// Restore through the checked inode after the runner and its group have stopped.
-    fn restore_active(&self, checkout: &Checkout) -> Result<(), String> {
+    fn restore_active(&self, checkout: &Checkout) -> Result<(), CheckoutError> {
         use std::io::SeekFrom;
         use std::os::unix::fs::OpenOptionsExt as _;
         let state = Self::open_recovery_directory(checkout.root())?;
         let _lock = state.as_ref().map(Self::lock_recovery).transpose()?;
         let path = checkout.root().join(&self.edit.path);
-        if path.canonicalize().map_err(error)? != path {
-            return Err(String::from("recovery source path changed"));
+        if path.canonicalize()? != path {
+            return Err(CheckoutError::RecoverySourcePathChanged);
         }
         let flags = OFlags::NOFOLLOW.union(OFlags::NONBLOCK);
         let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(flags.bits().cast_signed())
-            .open(&path)
-            .map_err(error)?;
+            .open(&path)?;
         if !self.check_recovery_file(&mut file, &path)? {
-            file.seek(SeekFrom::Start(0)).map_err(error)?;
-            file.write_all(&self.original).map_err(error)?;
-            file.set_len(u64::try_from(self.original.len()).map_err(error)?)
-                .map_err(error)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&self.original)?;
+            file.set_len(u64::try_from(self.original.len())?)?;
         }
-        file.sync_all().map_err(error)?;
+        file.sync_all()?;
         self.confirm(checkout, SourceImage::Original, "after recovery")?;
         if let Some(directory) = state {
             self.clear_recovery_record(checkout, &directory)?;
@@ -210,31 +211,30 @@ impl Active<'_> {
     }
 
     /// Open the runner state relative to physical directory descriptors.
-    fn open_recovery_directory(root: &Path) -> Result<Option<File>, String> {
+    fn open_recovery_directory(root: &Path) -> Result<Option<File>, CheckoutError> {
         use rustix::fs::{CWD, Mode, openat};
         let flags = OFlags::RDONLY
             .union(OFlags::DIRECTORY)
             .union(OFlags::NOFOLLOW)
             .union(OFlags::CLOEXEC);
-        let checkout = openat(CWD, root, flags, Mode::empty()).map_err(error)?;
+        let checkout = openat(CWD, root, flags, Mode::empty())?;
         let target = match openat(checkout, "target", flags, Mode::empty()) {
             Ok(target) => target,
             Err(Errno::NOENT) => return Ok(None),
-            Err(cause) => return Err(error(cause)),
+            Err(cause) => return Err(CheckoutError::Errno(cause)),
         };
         match openat(target, "verus-mutants", flags, Mode::empty()) {
             Ok(state) => Ok(Some(File::from(state))),
             Err(Errno::NOENT) => Ok(None),
-            Err(cause) => Err(error(cause)),
+            Err(cause) => Err(CheckoutError::Errno(cause)),
         }
     }
 
     /// Hold the runner lock across the entire recovery whenever its state exists.
-    fn lock_recovery(state: &File) -> Result<File, String> {
+    fn lock_recovery(state: &File) -> Result<File, CheckoutError> {
         let name = "in-place.lock";
-        let lock = Self::open_recovery_descriptor(state, name, OFlags::RDWR.union(OFlags::CREATE))
-            .map_err(error)?;
-        lock.try_lock().map_err(error)?;
+        let lock = Self::open_recovery_descriptor(state, name, OFlags::RDWR.union(OFlags::CREATE))?;
+        lock.try_lock()?;
         Self::confirm_recovery_descriptor(state, name, &lock)?;
         Ok(lock)
     }
@@ -254,18 +254,28 @@ impl Active<'_> {
     }
 
     /// Check a runner state entry against the descriptor previously opened.
-    fn confirm_recovery_descriptor(state: &File, name: &str, file: &File) -> Result<(), String> {
+    fn confirm_recovery_descriptor(
+        state: &File,
+        name: &str,
+        file: &File,
+    ) -> Result<(), CheckoutError> {
         use rustix::fs::{AtFlags, fstat, statat};
-        let opened = fstat(file).map_err(error)?;
-        let current = statat(state, name, AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
+        let opened = fstat(file)?;
+        let current = statat(state, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) {
-            return Err(format!("recovery entry {name} changed"));
+            return Err(CheckoutError::RecoveryEntryChanged {
+                name: name.to_owned(),
+            });
         }
         Ok(())
     }
 
     /// Clear only the pinned runner's record for the source we have restored.
-    fn clear_recovery_record(&self, checkout: &Checkout, state: &File) -> Result<(), String> {
+    fn clear_recovery_record(
+        &self,
+        checkout: &Checkout,
+        state: &File,
+    ) -> Result<(), CheckoutError> {
         use rustix::fs::{AtFlags, unlinkat};
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -277,7 +287,7 @@ impl Active<'_> {
         let backup = match Self::open_recovery_descriptor(state, record, OFlags::RDONLY) {
             Ok(backup) => backup,
             Err(Errno::NOENT) => return Ok(()),
-            Err(cause) => return Err(error(cause)),
+            Err(cause) => return Err(CheckoutError::Errno(cause)),
         };
         // A JSON escape can use six bytes per source byte. Allow space for
         // field names, punctuation, and incidental whitespace.
@@ -288,29 +298,24 @@ impl Active<'_> {
             .and_then(|bytes| bytes.checked_mul(6))
             .and_then(|bytes| bytes.checked_add(128))
             .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or("recovery record length overflow")?;
+            .ok_or(CheckoutError::RecoveryRecordLengthOverflow)?;
         let read_limit = limit
             .checked_add(1)
-            .ok_or("recovery record length overflow")?;
+            .ok_or(CheckoutError::RecoveryRecordLengthOverflow)?;
         let mut bytes = Vec::new();
-        (&backup)
-            .take(read_limit)
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
-        if u64::try_from(bytes.len()).map_err(error)? > limit {
-            return Err(String::from("recovery record exceeds its size bound"));
+        (&backup).take(read_limit).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len())? > limit {
+            return Err(CheckoutError::RecoveryRecordTooLarge);
         }
         // Serde also permits positional arrays for structs. The runner emits an object.
         if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(String::from("expected a recovery record object"));
+            return Err(CheckoutError::RecoveryRecordExpectedObject);
         }
-        let document: Record = serde_json::from_slice(&bytes).map_err(error)?;
+        let document: Record = serde_json::from_slice(&bytes)?;
         if document.file != self.edit.path.as_path()
             || document.original.as_bytes() != self.original
         {
-            return Err(String::from(
-                "recovery record does not match the restored source",
-            ));
+            return Err(CheckoutError::RecoveryRecordMismatch);
         }
         self.confirm(
             checkout,
@@ -318,15 +323,18 @@ impl Active<'_> {
             "before clearing recovery record",
         )?;
         Self::confirm_recovery_descriptor(state, record, &backup)?;
-        unlinkat(state, record, AtFlags::empty()).map_err(error)
+        unlinkat(state, record, AtFlags::empty())?;
+        Ok(())
     }
 
     /// Indicate whether a matching descriptor already contains the original image.
-    fn check_recovery_file(&self, file: &mut File, path: &Path) -> Result<bool, String> {
-        let metadata = file.metadata().map_err(error)?;
+    fn check_recovery_file(&self, file: &mut File, path: &Path) -> Result<bool, CheckoutError> {
+        let metadata = file.metadata()?;
         let extent = self.original.len().max(self.mutated.len());
-        let limit = u64::try_from(extent).map_err(error)?;
-        let changed = || format!("source changed before recovery at {}", path.display());
+        let limit = u64::try_from(extent)?;
+        let changed = || CheckoutError::RecoverySourceChanged {
+            path: path.to_path_buf(),
+        };
         if !metadata.is_file()
             || (metadata.dev(), metadata.ino()) != self.identity
             || metadata.len() > limit
@@ -336,10 +344,8 @@ impl Active<'_> {
         let mut bytes = Vec::new();
         let read_limit = limit
             .checked_add(1)
-            .ok_or("recovery source length overflow")?;
-        file.take(read_limit)
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
+            .ok_or(CheckoutError::RecoverySourceLengthOverflow)?;
+        file.take(read_limit).read_to_end(&mut bytes)?;
         if bytes != self.mutated && bytes != self.original {
             return Err(changed());
         }
@@ -352,7 +358,7 @@ impl Active<'_> {
         checkout: &Checkout,
         expected: SourceImage,
         step: &str,
-    ) -> Result<fs::Metadata, String> {
+    ) -> Result<fs::Metadata, CheckoutError> {
         let file = checkout.root().join(&self.edit.path);
         let read_error = |cause: Error| {
             if cause.kind() == ErrorKind::NotFound {
@@ -370,7 +376,7 @@ impl Active<'_> {
                     self.edit.path
                 ))
             } else {
-                error(cause)
+                CheckoutError::Io(cause)
             }
         };
         let metadata = fs::symlink_metadata(&file).map_err(read_error)?;
@@ -399,23 +405,28 @@ impl Active<'_> {
             if foreign {
                 return Err(checkout.watch.superseded(format!("superseded: {detail}")));
             }
-            return Err(format!("incomplete: {detail}"));
+            return Err(CheckoutError::IncompleteSourceBytes { detail });
         }
         Ok(metadata)
     }
 }
 
 /// Check the listed span against the captured source before authorizing mutation.
-fn prepared<'source>(checkout: &Checkout, edit: &'source Edit) -> Result<Active<'source>, String> {
+fn prepared<'source>(
+    checkout: &Checkout,
+    edit: &'source Edit,
+) -> Result<Active<'source>, CheckoutError> {
     let original = git::blob(checkout.root(), checkout.tree(), edit.path.as_path())?
-        .ok_or("missing captured source for mutation")?;
+        .ok_or(CheckoutError::MissingCapturedMutationSource)?;
     let range = edit.substitution.span().range();
     if original.get(range.clone()) != Some(edit.substitution.original().as_slice()) {
-        return Err(format!("invalid edit span or bytes for {}", edit.id));
+        return Err(CheckoutError::InvalidEditSpanOrBytes {
+            id: edit.id.clone(),
+        });
     }
     let mut mutated = original.clone();
     mutated.splice(range, edit.substitution.replacement().iter().copied());
-    let metadata = fs::symlink_metadata(checkout.root().join(&edit.path)).map_err(error)?;
+    let metadata = fs::symlink_metadata(checkout.root().join(&edit.path))?;
     let active = Active {
         edit,
         identity: (metadata.dev(), metadata.ino()),
@@ -450,7 +461,7 @@ enum SuperviseOutcome {
 
 impl Campaign<'_> {
     /// Validate one transition before acknowledging it to the runner.
-    fn observe(&mut self, phase: &str, id: &str) -> Result<(), String> {
+    fn observe(&mut self, phase: &str, id: &str) -> Result<(), CheckoutError> {
         self.checkout
             .watch
             .boundary(self.active.as_ref().map(Active::access))?;
@@ -459,7 +470,7 @@ impl Campaign<'_> {
                 let edit = self
                     .pending
                     .remove(id)
-                    .ok_or_else(|| format!("unexpected or repeated mutant ID {id}"))?;
+                    .ok_or_else(|| CheckoutError::UnexpectedMutantId { id: id.to_owned() })?;
                 self.active = Some(prepared(self.checkout, edit)?);
                 edit.path.as_path()
             }
@@ -468,18 +479,28 @@ impl Campaign<'_> {
                     .active
                     .as_mut()
                     .filter(|active| active.edit.id.as_inner() == id)
-                    .ok_or_else(|| format!("unexpected {phase} for {id}"))?;
+                    .ok_or_else(|| CheckoutError::UnexpectedLifecyclePhase {
+                        id: id.to_owned(),
+                        phase: phase.to_owned(),
+                    })?;
                 let file = active.edit.path.as_path();
                 let milestone = match phase {
                     "applied" => Milestone::Applied,
                     "restoring" => Milestone::Restoring,
                     "restored" => Milestone::Restored,
-                    _ => return Err(format!("out-of-order {phase} for {id}")),
+                    _ => {
+                        return Err(CheckoutError::OutOfOrderLifecycle {
+                            id: id.to_owned(),
+                            phase: phase.to_owned(),
+                        });
+                    }
                 };
-                let (expected, next) = active
-                    .phase
-                    .advance(milestone)
-                    .ok_or_else(|| format!("out-of-order {phase} for {id}"))?;
+                let (expected, next) = active.phase.advance(milestone).ok_or_else(|| {
+                    CheckoutError::OutOfOrderLifecycle {
+                        id: id.to_owned(),
+                        phase: phase.to_owned(),
+                    }
+                })?;
                 let verified = active.confirm(self.checkout, expected, phase)?;
                 if matches!(milestone, Milestone::Applied | Milestone::Restored) {
                     self.checkout.watch.confirm_write(file, &verified);
@@ -493,20 +514,17 @@ impl Campaign<'_> {
             }
         };
         if let Some(log) = &self.journal {
-            log.record(phase, Some(id), &serde_json::json!({"path":file}))
-                .map_err(error)?;
+            log.record(phase, Some(id), &serde_json::json!({"path":file}))?;
         }
         Ok(())
     }
 
     /// Receive one synchronous callback from the private Unix socket.
-    fn serve(&mut self, mut stream: UnixStream) -> Result<(), String> {
+    fn serve(&mut self, mut stream: UnixStream) -> Result<(), CheckoutError> {
         // BSD accepted sockets inherit the listener's nonblocking status. A
         // callback may connect before its request bytes reach the socket.
-        stream.set_nonblocking(false).map_err(error)?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(error)?;
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
         let mut input = (&stream).take(MESSAGE_LIMIT);
         let mut message = Vec::new();
         let mut chunk = [0; 4096];
@@ -517,25 +535,25 @@ impl Campaign<'_> {
                 .check(self.active.as_ref().map(Active::access))?;
             Duration::from_secs(MESSAGE_TIMEOUT_SECONDS)
                 .checked_sub(began.elapsed())
-                .ok_or("incomplete: lifecycle request deadline elapsed")?;
+                .ok_or(CheckoutError::LifecycleDeadlineElapsed)?;
             match input.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(count) => message.extend(chunk.iter().take(count)),
-                Err(err) => {
+                Err(source) => {
                     if !matches!(
-                        err.kind(),
+                        source.kind(),
                         ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
                     ) {
-                        return Err(format!("reading lifecycle callback: {err}"));
+                        return Err(CheckoutError::LifecycleCallbackRead { source });
                     }
                 }
             }
         }
-        let [phase, id]: [String; 2] = serde_json::from_slice(&message).map_err(error)?;
+        let [phase, id]: [String; 2] = serde_json::from_slice(&message)?;
         match self.observe(&phase, &id) {
-            Ok(()) => stream.write_all(b"ok").map_err(error),
+            Ok(()) => Ok(stream.write_all(b"ok")?),
             Err(err) => {
-                let _sent = stream.write_all(err.as_bytes());
+                let _sent = stream.write_all(crate::format_error_chain(&err).as_bytes());
                 Err(err)
             }
         }
@@ -548,7 +566,7 @@ impl Campaign<'_> {
         child: &Child,
         budget: Option<TimeoutBudget>,
         progress_file: Option<&fs::File>,
-    ) -> Result<SuperviseOutcome, String> {
+    ) -> Result<SuperviseOutcome, CheckoutError> {
         let now = Instant::now();
         let hard_deadline = budget.and_then(|limit| now.checked_add(limit.hard));
         let mut idle_deadline = budget.and_then(|limit| now.checked_add(limit.idle));
@@ -562,7 +580,7 @@ impl Campaign<'_> {
             match listener.accept() {
                 Ok((stream, _)) => self.serve(stream)?,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => (),
-                Err(err) => return Err(error(err)),
+                Err(err) => return Err(CheckoutError::Io(err)),
             }
             if exited(child)? {
                 return Ok(SuperviseOutcome::Exited);
@@ -586,15 +604,13 @@ impl Campaign<'_> {
 }
 
 /// Observe exit without releasing the PID that identifies the runner's group.
-fn exited(child: &Child) -> Result<bool, String> {
+fn exited(child: &Child) -> Result<bool, CheckoutError> {
     use rustix::io::retry_on_intr;
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let options = WaitIdOptions::EXITED
         .union(WaitIdOptions::NOHANG)
         .union(WaitIdOptions::NOWAIT);
-    retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), options))
-        .map(|event| event.is_some())
-        .map_err(error)
+    Ok(retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), options))?.is_some())
 }
 
 /// Give the fork time to forward SIGTERM to its independently supervised oracles.
@@ -613,50 +629,51 @@ fn stop(child: &Child) {
 }
 
 /// Send the last signal while the leader's PID is reserved, then reap it.
-fn reap(child: &mut Child) -> Result<ExitStatus, String> {
+fn reap(child: &mut Child) -> Result<ExitStatus, CheckoutError> {
     let group = signal(child, Signal::KILL);
     if group.is_err() {
-        child.kill().map_err(error)?;
+        child.kill()?;
     }
-    let status = child.wait().map_err(error)?;
+    let status = child.wait()?;
     group.map(|()| status)
 }
 
 /// Send a signal while the unreaped child still reserves the process-group ID.
-fn signal(child: &Child, signal: Signal) -> Result<(), String> {
+fn signal(child: &Child, signal: Signal) -> Result<(), CheckoutError> {
     use rustix::io::{Errno, retry_on_intr};
     use rustix::process::{Pid, kill_process_group};
     match retry_on_intr(|| kill_process_group(Pid::from_child(child), signal)) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(Errno::PERM) => only_zombies(child.id())?
-            .then_some(())
-            .ok_or_else(|| format!("could not signal runner process group: {}", Errno::PERM)),
-        Err(err) => Err(format!("could not signal runner process group: {err}")),
+        Err(Errno::PERM) => {
+            only_zombies(child.id())?
+                .then_some(())
+                .ok_or(CheckoutError::ProcessGroupSignalFailed {
+                    source: Errno::PERM,
+                })
+        }
+        Err(source) => Err(CheckoutError::ProcessGroupSignalFailed { source }),
     }
 }
 
 /// Check whether a process group contains only unreaped zombies.
-fn only_zombies(group: u32) -> Result<bool, String> {
+fn only_zombies(group: u32) -> Result<bool, CheckoutError> {
     let output = Command::new("/bin/ps")
         .args(["-axo", "pgid=,state="])
-        .output()
-        .map_err(error)?;
+        .output()?;
     if !output.status.success() {
-        return Err(format!(
-            "could not inspect runner process group: {}",
-            output.status
-        ));
+        return Err(CheckoutError::ProcessGroupInspectFailed {
+            status: output.status.to_string(),
+        });
     }
-    let rows = str::from_utf8(&output.stdout).map_err(error)?;
+    let rows = str::from_utf8(&output.stdout)?;
     let mut observed = false;
     for row in rows.lines() {
         let mut columns = row.split_whitespace();
         let id = columns
             .next()
-            .ok_or("missing process group")?
-            .parse::<u32>()
-            .map_err(error)?;
-        let state = columns.next().ok_or("missing process state")?;
+            .ok_or(CheckoutError::MissingProcessGroup)?
+            .parse::<u32>()?;
+        let state = columns.next().ok_or(CheckoutError::MissingProcessState)?;
         if id == group {
             if !state.starts_with('Z') {
                 return Ok(false);
@@ -672,10 +689,10 @@ fn only_zombies(group: u32) -> Result<bool, String> {
     clippy::verbose_file_reads,
     reason = "child streams are captured as anonymous temporary files"
 )]
-fn bytes(mut file: File) -> Result<Vec<u8>, String> {
-    file.rewind().map_err(error)?;
+fn bytes(mut file: File) -> Result<Vec<u8>, CheckoutError> {
+    file.rewind()?;
     let mut out = Vec::new();
-    file.read_to_end(&mut out).map_err(error)?;
+    file.read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -684,29 +701,24 @@ fn recover_after_failure(
     checkout: &Checkout,
     active: Option<&Active<'_>>,
     reaped: bool,
-    err: &str,
-) -> String {
-    let recoverable = [
-        "superseded:",
-        "incomplete: RTI interrupted",
-        "incomplete: filesystem watcher boundary",
-    ]
-    .iter()
-    .any(|prefix| err.starts_with(prefix));
+    err: CheckoutError,
+) -> CheckoutError {
+    let recoverable = err.is_recoverable();
     let recovery = match (active, reaped, recoverable) {
         (Some(current), true, true) => match current.restore_active(checkout) {
-            Ok(()) => String::from("; restored active mutant"),
-            Err(cleanup) => format!("; recovery failed: {cleanup}"),
+            Ok(()) => RecoveryOutcome::Restored,
+            Err(cleanup) => RecoveryOutcome::Failed(Box::new(cleanup)),
         },
-        _ => String::new(),
+        _ => RecoveryOutcome::NotAttempted,
     };
     let record = checkout
         .root()
         .join("target/verus-mutants/in-place-original.json");
-    format!(
-        "{err}{recovery}; inspect {} if present before continuing",
-        record.display()
-    )
+    CheckoutError::CampaignRecovered {
+        err: Box::new(err),
+        record,
+        recovery,
+    }
 }
 
 /// Outcome of a supervised command with a bounded timeout budget.
@@ -739,10 +751,10 @@ pub(super) fn run(
     checkout: &Checkout,
     command: &mut Command,
     edits: &[Edit],
-) -> Result<Output, String> {
+) -> Result<Output, CheckoutError> {
     match run_inner(checkout, command, edits, None)? {
         TimedOutput::Exited(output) => Ok(output),
-        TimedOutput::TimedOut(_) => Err("unexpected timeout without deadline".to_owned()),
+        TimedOutput::TimedOut(_) => Err(CheckoutError::UnexpectedTimeoutWithoutDeadline),
     }
 }
 
@@ -751,7 +763,7 @@ pub(super) fn run_with_timeout(
     checkout: &Checkout,
     command: &mut Command,
     budget: TimeoutBudget,
-) -> Result<TimedOutput, String> {
+) -> Result<TimedOutput, CheckoutError> {
     run_inner(checkout, command, &[], Some(budget))
 }
 
@@ -763,15 +775,15 @@ pub(super) fn run_with_timeout(
 pub(crate) fn run_bounded(
     command: &mut Command,
     budget: TimeoutBudget,
-) -> Result<TimedOutput, String> {
+) -> Result<TimedOutput, CheckoutError> {
     command.env_remove("RTI_PARENT_EVIDENCE");
-    let stdout = tempfile::tempfile().map_err(error)?;
-    let error_file = tempfile::tempfile().map_err(error)?;
+    let stdout = tempfile::tempfile()?;
+    let error_file = tempfile::tempfile()?;
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout.try_clone().map_err(error)?))
-        .stderr(Stdio::from(error_file.try_clone().map_err(error)?));
-    let mut child = command.process_group(0).spawn().map_err(error)?;
+        .stdout(Stdio::from(stdout.try_clone()?))
+        .stderr(Stdio::from(error_file.try_clone()?));
+    let mut child = command.process_group(0).spawn()?;
     let now = Instant::now();
     let hard_deadline = now.checked_add(budget.hard);
     let mut idle_deadline = now.checked_add(budget.idle);
@@ -826,7 +838,7 @@ fn run_inner(
     command: &mut Command,
     edits: &[Edit],
     budget: Option<TimeoutBudget>,
-) -> Result<TimedOutput, String> {
+) -> Result<TimedOutput, CheckoutError> {
     command.env_remove("RTI_PARENT_EVIDENCE");
     checkout.watch.boundary(None)?;
     let journal = command
@@ -835,38 +847,33 @@ fn run_inner(
         .and_then(|(_, value)| value)
         .map(PathBuf::from)
         .map(|dir| crate::Journal::open(&dir, checkout.tree().as_inner()))
-        .transpose()
-        .map_err(error)?;
+        .transpose()?;
     let mut pending = BTreeMap::new();
     for edit in edits {
         if checkout.paths.optional(edit.path.as_path())
             || pending.insert(edit.id.as_inner().as_str(), edit).is_some()
         {
-            return Err(format!("invalid or duplicate mutation {}", edit.id));
+            return Err(CheckoutError::InvalidOrDuplicateMutation {
+                id: edit.id.clone(),
+            });
         }
     }
-    let dir = tempfile::Builder::new()
-        .prefix("rti-")
-        .tempdir_in("/tmp")
-        .map_err(error)?;
+    let dir = tempfile::Builder::new().prefix("rti-").tempdir_in("/tmp")?;
     let socket = dir.path().join("hook");
-    let listener = UnixListener::bind(&socket).map_err(error)?;
-    listener.set_nonblocking(true).map_err(error)?;
-    let stdout = tempfile::tempfile().map_err(error)?;
-    let error_file = tempfile::tempfile().map_err(error)?;
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let stdout = tempfile::tempfile()?;
+    let error_file = tempfile::tempfile()?;
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout.try_clone().map_err(error)?))
-        .stderr(Stdio::from(error_file.try_clone().map_err(error)?));
+        .stdout(Stdio::from(stdout.try_clone()?))
+        .stderr(Stdio::from(error_file.try_clone()?));
     if !edits.is_empty() {
         command
-            .env(
-                "VERUS_MUTANTS_LIFECYCLE",
-                env::current_exe().map_err(error)?,
-            )
+            .env("VERUS_MUTANTS_LIFECYCLE", env::current_exe()?)
             .env(LIFECYCLE_SOCKET, &socket);
     }
-    let mut child = command.process_group(0).spawn().map_err(error)?;
+    let mut child = command.process_group(0).spawn()?;
     let mut campaign = Campaign {
         checkout,
         pending,
@@ -881,16 +888,16 @@ fn run_inner(
     let reaped = reap(&mut child);
     match completed {
         Err(err) => {
-            let diagnostic = match &reaped {
+            let is_reaped = reaped.is_ok();
+            let diagnostic = match reaped {
                 Ok(_) => err,
-                Err(cleanup) => format!("{err}; process cleanup failed: {cleanup}"),
+                Err(cleanup) => CheckoutError::ProcessCleanupFailed {
+                    cleanup: Box::new(cleanup),
+                    err: Box::new(err),
+                },
             };
-            let failure = recover_after_failure(
-                checkout,
-                campaign.active.as_ref(),
-                reaped.is_ok(),
-                &diagnostic,
-            );
+            let failure =
+                recover_after_failure(checkout, campaign.active.as_ref(), is_reaped, diagnostic);
             return checkout.watch.remember(Err(failure));
         }
         Ok(SuperviseOutcome::TimedOut) => {
@@ -916,18 +923,22 @@ fn run_inner(
                 SourceImage::EitherKnown,
                 "at runner exit",
             ))?;
-            return checkout.watch.remember(Err(format!(
-                "incomplete mutation lifecycle for active mutant {} ({} pending), runner exited {status}: {}",
-                active.edit.id,
-                campaign.pending.len(),
-                String::from_utf8_lossy(&stderr)
-            )));
+            return checkout
+                .watch
+                .remember(Err(CheckoutError::CampaignIncompleteActive {
+                    id: active.edit.id.clone(),
+                    pending: campaign.pending.len(),
+                    status: status.to_string(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                }));
         }
-        return checkout.watch.remember(Err(format!(
-            "incomplete mutation lifecycle between edits ({} pending), runner exited {status}: {}",
-            campaign.pending.len(),
-            String::from_utf8_lossy(&stderr)
-        )));
+        return checkout
+            .watch
+            .remember(Err(CheckoutError::CampaignIncompleteBetweenEdits {
+                pending: campaign.pending.len(),
+                status: status.to_string(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            }));
     }
     let output = bytes(stdout);
     checkout.watch.boundary(None)?;
@@ -1020,11 +1031,10 @@ pub(super) mod test_support {
             while !first.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
                 thread::yield_now();
             }
-            assert!(
-                interruption()
-                    .expect_err("cancellation must latch")
-                    .contains("interrupted")
-            );
+            assert!(matches!(
+                interruption().expect_err("cancellation must latch"),
+                super::CheckoutError::Interrupted
+            ));
         } else {
             let output = invoke("signal")
                 .env("RTI_TEST_LABEL", name)
@@ -1248,13 +1258,13 @@ pub(super) mod test_support {
             .spawn()
             .expect("child waits on its open input");
         assert!(!super::exited(&child).expect("live child"));
-        assert_eq!(super::only_zombies(child.id()), Ok(false));
+        assert!(!super::only_zombies(child.id()).expect("live process group"));
         drop(child.stdin.take());
         let pid = Pid::from_child(&child);
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
         retry_on_intr(|| waitid(WaitId::Pid(pid), options)).expect("child exited");
         assert!(super::exited(&child).expect("exited child"));
-        assert_eq!(super::only_zombies(child.id()), Ok(true));
+        assert!(super::only_zombies(child.id()).expect("exited process group"));
 
         let ordinary_file = fs::File::open(checkout.root().join("Cargo.toml")).expect("manifest");
         let invalid = UnixListener::from(OwnedFd::from(ordinary_file));
@@ -1271,10 +1281,10 @@ pub(super) mod test_support {
         // Independent OS observation after the supervisor has noticed completion.
         let reserved = waitid(WaitId::Pid(pid), options);
         let status = child.wait().expect("reap the reserved group leader");
-        assert_eq!(
+        assert!(matches!(
             error.expect_err("unexpected accept failure"),
-            expected.to_string()
-        );
+            super::CheckoutError::Io(err) if err.kind() == expected.kind()
+        ));
         assert!(reserved.expect("the leader was still waitable").is_some());
         assert!(status.success());
         request_progress(&mut campaign, &listener, name);
@@ -1292,10 +1302,10 @@ pub(super) mod test_support {
                 peer.shutdown(Shutdown::Write).expect("request complete");
             });
             let refused = campaign.serve(connection).expect_err("unlisted mutation");
-            assert!(
-                refused.contains(&format!("unexpected or repeated mutant ID {name}")),
-                "{refused}"
-            );
+            assert!(matches!(
+                refused,
+                super::CheckoutError::UnexpectedMutantId { id } if id == name
+            ));
             writer.join().expect("fragment writer");
         });
         // The listening socket is a real file descriptor whose read fails independently of readiness.
@@ -1304,10 +1314,11 @@ pub(super) mod test_support {
         let read_error = invalid
             .read(&mut [0])
             .expect_err("listening socket is not connected");
-        assert_eq!(
+        assert!(matches!(
             campaign.serve(invalid).expect_err("permanent read failure"),
-            format!("reading lifecycle callback: {read_error}")
-        );
+            super::CheckoutError::LifecycleCallbackRead { source }
+                if source.kind() == read_error.kind()
+        ));
         let foreign = campaign.checkout.root().join("unapproved-write");
         thread::scope(|scope| {
             let writer = scope.spawn(|| {
@@ -1315,12 +1326,13 @@ pub(super) mod test_support {
                 fs::write(&foreign, b"edit").expect("unapproved write");
             });
             let (waiting, _silent_peer) = UnixStream::pair().expect("pending request");
-            assert!(
+            assert!(matches!(
                 campaign
                     .serve(waiting)
-                    .expect_err("unexpected write during request")
-                    .contains("unapproved-write")
-            );
+                    .expect_err("unexpected write during request"),
+                super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail))
+                    if detail.contains("unapproved-write")
+            ));
             writer.join().expect("source writer");
         });
     }
@@ -1347,7 +1359,17 @@ pub(super) mod test_support {
             };
             let result = run(&snapshot, &mut child, edits);
             if scenario == "foreign-child" {
-                assert!(result.expect_err("unexpected write").contains("superseded"));
+                assert!(matches!(
+                    result.expect_err("unexpected write"),
+                    super::CheckoutError::CampaignRecovered {
+                        err,
+                        record,
+                        recovery: super::RecoveryOutcome::NotAttempted,
+                    } if matches!(
+                        *err,
+                        super::CheckoutError::Failure(super::CheckoutFailure::Superseded(_))
+                    ) && record.ends_with("in-place-original.json")
+                ));
                 assert_eq!(
                     fs::read(fixture.paths.root.join("target/term-received"))
                         .expect("child handled SIGTERM"),
@@ -1405,7 +1427,7 @@ pub(super) mod test_support {
     }
 
     /// Inspect the working files after a superseded test campaign.
-    fn confirm_recovery(fixture: &Fixture, scenario: &str, err: &str) {
+    fn confirm_recovery(fixture: &Fixture, scenario: &str, err: &super::CheckoutError) {
         if scenario == "conflicting-edit" {
             assert_eq!(
                 fs::read(fixture.paths.root.join("input")).expect("new source"),
@@ -1413,7 +1435,18 @@ pub(super) mod test_support {
             );
         }
         if scenario == "foreign" {
-            assert!(err.contains("restored active mutant"), "{err}");
+            assert!(
+                matches!(
+                    err,
+                    super::CheckoutError::CampaignRecovered {
+                        err: inner,
+                        record,
+                        recovery: super::RecoveryOutcome::Restored,
+                    } if !inner.to_string().is_empty()
+                        && record.ends_with("in-place-original.json")
+                ),
+                "{err}"
+            );
             assert_eq!(
                 fs::read(fixture.paths.root.join("input")).expect("restored source"),
                 b"original"
@@ -1422,6 +1455,55 @@ pub(super) mod test_support {
                 fs::read(fixture.paths.root.join("other")).expect("external source"),
                 b"edit"
             );
+        }
+    }
+
+    /// Verify un-reaped vs reaped recovery behavior across all active mutation phases.
+    fn check_recovery_phases(
+        fixture: &Fixture,
+        checkout: &super::Checkout,
+        active: &mut super::Active<'_>,
+        input: &Path,
+        name: &str,
+    ) {
+        let missing_marker = || super::CheckoutError::WatchBoundaryNoMarker {
+            phase: "source check",
+        };
+        assert!(matches!(
+            super::recover_after_failure(checkout, Some(active), false, missing_marker()),
+            super::CheckoutError::CampaignRecovered {
+                err,
+                record,
+                recovery: super::RecoveryOutcome::NotAttempted,
+            } if matches!(
+                *err,
+                super::CheckoutError::WatchBoundaryNoMarker {
+                    phase: "source check",
+                }
+            ) && record.ends_with("in-place-original.json")
+        ));
+        assert_eq!(fs::read(input).expect("mutation retained"), name.as_bytes());
+        for phase in [
+            super::Phase::Applying,
+            super::Phase::Checking,
+            super::Phase::Restoring,
+        ] {
+            active.phase = phase;
+            fixture.write("input", name.as_bytes());
+            assert!(matches!(
+                super::recover_after_failure(checkout, Some(active), true, missing_marker()),
+                super::CheckoutError::CampaignRecovered {
+                    err,
+                    record,
+                    recovery: super::RecoveryOutcome::Restored,
+                } if matches!(
+                    *err,
+                    super::CheckoutError::WatchBoundaryNoMarker {
+                        phase: "source check",
+                    }
+                ) && record.ends_with("in-place-original.json")
+            ));
+            assert_eq!(fs::read(input).expect("source restored"), b"original");
         }
     }
 
@@ -1445,16 +1527,14 @@ pub(super) mod test_support {
             .confirm(&checkout, super::SourceImage::EitherKnown, "at runner exit")
             .expect("known original at runner exit");
         fixture.write("input", b"foreign bytes");
-        assert!(
-            check(&input)
-                .expect_err("changed bytes")
-                .contains("source changed")
-        );
-        assert!(
-            check(&replacement)
-                .expect_err("changed inode")
-                .contains("source changed")
-        );
+        assert!(matches!(
+            check(&input).expect_err("changed bytes"),
+            super::CheckoutError::RecoverySourceChanged { path } if path == input
+        ));
+        assert!(matches!(
+            check(&replacement).expect_err("changed inode"),
+            super::CheckoutError::RecoverySourceChanged { path } if path == replacement
+        ));
         fixture.write("input", name.as_bytes());
         assert!(!check(&input).expect("matching mutant descriptor"));
         active
@@ -1462,54 +1542,41 @@ pub(super) mod test_support {
             .expect("known mutant at runner exit");
         check_recovery_phases(&fixture, &checkout, &mut active, &input, name);
         recovery_record(&checkout, &active);
-        let unchanged = active
-            .confirm(&checkout, super::SourceImage::Mutated, "applied")
-            .expect_err("the runner did not replace the original");
-        assert!(unchanged.starts_with("incomplete:"));
+        assert!(matches!(
+            active
+                .confirm(&checkout, super::SourceImage::Mutated, "applied")
+                .expect_err("the runner did not replace the original"),
+            super::CheckoutError::IncompleteSourceBytes { detail }
+                if detail.contains("applied bytes differ")
+        ));
         fixture.write("input", b"a competing save");
-        let changed = active
-            .confirm(&checkout, super::SourceImage::EitherKnown, "at runner exit")
-            .expect_err("external bytes displace both known source images");
-        assert!(changed.starts_with("superseded:"));
+        let changed = if let super::CheckoutError::Failure(CheckoutFailure::Superseded(detail)) =
+            active
+                .confirm(&checkout, super::SourceImage::EitherKnown, "at runner exit")
+                .expect_err("external bytes displace both known source images")
+        {
+            Some(detail)
+        } else {
+            None
+        }
+        .expect("expected CheckoutFailure::Superseded");
         assert!(matches!(
             checkout.watch.failure(changed),
             CheckoutFailure::Superseded(_)
         ));
         fs::remove_file(&input).expect("remove captured source");
-        let missing = active
-            .confirm(&checkout, super::SourceImage::Original, "restored")
-            .expect_err("captured source disappeared");
-        assert!(missing.starts_with("superseded: source path input disappeared"));
+        assert!(matches!(
+            active
+                .confirm(&checkout, super::SourceImage::Original, "restored")
+                .expect_err("captured source disappeared"),
+            super::CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                if detail.starts_with("superseded: source path input disappeared")
+        ));
         assert!(matches!(
             checkout.finish_attested(),
             Err(CheckoutFailure::Superseded(_))
         ));
         confirm_path_changes(name);
-    }
-
-    /// Verify un-reaped vs reaped recovery behavior across all active mutation phases.
-    fn check_recovery_phases(
-        fixture: &Fixture,
-        checkout: &super::Checkout,
-        active: &mut super::Active<'_>,
-        input: &Path,
-        name: &str,
-    ) {
-        let timeout = "incomplete: filesystem watcher boundary: timed out waiting on channel";
-        let incomplete = super::recover_after_failure(checkout, Some(active), false, timeout);
-        assert!(incomplete.starts_with(timeout) && !incomplete.contains("restored active mutant"));
-        assert_eq!(fs::read(input).expect("mutation retained"), name.as_bytes());
-        for phase in [
-            super::Phase::Applying,
-            super::Phase::Checking,
-            super::Phase::Restoring,
-        ] {
-            active.phase = phase;
-            fixture.write("input", name.as_bytes());
-            let recovered = super::recover_after_failure(checkout, Some(active), true, timeout);
-            assert!(recovered.starts_with(timeout) && recovered.contains("restored active mutant"));
-            assert_eq!(fs::read(input).expect("source restored"), b"original");
-        }
     }
 
     /// Distinguish inode replacement, non-directory parents, and symlink loops during confirmation.
@@ -1524,29 +1591,32 @@ pub(super) mod test_support {
         fs::write(&replacement, b"original").expect("same-byte replacement");
         fs::rename(&replacement, fixture.paths.root.join("nested/input"))
             .expect("replace nested inode");
-        assert!(
+        assert!(matches!(
             active
                 .confirm(&checkout, super::SourceImage::Original, "restored")
-                .expect_err("replaced inode with unchanged bytes")
-                .contains("ceased to be a regular source file")
-        );
+                .expect_err("replaced inode with unchanged bytes"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail))
+                if detail.contains("ceased to be a regular source file")
+        ));
         let parent = fixture.paths.root.join("nested");
         fs::remove_dir_all(&parent).expect("remove nested directory");
         fs::write(&parent, b"regular file").expect("replace parent with file");
-        assert!(
+        assert!(matches!(
             active
                 .confirm(&checkout, super::SourceImage::Original, "restored")
-                .expect_err("non-directory parent")
-                .starts_with("superseded: source path nested/input changed")
-        );
+                .expect_err("non-directory parent"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail))
+                if detail.starts_with("superseded: source path nested/input changed")
+        ));
         fs::remove_file(&parent).expect("remove blocking file");
         symlink("nested", &parent).expect("self-referential parent link");
-        assert!(
+        assert!(matches!(
             active
                 .confirm(&checkout, super::SourceImage::Original, "restored")
-                .expect_err("symlink loop parent")
-                .starts_with("superseded: source path nested/input changed")
-        );
+                .expect_err("symlink loop parent"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail))
+                if detail.starts_with("superseded: source path nested/input changed")
+        ));
     }
 
     /// Keep an unowned recovery record and honor the runner's lock.
@@ -1571,22 +1641,21 @@ pub(super) mod test_support {
         let replacement_lock = state.join("in-place.lock.next");
         fs::write(&replacement_lock, b"").expect("replacement lock");
         fs::rename(&replacement_lock, &lock_path).expect("swap lock inode");
-        assert!(
-            super::Active::confirm_recovery_descriptor(&directory, "in-place.lock", &opened_lock)
-                .expect_err("replaced recovery descriptor")
-                .contains("changed")
-        );
+        let err =
+            super::Active::confirm_recovery_descriptor(&directory, "in-place.lock", &opened_lock);
+        assert!(matches!(
+            err,
+            Err(super::CheckoutError::RecoveryEntryChanged { name }) if name == "in-place.lock"
+        ));
         drop((opened_lock, initial_lock));
         let lock = fs::File::create(&lock_path).expect("restored runner lock file");
         for (file, original) in [("other", "original"), ("input", "different")] {
             let foreign = json!({"file": file, "original": original}).to_string();
             fs::write(&record, &foreign).expect("foreign recovery record");
-            assert!(
-                active
-                    .restore_active(checkout)
-                    .expect_err("different recovery record")
-                    .contains("does not match")
-            );
+            assert!(matches!(
+                active.restore_active(checkout),
+                Err(super::CheckoutError::RecoveryRecordMismatch)
+            ));
             assert_eq!(
                 fs::read_to_string(&record).expect("record preserved"),
                 foreign
@@ -1622,12 +1691,12 @@ pub(super) mod test_support {
         assert!(!record.exists());
         bounded.push(' ');
         fs::write(&record, &bounded).expect("write oversized recovery record");
-        assert!(
+        assert!(matches!(
             active
                 .restore_active(checkout)
-                .expect_err("oversized recovery record")
-                .contains("size bound")
-        );
+                .expect_err("oversized recovery record"),
+            super::CheckoutError::RecoveryRecordTooLarge
+        ));
         assert_eq!(
             fs::read_to_string(&record).expect("oversized record preserved"),
             bounded
@@ -1685,19 +1754,19 @@ pub(super) mod test_support {
 
     /// Evaluate each runner outcome against a fresh checkout.
     fn check_scenarios(name: &str) {
-        for (scenario, expected) in [
-            ("valid", None),
-            ("missing", Some("between edits (1 pending)")),
-            ("before-prepare", Some("unexpected")),
-            ("wrong-id", Some("unexpected")),
-            ("duplicate", Some("out-of-order")),
-            ("omit-write", Some("applied bytes differ")),
-            ("exit-active", Some("for active mutant ")),
-            ("replace-inode", Some("superseded")),
-            ("foreign", Some("superseded")),
-            ("conflicting-edit", Some("superseded")),
-            ("wrong-order", Some("out-of-order")),
-            ("omit-restore", Some("restored bytes differ")),
+        for scenario in [
+            "valid",
+            "missing",
+            "before-prepare",
+            "wrong-id",
+            "duplicate",
+            "omit-write",
+            "exit-active",
+            "replace-inode",
+            "foreign",
+            "conflicting-edit",
+            "wrong-order",
+            "omit-restore",
         ] {
             let fixture = Fixture::create();
             fixture.write("input", b"original");
@@ -1735,42 +1804,90 @@ pub(super) mod test_support {
                     SourcePath::try_new("../input".to_owned()).expect_err("invalid relative path");
                 edit.path = SourcePath::try_new("target/generated".to_owned())
                     .expect("syntactically valid output path");
-                assert!(
-                    run_one(slice::from_ref(&edit))
-                        .expect_err("output path")
-                        .contains("invalid")
-                );
-                let out_of_bounds = fixture_edit(name, "input", 0, 9, b"original!", b"mutated");
-                assert!(
-                    run_one(slice::from_ref(&out_of_bounds))
-                        .expect_err("invalid original span")
-                        .contains("span")
-                );
-                check_substitution_rejections();
+                assert!(matches!(
+                    run_one(slice::from_ref(&edit)).expect_err("output path"),
+                    super::CheckoutError::InvalidOrDuplicateMutation { id }
+                        if id.as_inner() == name
+                ));
                 let duplicate = [
                     fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
                     fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
                 ];
-                assert!(
-                    run_one(&duplicate)
-                        .expect_err("duplicate identity")
-                        .contains("invalid")
-                );
+                assert!(matches!(
+                    run_one(&duplicate).expect_err("duplicate identity"),
+                    super::CheckoutError::InvalidOrDuplicateMutation { id }
+                        if id.as_inner() == name
+                ));
+                check_substitution_rejections();
+                let out_of_bounds = fixture_edit(name, "input", 0, 9, b"original!", b"mutated");
+                assert!(matches!(
+                    run_one(slice::from_ref(&out_of_bounds)).expect_err("invalid original span"),
+                    super::CheckoutError::CampaignRecovered {
+                        err,
+                        record,
+                        recovery: super::RecoveryOutcome::NotAttempted,
+                    } if matches!(
+                        err.as_ref(),
+                        super::CheckoutError::InvalidEditSpanOrBytes { id }
+                            if id.as_inner() == name
+                    ) && record.ends_with("in-place-original.json")
+                ));
             } else {
                 let err = run_one(slice::from_ref(&edit)).expect_err("incomplete campaign");
-                assert!(
-                    err.contains(expected.expect("error expected")),
-                    "{scenario}: {err}"
-                );
+                assert_scenario_error(scenario, &err, name);
                 confirm_recovery(&fixture, scenario, &err);
                 if scenario == "missing" {
+                    use crate::checkout::CheckoutFailure;
                     let failure = snapshot
                         .finish_attested()
                         .expect_err("an incomplete campaign cannot attest the checkout");
-                    assert!(failure.to_string().contains("between edits"));
+                    assert!(matches!(
+                        failure,
+                        CheckoutFailure::Incomplete(detail) if detail.contains("between edits")
+                    ));
                 }
             }
         }
+    }
+
+    /// Match each protocol-violation scenario against its concrete `CheckoutError` variant.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "scenario verification checks the error variant and primary identifier"
+    )]
+    fn assert_scenario_error(scenario: &str, err: &super::CheckoutError, name: &str) {
+        use super::{CheckoutError, CheckoutFailure};
+        let matched = match (scenario, err) {
+            ("missing", CheckoutError::CampaignIncompleteBetweenEdits { pending: 1, .. }) => true,
+            ("exit-active", CheckoutError::CampaignIncompleteActive { id, .. }) => {
+                id.as_inner() == name
+            }
+            (
+                _,
+                CheckoutError::CampaignRecovered {
+                    err: inner, record, ..
+                },
+            ) if record.ends_with("in-place-original.json") => match (scenario, inner.as_ref()) {
+                ("before-prepare", CheckoutError::UnexpectedLifecyclePhase { id, .. })
+                | ("duplicate" | "wrong-order", CheckoutError::OutOfOrderLifecycle { id, .. }) => {
+                    id == name
+                }
+                ("wrong-id", CheckoutError::UnexpectedMutantId { id }) => id == "unlisted",
+                ("omit-write", CheckoutError::IncompleteSourceBytes { detail }) => {
+                    detail.contains("applied bytes differ")
+                }
+                ("omit-restore", CheckoutError::IncompleteSourceBytes { detail }) => {
+                    detail.contains("restored bytes differ")
+                }
+                (
+                    "replace-inode" | "foreign" | "conflicting-edit",
+                    CheckoutError::Failure(CheckoutFailure::Superseded(_)),
+                ) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        assert!(matched, "{scenario}: {err}");
     }
 }
 

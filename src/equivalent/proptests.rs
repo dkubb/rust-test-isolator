@@ -351,8 +351,7 @@ mod changed_at {
                 } else {
                     fs::remove_file(&config)?;
                 }
-                let checkout = Checkout::capture(root, &root.join("target"), &[])
-                    .map_err(anyhow::Error::msg)?;
+                let checkout = Checkout::capture(root, &root.join("target"), &[])?;
                 fs::remove_file(&source)?;
                 let cases = changed_at(&checkout, before, after, from_ref(&candidate));
                 ensure!(cases.is_ok_and(|found|matches!(found.as_slice(), [case] if case.expects_lint == after.is_some())) == (offset==7));
@@ -360,8 +359,7 @@ mod changed_at {
         }
         fs::write(&source, &original)?;
         fs::write(&config, &document)?;
-        let original_checkout =
-            Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+        let original_checkout = Checkout::capture(root, &root.join("target"), &[])?;
         for rationale in ["new", "another", "approved fixture substitution"] {
             let proposed = document.replace("approved fixture substitution", rationale);
             let cases = changed_at(
@@ -375,8 +373,7 @@ mod changed_at {
         for prefix in ["0", "ff"] {
             let stale = document.replace("source_blob='", &format!("source_blob='{prefix}"));
             fs::write(&config, &stale)?;
-            let checkout =
-                Checkout::capture(root, &root.join("target"), &[]).map_err(anyhow::Error::msg)?;
+            let checkout = Checkout::capture(root, &root.join("target"), &[])?;
             ensure!(
                 changed_at(&checkout, None, Some(&stale), from_ref(trial.candidate())).is_err()
             );

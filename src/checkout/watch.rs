@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::{CheckoutFailure, GitTreeId, InputPaths, error, git};
+use super::{CheckoutError, CheckoutFailure, GitTreeId, InputPaths, git};
 
 /// Expected access to the one source file occupied by an active mutant.
 #[derive(Clone, Copy)]
@@ -102,11 +102,10 @@ pub(super) struct Watch {
 
 impl Watch {
     /// Subscribe first, then observe a marker before source capture starts.
-    pub(super) fn start(paths: &InputPaths, state: &Path) -> Result<Self, String> {
+    pub(super) fn start(paths: &InputPaths, state: &Path) -> Result<Self, CheckoutError> {
         let markers = tempfile::Builder::new()
             .prefix("watch-")
-            .tempdir_in(state)
-            .map_err(error)?;
+            .tempdir_in(state)?;
         let (tx, events) = mpsc::channel();
         let target = paths.root.join("target");
         let nested_targets: Vec<PathBuf> = paths
@@ -122,16 +121,13 @@ impl Watch {
                 return;
             }
             drop(tx.send(received));
-        })
-        .map_err(error)?;
+        })?;
         let root_identity =
-            Self::directory_identity(&paths.root).ok_or("invalid checkout root identity")?;
-        let marker_metadata = fs::symlink_metadata(markers.path()).map_err(error)?;
+            Self::directory_identity(&paths.root).ok_or(CheckoutError::WatchRootInvalid)?;
+        let marker_metadata = fs::symlink_metadata(markers.path())?;
         let registered_after =
-            FsClock::sample(&marker_metadata).ok_or("invalid watcher filesystem clock")?;
-        watcher
-            .watch(&paths.root, RecursiveMode::Recursive)
-            .map_err(error)?;
+            FsClock::sample(&marker_metadata).ok_or(CheckoutError::WatchClockInvalid)?;
+        watcher.watch(&paths.root, RecursiveMode::Recursive)?;
         let watch = Self {
             _watcher: watcher,
             events,
@@ -196,9 +192,11 @@ impl Watch {
     }
 
     /// Bind working-source metadata after the private index is complete.
-    pub(super) fn bind_tree(&self, tree: &GitTreeId) -> Result<(), String> {
+    pub(super) fn bind_tree(&self, tree: &GitTreeId) -> Result<(), CheckoutError> {
         if let Some(previous) = self.source_tree.get() {
-            return Err(format!("source already captured as {previous}"));
+            return Err(CheckoutError::SourceAlreadyCaptured {
+                previous: previous.clone(),
+            });
         }
         // Preceding `get()` confirmed the single-threaded cell is still empty.
         let _inserted = self.source_tree.set(tree.clone());
@@ -275,10 +273,10 @@ impl Watch {
         received: notify::Result<Event>,
         access: Option<Access<'_>>,
         markers: &[tempfile::NamedTempFile],
-    ) -> Result<bool, String> {
-        let event = received.map_err(error)?;
+    ) -> Result<bool, CheckoutError> {
+        let event = received?;
         if event.need_rescan() {
-            return Err(String::from("incomplete: filesystem watcher lost events"));
+            return Err(CheckoutError::WatchLostEvents);
         }
         if matches!(
             event.kind,
@@ -293,9 +291,7 @@ impl Watch {
             return Ok(false);
         }
         if event.paths.is_empty() {
-            return Err(String::from(
-                "incomplete: filesystem watcher delivered an event without a path",
-            ));
+            return Err(CheckoutError::WatchEventWithoutPath);
         }
         let reached = markers
             .iter()
@@ -312,8 +308,8 @@ impl Watch {
         path: &Path,
         kind: EventKind,
         access: Option<Access<'_>>,
-    ) -> Result<(), String> {
-        let relative = path.strip_prefix(&self.paths.root).map_err(error)?;
+    ) -> Result<(), CheckoutError> {
+        let relative = path.strip_prefix(&self.paths.root)?;
         if self.paths.optional(relative) {
             return Ok(());
         }
@@ -389,11 +385,12 @@ impl Watch {
     }
 
     /// Latch a source violation at its observation site.
-    pub(super) fn superseded(&self, detail: String) -> String {
+    pub(super) fn superseded(&self, detail: String) -> CheckoutError {
+        let failure = CheckoutFailure::Superseded(detail);
         self.failed
             .borrow_mut()
-            .get_or_insert_with(|| CheckoutFailure::Superseded(detail.clone()));
-        detail
+            .get_or_insert_with(|| failure.clone());
+        CheckoutError::Failure(failure)
     }
 
     /// Recover the first observation's provenance, including errors unrelated to source writes.
@@ -405,17 +402,17 @@ impl Watch {
     }
 
     /// Latch failures so that draining the queue can never clear a violation.
-    pub(super) fn remember<T>(&self, result: Result<T, String>) -> Result<T, String> {
+    pub(super) fn remember<T>(&self, result: Result<T, CheckoutError>) -> Result<T, CheckoutError> {
         if let Err(err) = &result {
             self.failed
                 .borrow_mut()
-                .get_or_insert_with(|| CheckoutFailure::Incomplete(err.clone()));
+                .get_or_insert_with(|| CheckoutFailure::Incomplete(crate::format_error_chain(err)));
         }
         result
     }
 
     /// Check that the path still names the directory registered with the watcher.
-    fn check_root(&self) -> Result<(), String> {
+    fn check_root(&self) -> Result<(), CheckoutError> {
         if Self::directory_identity(&self.paths.root) == Some(self.root_identity) {
             return Ok(());
         }
@@ -423,11 +420,11 @@ impl Watch {
     }
 
     /// Consume available events without waiting for a boundary.
-    pub(super) fn check(&self, access: Option<Access<'_>>) -> Result<(), String> {
+    pub(super) fn check(&self, access: Option<Access<'_>>) -> Result<(), CheckoutError> {
         const EVENT_LIMIT: usize = 4096;
         super::campaign::interruption()?;
         if let Some(err) = self.failed.borrow().as_ref() {
-            return Err(err.to_string());
+            return Err(CheckoutError::Failure(err.clone()));
         }
         self.check_root()?;
         for _ in 0..EVENT_LIMIT {
@@ -438,19 +435,15 @@ impl Watch {
                 }
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => {
-                    return self.remember(Err(String::from(
-                        "incomplete: filesystem watcher disconnected",
-                    )));
+                    return self.remember(Err(CheckoutError::WatchDisconnected));
                 }
             }
         }
-        self.remember(Err(String::from(
-            "incomplete: filesystem watcher event backlog exceeded check limit",
-        )))
+        self.remember(Err(CheckoutError::WatchBacklogExceeded))
     }
 
     /// Wait for writes before this phase boundary to reach the event stream.
-    pub(super) fn boundary(&self, access: Option<Access<'_>>) -> Result<(), String> {
+    pub(super) fn boundary(&self, access: Option<Access<'_>>) -> Result<(), CheckoutError> {
         self.check(access)?;
         // FSEvents may deliver the first marker before an earlier source write
         // within one notification batch. Creating a second marker only after the
@@ -464,7 +457,7 @@ impl Watch {
     }
 
     /// Wait for a unique marker in the same watched checkout.
-    fn fence(&self, access: Option<Access<'_>>, starting: bool) -> Result<(), String> {
+    fn fence(&self, access: Option<Access<'_>>, starting: bool) -> Result<(), CheckoutError> {
         const ATTEMPTS: usize = 5;
         let mut markers = Vec::with_capacity(ATTEMPTS);
         for _ in 0..ATTEMPTS {
@@ -473,15 +466,13 @@ impl Watch {
                 Ok(marker) => marker,
                 Err(cause) => {
                     self.check_root()?;
-                    return Err(error(cause));
+                    return Err(CheckoutError::Io(cause));
                 }
             };
             markers.push(marker);
             let deadline = Instant::now()
                 .checked_add(Duration::from_secs(2))
-                .ok_or_else(|| {
-                    String::from("incomplete: filesystem watcher boundary: deadline overflow")
-                })?;
+                .ok_or(CheckoutError::WatchBoundaryDeadlineOverflow)?;
             if self.await_marker(access, starting, &markers, deadline)? {
                 return Ok(());
             }
@@ -491,9 +482,7 @@ impl Watch {
         } else {
             "source check"
         };
-        Err(format!(
-            "incomplete: filesystem watcher boundary: no marker after five attempts during {phase}"
-        ))
+        Err(CheckoutError::WatchBoundaryNoMarker { phase })
     }
 
     /// Drain all delivered events while waiting for one distinct marker.
@@ -503,16 +492,14 @@ impl Watch {
         starting: bool,
         markers: &[tempfile::NamedTempFile],
         deadline: Instant,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CheckoutError> {
         const QUEUED_EVENT_LIMIT: usize = 128;
         let mut remaining = QUEUED_EVENT_LIMIT;
         loop {
             super::campaign::interruption()?;
             if Instant::now() >= deadline {
                 let Some(next) = remaining.checked_sub(1) else {
-                    return Err(String::from(
-                        "incomplete: filesystem watcher boundary: event backlog exceeded deadline",
-                    ));
+                    return Err(CheckoutError::WatchBoundaryBacklogExceeded);
                 };
                 remaining = next;
             }
@@ -522,16 +509,16 @@ impl Watch {
             {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => return Ok(false),
-                Err(err @ RecvTimeoutError::Disconnected) => {
-                    return Err(format!("incomplete: filesystem watcher boundary: {err}"));
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(CheckoutError::WatchBoundaryDisconnected);
                 }
             };
             let reached = if starting {
                 // FSEvents may deliver writes from before registration. The source
                 // capture starts only after the first marker has been observed.
-                let delivered = event.map_err(error)?;
+                let delivered = event?;
                 if delivered.need_rescan() {
-                    return Err(String::from("incomplete: filesystem watcher lost events"));
+                    return Err(CheckoutError::WatchLostEvents);
                 }
                 markers
                     .iter()
@@ -596,13 +583,19 @@ mod test_support {
             watch.failure(detail.to_owned()),
             Incomplete(detail.to_owned())
         );
-        assert_eq!(watch.superseded(detail.to_owned()), detail);
+        assert!(matches!(
+            watch.superseded(detail.to_owned()),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(observed)) if observed == detail
+        ));
         assert_eq!(
             watch.failure(String::from("later diagnostic")),
             Superseded(detail.to_owned())
         );
         let later = format!("another source: {detail}");
-        assert_eq!(watch.superseded(later.clone()), later);
+        assert!(matches!(
+            watch.superseded(later.clone()),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(observed)) if observed == later
+        ));
         assert_eq!(watch.failure(later), Superseded(detail.to_owned()));
     }
     /// Distinguish file identity from a replacement at the same path.
@@ -622,12 +615,10 @@ mod test_support {
         fixture.write("replacement", b"original");
         fs::rename(fixture.paths.root.join("replacement"), &path).expect("replace inode");
         send.send(Ok(created)).expect("send replacement");
-        assert!(
-            watch
-                .check(None)
-                .expect_err("replaced inode")
-                .contains("superseded")
-        );
+        assert!(matches!(
+            watch.check(None).expect_err("replaced inode"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(_))
+        ));
     }
     /// The watch binds the captured working tree exactly once.
     pub(super) fn binding(name: &str) {
@@ -637,10 +628,10 @@ mod test_support {
         let other = super::GitTreeId::try_new("0".repeat(40)).expect("other canonical tree ID");
         let (watch, _send) = stream(&fixture);
         watch.bind_tree(&first).expect("initial tree");
-        assert_eq!(
+        assert!(matches!(
             watch.bind_tree(&other).expect_err("tree rebound"),
-            format!("source already captured as {first}")
-        );
+            super::CheckoutError::SourceAlreadyCaptured { previous } if previous == first
+        ));
     }
     /// Check native registration and deadline behavior using the real checkout.
     pub(super) fn startup(name: &str) {
@@ -739,18 +730,17 @@ mod test_support {
             thread::sleep(Duration::from_millis(40));
             drop(send);
         });
-        assert!(
-            watch
-                .boundary(None)
-                .expect_err("missing marker")
-                .contains("filesystem watcher boundary")
-        );
-        assert!(
+        assert!(matches!(
+            watch.boundary(None).expect_err("missing marker"),
+            super::CheckoutError::WatchBoundaryDisconnected
+        ));
+        assert!(matches!(
             watch
                 .check(None)
-                .expect_err("failed boundary remains terminal")
-                .contains("filesystem watcher boundary")
-        );
+                .expect_err("failed boundary remains terminal"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Incomplete(detail))
+                if detail.contains("filesystem watcher boundary")
+        ));
         disconnect.join().expect("sender disconnected");
         reordered(&fixture, name);
         // With a live queue, a pending foreign write must be reported before waiting.
@@ -759,12 +749,10 @@ mod test_support {
             .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(fixture.paths.root.join(name))))
             .expect("write");
-        assert!(
-            queue
-                .boundary(None)
-                .expect_err("foreign event")
-                .contains(name)
-        );
+        assert!(matches!(
+            queue.boundary(None).expect_err("foreign event"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(name)
+        ));
     }
     /// Find the next marker created by the consumer without assuming callback timing.
     fn new_marker(directory: &Path, earlier: &[PathBuf]) -> PathBuf {
@@ -968,7 +956,11 @@ mod test_support {
         assert!(!watch.retained_setup(Path::new(source), &path, notification.kind));
         tx.send(Ok(Event::new(rename).add_path(path)))
             .expect("current rename event");
-        assert!(watch.check(None).expect_err("new rename").contains(source));
+        let err = watch.check(None).expect_err("new rename");
+        assert!(matches!(
+            err,
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(source)
+        ));
     }
 
     /// A busy queue cannot keep an expired marker attempt alive.
@@ -984,12 +976,12 @@ mod test_support {
             .expect("enqueue optional event");
         }
         let marker = tempfile::NamedTempFile::new_in(watch.markers.path()).expect("unique marker");
-        assert!(
+        assert!(matches!(
             watch
                 .await_marker(None, false, &[marker], Instant::now())
-                .expect_err("backlog exceeds the deadline drain")
-                .contains("event backlog exceeded deadline")
-        );
+                .expect_err("backlog exceeds the deadline drain"),
+            super::CheckoutError::WatchBoundaryBacklogExceeded
+        ));
     }
 
     /// A lost marker cannot be replaced by an unrelated notification, even after retry.
@@ -1065,11 +1057,10 @@ mod test_support {
                         .check(None)
                         .expect("checking phase starts after delivery");
                 } else {
-                    assert!(
-                        drained
-                            .expect_err("foreign write during mutation")
-                            .contains("foreign")
-                    );
+                    assert!(matches!(
+                        drained.expect_err("foreign write during mutation"),
+                        super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains("foreign")
+                    ));
                 }
             });
         }
@@ -1108,20 +1099,18 @@ mod test_support {
         other.bind_tree(snap).expect("bind original tree");
         tx.send(Ok(Event::new(metadata).add_path(path.clone())))
             .expect("wrong current bytes");
-        assert!(
+        assert!(matches!(
             other
                 .check(Some(Access::Checking(rel, b"incorrect")))
-                .expect_err("changed mutant")
-                .contains(name)
-        );
+                .expect_err("changed mutant"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(name)
+        ));
         send.send(Ok(Event::new(data).add_path(path)))
             .expect("unowned write to mutant");
-        assert!(
-            watch
-                .check(checking)
-                .expect_err("oracle cannot write")
-                .contains(name)
-        );
+        assert!(matches!(
+            watch.check(checking).expect_err("oracle cannot write"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(name)
+        ));
     }
     /// Even a folder notification must name a physical seed directory.
     fn seed_redirect(fixture: &Fixture, seed_dir: &Path, metadata: EventKind, name: &str) {
@@ -1132,12 +1121,10 @@ mod test_support {
             let (redirect, tx) = stream(fixture);
             tx.send(Ok(Event::new(kind).add_path(seed_dir.to_path_buf())))
                 .expect("directory event");
-            assert!(
-                redirect
-                    .check(None)
-                    .expect_err("redirected seed directory")
-                    .contains("proptest-regressions")
-            );
+            assert!(matches!(
+                redirect.check(None).expect_err("redirected seed directory"),
+                super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains("proptest-regressions")
+            ));
         }
         fs::remove_file(seed_dir).expect("remove redirect");
         fs::create_dir_all(seed_dir).expect("restore physical seed directory");
@@ -1148,12 +1135,10 @@ mod test_support {
             Event::new(EventKind::Create(CreateKind::Folder)).add_path(unrelated)
         ))
         .expect("unregistered directory event");
-        assert!(
-            watch
-                .check(None)
-                .expect_err("unregistered seed directory")
-                .contains(name)
-        );
+        assert!(matches!(
+            watch.check(None).expect_err("unregistered seed directory"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(name)
+        ));
     }
 
     /// A delayed data notification can match a confirmed write only while its file stamp stays fixed.
@@ -1233,9 +1218,10 @@ mod test_support {
             .send(Ok(Event::new(EventKind::Create(CreateKind::File))
                 .add_path(startup_watch.markers.path().join("unrelated"))))
             .expect("unrelated startup event");
-        assert_eq!(
-            startup_watch.await_marker(None, true, from_ref(&marker), Instant::now()),
-            Ok(false)
+        assert!(
+            !startup_watch
+                .await_marker(None, true, from_ref(&marker), Instant::now())
+                .expect("unrelated startup event")
         );
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(2))
@@ -1252,9 +1238,10 @@ mod test_support {
             )))
             .add_path(foreign.clone())))
             .expect("trailing pre-registration write");
-        assert_eq!(
-            startup_watch.await_marker(None, true, from_ref(&marker), deadline),
-            Ok(true)
+        assert!(
+            startup_watch
+                .await_marker(None, true, from_ref(&marker), deadline)
+                .expect("startup marker reached")
         );
         let (active_watch, active_tx) = stream(&fixture);
         let active_marker =
@@ -1269,12 +1256,12 @@ mod test_support {
             )))
             .add_path(foreign)))
             .expect("trailing foreign write after marker");
-        assert!(
+        assert!(matches!(
             active_watch
                 .await_marker(None, false, from_ref(&active_marker), deadline)
-                .expect_err("trailing foreign write must fail after marker")
-                .contains("foreign")
-        );
+                .expect_err("trailing foreign write must fail after marker"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains("foreign")
+        ));
     }
 
     /// A directory moved into the old checkout path cannot inherit its watch.
@@ -1288,11 +1275,10 @@ mod test_support {
         let observed = watch.check(None);
         fs::remove_dir(&fixture.paths.root).expect("remove replacement checkout");
         fs::rename(&moved, &fixture.paths.root).expect("restore original checkout");
-        assert!(
-            observed
-                .expect_err("replaced root")
-                .contains("root identity changed")
-        );
+        assert!(matches!(
+            observed.expect_err("replaced root"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains("root identity changed")
+        ));
     }
 
     /// Too much queued work must prevent a check from granting permission.
@@ -1305,14 +1291,17 @@ mod test_support {
         for _ in 0..queued {
             tx.send(Ok(event.clone())).expect("queue optional event");
         }
-        for () in [(), ()] {
-            assert!(
-                watch
-                    .check(None)
-                    .expect_err("backlog prevents qualification")
-                    .contains("event backlog exceeded check limit")
-            );
-        }
+        assert!(matches!(
+            watch
+                .check(None)
+                .expect_err("backlog prevents qualification"),
+            super::CheckoutError::WatchBacklogExceeded
+        ));
+        assert!(matches!(
+            watch.check(None).expect_err("latched backlog failure"),
+            super::CheckoutError::Failure(super::CheckoutFailure::Incomplete(detail))
+                if detail.contains("event backlog exceeded check limit")
+        ));
     }
 
     /// Read notifications may be pathless, but a possible write must be attributed.
@@ -1324,12 +1313,12 @@ mod test_support {
         watch.check(None).expect("read does not alter inputs");
         tx.send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))))
             .expect("pathless modification");
-        assert!(
+        assert!(matches!(
             watch
                 .check(None)
-                .expect_err("unattributed write prevents qualification")
-                .contains("without a path")
-        );
+                .expect_err("unattributed write prevents qualification"),
+            super::CheckoutError::WatchEventWithoutPath
+        ));
     }
 
     /// Scope filesystem notifications by operation, mutation phase and captured bytes.
@@ -1393,19 +1382,29 @@ mod test_support {
         changes
             .send(Ok(Event::new(data).add_path(path.clone())))
             .expect("unchanged-data write");
-        assert!(
-            same_bytes
-                .check(None)
-                .expect_err("unowned data write")
-                .contains(name)
-        );
+        let err = same_bytes.check(None).expect_err("unowned data write");
+        assert!(matches!(
+            err,
+            super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains(name)
+        ));
         confirmed_notifications(&fixture, name, &snap);
         fixture.write(name, b"modified");
         send.send(Ok(Event::new(metadata).add_path(path.clone())))
             .expect("metadata");
-        let first = watch.check(None).expect_err("new bytes");
+        let first =
+            if let super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) =
+                watch.check(None).expect_err("new bytes")
+            {
+                Some(detail)
+            } else {
+                None
+            }
+            .expect("expected CheckoutFailure::Superseded");
         assert!(first.contains(name));
-        assert_eq!(watch.check(None).expect_err("latched"), first);
+        let latched = watch.check(None).expect_err("latched");
+        assert!(
+            matches!(latched, super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail == first)
+        );
         unexpected_writes(&fixture, &path, rel, &seed_dir, data, metadata);
         checking(&fixture, name, &snap);
         rescan(&fixture);
@@ -1421,30 +1420,34 @@ mod test_support {
         metadata: EventKind,
     ) {
         for (kind, file, owned) in [
-            (data, path.to_owned(), None),
-            (data, seed_dir.to_owned(), None),
+            (data, path.to_path_buf(), None),
+            (data, seed_dir.to_path_buf(), None),
             (
                 EventKind::Create(CreateKind::Folder),
-                path.to_owned(),
+                path.to_path_buf(),
                 Some(Access::Write(rel)),
             ),
             (metadata, fixture.paths.root.join("unknown"), None),
             (
                 EventKind::Remove(RemoveKind::File),
-                path.to_owned(),
+                path.to_path_buf(),
                 Some(Access::Write(rel)),
             ),
-            (EventKind::Create(CreateKind::File), path.to_owned(), None),
+            (
+                EventKind::Create(CreateKind::File),
+                path.to_path_buf(),
+                None,
+            ),
         ] {
             let (rejecting, tx) = stream(fixture);
             tx.send(Ok(Event::new(kind).add_path(file)))
                 .expect("foreign event");
-            assert!(
-                rejecting
-                    .check(owned)
-                    .expect_err("unexpected write")
-                    .contains("superseded")
-            );
+            assert!(matches!(
+                rejecting.check(owned),
+                Err(super::CheckoutError::Failure(
+                    super::CheckoutFailure::Superseded(_)
+                ))
+            ));
         }
     }
 
@@ -1453,11 +1456,10 @@ mod test_support {
         let (lost, tx) = stream(fixture);
         tx.send(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)))
             .expect("rescan");
-        assert!(
-            lost.check(None)
-                .expect_err("watcher lost events")
-                .contains("lost events")
-        );
+        assert!(matches!(
+            lost.check(None).expect_err("watcher lost events"),
+            super::CheckoutError::WatchLostEvents
+        ));
     }
 }
 
