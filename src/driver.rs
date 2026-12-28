@@ -1560,7 +1560,7 @@ fn run_coverage(
     let external_by_package = package_external_tests(project, scope)?;
     let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let items = build_target_items(scope, &external_by_package)?;
-    coverage::run(
+    Ok(coverage::run(
         checkout,
         cargo_target(project)?,
         Some(project),
@@ -1569,7 +1569,7 @@ fn run_coverage(
         options.jobs,
         options.fail_fast,
         journal,
-    )
+    )?)
 }
 
 /// Execute a fast aggregate pass of selected unit and property tests without coverage or mutation.
@@ -1583,7 +1583,7 @@ fn run_tests_only(
     let external_by_package = package_external_tests(project, scope)?;
     let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let items = build_target_items(scope, &external_by_package)?;
-    coverage::run_tests(
+    Ok(coverage::run_tests(
         checkout,
         cargo_target(project)?,
         Some(project),
@@ -1592,7 +1592,7 @@ fn run_tests_only(
         options.jobs,
         options.fail_fast,
         journal,
-    )
+    )?)
 }
 
 /// Plan and evaluate mutations for the resolved scope, handling zero-mutant functions cleanly.
