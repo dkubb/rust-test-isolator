@@ -105,7 +105,7 @@ impl Binary {
         path: PathBuf,
         manifest_path: &Path,
         package_name: &str,
-        package_id: Option<&str>,
+        package_id: Option<&PackageId>,
         records: &[Value],
     ) -> Result<Self, ExecutionError> {
         let package = manifest_path
@@ -215,6 +215,40 @@ enum Mode {
 #[verin::domain(non_empty)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PackageId(String);
+
+/// Failure decoding an optional Cargo artifact `package_id` field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the execution facade"
+)]
+pub(crate) enum ArtifactPackageIdError {
+    /// String `package_id` failed domain validation (for example empty string).
+    Invalid(PackageIdError),
+    /// Present `package_id` JSON field was neither `null` nor a string.
+    NonString,
+}
+
+/// Parse an optional Cargo `package_id` JSON field, failing closed on empty or non-string values.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the execution facade"
+)]
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow JSON value without ref patterns"
+)]
+pub(crate) fn parse_optional_package_id(
+    record: &Value,
+) -> Result<Option<PackageId>, ArtifactPackageIdError> {
+    match record.get("package_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => PackageId::try_new(raw.clone())
+            .map(Some)
+            .map_err(ArtifactPackageIdError::Invalid),
+        Some(_) => Err(ArtifactPackageIdError::NonString),
+    }
+}
 
 /// Ask Cargo which opaque package identity it selected for this exact package specification.
 pub(super) fn package_id(
@@ -396,13 +430,16 @@ fn extract_binary(
             .and_then(Value::as_str)
             .ok_or(ExecutionError::MissingArtifactManifest)?,
     );
-    let package_id = artifact.get("package_id").and_then(Value::as_str);
+    let package_id = parse_optional_package_id(artifact).map_err(|err| match err {
+        ArtifactPackageIdError::Invalid(source) => ExecutionError::EmptyPackageId { source },
+        ArtifactPackageIdError::NonString => ExecutionError::InvalidArtifactPackageId,
+    })?;
     Binary::new(
         root,
         path,
         manifest_path,
         &item.candidate.package,
-        package_id,
+        package_id.as_ref(),
         records,
     )
 }
@@ -2009,6 +2046,36 @@ mod tests {
             super::super::test_support::package_id_contract("member");
         }
     }
+    mod parse_optional_package_id {
+        //! Validate optional Cargo artifact `package_id` JSON fields.
+        use super::super::{
+            ArtifactPackageIdError, PackageId, PackageIdError, parse_optional_package_id,
+        };
+        use serde_json::json;
+
+        #[test]
+        fn distinguishes_missing_invalid_and_valid() {
+            assert_eq!(parse_optional_package_id(&json!({})), Ok(None));
+            assert_eq!(
+                parse_optional_package_id(&json!({"package_id": null})),
+                Ok(None)
+            );
+            assert_eq!(
+                parse_optional_package_id(&json!({"package_id": ""})),
+                Err(ArtifactPackageIdError::Invalid(PackageIdError::Empty))
+            );
+            let numeric_id: u64 = 123;
+            assert_eq!(
+                parse_optional_package_id(&json!({"package_id": numeric_id})),
+                Err(ArtifactPackageIdError::NonString)
+            );
+            assert_eq!(
+                parse_optional_package_id(&json!({"package_id": "path+file:///demo#0.1.0"}))
+                    .map(|opt| opt.map(PackageId::into_inner)),
+                Ok(Some(String::from("path+file:///demo#0.1.0")))
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2044,6 +2111,60 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::super::test_support::cases(3))]
             #[test] fn forwards_selected_package_identity(package in "[a-z][a-z0-9_-]{0,8}"){super::super::test_support::package_id_contract(&package);}
+        }
+    }
+    mod parse_optional_package_id {
+        //! Optional Cargo artifact `package_id` parsing rejects non-strings and preserves valid IDs.
+        use super::super::{
+            ArtifactPackageIdError, PackageId, PackageIdError, parse_optional_package_id,
+        };
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        use serde_json::{Number, Value, json};
+
+        fn non_string_json_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|num| Value::Number(Number::from(num))),
+                any::<u64>().prop_map(|num| Value::Number(Number::from(num))),
+                (any::<i16>(), any::<u16>()).prop_filter_map("finite float", |(whole, frac)| {
+                    serde_json::from_str::<Value>(&format!("{whole}.{frac}")).ok()
+                }),
+                vec(any::<bool>(), 0..4)
+                    .prop_map(|items| Value::Array(items.into_iter().map(Value::Bool).collect())),
+                ("[a-z]{1,6}", any::<i64>()).prop_map(|(key, val)| json!({ key: val })),
+            ]
+        }
+
+        proptest::proptest! {
+            #![proptest_config(super::super::super::test_support::cases(32))]
+            #[test]
+            fn rejects_every_non_string_json_kind(value in non_string_json_value()) {
+                let record = json!({ "package_id": value });
+                prop_assert_eq!(
+                    parse_optional_package_id(&record),
+                    Err(ArtifactPackageIdError::NonString)
+                );
+            }
+
+            #[test]
+            fn preserves_arbitrary_non_empty_strings(raw in ".{1,64}") {
+                let record = json!({ "package_id": raw });
+                let parsed = parse_optional_package_id(&record)
+                    .map(|opt| opt.map(PackageId::into_inner));
+                prop_assert_eq!(parsed, Ok(Some(raw)));
+            }
+
+            #[test]
+            fn accepts_absent_or_null_and_rejects_empty(other_key in "[a-z]{1,8}") {
+                prop_assume!(other_key != "package_id");
+                prop_assert_eq!(parse_optional_package_id(&json!({ other_key: "x" })), Ok(None));
+                prop_assert_eq!(parse_optional_package_id(&json!({ "package_id": Value::Null })), Ok(None));
+                prop_assert_eq!(
+                    parse_optional_package_id(&json!({ "package_id": "" })),
+                    Err(ArtifactPackageIdError::Invalid(PackageIdError::Empty))
+                );
+            }
         }
     }
 }

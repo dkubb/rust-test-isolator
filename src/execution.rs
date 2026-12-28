@@ -32,7 +32,9 @@ mod harness;
 mod test_support;
 mod verify;
 pub use error::{ExecutionError, IncompleteMutant};
-pub(crate) use harness::{LibtestStatus, has_result, result_body};
+pub(crate) use harness::{
+    ArtifactPackageIdError, LibtestStatus, has_result, parse_optional_package_id, result_body,
+};
 pub use harness::{PackageId, PackageIdError};
 pub use verify::verus_cargo_proxy;
 
