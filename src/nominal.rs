@@ -683,7 +683,7 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
         .get("name")
         .and_then(Value::as_str)
         .context("missing package name")?;
-    let verified = verifier_enabled(package).map_err(anyhow::Error::msg)?;
+    let verified = verifier_enabled(package)?;
     ensure!(
         project.get("target_directory") == initial.get("target_directory"),
         "Cargo target directory changed while starting parent capture"
@@ -808,7 +808,7 @@ fn enforced(
     );
     let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
     let package = library_package(&metadata)?;
-    let verified = verifier_enabled(package).map_err(anyhow::Error::msg)?;
+    let verified = verifier_enabled(package)?;
     let mut expected = BTreeSet::from(["library", "tests"]);
     if verified {
         expected.insert("verus");

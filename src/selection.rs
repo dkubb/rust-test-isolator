@@ -275,8 +275,10 @@ where
 pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, String> {
     use crate::{foundation::nominal_bindings, parser::parse_file};
     Ok(
-        nominal_bindings(parse_file(selected).map_err(|error| error.to_string())?)?
-            == nominal_bindings(parse_file(working).map_err(|error| error.to_string())?)?,
+        nominal_bindings(parse_file(selected).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?
+            == nominal_bindings(parse_file(working).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?,
     )
 }
 
@@ -287,6 +289,7 @@ pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<
         parse_file(before).map_err(|error| error.to_string())?,
         parse_file(after).map_err(|error| error.to_string())?,
     )
+    .map_err(|error| error.to_string())
 }
 
 /// Collect per-target external test shorthands and canonical prefix ambiguities in `tests/unit`

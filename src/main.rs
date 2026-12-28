@@ -69,7 +69,9 @@ fn main() -> cli::Invocation {
                     inventory: discovery::inventory,
                     foundation: |source, project| {
                         foundation::verify_with(source.root(), Some(project), |cmd| {
-                            source.run(cmd, &[])
+                            source.run(cmd, &[]).map_err(|msg| {
+                                foundation::FoundationError::runner(io::Error::other(msg))
+                            })
                         })
                     },
                     evaluate: execution::run,

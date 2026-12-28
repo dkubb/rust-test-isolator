@@ -11,10 +11,17 @@
 
 extern crate alloc;
 
-use crate::workspace::graph::workspace_member_packages;
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::ParseError;
+use crate::artifacts::ArtifactsError;
+use crate::workspace::{WorkspaceError, graph::workspace_member_packages};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+};
+use core::error::Error;
 use quote::ToTokens as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use toml::de::Error as TomlError;
 use verus_syn::{
     Attribute, Expr, File, Item, Lit, Meta, Token, punctuated::Punctuated, spanned::Spanned as _,
     visit::Visit,
@@ -31,6 +38,183 @@ enum BareVerusImport {
     Verin,
     /// Unambiguously imported from `vstd::prelude`.
     Vstd,
+}
+
+/// Failure classifying declarations or running project qualification checks.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "FoundationError is the public module error type"
+)]
+pub enum FoundationError {
+    /// Cargo target or cached artifact validation failed.
+    #[error(transparent)]
+    Artifacts(#[from] ArtifactsError),
+    /// A Cargo qualification command exited with a non-zero status.
+    #[error("cargo {args} failed ({status})\n{stdout}\n{stderr}")]
+    CargoCommandFailed {
+        /// Space-joined Cargo arguments.
+        args: String,
+        /// Formatted process exit status.
+        status: String,
+        /// Captured standard error output.
+        stderr: String,
+        /// Captured standard output.
+        stdout: String,
+    },
+    /// Command runner port failed to execute or complete a Cargo invocation.
+    #[error(transparent)]
+    CargoRunner(Box<dyn Error + Send + Sync>),
+    /// Parsing a Cargo Clippy JSON artifact record failed.
+    #[error("invalid Cargo Clippy artifact record")]
+    ClippyArtifactInvalid(#[source] serde_json::Error),
+    /// External environment variable could override compiler lint levels.
+    #[error("{variable} can override compiler lints during project qualification")]
+    CompilerLintOverride {
+        /// Environment variable name carrying lint overrides.
+        variable: String,
+    },
+    /// Derived `Ord` or `PartialOrd` field/variant ordering changed for a prior nominal type.
+    #[error("derived ordering changed for {kind} {name}")]
+    DerivedOrderingChanged {
+        /// Nominal declaration kind (`"enum"` or `"struct"`).
+        kind: &'static str,
+        /// Type identifier whose ordering changed.
+        name: String,
+    },
+    /// Implicit enum discriminant assignment changed for a prior enum.
+    #[error("implicit discriminant changed for enum {name}")]
+    ImplicitDiscriminantChanged {
+        /// Enum identifier whose discriminants shifted.
+        name: String,
+    },
+    /// Parsing JSON returned by `cargo metadata` failed.
+    #[error("invalid cargo metadata for {}", root.display())]
+    InvalidCargoMetadata {
+        /// Checkout root directory queried.
+        root: PathBuf,
+        /// Underlying JSON deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Package `metadata.verus` table had an invalid shape or non-boolean `verify`.
+    #[error("invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify")]
+    InvalidVerusMetadata {
+        /// Workspace package name (or `<unnamed>`).
+        name: String,
+    },
+    /// Manifest disabled Verus verification that was previously enabled.
+    #[error("Cargo manifest disabled Verus verification")]
+    ManifestDisabledVerus,
+    /// Manifest added or removed a `[workspace]` table, shifting package boundaries.
+    #[error("changed Cargo manifest moves the package boundary")]
+    ManifestMovesPackageBoundary,
+    /// Parsing a `Cargo.toml` manifest failed.
+    #[error(transparent)]
+    ManifestParse(#[from] TomlError),
+    /// Changed `Cargo.toml` manifest was deleted.
+    #[error("changed Cargo manifest was removed")]
+    ManifestRemoved,
+    /// Changed compiler, lint, or dependency settings require separate qualification.
+    #[error("changed compiler, lint or dependency settings require separate qualification")]
+    ManifestSettingsChanged,
+    /// Manifest contained unsupported changes to Cargo target routing or build settings.
+    #[error("unsupported changes to Cargo target routing or build configuration")]
+    ManifestUnsupportedTargetOrBuild,
+    /// Cargo metadata omitted a required field.
+    #[error("Cargo metadata omitted {field}")]
+    MetadataMissingField {
+        /// Human-readable description of the omitted field.
+        field: &'static str,
+    },
+    /// Cargo metadata contained no packages to verify.
+    #[error("Cargo metadata has no packages to check")]
+    MetadataNoPackages,
+    /// Newly introduced nominal declarations require parent name-resolution evidence.
+    #[error("new nominal declarations {names:?} require parent name-resolution evidence")]
+    NewNominalDeclarations {
+        /// Nominal identifiers introduced in the revised file.
+        names: BTreeSet<String>,
+    },
+    /// An existing nominal type changed its constructor namespace or was removed.
+    #[error("nominal binding changed for {name}")]
+    NominalBindingChanged {
+        /// Qualified nominal identifier whose binding changed.
+        name: String,
+    },
+    /// Parsing Rust or Verus source failed.
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    /// Rustdoc option before a lint flag could not be unambiguously parsed.
+    #[error("cannot disambiguate {argument} before a Rustdoc lint option in {variable}")]
+    RustdocAmbiguousOption {
+        /// Preceding flag token.
+        argument: String,
+        /// Rustdoc environment variable name.
+        variable: String,
+    },
+    /// Rustdoc environment variable used grouped short lint flags (such as `-vvA...`).
+    #[error("cannot establish project lint levels for grouped Rustdoc switches in {variable}")]
+    RustdocGroupedSwitches {
+        /// Rustdoc environment variable name.
+        variable: String,
+    },
+    /// Rustdoc lint switch lacked its required operand.
+    #[error("missing Rustdoc lint operand in {variable}")]
+    RustdocMissingLintOperand {
+        /// Rustdoc environment variable name.
+        variable: String,
+    },
+    /// Rustdoc environment variable contained non-UTF-8 bytes.
+    #[error("non-UTF-8 Rustdoc setting {variable}")]
+    RustdocNonUtf8Setting {
+        /// Rustdoc environment variable name.
+        variable: String,
+    },
+    /// Rustdoc environment variable referenced `@` response files.
+    #[error("cannot establish project lint levels for Rustdoc response files in {variable}")]
+    RustdocResponseFiles {
+        /// Rustdoc environment variable name.
+        variable: String,
+    },
+    /// Serde wire naming attributes changed on a prior nominal type.
+    #[error("Serde naming rules changed for {name}")]
+    SerdeNamingChanged {
+        /// Type identifier whose Serde naming rules changed.
+        name: String,
+    },
+    /// Changed file path has no qualification rule.
+    #[error("no qualification for the changed syntax or configuration in {}", path.display())]
+    UnqualifiedChange {
+        /// Path of the changed file.
+        path: PathBuf,
+    },
+    /// Residual declaration or executable syntax lacked a qualified owner.
+    #[error("unsupported changed declaration or unowned executable in {}: {details}", path.display())]
+    UnsupportedDeclaration {
+        /// Summary of residual items that differed.
+        details: String,
+        /// Source file path.
+        path: PathBuf,
+    },
+    /// Parsing the tokens inside a `verus!` wrapper macro failed.
+    #[error("Verus macro parse failed")]
+    VerusMacroParse(#[source] verus_syn::Error),
+    /// Workspace package or target graph lookup failed.
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+}
+
+impl FoundationError {
+    /// Wrap a subprocess or supervision error from the command runner port.
+    #[inline]
+    pub fn runner<E>(error: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        Self::CargoRunner(Box::new(error))
+    }
 }
 
 /// A nominal type may also occupy the value namespace through its constructor.
@@ -248,12 +432,12 @@ impl PreviousDeclarations {
         clippy::wildcard_enum_match_arm,
         reason = "record only borrowed nominal declarations with derived ordering"
     )]
-    fn collect(&mut self, items: Vec<Item>, verus: bool) -> Result<(), String> {
+    fn collect(&mut self, items: Vec<Item>, verus: bool) -> Result<(), FoundationError> {
         use verus_syn::ext::IdentExt as _;
         for item in items {
             if let Some(wrapper) = verus_macro(&item) {
                 let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                    .map_err(|err| format!("Verus macro parse failed: {err}"))?;
+                    .map_err(FoundationError::VerusMacroParse)?;
                 self.collect(inner.items, true)?;
             } else {
                 let ordered_name = match &item {
@@ -946,7 +1130,7 @@ pub(crate) fn is_verus_wrapper(wrapper: &verus_syn::ItemMacro) -> bool {
     clippy::pattern_type_mismatch,
     reason = "read test attributes without moving the nominal item before processing it"
 )]
-fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
+fn nominal_namespaces(root: File) -> Result<NominalBindings, FoundationError> {
     use crate::workspace::graph::{configured_for_tests, configured_inactive_on_host};
     use verus_syn::Fields;
     use verus_syn::ext::IdentExt as _;
@@ -969,7 +1153,7 @@ fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
             }
             if let Some(wrapper) = verus_macro(&item) {
                 let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                    .map_err(|err| format!("Verus macro parse failed: {err}"))?;
+                    .map_err(FoundationError::VerusMacroParse)?;
                 remaining.push((scope.clone(), inner.items));
             } else {
                 let (name, namespace) = match item {
@@ -999,7 +1183,9 @@ fn nominal_namespaces(root: File) -> Result<NominalBindings, String> {
 }
 
 /// Return scoped nominal names for selection and working-tree comparison.
-pub(crate) fn nominal_bindings(root: File) -> Result<BTreeSet<(Vec<String>, String)>, String> {
+pub(crate) fn nominal_bindings(
+    root: File,
+) -> Result<BTreeSet<(Vec<String>, String)>, FoundationError> {
     Ok(nominal_namespaces(root)?.into_keys().collect())
 }
 
@@ -1007,22 +1193,22 @@ pub(crate) fn nominal_bindings(root: File) -> Result<BTreeSet<(Vec<String>, Stri
 pub(crate) fn introduced_nominal_syntax(
     before: File,
     after: File,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<BTreeSet<String>, FoundationError> {
     use core::iter::once;
 
     let previous = nominal_namespaces(before)?;
     let current = nominal_namespaces(after)?;
     for (name, namespace) in &previous {
         if current.get(name) != Some(namespace) {
-            return Err(format!(
-                "nominal binding changed for {}",
-                name.0
+            return Err(FoundationError::NominalBindingChanged {
+                name: name
+                    .0
                     .iter()
                     .chain(once(&name.1))
                     .cloned()
                     .collect::<Vec<_>>()
-                    .join("::")
-            ));
+                    .join("::"),
+            });
         }
     }
 
@@ -1272,7 +1458,10 @@ fn residual_verus_entry(nested: &[(String, String)]) -> (String, String) {
     clippy::wildcard_enum_match_arm,
     reason = "compare only borrowed nominal declarations with their recorded ordering"
 )]
-fn check_prior_invariants(item: &Item, previous: &PreviousDeclarations) -> Result<(), String> {
+fn check_prior_invariants(
+    item: &Item,
+    previous: &PreviousDeclarations,
+) -> Result<(), FoundationError> {
     use verus_syn::ext::IdentExt as _;
     if let Some((name, _)) = serde_names(item).filter(|(name, current)| {
         previous
@@ -1280,7 +1469,7 @@ fn check_prior_invariants(item: &Item, previous: &PreviousDeclarations) -> Resul
             .get(name)
             .is_some_and(|prior_rules| prior_rules != current)
     }) {
-        return Err(format!("Serde naming rules changed for {name}"));
+        return Err(FoundationError::SerdeNamingChanged { name });
     }
     let changed_order = match item {
         Item::Enum(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
@@ -1303,7 +1492,10 @@ fn check_prior_invariants(item: &Item, previous: &PreviousDeclarations) -> Resul
         _ => None,
     };
     if let Some((kind, name)) = changed_order {
-        return Err(format!("derived ordering changed for {kind} {name}"));
+        return Err(FoundationError::DerivedOrderingChanged {
+            kind,
+            name: name.to_string(),
+        });
     }
     if let Some(name) = ordinal_entry(item).and_then(|(name, positions)| {
         previous
@@ -1316,7 +1508,7 @@ fn check_prior_invariants(item: &Item, previous: &PreviousDeclarations) -> Resul
             })
             .then_some(name)
     }) {
-        return Err(format!("implicit discriminant changed for enum {name}"));
+        return Err(FoundationError::ImplicitDiscriminantChanged { name });
     }
     Ok(())
 }
@@ -1328,7 +1520,7 @@ fn residual(
     routing: Option<&Routing<'_>>,
     verus: bool,
     mounted: &mut bool,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, FoundationError> {
     let mut retained: Vec<(String, String)> = file
         .shebang
         .iter()
@@ -1348,7 +1540,7 @@ fn residual(
     for item in &file.items {
         if let Some(wrapper) = verus_macro(item) {
             let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
-                .map_err(|err| format!("Verus macro parse failed: {err}"))?;
+                .map_err(FoundationError::VerusMacroParse)?;
             let nested = residual(&inner, previous, routing, true, mounted)?;
             if !nested.is_empty() {
                 retained.push(residual_verus_entry(&nested));
@@ -1536,17 +1728,12 @@ fn extends_private_imports(original: &File, revised: &File) -> bool {
 }
 
 /// A file-only caller cannot establish package-wide freshness for a new type in an existing module.
-fn require_parent_names(before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+fn require_parent_names(before: Option<&str>, after: Option<&str>) -> Result<(), FoundationError> {
     if let (Some(left), Some(right)) = (before, after) {
         use crate::parser::parse_file;
-        let names = introduced_nominal_syntax(
-            parse_file(left).map_err(|error| error.to_string())?,
-            parse_file(right).map_err(|error| error.to_string())?,
-        )?;
+        let names = introduced_nominal_syntax(parse_file(left)?, parse_file(right)?)?;
         if !names.is_empty() {
-            return Err(format!(
-                "new nominal declarations {names:?} require parent name-resolution evidence"
-            ));
+            return Err(FoundationError::NewNominalDeclarations { names });
         }
     }
     Ok(())
@@ -1556,7 +1743,7 @@ fn require_parent_names(before: Option<&str>, after: Option<&str>) -> Result<(),
 ///
 /// # Errors
 ///
-/// Returns a diagnostic if either declaration projection cannot be parsed or the change lacks a qualified owner.
+/// Returns [`FoundationError`] if either declaration projection cannot be parsed or the change lacks a qualified owner.
 #[inline]
 pub fn classify_rust(
     path: &Path,
@@ -1565,7 +1752,7 @@ pub fn classify_rust(
     after: Option<&str>,
     selected: &[(&Path, &str)],
     all_functions_selected: bool,
-) -> Result<(), String> {
+) -> Result<(), FoundationError> {
     let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
@@ -1584,7 +1771,7 @@ pub fn classify_rust(
 ///
 /// # Errors
 ///
-/// Returns a diagnostic when syntax falls outside the verified declaration rules.
+/// Returns [`FoundationError`] when syntax falls outside the verified declaration rules.
 #[inline]
 pub fn classify_verified_rust(
     path: &Path,
@@ -1593,7 +1780,7 @@ pub fn classify_verified_rust(
     after: Option<&str>,
     selected: &[(&Path, &str)],
     all_functions_selected: bool,
-) -> Result<(), String> {
+) -> Result<(), FoundationError> {
     let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
@@ -1623,10 +1810,10 @@ pub(crate) fn classify_source(
     routed: &[&Path],
     all_functions_selected: bool,
     verified: bool,
-) -> Result<bool, String> {
+) -> Result<bool, FoundationError> {
     use crate::parser::parse_file;
-    let old = parse_file(before.unwrap_or_default()).map_err(|error| error.to_string())?;
-    let new = parse_file(after.unwrap_or_default()).map_err(|error| error.to_string())?;
+    let old = parse_file(before.unwrap_or_default())?;
+    let new = parse_file(after.unwrap_or_default())?;
     let attributes = |file: &File| {
         file.attrs
             .iter()
@@ -1662,19 +1849,16 @@ pub(crate) fn classify_source(
         Ok(mounted)
     } else {
         let details = summarize_residual_diff(&original, &current);
-        Err(format!(
-            "unsupported changed declaration or unowned executable in {}: {details}",
-            path.display()
-        ))
+        Err(FoundationError::UnsupportedDeclaration {
+            details,
+            path: path.to_path_buf(),
+        })
     }
 }
 
 /// Parse a package manifest or the absence of one at project creation.
-fn manifest(source: Option<&str>) -> Result<toml::Table, String> {
-    source
-        .unwrap_or_default()
-        .parse::<toml::Table>()
-        .map_err(|err| err.to_string())
+fn manifest(source: Option<&str>) -> Result<toml::Table, FoundationError> {
+    Ok(source.unwrap_or_default().parse::<toml::Table>()?)
 }
 
 /// Leave Cargo target routing and build behavior visible when ordinary package metadata changes.
@@ -1819,20 +2003,17 @@ pub fn classify_manifest(
     before: Option<&str>,
     after: Option<&str>,
     selected: &[&Path],
-) -> Result<(), String> {
+) -> Result<(), FoundationError> {
     if after.is_none() {
-        return Err("changed Cargo manifest was removed".to_owned());
+        return Err(FoundationError::ManifestRemoved);
     }
     let old = manifest(before)?;
     let mut new = manifest(after)?;
     if before.is_some() && old.contains_key("workspace") != new.contains_key("workspace") {
-        return Err("changed Cargo manifest moves the package boundary".to_owned());
+        return Err(FoundationError::ManifestMovesPackageBoundary);
     }
     if before.is_some() && !preserves_manifest(&old, &new, selected) {
-        return Err(
-            "changed compiler, lint or dependency settings require separate qualification"
-                .to_owned(),
-        );
+        return Err(FoundationError::ManifestSettingsChanged);
     }
     let verifies = |table: &toml::Table| {
         table
@@ -1844,7 +2025,7 @@ pub fn classify_manifest(
             == Some(true)
     };
     if verifies(&old) && !verifies(&new) {
-        return Err("Cargo manifest disabled Verus verification".to_owned());
+        return Err(FoundationError::ManifestDisabledVerus);
     }
     if let Some(binaries) = new.get_mut("bin").and_then(toml::Value::as_array_mut) {
         let prior = old.get("bin").and_then(toml::Value::as_array);
@@ -1870,7 +2051,7 @@ pub fn classify_manifest(
     if manifest_residual(old) == manifest_residual(new) {
         Ok(())
     } else {
-        Err("unsupported changes to Cargo target routing or build configuration".to_owned())
+        Err(FoundationError::ManifestUnsupportedTargetOrBuild)
     }
 }
 
@@ -1919,7 +2100,11 @@ fn retains_clippy_rules(before: Option<&str>, after: &str) -> bool {
 ///
 /// Returns a diagnostic for unsupported project files or changes that require an executable owner.
 #[inline]
-pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Result<(), String> {
+pub fn classify(
+    path: &Path,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<(), FoundationError> {
     let accepted = match path.to_str() {
         Some("Cargo.toml") => return classify_manifest(before, after, &[]),
         Some("clippy.toml") => after.is_some_and(|source| retains_clippy_rules(before, source)),
@@ -1940,10 +2125,9 @@ pub fn classify(path: &Path, before: Option<&str>, after: Option<&str>) -> Resul
     if accepted {
         Ok(())
     } else {
-        Err(format!(
-            "no qualification for the changed syntax or configuration in {}",
-            path.display()
-        ))
+        Err(FoundationError::UnqualifiedChange {
+            path: path.to_path_buf(),
+        })
     }
 }
 
@@ -1956,8 +2140,8 @@ fn cargo(
     root: &Path,
     args: &[&str],
     target: Option<&Path>,
-    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
-) -> Result<Vec<u8>, String> {
+    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, FoundationError>,
+) -> Result<Vec<u8>, FoundationError> {
     use std::process::Command;
 
     let mut command = Command::new("cargo");
@@ -1971,24 +2155,23 @@ fn cargo(
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(format!(
-            "cargo {} failed ({})\n{}\n{}",
-            args.join(" "),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ))
+        Err(FoundationError::CargoCommandFailed {
+            args: args.join(" "),
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        })
     }
 }
 
 /// Read the verification switch for this workspace member without silently dropping malformed metadata.
-pub(crate) fn verifier_enabled(package: &serde_json::Value) -> Result<bool, String> {
+pub(crate) fn verifier_enabled(package: &serde_json::Value) -> Result<bool, FoundationError> {
     let name = package
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("<unnamed>");
-    let invalid = || {
-        format!("invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify")
+    let invalid = || FoundationError::InvalidVerusMetadata {
+        name: name.to_owned(),
     };
     let Some(raw_metadata) = package.get("metadata").filter(|value| !value.is_null()) else {
         return Ok(false);
@@ -2055,7 +2238,7 @@ fn doc_setting(name: &str) -> bool {
 }
 
 /// Recheck external Rustdoc lint overrides at the project's own levels, keeping the other arguments.
-fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> {
+fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, FoundationError> {
     let encoded = name == "CARGO_ENCODED_RUSTDOCFLAGS";
     let separator = if encoded { "\u{1f}" } else { " " };
     let mut arguments = flags
@@ -2069,9 +2252,9 @@ fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> 
         .filter(|arg| encoded || !arg.is_empty())
         .peekable();
     if arguments.clone().any(|arg| arg.starts_with('@')) {
-        return Err(format!(
-            "cannot establish project lint levels for Rustdoc response files in {name}"
-        ));
+        return Err(FoundationError::RustdocResponseFiles {
+            variable: name.to_owned(),
+        });
     }
     let mut revised = false;
     let mut preserved = Vec::new();
@@ -2093,7 +2276,9 @@ fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> 
             ) {
                 arguments
                     .next()
-                    .ok_or_else(|| format!("missing Rustdoc lint operand in {name}"))?;
+                    .ok_or_else(|| FoundationError::RustdocMissingLintOperand {
+                        variable: name.to_owned(),
+                    })?;
             }
             revised = true;
             continue;
@@ -2102,9 +2287,9 @@ fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> 
             .strip_prefix("-v")
             .is_some_and(|rest| rest.trim_start_matches('v').starts_with(['A', 'W']))
         {
-            return Err(format!(
-                "cannot establish project lint levels for grouped Rustdoc switches in {name}"
-            ));
+            return Err(FoundationError::RustdocGroupedSwitches {
+                variable: name.to_owned(),
+            });
         }
         preserved.push(argument);
         if argument.starts_with('-')
@@ -2137,9 +2322,10 @@ fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> 
                 | "-v" => {}
                 arg if arg.len() > 2 && !arg.starts_with("--") => {}
                 _ => {
-                    return Err(format!(
-                        "cannot disambiguate {argument} before a Rustdoc lint option in {name}"
-                    ));
+                    return Err(FoundationError::RustdocAmbiguousOption {
+                        argument: argument.to_owned(),
+                        variable: name.to_owned(),
+                    });
                 }
             }
         }
@@ -2148,7 +2334,7 @@ fn project_doc_flags(name: &str, flags: &str) -> Result<Option<String>, String> 
 }
 
 /// Validate external settings before starting Cargo and keep the flags for both project checks.
-fn reviewed_doc_flags() -> Result<Vec<(String, Option<String>)>, String> {
+fn reviewed_doc_flags() -> Result<Vec<(String, Option<String>)>, FoundationError> {
     use std::env;
 
     let mut flags = Vec::new();
@@ -2156,7 +2342,9 @@ fn reviewed_doc_flags() -> Result<Vec<(String, Option<String>)>, String> {
         if let Some(name) = key.to_str().filter(|name| doc_setting(name)) {
             let value = setting
                 .to_str()
-                .ok_or_else(|| format!("non-UTF-8 Rustdoc setting {name}"))?;
+                .ok_or_else(|| FoundationError::RustdocNonUtf8Setting {
+                    variable: name.to_owned(),
+                })?;
             flags.push((name.to_owned(), project_doc_flags(name, value)?));
         }
     }
@@ -2173,9 +2361,9 @@ fn recheck_docs(
     target: &Path,
     args: &[&str],
     external: &[(String, Option<String>)],
-    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
+    run: &mut impl FnMut(&mut std::process::Command) -> Result<std::process::Output, FoundationError>,
     checks: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), FoundationError> {
     if external.is_empty() {
         return Ok(());
     }
@@ -2219,20 +2407,18 @@ fn recheck_docs(
 ///
 /// # Errors
 ///
-/// Returns the failing tool invocation and its diagnostics when project qualification cannot complete.
+/// Returns [`FoundationError`] naming the failing tool invocation and its diagnostics when project qualification cannot complete.
 #[inline]
-pub fn verify(root: &Path) -> Result<Vec<String>, String> {
+pub fn verify(root: &Path) -> Result<Vec<String>, FoundationError> {
     verify_with(root, None, |command| {
-        command
-            .output()
-            .map_err(|err| format!("cannot run {command:?} in {}: {err}", root.display()))
+        command.output().map_err(FoundationError::runner)
     })
 }
 
 /// Qualify the working source using the admitted Cargo metadata when available.
 ///
 /// # Errors
-/// Returns the runner's interruption or failure immediately, including the failing Cargo diagnostics.
+/// Returns [`FoundationError`] for runner interruptions, configuration overrides, or failing Cargo diagnostics.
 #[inline]
 #[expect(
     clippy::absolute_paths,
@@ -2242,9 +2428,9 @@ pub fn verify_with<Run>(
     root: &Path,
     admitted: Option<&serde_json::Value>,
     mut run: Run,
-) -> Result<Vec<String>, String>
+) -> Result<Vec<String>, FoundationError>
 where
-    Run: FnMut(&mut std::process::Command) -> Result<std::process::Output, String>,
+    Run: FnMut(&mut std::process::Command) -> Result<std::process::Output, FoundationError>,
 {
     use crate::artifacts::{cargo_target, validate_cached_targets};
     use std::env;
@@ -2252,10 +2438,9 @@ where
     if let Some((key, _)) = env::vars_os().find(|entry| {
         overrides_compiler_lints(&entry.0.to_string_lossy(), &entry.1.to_string_lossy())
     }) {
-        return Err(format!(
-            "{} can override compiler lints during project qualification",
-            key.to_string_lossy()
-        ));
+        return Err(FoundationError::CompilerLintOverride {
+            variable: key.to_string_lossy().into_owned(),
+        });
     }
     let doc_flags = reviewed_doc_flags()?;
     let metadata_args = ["metadata", "--locked", "--no-deps", "--format-version", "1"];
@@ -2265,28 +2450,34 @@ where
         project
     } else {
         let bytes = cargo(root, &metadata_args, None, &mut run)?;
-        queried = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid cargo metadata for {}: {err}", root.display()))?;
+        queried = serde_json::from_slice(&bytes).map_err(|source| {
+            FoundationError::InvalidCargoMetadata {
+                root: root.to_path_buf(),
+                source,
+            }
+        })?;
         checks.push(format!("cargo {}", metadata_args.join(" ")));
         &queried
     };
     let configured = project
         .get("target_directory")
         .and_then(serde_json::Value::as_str)
-        .ok_or("Cargo metadata omitted target directory")?;
-    let (_, target) = cargo_target(root, Path::new(configured)).map_err(|err| err.to_string())?;
+        .ok_or(FoundationError::MetadataMissingField {
+            field: "target directory",
+        })?;
+    let (_, target) = cargo_target(root, Path::new(configured))?;
     let packages = if project.get("workspace_members").is_some() {
-        workspace_member_packages(project).map_err(|err| err.to_string())?
+        workspace_member_packages(project)?
     } else {
         project
             .get("packages")
             .and_then(serde_json::Value::as_array)
-            .ok_or("Cargo metadata omitted packages")?
+            .ok_or(FoundationError::MetadataMissingField { field: "packages" })?
             .iter()
             .collect()
     };
     if packages.is_empty() {
-        return Err("Cargo metadata has no packages to check".to_owned());
+        return Err(FoundationError::MetadataNoPackages);
     }
     for args in [
         &["fmt", "--all", "--check"][..],
@@ -2309,8 +2500,8 @@ where
             let records = serde_json::Deserializer::from_slice(&output)
                 .into_iter::<serde_json::Value>()
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| format!("invalid Cargo Clippy artifact record: {err}"))?;
-            validate_cached_targets(root, &records).map_err(|err| err.to_string())?;
+                .map_err(FoundationError::ClippyArtifactInvalid)?;
+            validate_cached_targets(root, &records)?;
         }
         checks.push(format!("cargo {}", args.join(" ")));
         if args.first() == Some(&"doc") {
@@ -2324,7 +2515,9 @@ where
         let name = package
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .ok_or("Cargo metadata omitted package name")?;
+            .ok_or(FoundationError::MetadataMissingField {
+                field: "package name",
+            })?;
         cargo(
             root,
             &["verus", "build", "--locked", "--all-features", "-p", name],
@@ -2340,8 +2533,12 @@ where
 
 #[cfg(test)]
 mod test_support {
+    #![expect(
+        clippy::expect_used,
+        reason = "test fixtures assert expected Ok and Err outcomes directly"
+    )]
     use proptest::test_runner::{Config, FileFailurePersistence};
-    use std::{fs, path::Path};
+    use std::{fs, io, path::Path};
 
     /// Check the exact Rustdoc flags and phases sent through the Cargo command port.
     pub(super) fn rustdoc_precedence(remaining: &str) {
@@ -2402,35 +2599,33 @@ mod test_support {
         ] {
             checks.clear();
             commands.clear();
-            assert_eq!(
-                super::recheck_docs(
-                    root,
-                    root,
-                    &["doc"],
-                    &external,
-                    &mut |command| {
-                        commands.push(
-                            command
-                                .get_envs()
-                                .filter(|&(name, _)| super::doc_setting(&name.to_string_lossy()))
-                                .map(|(name, value)| {
-                                    (
-                                        name.to_string_lossy().into_owned(),
-                                        value.map(|flags| flags.to_string_lossy().into_owned()),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        Ok(Output {
-                            status: ExitStatus::from_raw(0),
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                        })
-                    },
-                    &mut checks
-                ),
-                Ok(())
-            );
+            super::recheck_docs(
+                root,
+                root,
+                &["doc"],
+                &external,
+                &mut |command| {
+                    commands.push(
+                        command
+                            .get_envs()
+                            .filter(|&(name, _)| super::doc_setting(&name.to_string_lossy()))
+                            .map(|(name, value)| {
+                                (
+                                    name.to_string_lossy().into_owned(),
+                                    value.map(|flags| flags.to_string_lossy().into_owned()),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                },
+                &mut checks,
+            )
+            .expect("recheck_docs succeeds for configured external flags");
             assert_eq!(commands, expected, "{external:?}");
             let expected_checks = if expected.is_empty() {
                 &[][..]
@@ -2454,7 +2649,7 @@ mod test_support {
         new: Option<&str>,
         files: &[&Path],
         all: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::FoundationError> {
         let paired: Vec<_> = files
             .iter()
             .map(|file| (*file, "pub struct Value; pub struct Product;"))
@@ -2470,7 +2665,7 @@ mod test_support {
         new: Option<&str>,
         files: &[&Path],
         all: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), super::FoundationError> {
         let paired: Vec<_> = files
             .iter()
             .map(|file| (*file, "pub struct Value;"))
@@ -2529,19 +2724,23 @@ mod test_support {
     }
 
     /// A retained configuration flag exposes a link error only after removing the caller's lint suppression.
-    #[expect(
-        clippy::expect_used,
-        reason = "setup failures must identify the native verification fixture"
-    )]
     pub(super) fn hidden_doc_link(name: &str) {
         use std::{env, process::Command, thread};
         if let Some(path) = env::var_os("RTI_TEST_HIDDEN_DOC_LINK") {
             let error = super::verify(Path::new(&path))
                 .expect_err("project lint must reject the active conditional link");
-            assert!(
-                error.contains("unresolved link") && error.contains("MissingContractTarget"),
-                "{error}"
-            );
+            assert!(matches!(
+                error,
+                super::FoundationError::CargoCommandFailed {
+                    args,
+                    status,
+                    stderr,
+                    stdout,
+                } if args.contains("doc")
+                    && !status.is_empty()
+                    && format!("{stdout}\n{stderr}").contains("unresolved link")
+                    && format!("{stdout}\n{stderr}").contains("MissingContractTarget")
+            ));
             return;
         }
         let temp = tempfile::tempdir().expect("scratch package");
@@ -2582,10 +2781,6 @@ mod test_support {
     }
 
     /// Run the real baseline on a tiny plain crate, counting every applicable positive check.
-    #[expect(
-        clippy::expect_used,
-        reason = "fixture setup and verifying the original Cargo project must succeed"
-    )]
     pub(super) fn verify_plain_package(name: &str) {
         let dir = tempfile::tempdir().expect("temporary Cargo project");
         let root = dir.path();
@@ -2615,10 +2810,6 @@ mod test_support {
     }
 
     /// An injected interruption stops at every boundary, including the optional Verus build.
-    #[expect(
-        clippy::expect_used,
-        reason = "test fixtures require an accessible checkout root"
-    )]
     pub(super) fn scoped_commands(name: &str) {
         use core::iter::once;
         use std::fs::write;
@@ -2673,32 +2864,32 @@ mod test_support {
                     assert_eq!(expected.get(index), Some(&invocation));
                     invoked.push(invocation);
                     if index == stop {
-                        return Err(String::from("superseded: source saved during Cargo"));
+                        return Err(super::FoundationError::runner(io::Error::other(
+                            "superseded: source saved during Cargo",
+                        )));
                     }
+                    let clippy = command.get_args().next() == Some("clippy".as_ref());
+                    let artifact = serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":false});
+                    let finished = serde_json::json!({"reason":"build-finished","success":true});
+                    let stdout = if clippy {
+                        format!("{artifact}\n{finished}\n").into_bytes()
+                    } else {
+                        project.to_string().into_bytes()
+                    };
                     Ok(Output {
                         status: ExitStatus::from_raw(0),
-                        stdout: if command
-                            .get_args()
-                            .next()
-                            .is_some_and(|action| action == "clippy")
-                        {
-                            let artifact = serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":false});
-                            let finished =
-                                serde_json::json!({"reason":"build-finished","success":true});
-                            format!("{artifact}\n{finished}\n").into_bytes()
-                        } else {
-                            project.to_string().into_bytes()
-                        },
+                        stdout,
                         stderr: Vec::new(),
                     })
                 });
                 if stop == expected.len() {
                     assert_eq!(result.expect("all phases passed"), expected);
                 } else {
-                    assert_eq!(
+                    assert!(matches!(
                         result.expect_err("run interrupted"),
-                        "superseded: source saved during Cargo"
-                    );
+                        super::FoundationError::CargoRunner(error)
+                            if error.to_string() == "superseded: source saved during Cargo"
+                    ));
                     assert_eq!(Some(invoked.as_slice()), expected.get(..=stop));
                 }
             }
@@ -2707,25 +2898,13 @@ mod test_support {
     }
 
     /// Reject malformed, empty, or filename-omitting Cargo Clippy JSON artifact streams.
-    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     fn clippy_provenance_errors(root: &Path, project: &serde_json::Value) {
+        use crate::artifacts::ArtifactsError;
         use std::os::unix::process::ExitStatusExt as _;
         use std::process::{ExitStatus, Output};
-        for (records, required) in [
-            (
-                String::from("invalid"),
-                "invalid Cargo Clippy artifact record",
-            ),
-            (
-                serde_json::json!({"reason":"build-finished"}).to_string(),
-                "no compiled target for this checkout",
-            ),
-            (
-                serde_json::json!({"reason":"compiler-artifact","manifest_path":root.join("Cargo.toml"),"fresh":true}).to_string(),
-                "omitted the cached filenames",
-            ),
-        ] {
-            let result = super::verify_with(root, Some(project), |command| {
+
+        let check_records = |records: String| {
+            super::verify_with(root, Some(project), |command| {
                 assert_ne!(
                     command.get_args().next().and_then(|arg| arg.to_str()),
                     Some("metadata")
@@ -2743,14 +2922,31 @@ mod test_support {
                     },
                     stderr: Vec::new(),
                 })
-            });
-            let diagnostic = result.expect_err("Clippy output failed provenance");
-            assert!(diagnostic.contains(required), "{diagnostic}");
-        }
+            })
+            .expect_err("Clippy output failed provenance")
+        };
+        assert!(matches!(
+            check_records(String::from("invalid")),
+            super::FoundationError::ClippyArtifactInvalid(_)
+        ));
+        assert!(matches!(
+            check_records(serde_json::json!({"reason":"build-finished"}).to_string()),
+            super::FoundationError::Artifacts(ArtifactsError::NoCompiledLocalTarget)
+        ));
+        assert!(matches!(
+            check_records(
+                serde_json::json!({
+                    "reason":"compiler-artifact",
+                    "manifest_path":root.join("Cargo.toml"),
+                    "fresh":true
+                })
+                .to_string()
+            ),
+            super::FoundationError::Artifacts(ArtifactsError::CachedFilenamesMissing)
+        ));
     }
 
     /// Check actual Rustdoc subprocess requests through the foreground public port under a private environment.
-    #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
     pub(super) fn doc_requests(test: &str) {
         use std::env;
         use std::fs::write;
@@ -2802,9 +2998,15 @@ mod test_support {
         assert_eq!(env::var("RUSTDOCFLAGS").as_deref(), Ok(original));
         if matches!(expected, Expected::Reject) {
             let result = super::verify_with(&root, Some(&project), |_| {
-                Err(String::from("unexpected Cargo invocation"))
+                Err(super::FoundationError::runner(io::Error::other(
+                    "unexpected Cargo invocation",
+                )))
             });
-            assert!(matches!(result, Err(message) if message.contains("response files")));
+            assert!(matches!(
+                result,
+                Err(super::FoundationError::RustdocResponseFiles { variable })
+                    if variable == "RUSTDOCFLAGS"
+            ));
             return;
         }
         let mut observed = Vec::new();
@@ -2835,31 +3037,36 @@ mod test_support {
 
     /// Keep Rustdoc path operands intact when their names resemble command-line options.
     fn doc_operands(key: &str, sep: &str) {
-        assert_eq!(super::project_doc_flags(key, ""), Ok(None));
+        assert_eq!(super::project_doc_flags(key, "").ok(), Some(None));
         for indirect in ["@args", "--html-in-header @args"] {
-            assert!(
-                matches!(super::project_doc_flags(key, &indirect.replace(' ', sep)), Err(message) if message.contains("response files"))
-            );
+            assert!(matches!(
+                super::project_doc_flags(key, &indirect.replace(' ', sep)),
+                Err(super::FoundationError::RustdocResponseFiles { variable }) if variable == key
+            ));
         }
-        assert!(
-            matches!(super::project_doc_flags(key, "--allow"), Err(message) if message.contains("missing"))
-        );
-        assert!(
-            matches!(super::project_doc_flags(key, "-vvArustdoc::broken_intra_doc_links"), Err(message) if message.contains("grouped"))
-        );
+        assert!(matches!(
+            super::project_doc_flags(key, "--allow"),
+            Err(super::FoundationError::RustdocMissingLintOperand { variable }) if variable == key
+        ));
+        assert!(matches!(
+            super::project_doc_flags(key, "-vvArustdoc::broken_intra_doc_links"),
+            Err(super::FoundationError::RustdocGroupedSwitches { variable }) if variable == key
+        ));
         // The separate output-directory operand can itself look like a lint override.
         for setting in ["-o", "--unknown-option"] {
-            assert!(
-                matches!(super::project_doc_flags(key, &[setting, "-Awarnings"].join(sep)), Err(message) if message.contains("disambiguate"))
-            );
+            assert!(matches!(
+                super::project_doc_flags(key, &[setting, "-Awarnings"].join(sep)),
+                Err(super::FoundationError::RustdocAmbiguousOption { argument, variable })
+                    if argument == setting && variable == key
+            ));
         }
         // Repeated verbosity switches have no following operand.
         assert_eq!(
-            super::project_doc_flags(key, &["-vv", "-Awarnings"].join(sep)),
-            Ok(Some(String::from("-vv")))
+            super::project_doc_flags(key, &["-vv", "-Awarnings"].join(sep)).ok(),
+            Some(Some(String::from("-vv")))
         );
         let header = ["--html-in-header", "-Awarnings"].join(sep);
-        assert_eq!(super::project_doc_flags(key, &header), Ok(None));
+        assert_eq!(super::project_doc_flags(key, &header).ok(), Some(None));
         let mixed = [
             header.as_str(),
             "--document-private-items",
@@ -2867,8 +3074,8 @@ mod test_support {
         ]
         .join(sep);
         assert_eq!(
-            super::project_doc_flags(key, &mixed),
-            Ok(Some(
+            super::project_doc_flags(key, &mixed).ok(),
+            Some(Some(
                 [header.as_str(), "--document-private-items"].join(sep)
             ))
         );
@@ -2898,8 +3105,8 @@ mod test_support {
             ] {
                 let flags = ["--cfg", "first", setting, "warnings", "--cfg", "second"].join(sep);
                 assert_eq!(
-                    super::project_doc_flags(key, &flags),
-                    Ok(Some(["--cfg", "first", "--cfg", "second"].join(sep)))
+                    super::project_doc_flags(key, &flags).ok(),
+                    Some(Some(["--cfg", "first", "--cfg", "second"].join(sep)))
                 );
             }
             for setting in [
@@ -2911,13 +3118,13 @@ mod test_support {
                 "--cap-lints=allow",
             ] {
                 assert_eq!(
-                    super::project_doc_flags(key, setting),
-                    Ok(Some(String::new()))
+                    super::project_doc_flags(key, setting).ok(),
+                    Some(Some(String::new()))
                 );
             }
             assert_eq!(
-                super::project_doc_flags(key, "--allow-other-option"),
-                Ok(None)
+                super::project_doc_flags(key, "--allow-other-option").ok(),
+                Some(None)
             );
         }
         assert!(!super::doc_setting("RUSTFLAGS"));
@@ -2930,12 +3137,13 @@ mod test_support {
             super::project_doc_flags(
                 "CARGO_ENCODED_RUSTDOCFLAGS",
                 "--cfg=title=\"a b\"\u{1f}-Abad"
-            ),
-            Ok(Some(String::from("--cfg=title=\"a b\"")))
+            )
+            .ok(),
+            Some(Some(String::from("--cfg=title=\"a b\"")))
         );
         assert_eq!(
-            super::project_doc_flags("RUSTDOCFLAGS", "-A  unused --cfg one"),
-            Ok(Some(String::from("--cfg one")))
+            super::project_doc_flags("RUSTDOCFLAGS", "-A  unused --cfg one").ok(),
+            Some(Some(String::from("--cfg one")))
         );
     }
 
@@ -2981,9 +3189,6 @@ mod test_support {
             ));
         }
         let package = |config| serde_json::json!({"name":name,"metadata":{"verus":config}});
-        let invalid = Err(format!(
-            "invalid Verus metadata for {name}: expected boolean package.metadata.verus.verify"
-        ));
         for bad in [
             serde_json::json!({"verfy":true}),
             serde_json::json!({"verify":"true"}),
@@ -2992,39 +3197,43 @@ mod test_support {
             serde_json::json!({"is-builtin":"true"}),
             serde_json::json!({"is-builtin":true,"verfy":true}),
         ] {
-            assert_eq!(super::verifier_enabled(&package(bad)), invalid);
+            assert!(matches!(
+                super::verifier_enabled(&package(bad)),
+                Err(super::FoundationError::InvalidVerusMetadata { name: found }) if found == name
+            ));
         }
         assert_eq!(
-            super::verifier_enabled(&package(serde_json::json!({"verify":true}))),
-            Ok(true)
+            super::verifier_enabled(&package(serde_json::json!({"verify":true}))).ok(),
+            Some(true)
         );
         assert_eq!(
-            super::verifier_enabled(&package(serde_json::json!({"verify":false}))),
-            Ok(false)
+            super::verifier_enabled(&package(serde_json::json!({"verify":false}))).ok(),
+            Some(false)
         );
         assert_eq!(
-            super::verifier_enabled(&serde_json::json!({"name":name})),
-            Ok(false)
+            super::verifier_enabled(&serde_json::json!({"name":name})).ok(),
+            Some(false)
         );
         assert_eq!(
-            super::verifier_enabled(&serde_json::json!({"name":name,"metadata":null})),
-            Ok(false)
+            super::verifier_enabled(&serde_json::json!({"name":name,"metadata":null})).ok(),
+            Some(false)
         );
         for bad_metadata in [serde_json::json!([]), serde_json::json!(true)] {
-            assert_eq!(
+            assert!(matches!(
                 super::verifier_enabled(&serde_json::json!({"name":name,"metadata":bad_metadata})),
-                invalid
-            );
+                Err(super::FoundationError::InvalidVerusMetadata { name: found }) if found == name
+            ));
         }
         assert_eq!(
-            super::verifier_enabled(&package(serde_json::json!({"is-builtin":true}))),
-            Ok(false)
+            super::verifier_enabled(&package(serde_json::json!({"is-builtin":true}))).ok(),
+            Some(false)
         );
         assert_eq!(
             super::verifier_enabled(&package(
                 serde_json::json!({"fmt-as-rust":true,"is-builtin-macros":true})
-            )),
-            Ok(false)
+            ))
+            .ok(),
+            Some(false)
         );
     }
 
@@ -3148,17 +3357,15 @@ mod test_support {
                 allowed
             );
         }
-        assert_eq!(
-            fixture_rust(
-                path,
-                Path::new("src"),
-                Some(&shell),
-                Some(&twice),
-                selected,
-                false
-            ),
-            Ok(())
-        );
+        fixture_rust(
+            path,
+            Path::new("src"),
+            Some(&shell),
+            Some(&twice),
+            selected,
+            false,
+        )
+        .expect("repeated owned shell fixture");
         assert!(
             fixture_rust(
                 path,
@@ -3170,17 +3377,15 @@ mod test_support {
             )
             .is_err()
         );
-        assert_eq!(
-            fixture_rust(
-                path,
-                Path::new("src"),
-                Some(&inside),
-                Some(&format!("{inside} {inside}")),
-                selected,
-                false
-            ),
-            Ok(())
-        );
+        fixture_rust(
+            path,
+            Path::new("src"),
+            Some(&inside),
+            Some(&format!("{inside} {inside}")),
+            selected,
+            false,
+        )
+        .expect("repeated owned inside fixture");
         for (new, allowed) in [
             (format!("mod {ident}; {inside}"), true),
             (
@@ -3350,12 +3555,15 @@ mod test_support {
                 false,
             )
         };
-        assert_eq!(check(&joined), Ok(()));
+        check(&joined).expect("joined child path accepted");
         assert!(check(&sibling).is_err());
     }
 
     /// Compare explicit wire names separately from derived ordering.
-    fn serde_naming_rules(check: impl Fn(&str, &str) -> Result<(), String>, name: &str) {
+    fn serde_naming_rules(
+        check: impl Fn(&str, &str) -> Result<(), super::FoundationError>,
+        name: &str,
+    ) {
         let model = format!(
             r#"#[derive(serde::Serialize)] #[serde(rename_all = "snake_case")] enum {name} {{ First, Second }}"#
         );
@@ -3379,72 +3587,69 @@ mod test_support {
             (&field, &moved),
             (&variant, &variant.replace(r#""key""#, r#""other""#)),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 check(old, new),
-                Err(format!("Serde naming rules changed for {name}"))
-            );
+                Err(super::FoundationError::SerdeNamingChanged { name: found }) if found == name
+            ));
         }
-        assert_eq!(
-            check(&model, &format!("/// Domain outcomes\n{model}")),
-            Ok(())
-        );
+        check(&model, &format!("/// Domain outcomes\n{model}"))
+            .expect("doc comment addition accepted");
     }
 
     /// Mutations in the relative order of shared variants change an existing generated contract.
     fn ordered_variants(path: &Path, name: &str) {
+        use super::FoundationError;
+        use core::iter::once;
         let check = |old: &str, new: &str| {
             fixture_rust(path, Path::new("src"), Some(old), Some(new), &[], false)
+        };
+        let expect_ordering = |res: Result<(), FoundationError>, expected: &str| {
+            assert!(matches!(
+                res,
+                Err(FoundationError::DerivedOrderingChanged {
+                    kind: "enum",
+                    name: found,
+                }) if found == expected
+            ));
         };
         serde_naming_rules(check, name);
         for derive in ["Ord", "PartialOrd"] {
             let initial = format!("#[derive({derive})] enum {name} {{ Low, Middle, High }}");
             let swapped = initial.replace("Low, Middle, High", "High, Low, Middle");
-            assert_eq!(
-                check(&initial, &swapped),
-                Err(format!("derived ordering changed for enum {name}"))
-            );
-            assert_eq!(
-                check(&initial, &initial.replace("High", "High, Added")),
-                Ok(())
-            );
+            expect_ordering(check(&initial, &swapped), name);
+            check(&initial, &initial.replace("High", "High, Added"))
+                .expect("appended variant accepted");
             for shifted in [
                 initial.replace("Middle", "Added, Middle"),
                 initial.replace("Middle, ", ""),
             ] {
-                assert_eq!(
+                assert!(matches!(
                     check(&initial, &shifted),
-                    Err(format!("implicit discriminant changed for enum {name}"))
-                );
+                    Err(FoundationError::ImplicitDiscriminantChanged { name: found }) if found == name
+                ));
             }
             for (old, new) in [
                 (&initial.replace("Low", "r#Low"), &swapped),
                 (&initial, &swapped.replace("Low", "r#Low")),
             ] {
-                assert_eq!(
-                    check(old, new),
-                    Err(format!("derived ordering changed for enum {name}"))
-                );
+                expect_ordering(check(old, new), name);
             }
-
-            assert_eq!(
+            expect_ordering(
                 check(
                     &format!("vstd::prelude::verus!{{ {initial} }}"),
-                    &format!("vstd::prelude::verus!{{ {swapped} }}")
+                    &format!("vstd::prelude::verus!{{ {swapped} }}"),
                 ),
-                Err(format!("derived ordering changed for enum {name}"))
+                name,
             );
             let raw_name = format!("r#{name}");
-            assert_eq!(
+            expect_ordering(
                 check(&initial, &swapped.replace(name, &raw_name)),
-                Err(format!("derived ordering changed for enum {raw_name}"))
+                &raw_name,
             );
             let wrapped_original = format!("vstd::prelude::verus!{{{initial}}}");
             let wrapped_reversal = format!("vstd::prelude::verus!{{{swapped}}}");
             for (old, new) in [(&initial, &wrapped_reversal), (&wrapped_original, &swapped)] {
-                assert_eq!(
-                    check(old, new),
-                    Err(format!("derived ordering changed for enum {name}"))
-                );
+                expect_ordering(check(old, new), name);
             }
             for extra in [
                 "vstd::prelude::verus!{}",
@@ -3452,29 +3657,28 @@ mod test_support {
             ] {
                 let old = format!("vstd::prelude::verus!{{{initial}}}");
                 let reversed = format!("vstd::prelude::verus!{{{swapped}}}");
-                let expected = if extra.contains("Marker") {
-                    Err(String::from(
-                        "new nominal declarations {\"Marker\"} require parent name-resolution evidence",
-                    ))
+                let added = check(&old, &format!("{extra} {old}"));
+                if extra.contains("Marker") {
+                    assert!(matches!(
+                        added,
+                        Err(FoundationError::NewNominalDeclarations { names })
+                            if names == once(String::from("Marker")).collect()
+                    ));
                 } else {
-                    Ok(())
-                };
-                assert_eq!(check(&old, &format!("{extra} {old}")), expected);
-                assert_eq!(
-                    check(&old, &format!("{extra} {reversed}")),
-                    Err(format!("derived ordering changed for enum {name}"))
-                );
-                assert_eq!(
+                    added.expect("added marker accepted");
+                }
+                expect_ordering(check(&old, &format!("{extra} {reversed}")), name);
+                expect_ordering(
                     check(&format!("{old} {extra}"), &format!("{extra} {reversed}")),
-                    Err(format!("derived ordering changed for enum {name}"))
+                    name,
                 );
             }
         }
         let unrelated = format!("#[derive(Eq, PartialEq)] enum {name} {{ Low, High }}");
-        assert_eq!(
+        assert!(matches!(
             check(&unrelated, &unrelated.replace("Low, High", "High, Low")),
-            Err(format!("implicit discriminant changed for enum {name}"))
-        );
+            Err(FoundationError::ImplicitDiscriminantChanged { name: found }) if found == name
+        ));
     }
 
     /// An added public import can change existing callers, including macros and other modules.
@@ -3506,17 +3710,15 @@ mod test_support {
                 );
             }
         }
-        assert_eq!(
-            super::classify_rust(
-                path,
-                Path::new("src"),
-                None,
-                Some("mod worker; pub use worker::helper;"),
-                &owned,
-                true
-            ),
-            Ok(())
-        );
+        super::classify_rust(
+            path,
+            Path::new("src"),
+            None,
+            Some("mod worker; pub use worker::helper;"),
+            &owned,
+            true,
+        )
+        .expect("owned re-export accepted");
         assert!(
             super::classify_rust(
                 path,
@@ -3541,10 +3743,8 @@ mod test_support {
             )
             .is_err()
         );
-        assert_eq!(
-            super::classify_rust(path, Path::new("src"), Some(old), Some(old), &[], false),
-            Ok(())
-        );
+        super::classify_rust(path, Path::new("src"), Some(old), Some(old), &[], false)
+            .expect("unchanged type alias accepted");
         assert!(
             super::classify_rust(
                 path,
@@ -3556,17 +3756,15 @@ mod test_support {
             )
             .is_err()
         );
-        assert_eq!(
-            super::classify_rust(
-                path,
-                Path::new("src"),
-                None,
-                Some("type Backend = First;"),
-                &[(path, "")],
-                true
-            ),
-            Ok(())
-        );
+        super::classify_rust(
+            path,
+            Path::new("src"),
+            None,
+            Some("type Backend = First;"),
+            &[(path, "")],
+            true,
+        )
+        .expect("owned type alias accepted");
     }
 
     /// A required method signature can describe a selected implementation, unlike a default body.
@@ -3579,7 +3777,7 @@ mod test_support {
         let positive = format!(
             "pub trait {name} {{ fn root(&self) -> &Path; fn run(&self, cmd:&mut Command) -> Result<Output,String>; }}"
         );
-        assert_eq!(check(&positive, &[path]), Ok(()));
+        check(&positive, &[path]).expect("owned required trait accepted");
         assert!(check(&positive, &[]).is_err());
         for declaration in [
             "trait T {}",
@@ -3869,16 +4067,24 @@ mod test_support {
             false,
         );
         if bound {
-            assert_eq!(
-                classified,
-                Err(format!(
-                    "new nominal declarations {{\"{name}\"}} require parent name-resolution evidence"
-                )),
+            let expected = super::BTreeSet::from([name.to_owned()]);
+            assert!(
+                matches!(
+                    classified,
+                    Err(super::FoundationError::NewNominalDeclarations { names })
+                        if names == expected
+                ),
                 "{body}"
             );
         } else {
             assert!(
-                classified.is_err_and(|error| error.contains("unsupported changed declaration")),
+                matches!(
+                    classified,
+                    Err(super::FoundationError::UnsupportedDeclaration {
+                        details,
+                        path: found_path,
+                    }) if found_path == path && !details.is_empty()
+                ),
                 "{body}"
             );
         }
@@ -3887,6 +4093,7 @@ mod test_support {
     /// Exercise parent-evidence requirements for newly introduced nominal names.
     #[expect(clippy::expect_used, reason = "generated fixture syntax must parse")]
     pub(super) fn nominal_controls(ident: &str) {
+        use super::FoundationError;
         use core::iter::once;
         let check = |before, after| {
             super::classify_rust(
@@ -3901,18 +4108,17 @@ mod test_support {
         let prior = format!("pub fn observed() -> usize {{ core::mem::size_of::<{ident}>() }}");
         let declaration = format!("pub struct {ident};");
         let current = format!("{prior} {declaration}");
-        assert_eq!(
+        assert!(matches!(
             check(Some(&prior), &current),
-            Err(format!(
-                "new nominal declarations {{\"{ident}\"}} require parent name-resolution evidence"
-            ))
-        );
+            Err(FoundationError::NewNominalDeclarations { names })
+                if names == once(ident.to_owned()).collect()
+        ));
         let nested = format!("mod scope {{ pub enum {ident} {{ A }} }}");
         let before = verus_syn::parse_file("mod scope {}").expect("valid parent");
         let after = verus_syn::parse_file(&nested).expect("valid child");
         assert_eq!(
-            super::introduced_nominal_syntax(before, after),
-            Ok(once(ident.to_owned()).collect())
+            super::introduced_nominal_syntax(before, after).ok(),
+            Some(once(ident.to_owned()).collect())
         );
         let declarations = [
             format!("pub struct {ident};"),
@@ -3928,19 +4134,21 @@ mod test_support {
                 if index == other {
                     assert!(result.is_ok_and(|bindings| bindings.is_empty()));
                 } else {
-                    assert_eq!(result, Err(format!("nominal binding changed for {ident}")));
+                    assert!(matches!(
+                        result,
+                        Err(FoundationError::NominalBindingChanged { name }) if name == ident
+                    ));
                 }
             }
         }
-        assert_eq!(check(Some(&current), &current), Ok(()));
-        assert_eq!(check(None, &declaration), Ok(()));
+        check(Some(&current), &current).expect("unchanged nominal accepted");
+        check(None, &declaration).expect("new owned declaration accepted");
         let contextual = "pub fn read() -> u8 { let tracked = 2; tracked }";
-        assert_eq!(
+        assert!(matches!(
             check(Some(contextual), &format!("{contextual} {declaration}")),
-            Err(format!(
-                "new nominal declarations {{\"{ident}\"}} require parent name-resolution evidence"
-            ))
-        );
+            Err(FoundationError::NewNominalDeclarations { names })
+                if names == once(ident.to_owned()).collect()
+        ));
     }
 
     /// Reordering named fields changes derived comparison for structs and enum variants.
@@ -4120,19 +4328,13 @@ mod test_support {
     fn manifest_feature_rules(manifest: impl Fn(&str) -> String) {
         let featured = manifest("[dependencies]\nbackend={version='1',features=['old']}");
         let extended = featured.replace("['old']", "['old','new']");
-        let rejected_settings = Err(
-            "changed compiler, lint or dependency settings require separate qualification"
-                .to_owned(),
-        );
         let owner = [Path::new("src/lib.rs")];
-        assert_eq!(
-            super::classify_manifest(Some(&featured), Some(&extended), &owner),
-            Ok(())
-        );
-        assert_eq!(
+        super::classify_manifest(Some(&featured), Some(&extended), &owner)
+            .expect("extending dependency features accepted");
+        assert!(matches!(
             super::classify_manifest(Some(&featured), Some(&extended), &[]),
-            rejected_settings
-        );
+            Err(super::FoundationError::ManifestSettingsChanged)
+        ));
         for rejected in [
             extended.replace("'old',", ""),
             extended.replace("'old'", "'extra'"),
@@ -4142,17 +4344,15 @@ mod test_support {
             extended.replace("'new'", "'old'"),
             extended.replace("features=", "default-features=false,features="),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 super::classify_manifest(Some(&featured), Some(&rejected), &owner),
-                rejected_settings
-            );
+                Err(super::FoundationError::ManifestSettingsChanged)
+            ));
         }
         let plain = manifest("[dependencies]\nbackend={version='1'}");
         let enabled = manifest("[dependencies]\nbackend={features=['new'],version='1'}");
-        assert_eq!(
-            super::classify_manifest(Some(&plain), Some(&enabled), &owner),
-            Ok(())
-        );
+        super::classify_manifest(Some(&plain), Some(&enabled), &owner)
+            .expect("enabling dependency features accepted");
         let empty = enabled.replace("['new']", "[]");
         let reordered = extended.replace("['old','new']", "['new','old']");
         let shorthand = manifest("[dependencies]\nbackend='1'");
@@ -4167,10 +4367,10 @@ mod test_support {
                 &extended.replace("[dependencies]", "[dev-dependencies]"),
             ),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 super::classify_manifest(Some(before), Some(after), &owner),
-                rejected_settings
-            );
+                Err(super::FoundationError::ManifestSettingsChanged)
+            ));
         }
     }
 
@@ -4194,24 +4394,20 @@ mod test_support {
             assert!(super::classify_manifest(Some(&old), Some(&changed), &[]).is_err());
         }
         let added = format!("{old}\n[dev-dependencies]\nchecked='1'");
-        assert_eq!(
-            super::classify_manifest(Some(&old), Some(&added), &[]),
-            Ok(())
-        );
+        super::classify_manifest(Some(&old), Some(&added), &[])
+            .expect("adding dev dependency accepted");
         manifest_feature_rules(manifest);
         let selected_path = format!("src/{name}.rs");
         let selected = [Path::new(&selected_path)];
         let binary = format!("[[bin]]\nname='{name}'\npath='{selected_path}'");
         let project = "[package.metadata.verus]\nverify=true";
         let dev = manifest("[dev-dependencies]\nbackend='1'");
-        assert_eq!(
-            super::classify_manifest(
-                Some(&dev),
-                Some(&manifest("[dependencies]\nbackend='1'")),
-                &[]
-            ),
-            Ok(())
-        );
+        super::classify_manifest(
+            Some(&dev),
+            Some(&manifest("[dependencies]\nbackend='1'")),
+            &[],
+        )
+        .expect("promoting matching dev dependency accepted");
         assert!(
             super::classify_manifest(
                 Some(&dev),
@@ -4273,15 +4469,12 @@ mod test_support {
                     &[child],
                     false,
                     false
-                ),
-                Ok(true)
+                )
+                .ok(),
+                Some(true)
             );
         }
-        let expected_err = Err(format!(
-            "unsupported changed declaration or unowned executable in {}: mod {ident} (line 1)",
-            router.display()
-        ));
-        assert_eq!(
+        assert!(matches!(
             super::classify_source(
                 router,
                 directory,
@@ -4292,8 +4485,9 @@ mod test_support {
                 false,
                 false
             ),
-            expected_err
-        );
+            Err(super::FoundationError::UnsupportedDeclaration { details, path })
+                if path == router && details == format!("mod {ident} (line 1)")
+        ));
         assert_eq!(
             super::classify_source(
                 router,
@@ -4304,8 +4498,9 @@ mod test_support {
                 &[plain.as_path()],
                 false,
                 false
-            ),
-            Ok(false)
+            )
+            .ok(),
+            Some(false)
         );
         assert_eq!(
             super::classify_source(
@@ -4317,29 +4512,30 @@ mod test_support {
                 &[router],
                 true,
                 false
-            ),
-            Ok(false)
+            )
+            .ok(),
+            Some(false)
         );
         for (executable_only, detail) in [
             ("use other::x;", "use (line 1)"),
             ("const LIMIT: u8 = 1;", "const LIMIT (line 1)"),
             ("impl Marker {}", "impl Marker (line 1)"),
         ] {
-            assert_eq!(
-                super::classify_source(
-                    router,
-                    directory,
-                    None,
-                    Some(executable_only),
-                    &[],
-                    &[router, plain.as_path()],
-                    false,
-                    false
+            assert!(
+                matches!(
+                    super::classify_source(
+                        router,
+                        directory,
+                        None,
+                        Some(executable_only),
+                        &[],
+                        &[router, plain.as_path()],
+                        false,
+                        false
+                    ),
+                    Err(super::FoundationError::UnsupportedDeclaration { details, path })
+                        if path == router && details == detail
                 ),
-                Err(format!(
-                    "unsupported changed declaration or unowned executable in {}: {detail}",
-                    router.display()
-                )),
                 "{executable_only}"
             );
         }
@@ -4365,14 +4561,14 @@ mod tests {
                 #[cfg(all(test, feature = \"extra\"))] mod proptests { enum Probe {} }
                 #[cfg(any(test, feature = \"extra\"))] struct Conditional;";
             let file = verus_syn::parse_str(input).expect("parse declaration fixture");
-            let bindings = nominal_bindings(file);
+            let bindings = nominal_bindings(file).expect("parse nominal bindings");
             assert_eq!(
                 bindings,
-                Ok(BTreeSet::from([
+                BTreeSet::from([
                     (Vec::new(), "Outer".into()),
                     (Vec::new(), "Conditional".into()),
                     (vec!["inner".into()], "Choice".into()),
-                ])),
+                ]),
             );
         }
     }
@@ -4541,7 +4737,7 @@ mod tests {
                         "struct DATA { #[cfg(feature = \"unicode\")] runs: Option<(char, char)> }",
                         "#[cfg(not(feature = \"verus\"))] struct DATA(u8);",
                     ] {
-                        assert_eq!(
+                        assert!(
                             super::super::super::super::classify_rust(
                                 std::path::Path::new("src/lib.rs"),
                                 std::path::Path::new("src"),
@@ -4549,8 +4745,8 @@ mod tests {
                                 Some(allowed),
                                 &[],
                                 false,
-                            ),
-                            Ok(()),
+                            )
+                            .is_ok(),
                             "{allowed}"
                         );
                     }
@@ -4579,17 +4775,13 @@ mod tests {
     /// Recognized project inputs.
     mod classify {
         #[test]
+        #[expect(clippy::expect_used, reason = "valid SKILL.md addition must succeed")]
         fn file_kinds_and_deletions() {
             super::super::test_support::file_rules("unregistered-file");
             let skill = std::path::Path::new("SKILL.md");
-            assert_eq!(
-                super::super::classify(skill, None, Some("unregistered-file")),
-                Ok(())
-            );
-            assert_eq!(
-                super::super::classify(skill, Some("unregistered-file"), None).ok(),
-                None
-            );
+            super::super::classify(skill, None, Some("unregistered-file"))
+                .expect("SKILL.md addition accepted");
+            assert!(super::super::classify(skill, Some("unregistered-file"), None).is_err());
         }
     }
 
@@ -4628,6 +4820,63 @@ mod tests {
             super::super::test_support::manifest_rules("rti");
         }
     }
+
+    /// Formatting, source preservation, and `{:#}` chain rendering for `FoundationError`.
+    mod foundation_error {
+        use super::super::{FoundationError, ParseError};
+        use crate::artifacts::ArtifactsError;
+        use core::error::Error as _;
+        use proc_macro2::Span;
+        use std::{io, path::PathBuf};
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "malformed fixture must fail parsing")]
+        fn preserves_sources_without_duplicating_inner_errors() {
+            let toml_err = toml::from_str::<toml::Value>("not = [valid").expect_err("bad toml");
+            let expected_toml = toml_err.to_string();
+            let manifest_err = FoundationError::from(toml_err);
+            assert_eq!(manifest_err.to_string(), expected_toml);
+            let manifest_chain = format!("{:#}", anyhow::Error::from(manifest_err));
+            assert_eq!(manifest_chain, expected_toml);
+
+            let runner_err = FoundationError::runner(io::Error::other("runner halted"));
+            assert_eq!(runner_err.to_string(), "runner halted");
+            assert!(matches!(
+                runner_err,
+                FoundationError::CargoRunner(inner)
+                    if inner.downcast_ref::<io::Error>().is_some()
+            ));
+
+            let meta_source =
+                serde_json::from_str::<serde_json::Value>("{").expect_err("bad metadata json");
+            let meta_msg = meta_source.to_string();
+            let meta_err = FoundationError::InvalidCargoMetadata {
+                root: PathBuf::from("repo"),
+                source: meta_source,
+            };
+            assert_eq!(meta_err.to_string(), "invalid cargo metadata for repo");
+            assert!(meta_err.source().is_some());
+            let meta_chain = format!("{:#}", anyhow::Error::from(meta_err));
+            assert_eq!(meta_chain.matches(&meta_msg).count(), 1);
+
+            let parse_err = FoundationError::from(ParseError::Conversion(verus_syn::Error::new(
+                Span::call_site(),
+                "bad verus token",
+            )));
+            let parse_chain = format!("{:#}", anyhow::Error::from(parse_err));
+            assert_eq!(
+                parse_chain,
+                "ordinary Rust conversion failed: bad verus token"
+            );
+            assert_eq!(parse_chain.matches("bad verus token").count(), 1);
+
+            let artifact_err = FoundationError::from(ArtifactsError::NoCompiledLocalTarget);
+            assert_eq!(
+                artifact_err.to_string(),
+                "Cargo reported no compiled target for this checkout"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4648,10 +4897,10 @@ mod proptests {
             fn preserves_module_and_declaration_identity(module in "module_[a-z]{1,6}", name in "Item[A-Z]{1,6}") {
                 let input = format!("mod {module} {{ struct {name}; enum Choice {{ One }} }}");
                 let file = verus_syn::parse_str(&input).expect("parse generated declaration fixture");
-                let bindings = nominal_bindings(file);
+                let bindings = nominal_bindings(file).expect("parse nominal bindings");
                 prop_assert_eq!(
                     bindings,
-                    Ok(BTreeSet::from([(vec![module.clone()], name), (vec![module], "Choice".into())])),
+                    BTreeSet::from([(vec![module.clone()], name), (vec![module], "Choice".into())]),
                 );
             }
         }
@@ -4812,11 +5061,13 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::property_config(24))]
             #[test]
+            #[expect(clippy::expect_used, reason = "valid SKILL.md addition must succeed")]
             fn file_identity(word in "other[a-z]{1,10}") {
                 super::super::test_support::file_rules(&word);
                 let skill = std::path::Path::new("SKILL.md");
-                assert_eq!(super::super::classify(skill, None, Some(&word)), Ok(()));
-                assert_eq!(super::super::classify(skill, Some(&word), None).ok(), None);
+                super::super::classify(skill, None, Some(&word))
+                    .expect("SKILL.md addition accepted");
+                assert!(super::super::classify(skill, Some(&word), None).is_err());
             }
         }
     }
