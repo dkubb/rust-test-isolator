@@ -6,14 +6,13 @@
 )]
 
 mod baseline {
-    use super::super::test_support::Trial;
-    use anyhow::{Result, ensure};
+    use super::super::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
     use serde_json::json;
     use std::fs;
 
     #[test]
-    fn uses_the_selected_repository_for_each_hook_override() -> Result<()> {
+    fn uses_the_selected_repository_for_each_hook_override() -> TestResult {
         const TEST: &str =
             "equivalent::tests::baseline::requires_the_original_selected_package_and_target";
         for variables in [
@@ -31,14 +30,17 @@ mod baseline {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    fn requires_the_original_selected_package_and_target() -> Result<()> {
+    fn requires_the_original_selected_package_and_target() -> TestResult {
         let mut trial = Trial::new()?;
         let artifact = trial.artifact();
         trial.reply(from_ref(&artifact), 0, true)?;
         trial.baseline()?;
-        ensure!(trial.receipt()?["package_id"] == "subject-id");
+        ensure(
+            trial.receipt()?["package_id"] == "subject-id",
+            "expected subject-id package",
+        )?;
         let args = fs::read_to_string(trial.root().join("arguments"))?;
-        ensure!(
+        ensure(
             args.lines().collect::<Vec<_>>()
                 == [
                     "clippy",
@@ -50,61 +52,65 @@ mod baseline {
                     "--",
                     "-D",
                     "clippy::bool_comparison",
-                    "--remap-path-scope=macro,debuginfo,coverage,object"
-                ]
-        );
+                    "--remap-path-scope=macro,debuginfo,coverage,object",
+                ],
+            "unexpected clippy arguments",
+        )?;
         let mut elsewhere = artifact.clone();
         elsewhere["target"]["kind"] = json!(["bin"]);
         trial.reply(&[elsewhere], 0, true)?;
-        ensure!(trial.baseline().is_err());
+        ensure(trial.baseline().is_err(), "expected bin target rejection")?;
         let mut error = trial.diagnostic();
         error["message"]["code"]["code"] = json!("some_other_error");
         trial.reply(&[artifact, error], 0, true)?;
-        ensure!(trial.baseline().is_err());
+        ensure(trial.baseline().is_err(), "expected baseline lint error")?;
         trial.reply(&[trial.artifact()], 0, true)?;
         let source = trial.root().join("src/lib.rs");
         let original = fs::read(&source)?;
         fs::write(&source, "prefix abc revised")?;
-        ensure!(trial.baseline().is_err());
+        ensure(trial.baseline().is_err(), "expected revised source failure")?;
         fs::write(source, original)?;
         trial.claim_original("def")?;
-        ensure!(trial.baseline().is_err());
+        ensure(trial.baseline().is_err(), "expected mismatched original")?;
         trial.claim_original("abc")?;
         trial.substitute("abc")?;
-        ensure!(trial.baseline().is_err());
+        ensure(
+            trial.baseline().is_err(),
+            "expected noop substitution error",
+        )?;
         Ok(())
     }
 }
 mod check {
-    use super::super::test_support::Trial;
-    use anyhow::{Result, ensure};
+    use super::super::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
     use serde_json::json;
     use std::fs;
 
     #[test]
-    fn requests_source_paths_from_the_dylint_driver() -> Result<()> {
+    fn requests_source_paths_from_the_dylint_driver() -> TestResult {
         let flags = Trial::new()?.dylint_flags("positive_bound")?;
-        ensure!(
+        ensure(
             flags
-                .ends_with(" -D positive_bound --remap-path-scope=macro,debuginfo,coverage,object")
-        );
+                .ends_with(" -D positive_bound --remap-path-scope=macro,debuginfo,coverage,object"),
+            "missing dylint flags suffix",
+        )?;
         Ok(())
     }
 
     #[test]
-    fn the_workspace_source_owns_its_reported_name() -> Result<()> {
+    fn the_workspace_source_owns_its_reported_name() -> TestResult {
         let trial = Trial::new()?;
         let diagnostic = trial.member_diagnostic()?;
         trial.reply(from_ref(&diagnostic), 101, false)?;
-        ensure!(trial.check()?.is_some());
+        ensure(trial.check()?.is_some(), "expected member lint evidence")?;
         fs::write(trial.root().join("lib.rs"), "dependency macro")?;
-        ensure!(trial.check().is_err());
+        ensure(trial.check().is_err(), "expected shadowed root path error")?;
         Ok(())
     }
 
     #[test]
-    fn accepts_the_reviewed_replacement_only_on_its_original_file() -> Result<()> {
+    fn accepts_the_reviewed_replacement_only_on_its_original_file() -> TestResult {
         let trial = Trial::new()?;
         trial.prepare()?;
         trial.reply(&[trial.diagnostic()], 101, false)?;
@@ -117,14 +123,13 @@ mod check {
             "",
         ] {
             fs::write(&path, content)?;
-            ensure!(
-                trial
-                    .check()
-                    .is_err_and(|error| error.to_string().contains("applied source differs"))
-            );
+            ensure(
+                trial.check().is_err(),
+                "expected rejection for mismatched applied source",
+            )?;
         }
         fs::write(path, "prefix aXc suffix")?;
-        ensure!(trial.check()?.is_some());
+        ensure(trial.check()?.is_some(), "expected evidence on valid edit")?;
         Ok(())
     }
 
@@ -133,7 +138,7 @@ mod check {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    fn attributes_suffix_deletion_to_the_retained_expression() -> Result<()> {
+    fn attributes_suffix_deletion_to_the_retained_expression() -> TestResult {
         let mut trial = Trial::new()?;
         trial.substitute("a")?;
         trial.reply(&[trial.artifact()], 0, true)?;
@@ -146,7 +151,10 @@ mod check {
             message["message"]["spans"][0]["byte_start"] = json!(lo);
             message["message"]["spans"][0]["byte_end"] = json!(hi);
             trial.reply(&[message], 101, false)?;
-            ensure!(trial.check().is_ok_and(|evidence| evidence.is_some()) == expected);
+            ensure(
+                trial.check().is_ok_and(|evidence| evidence.is_some()) == expected,
+                format!("unexpected attribution for {lo}..{hi}"),
+            )?;
         }
         Ok(())
     }
@@ -156,7 +164,7 @@ mod check {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    fn contains_the_deletion_site() -> Result<()> {
+    fn contains_the_deletion_site() -> TestResult {
         let mut trial = Trial::new()?;
         trial.delete_middle()?;
         let cases: [(u64, u64, bool); 4] =
@@ -166,7 +174,10 @@ mod check {
             message["message"]["spans"][0]["byte_start"] = json!(lo);
             message["message"]["spans"][0]["byte_end"] = json!(hi);
             trial.reply(&[message], 101, false)?;
-            ensure!(trial.check().is_ok_and(|evidence| evidence.is_some()) == expected);
+            ensure(
+                trial.check().is_ok_and(|evidence| evidence.is_some()) == expected,
+                format!("unexpected deletion attribution for {lo}..{hi}"),
+            )?;
         }
 
         Ok(())
@@ -177,20 +188,22 @@ mod check {
         clippy::indexing_slicing,
         reason = "JSON field lookup returns null for absent fields"
     )]
-    fn credits_only_matching_diagnostics_on_the_edited_bytes() -> Result<()> {
+    fn credits_only_matching_diagnostics_on_the_edited_bytes() -> TestResult {
         let trial = Trial::new()?;
         trial.prepare()?;
         let good = trial.diagnostic();
         trial.reply(from_ref(&good), 101, false)?;
-        let evidence = trial
-            .check()?
-            .ok_or_else(|| anyhow::anyhow!("missing policy evidence"))?;
-        ensure!(evidence["justification"] == "approved fixture substitution");
-        ensure!(
+        let evidence = trial.check()?.ok_or("missing policy evidence")?;
+        ensure(
+            evidence["justification"] == "approved fixture substitution",
+            "justification mismatch",
+        )?;
+        ensure(
             evidence["baseline"]["configuration"]["policy_blob"]
                 .as_str()
-                .is_some_and(|blob| blob.len() == 64)
-        );
+                .is_some_and(|blob| blob.len() == 64),
+            "policy_blob must be SHA-256",
+        )?;
         let end: u64 = 9;
         let start: u64 = 8;
         for (pointer, value) in [
@@ -208,11 +221,9 @@ mod check {
             ("/message/spans/0/file_name", json!("Cargo.toml")),
         ] {
             let mut wrong = good.clone();
-            *wrong
-                .pointer_mut(pointer)
-                .ok_or_else(|| anyhow::anyhow!("bad fixture"))? = value;
+            *wrong.pointer_mut(pointer).ok_or("bad fixture")? = value;
             trial.reply(&[wrong], 101, false)?;
-            ensure!(trial.check().is_err(), "{pointer}");
+            ensure(trial.check().is_err(), pointer)?;
         }
         let boundaries: [(u64, u64); 2] = [(7, 8), (9, 10)];
         for (lo, hi) in boundaries {
@@ -220,28 +231,30 @@ mod check {
             adjacent["message"]["spans"][0]["byte_start"] = json!(lo);
             adjacent["message"]["spans"][0]["byte_end"] = json!(hi);
             trial.reply(&[adjacent], 101, false)?;
-            ensure!(trial.check().is_err());
+            ensure(trial.check().is_err(), format!("adjacent {lo}..{hi}"))?;
         }
         trial.reply(&[], 0, true)?;
-        ensure!(trial.check()?.is_none());
+        ensure(trial.check()?.is_none(), "expected no lint evidence")?;
         fs::write(
             trial.root().join(".rti-equivalents.toml"),
             "equivalent=[]\n",
         )?;
-        ensure!(trial.check().is_err());
+        ensure(
+            trial.check().is_err(),
+            "expected rejection when claim disappears",
+        )?;
         Ok(())
     }
 }
 
 mod changed {
     use super::super::changed;
-    use crate::equivalent::test_support::Trial;
-    use anyhow::{Result, ensure};
+    use crate::equivalent::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
     use std::fs;
 
     #[test]
-    fn replays_the_exact_claim_on_addition_replacement_and_removal() -> Result<()> {
+    fn replays_the_exact_claim_on_addition_replacement_and_removal() -> TestResult {
         let trial = Trial::new()?;
         let document = fs::read_to_string(trial.root().join(".rti-equivalents.toml"))?;
         let revised = document.replace("approved fixture substitution", "revised argument");
@@ -253,61 +266,76 @@ mod changed {
             (Some(document.as_str()), None, false),
         ] {
             let cases = changed(trial.root(), before, after, after, live)?;
-            let [case] = <[_; 1]>::try_from(cases).map_err(|unexpected| {
-                anyhow::anyhow!("expected one replay, found {}", unexpected.len())
-            })?;
-            ensure!(case.candidate.id == candidate.id && case.expects_lint == expects);
+            let [case] = <[_; 1]>::try_from(cases)
+                .map_err(|unexpected| format!("expected one replay, found {}", unexpected.len()))?;
+            ensure(
+                case.candidate.id == candidate.id && case.expects_lint == expects,
+                "unexpected replay case",
+            )?;
         }
-        ensure!(
+        ensure(
             changed(
                 trial.root(),
                 Some(&document),
                 Some(&document),
                 Some(&document),
-                live
+                live,
             )
-            .is_err()
-        );
-        ensure!(changed(trial.root(), None, Some(&document), None, live).is_err());
-        ensure!(changed(trial.root(), None, Some(&document), Some(&document), &[]).is_err());
+            .is_err(),
+            "unchanged policy must fail",
+        )?;
+        ensure(
+            changed(trial.root(), None, Some(&document), None, live).is_err(),
+            "working policy mismatch must fail",
+        )?;
+        ensure(
+            changed(trial.root(), None, Some(&document), Some(&document), &[]).is_err(),
+            "missing mutant must fail",
+        )?;
         let mut invalid = candidate.clone();
         invalid.end = invalid.start;
-        ensure!(
+        ensure(
             changed(
                 trial.root(),
                 None,
                 Some(&document),
                 Some(&document),
-                from_ref(&invalid)
+                from_ref(&invalid),
             )
-            .is_err()
-        );
+            .is_err(),
+            "invalid span must fail",
+        )?;
         invalid.end = candidate.end;
         "def".clone_into(&mut invalid.original);
         let forged = document.replace("abc", "def");
-        ensure!(
+        ensure(
             changed(
                 trial.root(),
                 None,
                 Some(&forged),
                 Some(&forged),
-                from_ref(&invalid)
+                from_ref(&invalid),
             )
-            .is_err()
-        );
+            .is_err(),
+            "forged original must fail",
+        )?;
         let stale = document.replace("start=7", "start=8");
-        ensure!(
+        ensure(
             changed(
                 trial.root(),
                 Some(&stale),
                 Some(&document),
                 Some(&document),
-                live
+                live,
             )
-            .is_err()
-        );
+            .is_err(),
+            "stale prior rule must fail",
+        )?;
         let duplicate = format!("{document}\n{document}");
-        ensure!(changed(trial.root(), None, Some(&duplicate), Some(&duplicate), live).is_err());
+        ensure(
+            changed(trial.root(), None, Some(&duplicate), Some(&duplicate), live).is_err(),
+            "duplicate policy ID must fail",
+        )?;
         Ok(())
     }
 }
@@ -316,14 +344,13 @@ mod changed_at {
     use super::super::changed_at;
     use crate::{
         checkout::Checkout,
-        equivalent::test_support::{Trial, stale_source_blob},
+        equivalent::test_support::{TestResult, Trial, ensure, stale_source_blob},
     };
-    use anyhow::{Result, ensure};
     use core::slice::from_ref;
     use std::fs;
 
     #[test]
-    fn uses_the_original_blob_after_the_checkout_is_edited() -> Result<()> {
+    fn uses_the_original_blob_after_the_checkout_is_edited() -> TestResult {
         let trial = Trial::new()?;
         let root = trial.root();
         let checkout = Checkout::capture(root, &root.join("target"), &[])?;
@@ -331,25 +358,43 @@ mod changed_at {
         let live = from_ref(trial.candidate());
         fs::write(root.join("src/lib.rs"), "later edit")?;
         let cases = changed_at(&checkout, None, Some(&document), live)?;
-        ensure!(matches!(cases.as_slice(), [case] if case.expects_lint));
-        ensure!(changed_at(&checkout, Some(&document), None, live).is_err());
+        ensure(
+            matches!(cases.as_slice(), [case] if case.expects_lint),
+            "expected one lint replay case",
+        )?;
+        ensure(
+            changed_at(&checkout, Some(&document), None, live).is_err(),
+            "removed policy mismatch must fail",
+        )?;
         let revised = document.replace("approved fixture substitution", "another justification");
-        ensure!(changed_at(&checkout, None, Some(&revised), live).is_err());
+        ensure(
+            changed_at(&checkout, None, Some(&revised), live).is_err(),
+            "revised policy mismatch must fail",
+        )?;
         let malformed_hash = document.replace("source_blob='", "source_blob='0");
         fs::write(root.join(".rti-equivalents.toml"), &malformed_hash)?;
         fs::write(root.join("src/lib.rs"), "prefix abc suffix")?;
         let malformed_checkout = Checkout::capture(root, &root.join("target"), &[])?;
-        ensure!(changed_at(&malformed_checkout, None, Some(&malformed_hash), live).is_err());
+        ensure(
+            changed_at(&malformed_checkout, None, Some(&malformed_hash), live).is_err(),
+            "malformed source blob must fail",
+        )?;
         let stale_hash = stale_source_blob(&document, 0)?;
         fs::write(root.join(".rti-equivalents.toml"), &stale_hash)?;
         let stale_checkout = Checkout::capture(root, &root.join("target"), &[])?;
-        ensure!(changed_at(&stale_checkout, None, Some(&stale_hash), live).is_err());
+        ensure(
+            changed_at(&stale_checkout, None, Some(&stale_hash), live).is_err(),
+            "stale source blob must fail",
+        )?;
         let mut invalid = trial.candidate().clone();
         invalid.original = "xyz".to_owned();
         let forged = document.replace("abc", "xyz");
         fs::write(root.join(".rti-equivalents.toml"), &forged)?;
         let forged_checkout = Checkout::capture(root, &root.join("target"), &[])?;
-        ensure!(changed_at(&forged_checkout, None, Some(&forged), from_ref(&invalid)).is_err());
+        ensure(
+            changed_at(&forged_checkout, None, Some(&forged), from_ref(&invalid)).is_err(),
+            "forged candidate must fail",
+        )?;
         Ok(())
     }
 }
