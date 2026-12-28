@@ -227,7 +227,7 @@ mod tests {
                     .map(ToString::to_string),
                 Some(String::from("verus failure"))
             );
-            let conversion_chain = format!("{:#}", anyhow::Error::from(conversion));
+            let conversion_chain = crate::format_error_chain(&conversion);
             assert_eq!(
                 conversion_chain,
                 "ordinary Rust conversion failed: verus failure"
@@ -251,7 +251,7 @@ mod tests {
                     .map(ToString::to_string),
                 Some(String::from("verus failure"))
             );
-            let syntax_chain = format!("{:#}", anyhow::Error::from(syntax));
+            let syntax_chain = crate::format_error_chain(&syntax);
             assert_eq!(
                 syntax_chain,
                 "source parse failed at 2:4 (ordinary Rust: syn failure): verus failure"

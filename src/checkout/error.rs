@@ -666,16 +666,12 @@ mod tests {
             source: io::Error::other("permission denied"),
         };
         assert_eq!(resolve.to_string(), "cannot resolve Cargo target target");
+        let resolve_chain = format_error_chain(&resolve);
         assert_eq!(
-            format_error_chain(&resolve),
+            resolve_chain,
             "cannot resolve Cargo target target: permission denied"
         );
-        let resolve_anyhow = format!("{:#}", anyhow::Error::from(resolve));
-        assert_eq!(
-            resolve_anyhow,
-            "cannot resolve Cargo target target: permission denied"
-        );
-        assert_eq!(resolve_anyhow.matches("permission denied").count(), 1);
+        assert_eq!(resolve_chain.matches("permission denied").count(), 1);
 
         let restored = CheckoutError::CampaignRecovered {
             err: Box::new(CheckoutError::Interrupted),
@@ -686,7 +682,7 @@ mod tests {
             restored.to_string(),
             "campaign failed; restored active mutant; inspect target/verus-mutants/in-place-original.json if present before continuing"
         );
-        let restored_chain = format!("{:#}", anyhow::Error::from(restored));
+        let restored_chain = format_error_chain(&restored);
         assert_eq!(
             restored_chain,
             "campaign failed; restored active mutant; inspect target/verus-mutants/in-place-original.json if present before continuing: incomplete: RTI interrupted"

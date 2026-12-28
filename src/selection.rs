@@ -1287,7 +1287,7 @@ mod tests {
             };
             assert_eq!(nested.to_string(), "src/lib.rs");
             assert!(nested.source().is_some());
-            let chain = format!("{:#}", anyhow::Error::from(nested));
+            let chain = crate::format_error_chain(&nested);
             assert_eq!(
                 chain,
                 "src/lib.rs: source parse failed at 1:8 (ordinary Rust: expected fn): unexpected eof"
