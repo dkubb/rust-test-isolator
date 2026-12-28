@@ -343,12 +343,12 @@ mod tests {
         fn preserves_boxed_sources_and_avoids_chain_duplication() {
             let io_wrapped = WorkspaceError::from(io::Error::other("disk unreadable"));
             assert_eq!(io_wrapped.to_string(), "disk unreadable");
-            let io_chain = format!("{:#}", anyhow::Error::from(io_wrapped));
+            let io_chain = crate::format_error_chain(&io_wrapped);
             assert_eq!(io_chain, "disk unreadable");
 
             let read_err = WorkspaceError::source_read(io::Error::other("snapshot missing"));
             assert_eq!(read_err.to_string(), "snapshot missing");
-            let read_chain = format!("{:#}", anyhow::Error::from(read_err));
+            let read_chain = crate::format_error_chain(&read_err);
             assert_eq!(read_chain, "snapshot missing");
             let boxed_err = WorkspaceError::source_read(io::Error::other("snapshot missing"));
             assert!(matches!(
@@ -365,7 +365,7 @@ mod tests {
                 )),
             };
             assert_eq!(parse_err.to_string(), "src/lib.rs");
-            let parse_chain = format!("{:#}", anyhow::Error::from(parse_err));
+            let parse_chain = crate::format_error_chain(&parse_err);
             assert_eq!(
                 parse_chain,
                 "src/lib.rs: ordinary Rust conversion failed: bad token"
@@ -383,7 +383,7 @@ mod tests {
                 "Cargo target /outside/lib.rs is outside the workspace"
             );
             assert!(target_err.source().is_some());
-            let target_chain = format!("{:#}", anyhow::Error::from(target_err));
+            let target_chain = crate::format_error_chain(&target_err);
             assert_eq!(
                 target_chain,
                 "Cargo target /outside/lib.rs is outside the workspace: source path /outside/lib.rs is outside the workspace"

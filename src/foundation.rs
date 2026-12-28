@@ -4835,7 +4835,7 @@ mod tests {
             let expected_toml = toml_err.to_string();
             let manifest_err = FoundationError::from(toml_err);
             assert_eq!(manifest_err.to_string(), expected_toml);
-            let manifest_chain = format!("{:#}", anyhow::Error::from(manifest_err));
+            let manifest_chain = crate::format_error_chain(&manifest_err);
             assert_eq!(manifest_chain, expected_toml);
 
             let runner_err = FoundationError::runner(io::Error::other("runner halted"));
@@ -4855,14 +4855,14 @@ mod tests {
             };
             assert_eq!(meta_err.to_string(), "invalid cargo metadata for repo");
             assert!(meta_err.source().is_some());
-            let meta_chain = format!("{:#}", anyhow::Error::from(meta_err));
+            let meta_chain = crate::format_error_chain(&meta_err);
             assert_eq!(meta_chain.matches(&meta_msg).count(), 1);
 
             let parse_err = FoundationError::from(ParseError::Conversion(verus_syn::Error::new(
                 Span::call_site(),
                 "bad verus token",
             )));
-            let parse_chain = format!("{:#}", anyhow::Error::from(parse_err));
+            let parse_chain = crate::format_error_chain(&parse_err);
             assert_eq!(
                 parse_chain,
                 "ordinary Rust conversion failed: bad verus token"

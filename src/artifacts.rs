@@ -1027,11 +1027,8 @@ mod test_support {
             super::ArtifactsError::CheckoutInvalid { path, source }
                 if path == missing && !source.to_string().is_empty()
         ));
-        let missing_chain = format!(
-            "{:#}",
-            anyhow::Error::from(
-                super::cargo_target(&missing, &shared).expect_err("missing checkout")
-            )
+        let missing_chain = crate::format_error_chain(
+            &super::cargo_target(&missing, &shared).expect_err("missing checkout"),
         );
         assert_eq!(missing_chain.matches(&source_msg).count(), 1);
         let ordinary = folder.join("file");
@@ -1074,7 +1071,7 @@ mod tests {
                 dep_read.to_string(),
                 "cannot read compiler origins from target/debug/deps/lib.d"
             );
-            let chain = format!("{:#}", anyhow::Error::from(dep_read));
+            let chain = crate::format_error_chain(&dep_read);
             assert_eq!(
                 chain,
                 "cannot read compiler origins from target/debug/deps/lib.d: disk failure"
@@ -1085,7 +1082,7 @@ mod tests {
                 source: io::Error::other("entry failure"),
             };
             assert_eq!(entry_read.to_string(), "entry failure");
-            let entry_chain = format!("{:#}", anyhow::Error::from(entry_read));
+            let entry_chain = crate::format_error_chain(&entry_read);
             assert_eq!(entry_chain, "entry failure");
             assert_eq!(entry_chain.matches("entry failure").count(), 1);
 

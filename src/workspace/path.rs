@@ -150,7 +150,7 @@ mod tests {
                 let invalid_err =
                     SourcePath::try_from_path(Path::new("../outside")).expect_err("parent path");
                 assert_eq!(invalid_err.to_string(), "invalid workspace path ../outside");
-                let invalid_chain = format!("{:#}", anyhow::Error::from(invalid_err));
+                let invalid_chain = crate::format_error_chain(&invalid_err);
                 let cause_text = SourcePathError::ParentSegment.to_string();
                 assert_eq!(invalid_chain.matches(&cause_text).count(), 1);
                 let non_utf8 = Path::new(OsStr::from_bytes(&[b'a', 0xff, b'b']));
