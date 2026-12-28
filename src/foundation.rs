@@ -2271,7 +2271,7 @@ where
         .get("target_directory")
         .and_then(serde_json::Value::as_str)
         .ok_or("Cargo metadata omitted target directory")?;
-    let (_, target) = cargo_target(root, Path::new(configured))?;
+    let (_, target) = cargo_target(root, Path::new(configured)).map_err(|err| err.to_string())?;
     let packages = if project.get("workspace_members").is_some() {
         workspace_member_packages(project)?
     } else {

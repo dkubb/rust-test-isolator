@@ -688,7 +688,7 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
         project.get("target_directory") == initial.get("target_directory"),
         "Cargo target directory changed while starting parent capture"
     );
-    let (_, target) = cargo_target(&root, configured).map_err(anyhow::Error::msg)?;
+    let (_, target) = cargo_target(&root, configured)?;
     let original_configuration = configuration(&checkout, verified)?;
     compiler_inputs(&checkout, &project, name, &target)?;
     let mut expansions = BTreeMap::new();
