@@ -324,7 +324,10 @@ mod changed {
 
 mod changed_at {
     use super::super::changed_at;
-    use crate::{checkout::Checkout, equivalent::test_support::Trial};
+    use crate::{
+        checkout::Checkout,
+        equivalent::test_support::{Trial, stale_source_blob},
+    };
     use anyhow::{Result, ensure};
     use core::slice::from_ref;
     use std::fs;
@@ -370,8 +373,24 @@ mod changed_at {
             );
             ensure!(cases.is_ok() == (proposed == document));
         }
-        for prefix in ["0", "ff"] {
-            let stale = document.replace("source_blob='", &format!("source_blob='{prefix}"));
+        for malformed in [
+            document.replace("source_blob='", "source_blob='0"),
+            document.replace("source_blob='", "source_blob='ff"),
+        ] {
+            fs::write(&config, &malformed)?;
+            let checkout = Checkout::capture(root, &root.join("target"), &[])?;
+            ensure!(
+                changed_at(
+                    &checkout,
+                    None,
+                    Some(&malformed),
+                    from_ref(trial.candidate())
+                )
+                .is_err()
+            );
+        }
+        for offset in [0, 1] {
+            let stale = stale_source_blob(&document, offset)?;
             fs::write(&config, &stale)?;
             let checkout = Checkout::capture(root, &root.join("target"), &[])?;
             ensure!(

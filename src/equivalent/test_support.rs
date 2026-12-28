@@ -14,6 +14,21 @@ use std::{
 const ORIGINAL: &str = "prefix abc suffix";
 const EDIT_START: usize = 7;
 
+/// Replace one hex digit of `source_blob` at `offset` while keeping its exact digest length.
+pub(super) fn stale_source_blob(document: &str, offset: usize) -> Result<String> {
+    let Some((prefix, rest)) = document.split_once("source_blob='") else {
+        anyhow::bail!("missing source_blob in policy document");
+    };
+    let Some((head, after)) = rest.split_at_checked(offset) else {
+        anyhow::bail!("source_blob shorter than offset");
+    };
+    let Some((digit, tail)) = after.split_at_checked(1) else {
+        anyhow::bail!("source_blob missing digit at offset");
+    };
+    let flipped = if digit == "0" { "1" } else { "0" };
+    Ok(format!("{prefix}source_blob='{head}{flipped}{tail}"))
+}
+
 /// Drive the reference Git implementation against the fixture repository.
 fn git(root: &Path) -> Command {
     let mut command = Command::new("git");

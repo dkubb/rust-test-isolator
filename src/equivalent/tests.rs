@@ -314,7 +314,10 @@ mod changed {
 
 mod changed_at {
     use super::super::changed_at;
-    use crate::{checkout::Checkout, equivalent::test_support::Trial};
+    use crate::{
+        checkout::Checkout,
+        equivalent::test_support::{Trial, stale_source_blob},
+    };
     use anyhow::{Result, ensure};
     use core::slice::from_ref;
     use std::fs;
@@ -332,11 +335,15 @@ mod changed_at {
         ensure!(changed_at(&checkout, Some(&document), None, live).is_err());
         let revised = document.replace("approved fixture substitution", "another justification");
         ensure!(changed_at(&checkout, None, Some(&revised), live).is_err());
-        let wrong_hash = document.replace("source_blob='", "source_blob='0");
-        fs::write(root.join(".rti-equivalents.toml"), &wrong_hash)?;
+        let malformed_hash = document.replace("source_blob='", "source_blob='0");
+        fs::write(root.join(".rti-equivalents.toml"), &malformed_hash)?;
         fs::write(root.join("src/lib.rs"), "prefix abc suffix")?;
-        let wrong_checkout = Checkout::capture(root, &root.join("target"), &[])?;
-        ensure!(changed_at(&wrong_checkout, None, Some(&wrong_hash), live).is_err());
+        let malformed_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        ensure!(changed_at(&malformed_checkout, None, Some(&malformed_hash), live).is_err());
+        let stale_hash = stale_source_blob(&document, 0)?;
+        fs::write(root.join(".rti-equivalents.toml"), &stale_hash)?;
+        let stale_checkout = Checkout::capture(root, &root.join("target"), &[])?;
+        ensure!(changed_at(&stale_checkout, None, Some(&stale_hash), live).is_err());
         let mut invalid = trial.candidate().clone();
         invalid.original = "xyz".to_owned();
         let forged = document.replace("abc", "xyz");
