@@ -77,6 +77,10 @@ restriction = { level = "deny", priority = -1 }
 # `pub(in ...)` form stays denied via pub_without_shorthand.
 pub_with_shorthand = "allow"
 
+# Keep public enums and structs exhaustive so callers handle every variant and field.
+exhaustive_enums = "allow"
+exhaustive_structs = "allow"
+
 # Clippy also denies needless_return. Prefer Rust tail expressions.
 implicit_return = "allow"
 

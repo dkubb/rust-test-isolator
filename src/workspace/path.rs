@@ -4,10 +4,6 @@ use std::path::{Path, PathBuf};
 
 /// Failure converting a filesystem [`Path`] into a canonical [`SourcePath`].
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "converting a filesystem Path can only fail UTF-8 decoding or SourcePath validation"
-)]
 pub enum PathError {
     /// Path violated canonical dot-free workspace-relative path rules.
     #[error("invalid workspace path {}", path.display())]

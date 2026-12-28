@@ -58,10 +58,6 @@ pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 /// Why the captured working source could not be attested.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[expect(
-    clippy::exhaustive_enums,
-    reason = "source supersession requires positive evidence; other failures are inconclusive"
-)]
-#[expect(
     clippy::module_name_repetitions,
     reason = "the driver imports the failure alongside other qualification stages"
 )]
@@ -108,10 +104,6 @@ pub(crate) fn git_command(root: &Path) -> Command {
 
 /// A selected Git path and its contents on both sides and in the checkout.
 #[derive(Debug)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "ports construct before, after and working-source evidence as one record"
-)]
 pub struct Change {
     /// Repository-relative changed path.
     pub path: PathBuf,
@@ -185,10 +177,6 @@ impl Comparison<'_> {
 
 /// A mutation against byte offsets in the captured working source.
 #[derive(Debug)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the inventory supplies every field of the edit the runner must confirm"
-)]
 pub struct Edit {
     /// Exact ID from the native mutation inventory.
     pub id: MutantId,
