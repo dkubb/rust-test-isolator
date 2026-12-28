@@ -367,7 +367,7 @@ fn foreground(
         if matches!(failure, CheckoutFailure::Superseded(_)) {
             report["status"] = json!("superseded");
         }
-        anyhow::Error::msg(failure)
+        anyhow::Error::from(failure)
     })?;
     report["working_tree"] = json!(checkout.tree());
     let runs = root.join("target/rti");
@@ -395,7 +395,7 @@ fn foreground(
     });
     let attested = checkout.finish_attested();
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
-    let completed = attested.map_err(anyhow::Error::msg);
+    let completed = attested.map_err(anyhow::Error::from);
     if completed.is_err() {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);

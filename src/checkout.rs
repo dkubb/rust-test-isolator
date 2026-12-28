@@ -39,7 +39,7 @@ use crate::SourceSubstitution;
 use crate::mutation::MutantId;
 use crate::workspace::SourcePath;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::{self, Display};
+use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -50,7 +50,7 @@ pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
 pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[expect(
     clippy::exhaustive_enums,
     reason = "source supersession requires positive evidence; other failures are inconclusive"
@@ -61,18 +61,11 @@ pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 )]
 pub enum CheckoutFailure {
     /// RTI observed an unapproved write, source replacement, or final source difference.
+    #[error("{0}")]
     Superseded(String),
     /// RTI could not complete source verification.
+    #[error("{0}")]
     Incomplete(String),
-}
-
-impl Display for CheckoutFailure {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Superseded(detail) | Self::Incomplete(detail) => f.write_str(detail),
-        }
-    }
 }
 
 /// Build a Git command scoped to this repository without optional index refreshes.
@@ -886,10 +879,12 @@ mod tests {
         mod display {
             mod fmt {
                 use crate::checkout::CheckoutFailure::{Incomplete, Superseded};
+                use core::error::Error as _;
                 #[test]
                 fn forwards_the_detail() {
                     for failure in [Incomplete("source".into()), Superseded("source".into())] {
                         assert_eq!(failure.to_string(), "source");
+                        assert!(failure.source().is_none());
                     }
                 }
             }
