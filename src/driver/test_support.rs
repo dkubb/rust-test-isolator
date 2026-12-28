@@ -10,13 +10,52 @@ use crate::foundation::FoundationError;
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::Result as AnyhowResult;
+use core::error::Error;
 use core::str;
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, process::Command};
 
+/// Test helper result type defaulting to a boxed dynamic error.
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Return an error when a fixture invariant fails without panicking inside a `Result`-returning test.
+pub(super) fn ensure_ok(condition: bool, message: impl Into<Box<dyn Error>>) -> TestResult {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
+/// Provide `.context(...)` on `Option` inside driver fixture tests.
+trait OptionContext<T> {
+    /// Convert `None` into a boxed diagnostic error.
+    fn context(self, message: &'static str) -> TestResult<T>;
+}
+
+impl<T> OptionContext<T> for Option<T> {
+    fn context(self, message: &'static str) -> TestResult<T> {
+        self.ok_or_else(|| Box::<dyn Error>::from(message))
+    }
+}
+
+/// Fail a fixture test with a formatted error when `condition` is false.
+macro_rules! ensure {
+    ($cond:expr $(,)?) => {
+        if !$cond {
+            return Err(concat!("assertion failed: ", stringify!($cond)).into());
+        }
+    };
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(format!($($arg)+).into());
+        }
+    };
+}
+
 /// Run a setup command and surface its diagnostic in the test failure.
-fn command(root: &Path, program: &str, args: &[&str]) -> Result<String> {
+fn command(root: &Path, program: &str, args: &[&str]) -> TestResult<String> {
     let output = Command::new(program)
         .args(args)
         .current_dir(root)
@@ -29,17 +68,33 @@ fn command(root: &Path, program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
+/// Reject unexpected mutation discovery invocations in fixture tests.
+fn unexpected_discovery(_: &Checkout) -> AnyhowResult<Vec<Candidate>> {
+    anyhow::bail!("unexpected mutation discovery")
+}
+
+/// Reject unexpected mutation evaluation invocations in fixture tests.
+fn unexpected_evaluate(
+    _: &Checkout,
+    _: &Path,
+    _: &Path,
+    _: &[Challenge],
+    _: &mut Vec<Observation>,
+) -> AnyhowResult<()> {
+    anyhow::bail!("unexpected mutation evaluation")
+}
+
 /// Return one selected mutation and four controls outside the selected scope.
-fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
+fn inventory(checkout: &Checkout) -> AnyhowResult<Vec<Candidate>> {
     let root = checkout.root();
     let source = fs::read_to_string(root.join("src/lib.rs"))?;
     let (start, matched) = source
         .match_indices('>')
         .next()
-        .context("missing comparison")?;
+        .ok_or_else(|| anyhow::anyhow!("missing comparison"))?;
     let end = start
         .checked_add(matched.len())
-        .context("invalid comparison span")?;
+        .ok_or_else(|| anyhow::anyhow!("invalid comparison span"))?;
     let candidate = Candidate {
         id: MutantId::try_new("selected".to_owned())?,
         campaign: MutationCampaign::Rust,
@@ -51,7 +106,9 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
         original: ">".to_owned(),
         replacement: ">=".to_owned(),
     };
-    let outside = source.find("true").context("missing second function")?;
+    let outside = source
+        .find("true")
+        .ok_or_else(|| anyhow::anyhow!("missing second function"))?;
     Ok(vec![
         Candidate {
             id: MutantId::try_new("other-function".to_owned())?,
@@ -60,7 +117,7 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>> {
             start: outside,
             end: outside
                 .checked_add("true".len())
-                .context("invalid second function span")?,
+                .ok_or_else(|| anyhow::anyhow!("invalid second function span"))?,
             ..candidate.clone()
         },
         Candidate {
@@ -89,15 +146,12 @@ fn evaluate(
     output: &Path,
     selected: &[Challenge],
     observations: &mut Vec<Observation>,
-) -> Result<()> {
-    ensure!(
-        cargo_target.is_absolute(),
-        "expected an absolute Cargo target directory"
-    );
+) -> AnyhowResult<()> {
+    anyhow::ensure!(cargo_target.is_absolute());
     let [item] = selected else {
         anyhow::bail!("incorrect selected mutations")
     };
-    ensure!(
+    anyhow::ensure!(
         item.candidate.id.as_inner() == "selected"
             && item.target_kind == TargetKind::Lib
             && item.target_name == "trial"
@@ -105,13 +159,10 @@ fn evaluate(
     let expected = fs::read_to_string(checkout.root().join("expected"))?;
     let (name, status) = expected
         .split_once(' ')
-        .context("missing expected test scope")?;
-    ensure!(
+        .ok_or_else(|| anyhow::anyhow!("missing expected test scope"))?;
+    anyhow::ensure!(
         item.unit_prefixes == [format!("tests::{name}::")]
-            && item.property_prefixes == [format!("proptests::{name}::")],
-        "unexpected suites: {:?} / {:?}",
-        item.unit_prefixes,
-        item.property_prefixes
+            && item.property_prefixes == [format!("proptests::{name}::")]
     );
     let property = if status == "passed" {
         PropertyOutcome::Killed
@@ -144,7 +195,7 @@ fn evaluate(
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn named_request(name: &str, closed: bool) -> Result<()> {
+pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
     use super::{Request, verify};
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
@@ -251,7 +302,7 @@ pub(super) fn named_request(name: &str, closed: bool) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> Result<()> {
+pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> TestResult {
     let tools = Verification {
         inventory,
         evaluate,
@@ -337,7 +388,7 @@ pub(super) fn campaign(name: &str, threshold: u8, closed: bool) -> Result<()> {
 }
 
 /// Check the public account of which suite killed the selected mutation.
-fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
+fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> TestResult {
     let status = if closed { "passed" } else { "survived" };
     ensure!(report["status"] == status, "{report}");
     let [owner] = report["scope"]
@@ -345,7 +396,7 @@ fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
         .context("missing selection")?
         .as_slice()
     else {
-        anyhow::bail!("wrong scope: {report}")
+        return Err(format!("wrong scope: {report}").into());
     };
     ensure!(
         owner
@@ -360,7 +411,7 @@ fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
         .context("missing results")?
         .as_slice()
     else {
-        anyhow::bail!("wrong results: {report}")
+        return Err(format!("wrong results: {report}").into());
     };
     ensure!(
         row["id"] == "selected"
@@ -384,13 +435,13 @@ fn check_suite_outcome(report: &Value, name: &str, closed: bool) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_malformed(root: &Path, tools: &Verification) -> Result<()> {
+fn check_malformed(root: &Path, tools: &Verification) -> TestResult {
     let malformed = Verification {
         inventory: |checkout| {
             let mut listed = inventory(checkout)?;
             let mut invalid = listed
                 .last()
-                .context("missing valid inventory control")?
+                .ok_or_else(|| anyhow::anyhow!("missing valid inventory control"))?
                 .clone();
             invalid.id = MutantId::try_new("invalid-after-valid".to_owned())?;
             invalid.start = usize::MAX - 1;
@@ -416,7 +467,7 @@ fn check_malformed(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_root_errors(name: &str, tools: &Verification) -> Result<()> {
+fn check_root_errors(name: &str, tools: &Verification) -> TestResult {
     for cause in ["superseded: source was saved", "cannot resolve Git root"] {
         let error = run(Some(name), Err(cause.to_owned()), tools);
         ensure!(
@@ -431,7 +482,7 @@ fn check_root_errors(name: &str, tools: &Verification) -> Result<()> {
 }
 
 /// Record the restore and oracle evidence, exactly as an honest evaluator would.
-fn attest(journal: &Journal, observation: &Observation) -> Result<()> {
+fn attest(journal: &Journal, observation: &Observation) -> AnyhowResult<()> {
     journal.record("restored", Some(observation.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
@@ -446,11 +497,14 @@ fn attest(journal: &Journal, observation: &Observation) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
+fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
     let mut verifier = Verification {
         inventory: |checkout| {
             let mut items = inventory(checkout)?;
-            let candidate = items.last().context("missing inventory fixture")?.clone();
+            let candidate = items
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("missing inventory fixture"))?
+                .clone();
             for (id, replacement) in [("first", "<="), ("last", "==")] {
                 items.push(Candidate {
                     id: MutantId::try_new(id.to_owned())?,
@@ -549,7 +603,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_missing_result(root: &Path, tools: &Verification) -> Result<()> {
+fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
     let document = root.join("README.md");
     fs::write(&document, "A mixed declaration and executable change")?;
     let incomplete = Verification {
@@ -611,7 +665,7 @@ fn check_missing_result(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_unrestored(root: &Path, tools: &Verification) -> Result<()> {
+fn check_unrestored(root: &Path, tools: &Verification) -> TestResult {
     let backup = root.join("target/verus-mutants/in-place-original.json");
     let document = root.join("README.md");
     fs::write(&document, "A documentation and executable change")?;
@@ -656,7 +710,7 @@ fn check_unrestored(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_superseded(root: &Path, tools: &Verification) -> Result<()> {
+fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     const SAVE: &str = "// editor saved while RTI was waiting\n";
     let src = root.join("src/lib.rs");
     let original = fs::read(&src)?;
@@ -714,7 +768,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Result<()> {
+fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> TestResult {
     let source = root.join("src/lib.rs");
     let original = fs::read(&source)?;
     let interrupted = Verification {
@@ -740,7 +794,7 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Re
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_interrupted_policy(root: &Path, tools: &Verification) -> Result<()> {
+fn check_interrupted_policy(root: &Path, tools: &Verification) -> TestResult {
     let interrupted = Verification {
         evaluate: |checkout, target, output, selected, observations| {
             evaluate(checkout, target, output, selected, observations)?;
@@ -770,7 +824,7 @@ fn check_interrupted_policy(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_policy(root: &Path, name: &str, tools: &Verification) -> Result<()> {
+fn check_policy(root: &Path, name: &str, tools: &Verification) -> TestResult {
     let src = "src/lib.rs";
     let start = fs::read_to_string(root.join(src))?
         .find('>')
@@ -796,7 +850,7 @@ lint = "clippy::bool_comparison"
             let mut candidates = inventory(checkout)?;
             let mut extra = candidates
                 .last()
-                .context("missing source mutation")?
+                .ok_or_else(|| anyhow::anyhow!("missing source mutation"))?
                 .clone();
             extra.id = MutantId::try_new("source-only".to_owned())?;
             extra.replacement = "<=".into();
@@ -869,14 +923,14 @@ lint = "clippy::bool_comparison"
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_policy_campaign(root: &Path, tools: &Verification) -> Result<()> {
+fn check_policy_campaign(root: &Path, tools: &Verification) -> TestResult {
     let wrong_campaign = Verification {
         inventory: |checkout| {
             let mut candidates = inventory(checkout)?;
             let selected = candidates
                 .iter_mut()
                 .find(|entry| entry.id.as_inner() == "selected")
-                .context("missing source mutation")?;
+                .ok_or_else(|| anyhow::anyhow!("missing source mutation"))?;
             selected.campaign = MutationCampaign::Exec;
             Ok(candidates)
         },
@@ -899,7 +953,7 @@ fn check_policy_campaign(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_declarations(root: &Path, tools: &Verification) -> Result<()> {
+fn check_declarations(root: &Path, tools: &Verification) -> TestResult {
     fs::write(root.join("README.md"), "changed declaration evidence")?;
     let checks = Verification {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
@@ -920,7 +974,7 @@ fn check_declarations(root: &Path, tools: &Verification) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-fn check_lint_report(report: &Value, name: &str) -> Result<()> {
+fn check_lint_report(report: &Value, name: &str) -> TestResult {
     ensure!(
         report["status"] == "passed"
             && report["scope"]
@@ -937,7 +991,7 @@ fn check_lint_report(report: &Value, name: &str) -> Result<()> {
 }
 
 /// Sign fixture commits with isolated author configuration.
-fn commit(root: &Path, message: &str) -> Result<()> {
+fn commit(root: &Path, message: &str) -> TestResult {
     command(
         root,
         "git",
@@ -961,7 +1015,7 @@ fn commit(root: &Path, message: &str) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn nominal_drift() -> Result<()> {
+pub(super) fn nominal_drift() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -984,11 +1038,11 @@ pub(super) fn nominal_drift() -> Result<()> {
         "//! Library description.\npub struct AddedRecord;\n",
     )?;
     let tools = Verification {
-        inventory: |_| anyhow::bail!("unexpected mutation discovery"),
-        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        inventory: unexpected_discovery,
+        evaluate: unexpected_evaluate,
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
-    let rejects = |file: &str| -> Result<()> {
+    let rejects = |file: &str| -> TestResult {
         let report = run(Some("HEAD"), Ok(root.clone()), &tools);
         ensure!(
             report["status"] == "incomplete"
@@ -1039,7 +1093,7 @@ pub(super) fn nominal_drift() -> Result<()> {
 }
 
 /// Exercise accepted and rejected presence transitions without invoking Git for every generated input.
-pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> Result<()> {
+pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> TestResult {
     use super::{Change, checked_rust_source};
 
     let path = Path::new(path_name).with_extension("rs");
@@ -1084,7 +1138,7 @@ pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> Result<
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn nominal_changes(name: &str) -> Result<()> {
+pub(super) fn nominal_changes(name: &str) -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -1101,12 +1155,12 @@ pub(super) fn nominal_changes(name: &str) -> Result<()> {
     command(&root, "git", &["add", "."])?;
     commit(&root, "Original namespace")?;
     let tools = Verification {
-        inventory: |_| anyhow::bail!("unexpected mutation discovery"),
-        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        inventory: unexpected_discovery,
+        evaluate: unexpected_evaluate,
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
     let check = || run(Some("HEAD"), Ok(root.clone()), &tools);
-    let drift = |report: Value| -> Result<()> {
+    let drift = |report: Value| -> TestResult {
         ensure!(
             report["status"] == "incomplete"
                 && report["error"]
@@ -1140,7 +1194,7 @@ pub(super) fn nominal_changes(name: &str) -> Result<()> {
     drift(check())?;
     command(&root, "git", &["add", "src/lib.rs"])?;
     commit(&root, "Add homonymous binding")?;
-    let check_prior = |receipt: &Value| -> Result<()> {
+    let check_prior = |receipt: &Value| -> TestResult {
         ensure!(
             receipt["status"] == "incomplete"
                 && receipt["error"].as_str().is_some_and(
@@ -1189,7 +1243,7 @@ pub(super) fn nominal_changes(name: &str) -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -> Result<()> {
+pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let manifest = |package: &str, verified: bool| {
@@ -1219,14 +1273,14 @@ pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -
     commit(&root, "initialize two packages")?;
     let tools = Verification {
         inventory: |_| anyhow::bail!("reached inventory"),
-        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant execution"),
+        evaluate: unexpected_evaluate,
         foundation: |_, _| {
             Err(FoundationError::runner(io::Error::other(
                 "reached foundation",
             )))
         },
     };
-    let check = |expected: &str| -> Result<Value> {
+    let check = |expected: &str| -> TestResult<Value> {
         let report = run(None, Ok(root.clone()), &tools);
         ensure!(
             report["status"] == "incomplete" && report["error"] == expected,
@@ -1278,8 +1332,8 @@ fn check_verified_declarations(
     ordinary: &str,
     name: &str,
     owner: &str,
-    check: &impl Fn(&str) -> Result<Value>,
-) -> Result<()> {
+    check: &impl Fn(&str) -> TestResult<Value>,
+) -> TestResult {
     let declaration =
         "vstd::prelude::verus! { impl Bounds { spec fn first(self) -> usize { self.low } } }";
     for (package, wrapped) in [(verified, true), (ordinary, true), (verified, false)] {
@@ -1296,7 +1350,7 @@ fn check_verified_declarations(
                 .as_array()
                 .context("missing verified function scope")?;
             let [selected] = scope.as_slice() else {
-                anyhow::bail!("expected one verified function: {report}")
+                return Err(format!("expected one verified function: {report}").into());
             };
             ensure!(
                 selected["function"] == name
@@ -1320,10 +1374,10 @@ fn check_verified_declarations(
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn nested_module_routers(name: &str) -> Result<()> {
+pub(super) fn nested_module_routers(name: &str) -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let write = |rel: &str, body: &str| -> Result<()> {
+    let write = |rel: &str, body: &str| -> TestResult {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1343,7 +1397,7 @@ pub(super) fn nested_module_routers(name: &str) -> Result<()> {
     commit(&root, "Initial")?;
     let tools = Verification {
         inventory: |_| anyhow::bail!("reached discovery"),
-        evaluate: |_, _, _, _, _| anyhow::bail!("unexpected mutant check"),
+        evaluate: unexpected_evaluate,
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
 
@@ -1369,7 +1423,7 @@ pub(super) fn nested_module_routers(name: &str) -> Result<()> {
     );
     let scope = routed["scope"].as_array().context("missing routed scope")?;
     let [selected] = scope.as_slice() else {
-        anyhow::bail!("expected one routed function: {routed}");
+        return Err(format!("expected one routed function: {routed}").into());
     };
     ensure!(
         selected["function"] == format!("outer::{name}::leaf::check")
@@ -1422,7 +1476,7 @@ pub(super) fn nested_module_routers(name: &str) -> Result<()> {
 }
 
 /// Assert an incomplete declaration diagnostic names the exact failing source file.
-fn rejects_declaration(file: &str, report: &Value) -> Result<()> {
+fn rejects_declaration(file: &str, report: &Value) -> TestResult {
     let prefix = format!("unsupported changed declaration or unowned executable in {file}: ");
     ensure!(
         report["status"] == "incomplete"
@@ -1441,7 +1495,7 @@ fn rejects_declaration(file: &str, report: &Value) -> Result<()> {
     clippy::too_many_lines,
     reason = "end-to-end fixture verifies mixed, non-production-only, orphan, and clippy diffs"
 )]
-pub(super) fn skips_non_production_diff_files() -> Result<()> {
+pub(super) fn skips_non_production_diff_files() -> TestResult {
     let tools = Verification {
         inventory,
         evaluate,
@@ -1570,7 +1624,7 @@ pub(super) fn skips_non_production_diff_files() -> Result<()> {
     clippy::indexing_slicing,
     reason = "read named fields from the JSON report fixture"
 )]
-pub(super) fn zero_mutant_function() -> Result<()> {
+pub(super) fn zero_mutant_function() -> TestResult {
     use super::{Request, verify};
 
     let tools = Verification {
@@ -1580,7 +1634,7 @@ pub(super) fn zero_mutant_function() -> Result<()> {
                 "unexpected declaration verification",
             )))
         },
-        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected empty evaluation")),
+        evaluate: unexpected_evaluate,
     };
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -1630,17 +1684,17 @@ pub(super) fn zero_mutant_function() -> Result<()> {
     clippy::too_many_lines,
     reason = "end-to-end test verifies seven fast-mode contracts against one real Cargo checkout"
 )]
-pub(super) fn fast_aggregate_test_mode() -> Result<()> {
+pub(super) fn fast_aggregate_test_mode() -> TestResult {
     use super::{Options, Request, verify_with_options};
 
     let tools = Verification {
-        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        inventory: unexpected_discovery,
         foundation: |_, _| {
             Err(FoundationError::runner(io::Error::other(
                 "unexpected declaration verification",
             )))
         },
-        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+        evaluate: unexpected_evaluate,
     };
     let fast = Options {
         coverage: false,
@@ -1692,7 +1746,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let check_replay = |report: &Value| -> Result<()> {
+    let check_replay = |report: &Value| -> TestResult {
         let journal = Path::new(report["events"].as_str().context("missing event path")?)
             .parent()
             .context("missing journal root")?;
@@ -1817,17 +1871,17 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 }
 
 /// Exercise Round 2 source-attestation, `$OUT_DIR`, stale-cache freshness, and external-prefix guards.
-pub(super) fn fast_mode_attestation_and_external_guards() -> Result<()> {
+pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
     use super::Options;
 
     let tools = Verification {
-        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        inventory: unexpected_discovery,
         foundation: |_, _| {
             Err(FoundationError::runner(io::Error::other(
                 "unexpected declaration verification",
             )))
         },
-        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+        evaluate: unexpected_evaluate,
     };
     let fast = Options {
         coverage: false,
@@ -1846,7 +1900,7 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> Result<()> {
     clippy::too_many_lines,
     reason = "fixture verifies OUT_DIR, mtime-preserving edits, build.rs inputs, and rerun-if-changed against one crate"
 )]
-fn check_out_dir_and_freshness(tools: &Verification, fast: super::Options) -> Result<()> {
+fn check_out_dir_and_freshness(tools: &Verification, fast: super::Options) -> TestResult {
     use super::{Options, Request, verify_with_options};
     use crate::artifacts;
     use std::env;
@@ -2192,7 +2246,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     clippy::indexing_slicing,
     reason = "fixture inspects named report fields"
 )]
-fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Result<()> {
+fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> TestResult {
     use super::{Request, verify_with_options};
 
     let temp = tempfile::tempdir()?;
@@ -2249,7 +2303,7 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Resu
     clippy::too_many_lines,
     reason = "fixture verifies shorthand collisions, canonical-prefix reservation, mod tests, and impl Tests against one crate"
 )]
-fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> Result<()> {
+fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> TestResult {
     use super::{Request, verify_with_options};
 
     let temp = tempfile::tempdir()?;
@@ -2380,17 +2434,17 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> R
 /// Exercise Round 3 fixes: lib+bin+external tests (`CARGO_BIN_EXE_*` + top-level bin `.d`),
 /// unselected target with unsupported impl owner, per-target shorthand isolation across workspace
 /// members, and mixed warm/cold path-dependency cache persistence.
-pub(super) fn round3_regression_guards() -> Result<()> {
+pub(super) fn round3_regression_guards() -> TestResult {
     use super::Options;
 
     let tools = Verification {
-        inventory: |_| Err(anyhow::anyhow!("unexpected mutation discovery")),
+        inventory: unexpected_discovery,
         foundation: |_, _| {
             Err(FoundationError::runner(io::Error::other(
                 "unexpected declaration verification",
             )))
         },
-        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected mutation evaluation")),
+        evaluate: unexpected_evaluate,
     };
     let fast = Options {
         coverage: false,
@@ -2413,7 +2467,7 @@ pub(super) fn round3_regression_guards() -> Result<()> {
 fn check_incomplete_target_and_canonical_ambiguity(
     tools: &Verification,
     fast: super::Options,
-) -> Result<()> {
+) -> TestResult {
     use super::{Request, verify_with_options};
 
     let temp = tempfile::tempdir()?;
@@ -2546,7 +2600,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
 fn check_lib_bin_external_and_unselected_target(
     tools: &Verification,
     fast: super::Options,
-) -> Result<()> {
+) -> TestResult {
     use super::{Options, Request, verify_with_options};
     use crate::artifacts;
     use std::env;
@@ -2661,7 +2715,7 @@ mod check {\n\
 fn check_workspace_shorthands_and_mixed_cache(
     tools: &Verification,
     fast: super::Options,
-) -> Result<()> {
+) -> TestResult {
     use super::{Request, verify_with_options};
 
     let temp = tempfile::tempdir()?;
@@ -2758,7 +2812,7 @@ fn check_workspace_shorthands_and_mixed_cache(
     clippy::indexing_slicing,
     reason = "fixture inspects named report keys"
 )]
-pub(super) fn verify_runs_mutation_only() -> Result<()> {
+pub(super) fn verify_runs_mutation_only() -> TestResult {
     use super::{Options, Request, verify};
 
     let defaults = Options::default();
@@ -2770,7 +2824,7 @@ pub(super) fn verify_runs_mutation_only() -> Result<()> {
                 "unexpected foundation",
             )))
         },
-        evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unexpected evaluation")),
+        evaluate: unexpected_evaluate,
     };
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
