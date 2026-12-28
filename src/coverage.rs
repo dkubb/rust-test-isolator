@@ -21,7 +21,10 @@ use crate::checkout::{
     run_bounded, validate_checkout_file, validate_checkout_symlink,
     validate_rustc_inputs_with_out_dirs,
 };
-use crate::execution::{LibtestStatus, has_result, result_body};
+use crate::execution::{
+    ArtifactPackageIdError, LibtestStatus, PackageId, PackageIdError, has_result,
+    parse_optional_package_id, result_body,
+};
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
 use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal, SuiteClass};
@@ -152,6 +155,13 @@ pub(crate) enum CoverageError {
     /// `rustc --print sysroot` returned an empty path.
     #[error("rustc returned an empty sysroot")]
     EmptySysroot,
+    /// Cargo artifact record supplied an empty `package_id` string.
+    #[error("cargo artifact returned an empty package_id")]
+    EmptyPackageId {
+        /// Underlying package ID validation error.
+        #[source]
+        source: PackageIdError,
+    },
     /// `rustc --print target-libdir` returned an empty path.
     #[error("rustc returned an empty target-libdir")]
     EmptyTargetLibdir,
@@ -176,6 +186,9 @@ pub(crate) enum CoverageError {
     /// UTF-8 decoding failed for an owned command output buffer.
     #[error(transparent)]
     FromUtf8(#[from] FromUtf8Error),
+    /// Cargo artifact record supplied a non-string `package_id` JSON value.
+    #[error("cargo artifact returned a non-string package_id")]
+    InvalidArtifactPackageId,
     /// Filesystem or subprocess I/O failure.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -880,15 +893,15 @@ pub(crate) fn build_script_linked_paths(records: &[Value], target_dir: &Path) ->
 )]
 pub(crate) fn build_script_env(
     records: &[Value],
-    package_id: Option<&str>,
+    package_id: Option<&PackageId>,
 ) -> Vec<(String, String)> {
-    let Some(expected_id) = package_id else {
+    let Some(expected_id) = package_id.map(PackageId::as_inner) else {
         return Vec::new();
     };
     let mut vars = Vec::new();
     for record in records {
         if record.get("reason").and_then(Value::as_str) != Some("build-script-executed")
-            || record.get("package_id").and_then(Value::as_str) != Some(expected_id)
+            || record.get("package_id").and_then(Value::as_str) != Some(expected_id.as_str())
         {
             continue;
         }
@@ -914,14 +927,17 @@ pub(crate) fn build_script_env(
     clippy::redundant_pub_crate,
     reason = "shared with the mutation execution harness"
 )]
-pub(crate) fn bin_exe_env(records: &[Value], package_id: Option<&str>) -> Vec<(String, String)> {
-    let Some(expected_id) = package_id else {
+pub(crate) fn bin_exe_env(
+    records: &[Value],
+    package_id: Option<&PackageId>,
+) -> Vec<(String, String)> {
+    let Some(expected_id) = package_id.map(PackageId::as_inner) else {
         return Vec::new();
     };
     let mut vars = Vec::new();
     for record in records {
         if record.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
-            || record.get("package_id").and_then(Value::as_str) != Some(expected_id)
+            || record.get("package_id").and_then(Value::as_str) != Some(expected_id.as_str())
             || record.pointer("/profile/test").and_then(Value::as_bool) != Some(false)
         {
             continue;
@@ -2209,10 +2225,13 @@ fn build_test_binary(
         .parent()
         .ok_or(CoverageError::ManifestHasNoParent)?
         .to_owned();
-    let pkg_id = artifact.get("package_id").and_then(Value::as_str);
+    let pkg_id = parse_optional_package_id(artifact).map_err(|err| match err {
+        ArtifactPackageIdError::Invalid(source) => CoverageError::EmptyPackageId { source },
+        ArtifactPackageIdError::NonString => CoverageError::InvalidArtifactPackageId,
+    })?;
     let mut cargo_env = package_cargo_env(project, package, manifest_path, &package_dir);
-    cargo_env.extend(build_script_env(&records, pkg_id));
-    cargo_env.extend(bin_exe_env(&records, pkg_id));
+    cargo_env.extend(build_script_env(&records, pkg_id.as_ref()));
+    cargo_env.extend(bin_exe_env(&records, pkg_id.as_ref()));
     let linked_paths = build_script_linked_paths(&records, effective_target);
     let library_path = dynamic_library_path(
         root,
