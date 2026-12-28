@@ -716,7 +716,7 @@ pub(crate) fn validate_checkout_file(
     root: &Path,
     tree: &GitTreeId,
     file: &Path,
-) -> Result<(String, String), CheckoutError> {
+) -> Result<(String, GitBlobId), CheckoutError> {
     let resolved = resolve_checked_path(root, tree, file, true)?;
     let canonical = resolved.canonicalize()?;
     let relative =
@@ -739,12 +739,12 @@ pub(crate) fn validate_checkout_file(
 }
 
 /// Compute the deterministic Git blob OID of an on-disk regular file (used for artifact output verification).
-pub(crate) fn hash_file(root: &Path, file: &Path) -> Result<String, CheckoutError> {
+pub(crate) fn hash_file(root: &Path, file: &Path) -> Result<GitBlobId, CheckoutError> {
     git::hash_object(root, file)
 }
 
 /// Compute deterministic Git blob OIDs for multiple regular files in one batched Git invocation.
-pub(crate) fn hash_files(root: &Path, files: &[PathBuf]) -> Result<Vec<String>, CheckoutError> {
+pub(crate) fn hash_files(root: &Path, files: &[PathBuf]) -> Result<Vec<GitBlobId>, CheckoutError> {
     git::hash_objects_batch(root, files)
 }
 
@@ -756,7 +756,7 @@ pub(crate) fn validate_rustc_inputs_with_out_dirs(
     depfile: &Path,
     output: &Path,
     allowed_out_dirs: &[PathBuf],
-) -> Result<BTreeMap<String, String>, CheckoutError> {
+) -> Result<BTreeMap<String, GitBlobId>, CheckoutError> {
     // rustc and Cargo use the physical output path literally on the left, even when it contains spaces.
     let artifact = output.to_str().ok_or(CheckoutError::NonUtf8TestArtifact)?;
     let data = fs::read_to_string(depfile).map_err(|source| CheckoutError::DepfileRead {

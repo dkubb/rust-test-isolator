@@ -17,8 +17,9 @@ extern crate alloc;
 
 use crate::artifacts::{self, ArtifactsError, validate_cached_targets};
 use crate::checkout::{
-    Checkout, CheckoutError, TimedOutput, TimeoutBudget, hash_file, hash_files, run_bounded,
-    validate_checkout_file, validate_checkout_symlink, validate_rustc_inputs_with_out_dirs,
+    Checkout, CheckoutError, GitBlobId, TimedOutput, TimeoutBudget, hash_file, hash_files,
+    run_bounded, validate_checkout_file, validate_checkout_symlink,
+    validate_rustc_inputs_with_out_dirs,
 };
 use crate::execution::{LibtestStatus, has_result, result_body};
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
@@ -1169,21 +1170,26 @@ struct BuildScriptStamp {
 #[derive(Debug, Deserialize, Serialize)]
 struct VerifiedOutDirEntry {
     /// Relative `$OUT_DIR` file path -> Git blob OID mapping observed when verified.
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, GitBlobId>,
     /// Build-script invocation marker and mtime observed when verified, if present.
     invoked_stamp: Option<BuildScriptStamp>,
 }
 
-/// Per-artifact verified input and output digests stored in `<effective_target>/.rti-verified-artifacts.json`.
+/// Per-artifact verified input, manifest, rerun, and output digests stored in `<effective_target>/.rti-verified-artifacts.json`.
 #[derive(Debug, Deserialize, Serialize)]
 struct VerifiedArtifactEntry {
-    /// Verified input path -> Git blob OID mapping observed when the artifact was built.
-    inputs: BTreeMap<String, String>,
+    /// Verified rustc depfile input path -> Git blob OID mapping observed when built.
+    inputs: BTreeMap<String, GitBlobId>,
+    /// Verified owning `Cargo.toml` relative path and Git blob OID observed when built.
+    manifest: (String, GitBlobId),
     /// Modification timestamp (nanoseconds since UNIX epoch) of the dep-info file.
     mtime_nanos: u128,
     /// Compiled artifact output path -> Git blob OID mapping observed when built.
     #[serde(default)]
-    outputs: BTreeMap<String, String>,
+    outputs: BTreeMap<String, GitBlobId>,
+    /// Verified `cargo:rerun-if-changed` stamps (blob OIDs, symlink targets, or missing markers).
+    #[serde(default)]
+    rerun: BTreeMap<String, String>,
 }
 
 /// Persistent table binding compiled local artifacts and build-script `$OUT_DIR` trees to verified blobs.
@@ -1207,6 +1213,26 @@ struct CacheLoad {
     dirty: bool,
 }
 
+/// Raw on-disk cache container tolerating legacy `entries` schemas while preserving `out_dirs` migration.
+#[derive(Default, Deserialize)]
+struct RawVerifiedArtifactCache {
+    /// Raw depfile or legacy `out_dir:` entries parsed individually.
+    #[serde(default)]
+    entries: BTreeMap<String, Value>,
+    /// Typed build-script `$OUT_DIR` entries.
+    #[serde(default)]
+    out_dirs: BTreeMap<PathBuf, VerifiedOutDirEntry>,
+}
+
+/// Legacy pre-migration `entries["out_dir:..."]` payload.
+#[derive(Deserialize)]
+struct LegacyOutDirEntry {
+    /// File path -> Git blob OID mapping recorded under `inputs`.
+    inputs: BTreeMap<String, GitBlobId>,
+    /// Legacy invocation mtime (`0` when absent).
+    mtime_nanos: u128,
+}
+
 /// Load `.rti-verified-artifacts.json` and migrate any legacy `entries["out_dir:..."]` records into `out_dirs`.
 fn load_verified_artifact_cache(cache_path: &Path) -> CacheLoad {
     let raw_text = match fs::read_to_string(cache_path) {
@@ -1226,40 +1252,48 @@ fn load_verified_artifact_cache(cache_path: &Path) -> CacheLoad {
             };
         }
     };
-    let Ok(mut cache) = serde_json::from_str::<VerifiedArtifactCache>(&raw_text) else {
+    let Ok(raw) = serde_json::from_str::<RawVerifiedArtifactCache>(&raw_text) else {
         return CacheLoad {
             cache: VerifiedArtifactCache::default(),
             corrupted: true,
             dirty: true,
         };
     };
-    let legacy_keys: Vec<String> = cache
-        .entries
-        .keys()
-        .filter(|key| key.starts_with("out_dir:"))
-        .cloned()
-        .collect();
-    let dirty = !legacy_keys.is_empty();
-    for key in legacy_keys {
-        if let Some(entry) = cache.entries.remove(&key)
-            && let Some(raw_dir) = key.strip_prefix("out_dir:")
-        {
-            let dir = PathBuf::from(raw_dir);
-            let _existing = cache
-                .out_dirs
-                .entry(dir)
-                .or_insert_with(|| VerifiedOutDirEntry {
-                    files: entry.inputs,
-                    invoked_stamp: (entry.mtime_nanos != 0).then_some(BuildScriptStamp {
-                        marker: None,
-                        mtime_nanos: entry.mtime_nanos,
-                    }),
-                });
+    let mut cache = VerifiedArtifactCache {
+        entries: BTreeMap::new(),
+        out_dirs: raw.out_dirs,
+    };
+    let mut dirty = false;
+    let mut corrupted = false;
+    for (key, value) in raw.entries {
+        if let Some(raw_dir) = key.strip_prefix("out_dir:") {
+            dirty = true;
+            if let Ok(legacy) = serde_json::from_value::<LegacyOutDirEntry>(value) {
+                let dir = PathBuf::from(raw_dir);
+                let _existing = cache
+                    .out_dirs
+                    .entry(dir)
+                    .or_insert_with(|| VerifiedOutDirEntry {
+                        files: legacy.inputs,
+                        invoked_stamp: (legacy.mtime_nanos != 0).then_some(BuildScriptStamp {
+                            marker: None,
+                            mtime_nanos: legacy.mtime_nanos,
+                        }),
+                    });
+            } else {
+                // Malformed legacy out_dir digest must force a clean refresh instead of silent drop.
+                corrupted = true;
+            }
+        } else if let Ok(entry) = serde_json::from_value::<VerifiedArtifactEntry>(value) {
+            let _prev = cache.entries.insert(key, entry);
+        } else {
+            // Incompatible legacy depfile entry is dropped so its artifact refreshes cleanly.
+            dirty = true;
         }
     }
     CacheLoad {
         cache,
-        corrupted: false,
+        corrupted,
         dirty,
     }
 }
@@ -1482,7 +1516,7 @@ fn snapshot_cached_out_dir_state(
 }
 
 /// Hash every regular file inside `dir` keyed by its path relative to `dir` using one batched Git call.
-fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>, CoverageError> {
+fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, GitBlobId>, CoverageError> {
     let mut files = Vec::new();
     let mut rels = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1654,13 +1688,14 @@ fn collect_rerun_blobs(
             ext_rerun_paths.push(canon);
         } else {
             let (rel, oid) = validate_checkout_file(root, checkout.tree(), rerun_path)?;
-            let _tree_prev = blobs.insert(format!("rerun:{rel}"), oid);
+            let _tree_prev = blobs.insert(format!("rerun:{rel}"), oid.into_inner());
         }
     }
     if !ext_rerun_paths.is_empty() {
         let oids = hash_files(root, &ext_rerun_paths)?;
         for (canon, oid) in ext_rerun_paths.into_iter().zip(oids) {
-            let _ext_prev = blobs.insert(format!("rerun-ext:{}", canon.display()), oid);
+            let _ext_prev =
+                blobs.insert(format!("rerun-ext:{}", canon.display()), oid.into_inner());
         }
     }
     Ok(blobs)
@@ -1789,19 +1824,14 @@ fn validate_local_artifacts(
             push_stale_local_artifact(local, &canonical_target, &mut stale);
             continue;
         }
-        let mut inputs = validate_rustc_inputs_with_out_dirs(
+        let inputs = validate_rustc_inputs_with_out_dirs(
             root,
             checkout.tree(),
             &local.depfile,
             &local.rule_target,
             &allowed_out_dirs,
         )?;
-        let (manifest_rel, manifest_oid) =
-            validate_checkout_file(root, checkout.tree(), &local.manifest_path)?;
-        let _manifest_prev = inputs.insert(format!("manifest:{manifest_rel}"), manifest_oid);
-        for (rerun_key, rerun_oid) in &extra_rerun_blobs {
-            let _rerun_prev = inputs.insert(rerun_key.clone(), rerun_oid.clone());
-        }
+        let manifest = validate_checkout_file(root, checkout.tree(), &local.manifest_path)?;
         let mut outputs = BTreeMap::new();
         for file in local.filenames.iter().chain(&local.extra_outputs) {
             if file.is_file() {
@@ -1815,6 +1845,8 @@ fn validate_local_artifacts(
             let matched = cache.entries.get(&key).is_some_and(|entry| {
                 entry.mtime_nanos == mtime_nanos
                     && entry.inputs == inputs
+                    && entry.manifest == manifest
+                    && entry.rerun == extra_rerun_blobs
                     && entry.outputs == outputs
             });
             if !matched {
@@ -1825,8 +1857,10 @@ fn validate_local_artifacts(
                 key,
                 VerifiedArtifactEntry {
                     inputs,
+                    manifest,
                     mtime_nanos,
                     outputs,
+                    rerun: extra_rerun_blobs.clone(),
                 },
             );
             cache_updated = true;
@@ -5617,9 +5651,9 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         )]
         use super::super::{
             BTreeMap, BuildScriptMarker, BuildScriptStamp, CoverageError, PreOutDirState,
-            VerifiedArtifactCache, VerifiedArtifactEntry, collect_existing_build_out_dirs,
-            file_mtime_nanos, hash_dir_files, out_dir_producer_reran,
-            snapshot_cached_out_dir_state, validate_local_artifacts,
+            VerifiedArtifactCache, collect_existing_build_out_dirs, file_mtime_nanos,
+            hash_dir_files, out_dir_producer_reran, snapshot_cached_out_dir_state,
+            validate_local_artifacts,
         };
         use crate::checkout::Checkout;
         use serde_json::{Value, json};
@@ -5843,25 +5877,28 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 build_fixture();
             let root = temp.path();
 
-            // Write a legacy pre-upgrade cache storing `out_dir:<path>` inside `entries`.
+            // Write a legacy pre-upgrade cache storing `out_dir:<path>` and a legacy depfile entry inside `entries`.
             let original_files = hash_dir_files(root, &canon_out).expect("original files");
             let mtime_nanos = file_mtime_nanos(&build_dir.join("output")).expect("output mtime");
-            let mut legacy_entries = BTreeMap::new();
-            legacy_entries.insert(
-                format!("out_dir:{}", canon_out.display()),
-                VerifiedArtifactEntry {
-                    inputs: original_files,
-                    mtime_nanos,
-                    outputs: BTreeMap::new(),
-                },
-            );
-            let legacy_cache = VerifiedArtifactCache {
-                entries: legacy_entries,
-                out_dirs: BTreeMap::new(),
-            };
+            let legacy_json = json!({
+                "entries": {
+                    format!("out_dir:{}", canon_out.display()): {
+                        "inputs": original_files,
+                        "mtime_nanos": mtime_nanos,
+                        "outputs": {}
+                    },
+                    "legacy/dep.d": {
+                        "inputs": {
+                            "rerun-missing:/gone": "missing"
+                        },
+                        "mtime_nanos": mtime_nanos,
+                        "outputs": {}
+                    }
+                }
+            });
             fs::write(
                 target.join(".rti-verified-artifacts.json"),
-                serde_json::to_vec(&legacy_cache).expect("encode legacy cache"),
+                serde_json::to_vec(&legacy_json).expect("encode legacy cache"),
             )
             .expect("write legacy cache");
 
@@ -6034,6 +6071,82 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     .expect("two-level build/<pkg>/<hash>/out must be discovered")
                     .tampered_before_build
             );
+
+            // Malformed non-hex digest inside a legacy `out_dir:` entry must also fail closed.
+            let one_mtime: u64 = 1;
+            let bad_legacy_digest = json!({
+                "entries": {
+                    format!("out_dir:{}", canon_out.display()): {
+                        "inputs": { "generated.rs": "not-a-hex-oid" },
+                        "mtime_nanos": one_mtime
+                    }
+                }
+            });
+            fs::write(
+                target.join(".rti-verified-artifacts.json"),
+                serde_json::to_vec(&bad_legacy_digest).expect("encode bad legacy digest"),
+            )
+            .expect("write bad legacy digest");
+            let (_, stale_bad_digest) =
+                validate_local_artifacts(&checkout, &target, &records, &BTreeMap::new())
+                    .expect("validate bad legacy digest");
+            assert!(
+                stale_bad_digest.contains(&canon_gen),
+                "malformed legacy out_dir digest must invalidate OUT_DIR: {stale_bad_digest:?}"
+            );
+        }
+
+        #[test]
+        fn separates_compiler_inputs_from_manifest_and_rerun_keys() {
+            let (temp, _initial_checkout, target, _build_dir, canon_out, _canon_gen, mut records) =
+                build_fixture();
+            let root = temp.path();
+
+            // Add a real tracked source input literally named `manifest:Cargo.toml` to the depfile.
+            let colliding = root.join("manifest:Cargo.toml");
+            fs::write(&colliding, "version-1\n").expect("write colliding input");
+            git(root, &["add", "manifest:Cargo.toml"]);
+            git(root, &["commit", "-q", "-m", "add colliding input"]);
+
+            let deps_dir = target.join("debug/deps");
+            let depfile = deps_dir.join("demo-0123456789abcdef.d");
+            let canon_depfile = depfile.canonicalize().expect("canon depfile");
+            let canon_lib_rs = root.join("src/lib.rs").canonicalize().expect("canon lib");
+            let canon_colliding = colliding.canonicalize().expect("canon colliding");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {} {}\n",
+                    canon_depfile.display(),
+                    canon_lib_rs.display(),
+                    canon_colliding.display(),
+                ),
+            )
+            .expect("depfile");
+
+            // Stamp initial build with version-1 of `manifest:Cargo.toml`.
+            let checkout_v1 = Checkout::capture(root, &target, &[]).expect("checkout v1");
+            let (_, stale_v1) =
+                validate_local_artifacts(&checkout_v1, &target, &records, &BTreeMap::new())
+                    .expect("validate v1");
+            assert_eq!(stale_v1, Vec::<PathBuf>::new());
+
+            // Modify `manifest:Cargo.toml` while Cargo reports `fresh: true` with unchanged depfile mtime.
+            fs::write(&colliding, "version-2\n").expect("update colliding input");
+            let checkout_v2 = Checkout::capture(root, &target, &[]).expect("checkout v2");
+            let pre_v2 = snapshot_cached_out_dir_state(root, &target).expect("pre v2");
+            if let Some(first) = records.first_mut()
+                && let Some(obj) = first.as_object_mut()
+            {
+                let _prev = obj.insert(String::from("fresh"), json!(true));
+            }
+            let (_, stale_v2) = validate_local_artifacts(&checkout_v2, &target, &records, &pre_v2)
+                .expect("validate v2");
+            assert!(
+                stale_v2.contains(&canon_depfile),
+                "changed `manifest:Cargo.toml` input must invalidate fresh artifact: {stale_v2:?}"
+            );
+            assert!(!stale_v2.contains(&canon_out));
         }
     }
 }
