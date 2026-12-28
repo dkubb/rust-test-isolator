@@ -1141,6 +1141,39 @@ fn apply_test_runtime_env(
     }
 }
 
+/// Build-script invocation marker file whose mtime attests a Cargo rerun.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BuildScriptMarker {
+    /// Legacy `<build_dir>/invoked.timestamp`.
+    InvokedTimestamp,
+    /// Legacy `<build_dir>/output`.
+    Output,
+    /// Current `<build_dir>/run/invoked.timestamp`.
+    RunInvokedTimestamp,
+    /// Current `<build_dir>/run/stdout`.
+    RunStdout,
+}
+
+/// Attested build-script invocation stamp pairing the marker source with its mtime.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct BuildScriptStamp {
+    /// Marker file that supplied `mtime_nanos` (`None` only for migrated legacy cache stamps).
+    #[serde(default)]
+    marker: Option<BuildScriptMarker>,
+    /// Modification timestamp (nanoseconds since UNIX epoch) of `marker`.
+    mtime_nanos: u128,
+}
+
+/// Verified `$OUT_DIR` digest and optional invocation stamp stored in `.rti-verified-artifacts.json`.
+#[derive(Debug, Deserialize, Serialize)]
+struct VerifiedOutDirEntry {
+    /// Relative `$OUT_DIR` file path -> Git blob OID mapping observed when verified.
+    files: BTreeMap<String, String>,
+    /// Build-script invocation marker and mtime observed when verified, if present.
+    invoked_stamp: Option<BuildScriptStamp>,
+}
+
 /// Per-artifact verified input and output digests stored in `<effective_target>/.rti-verified-artifacts.json`.
 #[derive(Debug, Deserialize, Serialize)]
 struct VerifiedArtifactEntry {
@@ -1153,11 +1186,182 @@ struct VerifiedArtifactEntry {
     outputs: BTreeMap<String, String>,
 }
 
-/// Persistent table binding compiled local artifacts inside `effective_target` to verified input blobs.
+/// Persistent table binding compiled local artifacts and build-script `$OUT_DIR` trees to verified blobs.
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct VerifiedArtifactCache {
-    /// Entries keyed by canonical dep-info file path.
+    /// Depfile artifact entries keyed by dep-info file path.
+    #[serde(default)]
     entries: BTreeMap<String, VerifiedArtifactEntry>,
+    /// Build-script `$OUT_DIR` entries keyed by canonical `$OUT_DIR` path.
+    #[serde(default)]
+    out_dirs: BTreeMap<PathBuf, VerifiedOutDirEntry>,
+}
+
+/// Result of loading `.rti-verified-artifacts.json`.
+struct CacheLoad {
+    /// Loaded and migrated cache contents (empty when absent or corrupted).
+    cache: VerifiedArtifactCache,
+    /// Whether an existing cache file was unreadable, malformed JSON, or contained invalid legacy entries.
+    corrupted: bool,
+    /// Whether migration or cleanup modified the in-memory cache so it should be rewritten.
+    dirty: bool,
+}
+
+/// Load `.rti-verified-artifacts.json` and migrate any legacy `entries["out_dir:..."]` records into `out_dirs`.
+fn load_verified_artifact_cache(cache_path: &Path) -> CacheLoad {
+    let raw_text = match fs::read_to_string(cache_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return CacheLoad {
+                cache: VerifiedArtifactCache::default(),
+                corrupted: false,
+                dirty: false,
+            };
+        }
+        Err(_) => {
+            return CacheLoad {
+                cache: VerifiedArtifactCache::default(),
+                corrupted: true,
+                dirty: true,
+            };
+        }
+    };
+    let Ok(mut cache) = serde_json::from_str::<VerifiedArtifactCache>(&raw_text) else {
+        return CacheLoad {
+            cache: VerifiedArtifactCache::default(),
+            corrupted: true,
+            dirty: true,
+        };
+    };
+    let legacy_keys: Vec<String> = cache
+        .entries
+        .keys()
+        .filter(|key| key.starts_with("out_dir:"))
+        .cloned()
+        .collect();
+    let dirty = !legacy_keys.is_empty();
+    for key in legacy_keys {
+        if let Some(entry) = cache.entries.remove(&key)
+            && let Some(raw_dir) = key.strip_prefix("out_dir:")
+        {
+            let dir = PathBuf::from(raw_dir);
+            let _existing = cache
+                .out_dirs
+                .entry(dir)
+                .or_insert_with(|| VerifiedOutDirEntry {
+                    files: entry.inputs,
+                    invoked_stamp: (entry.mtime_nanos != 0).then_some(BuildScriptStamp {
+                        marker: None,
+                        mtime_nanos: entry.mtime_nanos,
+                    }),
+                });
+        }
+    }
+    CacheLoad {
+        cache,
+        corrupted: false,
+        dirty,
+    }
+}
+
+/// Record `parent/out` if it is a directory, propagating unexpected filesystem errors.
+fn push_existing_out_dir(parent: &Path, found: &mut Vec<PathBuf>) -> Result<(), CoverageError> {
+    let candidate = parent.join("out");
+    let meta = match fs::metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(CoverageError::FileMetadata {
+                path: candidate,
+                source,
+            });
+        }
+    };
+    if meta.is_dir() {
+        found.push(candidate.canonicalize()?);
+    }
+    Ok(())
+}
+
+/// Discover existing Cargo `.../build/<unit>/out` and `.../build/<pkg>/<hash>/out` directories inside `effective_target`.
+fn collect_existing_build_out_dirs(effective_target: &Path) -> Result<Vec<PathBuf>, CoverageError> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, u8)> = vec![(effective_target.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CoverageError::Io(err)),
+        };
+        for entry_res in entries {
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(CoverageError::FileMetadata { path, source }),
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == "build" {
+                let units = match fs::read_dir(&path) {
+                    Ok(units) => units,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(CoverageError::Io(err)),
+                };
+                for unit_res in units {
+                    let unit = unit_res?;
+                    let unit_path = unit.path();
+                    let unit_meta = match fs::symlink_metadata(&unit_path) {
+                        Ok(unit_info) => unit_info,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(source) => {
+                            return Err(CoverageError::FileMetadata {
+                                path: unit_path,
+                                source,
+                            });
+                        }
+                    };
+                    if !unit_meta.file_type().is_dir() {
+                        continue;
+                    }
+                    push_existing_out_dir(&unit_path, &mut found)?;
+                    let hashes = match fs::read_dir(&unit_path) {
+                        Ok(hashes) => hashes,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(CoverageError::Io(err)),
+                    };
+                    for hash_res in hashes {
+                        let hash_dir = hash_res?;
+                        if hash_dir.file_name() == "out" {
+                            continue;
+                        }
+                        let hash_path = hash_dir.path();
+                        let hash_meta = match fs::symlink_metadata(&hash_path) {
+                            Ok(hash_info) => hash_info,
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                            Err(source) => {
+                                return Err(CoverageError::FileMetadata {
+                                    path: hash_path,
+                                    source,
+                                });
+                            }
+                        };
+                        if hash_meta.file_type().is_dir() {
+                            push_existing_out_dir(&hash_path, &mut found)?;
+                        }
+                    }
+                }
+            } else if depth < 2 && name != "deps" && name != "incremental" && name != "rti" {
+                stack.push((path, depth.wrapping_add(1)));
+            } else {
+                // Skip deep or non-build subdirectories.
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Read the modification timestamp (nanoseconds since UNIX epoch) of `path`.
@@ -1178,57 +1382,98 @@ fn file_mtime_nanos(path: &Path) -> Result<u128, CoverageError> {
         .as_nanos())
 }
 
-/// Read the `invoked.timestamp` modification time for a build-script `out_dir`, if present.
-fn build_script_invoked_mtime(out_dir: &Path) -> Option<u128> {
+/// Read the highest-priority invocation marker and modification time for a build-script `out_dir`.
+fn build_script_invoked_stamp(out_dir: &Path) -> Option<BuildScriptStamp> {
     let build_dir = out_dir.parent()?;
-    for candidate in [
-        build_dir.join("run").join("invoked.timestamp"),
-        build_dir.join("invoked.timestamp"),
-        build_dir.join("run").join("stdout"),
-        build_dir.join("output"),
+    for (marker, candidate) in [
+        (
+            BuildScriptMarker::RunInvokedTimestamp,
+            build_dir.join("run").join("invoked.timestamp"),
+        ),
+        (
+            BuildScriptMarker::InvokedTimestamp,
+            build_dir.join("invoked.timestamp"),
+        ),
+        (
+            BuildScriptMarker::RunStdout,
+            build_dir.join("run").join("stdout"),
+        ),
+        (BuildScriptMarker::Output, build_dir.join("output")),
     ] {
-        if let Ok(nanos) = file_mtime_nanos(&candidate) {
-            return Some(nanos);
+        if let Ok(mtime_nanos) = file_mtime_nanos(&candidate) {
+            return Some(BuildScriptStamp {
+                marker: Some(marker),
+                mtime_nanos,
+            });
         }
     }
     None
 }
 
+/// Whether an observed invocation stamp matches a cached stamp (allowing markerless legacy stamps to match by mtime).
+fn out_dir_stamps_match(
+    observed: Option<BuildScriptStamp>,
+    cached: Option<BuildScriptStamp>,
+) -> bool {
+    match (observed, cached) {
+        (None, None) => true,
+        (Some(cur), Some(saved)) => {
+            cur.mtime_nanos == saved.mtime_nanos
+                && saved
+                    .marker
+                    .is_none_or(|saved_marker| cur.marker == Some(saved_marker))
+        }
+        _ => false,
+    }
+}
+
 /// Pre-build snapshot for one cached build-script `out_dir`.
 struct PreOutDirState {
-    /// `invoked.timestamp` modification time observed before invoking Cargo.
-    invoked_mtime: Option<u128>,
+    /// Highest-priority invocation marker and mtime observed before invoking Cargo.
+    invoked_stamp: Option<BuildScriptStamp>,
     /// Whether the on-disk files in `out_dir` already disagreed with RTI's cached stamp before Cargo ran.
     tampered_before_build: bool,
 }
 
-/// Snapshot pre-build `invoked.timestamp` values and detect pre-build `$OUT_DIR` tampering
+/// Snapshot pre-build invocation stamps and detect pre-build `$OUT_DIR` tampering
 /// for every cached build-script `out_dir` entry.
 fn snapshot_cached_out_dir_state(
     root: &Path,
     effective_target: &Path,
 ) -> Result<BTreeMap<PathBuf, PreOutDirState>, CoverageError> {
     let cache_path = effective_target.join(".rti-verified-artifacts.json");
-    let cache: VerifiedArtifactCache = fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let loaded = load_verified_artifact_cache(&cache_path);
     let mut states = BTreeMap::new();
-    for (key, entry) in &cache.entries {
-        if let Some(raw_dir) = key.strip_prefix("out_dir:") {
-            let dir = PathBuf::from(raw_dir);
-            let invoked_mtime = build_script_invoked_mtime(&dir);
-            let tampered_before_build = if dir.is_dir() {
-                let current_files = hash_dir_files(root, &dir)?;
-                current_files != entry.inputs || invoked_mtime != Some(entry.mtime_nanos)
-            } else {
-                false
-            };
+    for (dir, entry) in &loaded.cache.out_dirs {
+        let invoked_stamp = build_script_invoked_stamp(dir);
+        let tampered_before_build = if dir.is_dir() {
+            loaded.corrupted
+                || hash_dir_files(root, dir)? != entry.files
+                || !out_dir_stamps_match(invoked_stamp, entry.invoked_stamp)
+        } else {
+            false
+        };
+        states.insert(
+            dir.clone(),
+            PreOutDirState {
+                invoked_stamp,
+                tampered_before_build,
+            },
+        );
+    }
+    // Any pre-existing build-script `$OUT_DIR` on disk that is absent from `cache.out_dirs`
+    // (for example after a mixed-version overwrite or corrupt cache) cannot be trusted.
+    for dir in collect_existing_build_out_dirs(effective_target)? {
+        if states.contains_key(&dir) {
+            continue;
+        }
+        let invoked_stamp = build_script_invoked_stamp(&dir);
+        if loaded.corrupted || invoked_stamp.is_some() || !hash_dir_files(root, &dir)?.is_empty() {
             states.insert(
                 dir,
                 PreOutDirState {
-                    invoked_mtime,
-                    tampered_before_build,
+                    invoked_stamp,
+                    tampered_before_build: true,
                 },
             );
         }
@@ -1242,13 +1487,18 @@ fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>, C
     let mut rels = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CoverageError::Io(err)),
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res?;
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(CoverageError::FileMetadata { path, source }),
             };
             if meta.file_type().is_dir() {
                 stack.push(path);
@@ -1267,6 +1517,24 @@ fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>, C
     }
     let oids = hash_files(root, &files)?;
     Ok(rels.into_iter().zip(oids).collect())
+}
+
+/// Queue every build-script metadata, output, and invocation-marker artifact under `out_dir`'s parent for eviction.
+fn push_stale_out_dir_artifacts(out_dir: &Path, canonical_target: &Path, stale: &mut Vec<PathBuf>) {
+    let Some(build_dir) = out_dir.parent() else {
+        return;
+    };
+    push_stale_tree(&build_dir.join("fingerprint"), canonical_target, stale);
+    push_stale_tree(&build_dir.join("run"), canonical_target, stale);
+    push_stale_tree(out_dir, canonical_target, stale);
+    for legacy_file in ["output", "invoked.timestamp"] {
+        let path = build_dir.join(legacy_file);
+        if let Ok(canon) = path.canonicalize()
+            && canon.starts_with(canonical_target)
+        {
+            stale.push(canon);
+        }
+    }
 }
 
 /// Append all files inside `dir` (within `canonical_target`) into `stale` for cache invalidation.
@@ -1398,6 +1666,25 @@ fn collect_rerun_blobs(
     Ok(blobs)
 }
 
+/// Whether a build script proved it re-executed between pre-build and post-build snapshots.
+///
+/// Switching to a different fallback marker (for example after deleting `invoked.timestamp`)
+/// never counts as a rerun.
+fn out_dir_producer_reran(
+    pre_stamp: Option<BuildScriptStamp>,
+    cur_stamp: Option<BuildScriptStamp>,
+) -> bool {
+    match (pre_stamp, cur_stamp) {
+        (Some(prev), Some(cur)) => {
+            prev.marker.is_some()
+                && prev.marker == cur.marker
+                && prev.mtime_nanos != cur.mtime_nanos
+        }
+        (None, Some(cur)) => cur.marker.is_some(),
+        (_, None) => false,
+    }
+}
+
 /// Validate all local Cargo artifacts against `checkout.tree()` and `$OUT_DIR`, returning any
 /// cached (`fresh: true`) artifact files whose on-disk inputs or outputs no longer match RTI's verified stamp.
 #[expect(
@@ -1435,12 +1722,11 @@ fn validate_local_artifacts(
         &rerun_inputs,
     )?;
     let cache_path = effective_target.join(".rti-verified-artifacts.json");
-    let mut cache: VerifiedArtifactCache = fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let loaded = load_verified_artifact_cache(&cache_path);
+    let cache_corrupted = loaded.corrupted;
+    let mut cache = loaded.cache;
+    let mut cache_updated = loaded.dirty;
     let mut stale = Vec::new();
-    let mut cache_updated = false;
 
     // Verify that generated `$OUT_DIR` files were produced by an attested build-script run and
     // have not been tampered with before or after their producer ran.
@@ -1454,74 +1740,44 @@ fn validate_local_artifacts(
     });
     let mut tampered_out_dir = false;
     for out_dir in &allowed_out_dirs {
-        let out_key = format!("out_dir:{}", out_dir.display());
-        let cur_mtime = build_script_invoked_mtime(out_dir).unwrap_or(0);
+        let cur_stamp = build_script_invoked_stamp(out_dir);
         let cur_files = hash_dir_files(root, out_dir)?;
         let pre_state = pre_out_states.get(out_dir);
         let pre_tampered = pre_state.is_some_and(|state| state.tampered_before_build);
-        if let Some(entry) = cache.entries.get(&out_key) {
-            let producer_did_not_rerun = pre_state
-                .and_then(|state| state.invoked_mtime)
-                .is_some_and(|prev| prev == cur_mtime);
-            if pre_tampered
-                || (producer_did_not_rerun
-                    && (entry.mtime_nanos != cur_mtime || entry.inputs != cur_files))
+        if let Some(entry) = cache.out_dirs.get(out_dir) {
+            let producer_reran = pre_state
+                .is_some_and(|state| out_dir_producer_reran(state.invoked_stamp, cur_stamp));
+            if cache_corrupted
+                || pre_tampered
+                || (!producer_reran
+                    && (!out_dir_stamps_match(cur_stamp, entry.invoked_stamp)
+                        || entry.files != cur_files))
             {
                 tampered_out_dir = true;
-                if let Some(build_dir) = out_dir.parent() {
-                    push_stale_tree(
-                        &build_dir.join("fingerprint"),
-                        &canonical_target,
-                        &mut stale,
-                    );
-                    push_stale_tree(&build_dir.join("run"), &canonical_target, &mut stale);
-                    push_stale_tree(out_dir, &canonical_target, &mut stale);
-                    let legacy_out = build_dir.join("output");
-                    if let Ok(canon) = legacy_out.canonicalize()
-                        && canon.starts_with(&canonical_target)
-                    {
-                        stale.push(canon);
-                    }
-                }
-                let _evicted = cache.entries.remove(&out_key);
+                push_stale_out_dir_artifacts(out_dir, &canonical_target, &mut stale);
+                let _evicted = cache.out_dirs.remove(out_dir);
                 cache_updated = true;
-            } else if !producer_did_not_rerun {
-                cache.entries.insert(
-                    out_key,
-                    VerifiedArtifactEntry {
-                        inputs: cur_files,
-                        mtime_nanos: cur_mtime,
-                        outputs: BTreeMap::new(),
+            } else if producer_reran || (entry.invoked_stamp != cur_stamp) {
+                cache.out_dirs.insert(
+                    out_dir.clone(),
+                    VerifiedOutDirEntry {
+                        files: cur_files,
+                        invoked_stamp: cur_stamp,
                     },
                 );
                 cache_updated = true;
             } else {
                 // Producer did not rerun and OUT_DIR contents still match the verified stamp.
             }
-        } else if any_fresh_build_script {
+        } else if cache_corrupted || pre_tampered || any_fresh_build_script {
             tampered_out_dir = true;
-            if let Some(build_dir) = out_dir.parent() {
-                push_stale_tree(
-                    &build_dir.join("fingerprint"),
-                    &canonical_target,
-                    &mut stale,
-                );
-                push_stale_tree(&build_dir.join("run"), &canonical_target, &mut stale);
-                push_stale_tree(out_dir, &canonical_target, &mut stale);
-                let legacy_out = build_dir.join("output");
-                if let Ok(canon) = legacy_out.canonicalize()
-                    && canon.starts_with(&canonical_target)
-                {
-                    stale.push(canon);
-                }
-            }
+            push_stale_out_dir_artifacts(out_dir, &canonical_target, &mut stale);
         } else {
-            cache.entries.insert(
-                out_key,
-                VerifiedArtifactEntry {
-                    inputs: cur_files,
-                    mtime_nanos: cur_mtime,
-                    outputs: BTreeMap::new(),
+            cache.out_dirs.insert(
+                out_dir.clone(),
+                VerifiedOutDirEntry {
+                    files: cur_files,
+                    invoked_stamp: cur_stamp,
                 },
             );
             cache_updated = true;
@@ -5093,6 +5349,433 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             assert_eq!(
                 crate::format_error_chain(&rerun),
                 "cannot resolve rerun-if-changed input assets/schema.json: missing asset"
+            );
+        }
+    }
+
+    mod out_dir_validation {
+        #![expect(
+            clippy::expect_used,
+            reason = "test fixture paths and git setup are deterministic"
+        )]
+        use super::super::{
+            BTreeMap, BuildScriptMarker, BuildScriptStamp, CoverageError, PreOutDirState,
+            VerifiedArtifactCache, VerifiedArtifactEntry, collect_existing_build_out_dirs,
+            file_mtime_nanos, hash_dir_files, out_dir_producer_reran,
+            snapshot_cached_out_dir_state, validate_local_artifacts,
+        };
+        use crate::checkout::Checkout;
+        use serde_json::{Value, json};
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        fn git(root: &Path, args: &[&str]) {
+            let status = Command::new("git")
+                .current_dir(root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        fn build_fixture() -> (
+            tempfile::TempDir,
+            Checkout,
+            PathBuf,
+            PathBuf,
+            PathBuf,
+            PathBuf,
+            Vec<Value>,
+        ) {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            fs::create_dir_all(root.join("src")).expect("src");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("Cargo.toml");
+            fs::write(root.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").expect("lib.rs");
+            fs::write(root.join(".gitignore"), "/target/\n").expect(".gitignore");
+            git(root, &["init", "-q"]);
+            git(root, &["config", "user.email", "test@example.com"]);
+            git(root, &["config", "user.name", "Test"]);
+            git(root, &["add", "."]);
+            git(root, &["commit", "-q", "-m", "init"]);
+
+            let target = root.join("target");
+            let deps_dir = target.join("debug/deps");
+            fs::create_dir_all(&deps_dir).expect("deps_dir");
+            let rlib = deps_dir.join("libdemo-0123456789abcdef.rlib");
+            let depfile = deps_dir.join("demo-0123456789abcdef.d");
+            fs::write(&rlib, b"rlib").expect("rlib");
+            let canon_rlib = rlib.canonicalize().expect("canon rlib");
+            let canon_lib_rs = root.join("src/lib.rs").canonicalize().expect("canon lib");
+            let canon_depfile = deps_dir
+                .canonicalize()
+                .expect("canon deps")
+                .join("demo-0123456789abcdef.d");
+            fs::write(
+                &depfile,
+                format!("{}: {}\n", canon_depfile.display(), canon_lib_rs.display()),
+            )
+            .expect("depfile");
+            let build_dir = target.join("debug/build/demo-1234");
+            let out_dir = build_dir.join("out");
+            fs::create_dir_all(&out_dir).expect("out_dir");
+            let build_output = build_dir.join("output");
+            fs::write(&build_output, "").expect("build output");
+            let generated = out_dir.join("generated.rs");
+            fs::write(&generated, "const X: u8 = 1;\n").expect("generated");
+
+            let canon_out = out_dir.canonicalize().expect("canon out");
+            let canon_gen = generated.canonicalize().expect("canon gen");
+            let manifest = root.join("Cargo.toml").canonicalize().expect("manifest");
+            let checkout = Checkout::capture(root, &target, &[]).expect("checkout");
+            let records = vec![
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "path+file:///demo#0.1.0",
+                    "manifest_path": manifest.to_string_lossy(),
+                    "target": {"kind": ["lib"], "name": "demo"},
+                    "filenames": [canon_rlib.to_string_lossy()],
+                    "fresh": false,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "path+file:///demo#0.1.0",
+                    "out_dir": canon_out.to_string_lossy(),
+                }),
+            ];
+            (
+                temp, checkout, target, build_dir, canon_out, canon_gen, records,
+            )
+        }
+
+        #[test]
+        fn producer_rerun_rejects_missing_unchanged_and_marker_fallback_timestamps() {
+            let run_stamp = |mtime_nanos| BuildScriptStamp {
+                marker: Some(BuildScriptMarker::RunInvokedTimestamp),
+                mtime_nanos,
+            };
+            let output_stamp = |mtime_nanos| BuildScriptStamp {
+                marker: Some(BuildScriptMarker::Output),
+                mtime_nanos,
+            };
+            let legacy_stamp = |mtime_nanos| BuildScriptStamp {
+                marker: None,
+                mtime_nanos,
+            };
+            assert!(!out_dir_producer_reran(None, None));
+            assert!(!out_dir_producer_reran(Some(run_stamp(10)), None));
+            assert!(!out_dir_producer_reran(
+                Some(run_stamp(10)),
+                Some(run_stamp(10))
+            ));
+            assert!(out_dir_producer_reran(
+                Some(run_stamp(10)),
+                Some(run_stamp(20))
+            ));
+            assert!(out_dir_producer_reran(None, Some(run_stamp(10))));
+            // Switching from invoked.timestamp to fallback output never counts as a rerun.
+            assert!(!out_dir_producer_reran(
+                Some(run_stamp(20)),
+                Some(output_stamp(10))
+            ));
+            assert!(!out_dir_producer_reran(
+                Some(legacy_stamp(10)),
+                Some(output_stamp(20))
+            ));
+        }
+
+        #[test]
+        fn detects_tampering_without_invoked_timestamp_sentinel() {
+            let (temp, checkout, target, build_dir, canon_out, canon_gen, records) =
+                build_fixture();
+            let root = temp.path();
+
+            // Initial non-fresh build stamps OUT_DIR into typed `out_dirs` with Some(stamp).
+            let (dirs, stale) =
+                validate_local_artifacts(&checkout, &target, &records, &BTreeMap::new())
+                    .expect("initial validate");
+            assert_eq!(dirs, vec![canon_out.clone()]);
+            assert_eq!(stale, Vec::<PathBuf>::new());
+
+            // Untouched rerun passes cleanly with matching stamp.
+            let pre_clean = snapshot_cached_out_dir_state(root, &target).expect("pre clean");
+            let snapshot = pre_clean.get(&canon_out).expect("cached out_dir state");
+            assert_eq!(
+                snapshot.invoked_stamp.and_then(|stamp| stamp.marker),
+                Some(BuildScriptMarker::Output)
+            );
+            assert!(!snapshot.tampered_before_build);
+            let (_, stale_clean) =
+                validate_local_artifacts(&checkout, &target, &records, &pre_clean)
+                    .expect("clean validate");
+            assert_eq!(stale_clean, Vec::<PathBuf>::new());
+
+            // Tampering OUT_DIR while stamp stays unchanged marks OUT_DIR stale and evicts cache.
+            fs::write(&canon_gen, "const X: u8 = 2;\n").expect("tamper");
+            let mut mid_build_pre = BTreeMap::new();
+            mid_build_pre.insert(
+                canon_out.clone(),
+                PreOutDirState {
+                    invoked_stamp: snapshot.invoked_stamp,
+                    tampered_before_build: false,
+                },
+            );
+            let (_, stale_tampered) =
+                validate_local_artifacts(&checkout, &target, &records, &mid_build_pre)
+                    .expect("tampered validate");
+            assert!(
+                stale_tampered.contains(&canon_gen),
+                "tampered OUT_DIR file must be marked stale: {stale_tampered:?}"
+            );
+            let cache_raw =
+                fs::read_to_string(target.join(".rti-verified-artifacts.json")).expect("cache");
+            let cache: VerifiedArtifactCache = serde_json::from_str(&cache_raw).expect("parse");
+            assert!(!cache.out_dirs.contains_key(&canon_out));
+
+            // Deleting invoked.timestamp so lookup falls back to older `output` must NOT look like a rerun.
+            let run_dir = build_dir.join("run");
+            fs::create_dir_all(&run_dir).expect("run_dir");
+            let invoked = run_dir.join("invoked.timestamp");
+            fs::write(&invoked, "1").expect("invoked.timestamp");
+            let (_, stale_with_invoked) =
+                validate_local_artifacts(&checkout, &target, &records, &BTreeMap::new())
+                    .expect("stamp invoked");
+            assert_eq!(stale_with_invoked, Vec::<PathBuf>::new());
+            let pre_invoked = snapshot_cached_out_dir_state(root, &target).expect("pre invoked");
+            assert_eq!(
+                pre_invoked
+                    .get(&canon_out)
+                    .and_then(|entry| entry.invoked_stamp)
+                    .and_then(|stamp| stamp.marker),
+                Some(BuildScriptMarker::RunInvokedTimestamp)
+            );
+            fs::remove_file(&invoked).expect("remove invoked.timestamp");
+            fs::write(&canon_gen, "const X: u8 = 3;\n").expect("tamper during fallback");
+            let (_, stale_fallback) =
+                validate_local_artifacts(&checkout, &target, &records, &pre_invoked)
+                    .expect("fallback validate");
+            assert!(
+                stale_fallback.contains(&canon_gen),
+                "deleting invoked.timestamp and tampering OUT_DIR must not masquerade as rerun: {stale_fallback:?}"
+            );
+
+            // Re-stamp and remove build output marker before snapshot: pre-build snapshot reports None + tampered.
+            let (_, stale_restamp) =
+                validate_local_artifacts(&checkout, &target, &records, &BTreeMap::new())
+                    .expect("restamp");
+            assert_eq!(stale_restamp, Vec::<PathBuf>::new());
+            fs::remove_file(build_dir.join("output")).expect("remove output");
+            let pre_missing = snapshot_cached_out_dir_state(root, &target).expect("pre missing");
+            let missing_snapshot = pre_missing.get(&canon_out).expect("missing snapshot");
+            assert_eq!(missing_snapshot.invoked_stamp, None);
+            assert!(missing_snapshot.tampered_before_build);
+        }
+
+        #[test]
+        fn migrates_legacy_out_dir_cache_entry_and_detects_tampering() {
+            let (temp, checkout, target, build_dir, canon_out, canon_gen, records) =
+                build_fixture();
+            let root = temp.path();
+
+            // Write a legacy pre-upgrade cache storing `out_dir:<path>` inside `entries`.
+            let original_files = hash_dir_files(root, &canon_out).expect("original files");
+            let mtime_nanos = file_mtime_nanos(&build_dir.join("output")).expect("output mtime");
+            let mut legacy_entries = BTreeMap::new();
+            legacy_entries.insert(
+                format!("out_dir:{}", canon_out.display()),
+                VerifiedArtifactEntry {
+                    inputs: original_files,
+                    mtime_nanos,
+                    outputs: BTreeMap::new(),
+                },
+            );
+            let legacy_cache = VerifiedArtifactCache {
+                entries: legacy_entries,
+                out_dirs: BTreeMap::new(),
+            };
+            fs::write(
+                target.join(".rti-verified-artifacts.json"),
+                serde_json::to_vec(&legacy_cache).expect("encode legacy cache"),
+            )
+            .expect("write legacy cache");
+
+            // Tamper the generated file before the upgraded binary runs.
+            fs::write(&canon_gen, "const X: u8 = 99;\n").expect("tamper legacy out_dir");
+            let pre_legacy = snapshot_cached_out_dir_state(root, &target).expect("pre legacy");
+            assert!(
+                pre_legacy
+                    .get(&canon_out)
+                    .expect("migrated out_dir state")
+                    .tampered_before_build
+            );
+            let (_, stale) = validate_local_artifacts(&checkout, &target, &records, &pre_legacy)
+                .expect("validate upgraded cache");
+            assert!(
+                stale.contains(&canon_gen),
+                "tampered OUT_DIR under legacy cache must be flagged stale: {stale:?}"
+            );
+            let persisted: VerifiedArtifactCache = serde_json::from_str(
+                &fs::read_to_string(target.join(".rti-verified-artifacts.json")).expect("read"),
+            )
+            .expect("parse");
+            assert!(
+                persisted
+                    .entries
+                    .keys()
+                    .all(|key| !key.starts_with("out_dir:")),
+                "legacy out_dir keys must be pruned from entries"
+            );
+        }
+
+        #[test]
+        fn evicts_legacy_invoked_timestamp_and_propagates_discovery_errors() {
+            let (temp, checkout, target, build_dir, canon_out, canon_gen, records) =
+                build_fixture();
+            let root = temp.path();
+
+            // Place a legacy `<build_dir>/invoked.timestamp` marker alongside `output`.
+            let legacy_invoked = build_dir.join("invoked.timestamp");
+            fs::write(&legacy_invoked, b"ts").expect("write invoked.timestamp");
+            let canon_invoked = legacy_invoked.canonicalize().expect("canon invoked");
+
+            // Unattested pre-existing OUT_DIR must evict both generated files and `invoked.timestamp`.
+            let pre_state = snapshot_cached_out_dir_state(root, &target).expect("pre snapshot");
+            assert!(
+                pre_state
+                    .get(&canon_out)
+                    .expect("unattested out_dir")
+                    .tampered_before_build
+            );
+            let (_, stale) = validate_local_artifacts(&checkout, &target, &records, &pre_state)
+                .expect("validate unattested");
+            assert!(stale.contains(&canon_gen));
+            assert!(
+                stale.contains(&canon_invoked),
+                "legacy invoked.timestamp must be evicted: {stale:?}"
+            );
+
+            // After evicting all queued stale files, the retry snapshot must not re-flag the emptied OUT_DIR.
+            for path in stale {
+                fs::remove_file(path).expect("remove evicted stale artifact");
+            }
+            let retry_state = snapshot_cached_out_dir_state(root, &target).expect("retry snapshot");
+            assert!(
+                retry_state
+                    .get(&canon_out)
+                    .is_none_or(|state| !state.tampered_before_build),
+                "emptied OUT_DIR must not be flagged tampered before retry rebuild"
+            );
+
+            // Missing target directory is allowed and returns no discovered OUT_DIRs.
+            assert_eq!(
+                collect_existing_build_out_dirs(&root.join("nonexistent-target"))
+                    .expect("missing target returns empty"),
+                Vec::<PathBuf>::new()
+            );
+
+            // Unexpected discovery I/O failures must propagate instead of failing open.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                let build_root = target.join("debug/build");
+                let saved = fs::metadata(&build_root)
+                    .expect("build root metadata")
+                    .permissions();
+                fs::set_permissions(&build_root, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000");
+                let err = collect_existing_build_out_dirs(&target);
+                fs::set_permissions(&build_root, saved).expect("restore permissions");
+                assert!(
+                    matches!(err, Err(CoverageError::Io(_))),
+                    "unreadable build directory must fail closed, got {err:?}"
+                );
+
+                // An unreadable, markerless, uncached `out/` directory must also fail closed
+                // instead of looking empty inside `snapshot_cached_out_dir_state`.
+                let saved_out = fs::metadata(&canon_out)
+                    .expect("out dir metadata")
+                    .permissions();
+                fs::set_permissions(&canon_out, fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 out");
+                let out_err = snapshot_cached_out_dir_state(root, &target).err();
+                fs::set_permissions(&canon_out, saved_out).expect("restore out permissions");
+                assert!(
+                    matches!(out_err, Some(CoverageError::Io(_))),
+                    "unreadable out directory must fail closed, got {out_err:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn invalidates_preexisting_unattested_and_corrupt_out_dir_caches() {
+            let (temp, checkout, target, _build_dir, canon_out, canon_gen, records) =
+                build_fixture();
+            let root = temp.path();
+
+            // Simulate a mixed-version overwrite: cache exists without `canon_out` while `canon_out`
+            // already exists on disk with tampered contents and a non-fresh build script preserves it.
+            fs::write(
+                target.join(".rti-verified-artifacts.json"),
+                serde_json::to_vec(&VerifiedArtifactCache::default()).expect("empty cache"),
+            )
+            .expect("write cache");
+            fs::write(&canon_gen, "const X: u8 = 77;\n").expect("tamper unattested out_dir");
+            let pre_unattested =
+                snapshot_cached_out_dir_state(root, &target).expect("pre unattested");
+            assert!(
+                pre_unattested
+                    .get(&canon_out)
+                    .expect("existing out_dir must be detected")
+                    .tampered_before_build
+            );
+            let (_, stale_unattested) =
+                validate_local_artifacts(&checkout, &target, &records, &pre_unattested)
+                    .expect("validate unattested");
+            assert!(
+                stale_unattested.contains(&canon_gen),
+                "unattested pre-existing OUT_DIR must be invalidated: {stale_unattested:?}"
+            );
+
+            // Corrupt JSON cache must also force invalidation instead of stamping tampered files.
+            fs::write(
+                target.join(".rti-verified-artifacts.json"),
+                "{not valid json",
+            )
+            .expect("write corrupt cache");
+            let (_, stale_corrupt) =
+                validate_local_artifacts(&checkout, &target, &records, &BTreeMap::new())
+                    .expect("validate corrupt");
+            assert!(
+                stale_corrupt.contains(&canon_gen),
+                "corrupt cache must invalidate OUT_DIR: {stale_corrupt:?}"
+            );
+
+            // Modern two-level Cargo layout `build/<pkg>/<hash>/out` must also be detected.
+            let nested_out = target.join("debug/build/demo/0123456789abcdef/out");
+            fs::create_dir_all(&nested_out).expect("nested out");
+            fs::write(nested_out.join("nested.rs"), "const Y: u8 = 1;\n").expect("nested.rs");
+            let canon_nested = nested_out.canonicalize().expect("canon nested");
+            fs::write(
+                target.join(".rti-verified-artifacts.json"),
+                serde_json::to_vec(&VerifiedArtifactCache::default()).expect("empty cache"),
+            )
+            .expect("reset cache");
+            let pre_nested = snapshot_cached_out_dir_state(root, &target).expect("pre nested");
+            assert!(
+                pre_nested
+                    .get(&canon_nested)
+                    .expect("two-level build/<pkg>/<hash>/out must be discovered")
+                    .tampered_before_build
             );
         }
     }
