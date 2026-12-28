@@ -26,7 +26,7 @@ use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command
 use crate::contains_edit;
 use crate::coverage::{self, TargetItem};
 use crate::discovery::DiscoveryError;
-use crate::execution::Observation;
+use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, SelectionError, Target};
@@ -55,7 +55,8 @@ fn adapter<T>(result: Result<T, String>) -> Result<T> {
 }
 
 /// Evaluate one serial campaign against a captured checkout.
-type Evaluate = fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>) -> Result<()>;
+type Evaluate =
+    fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>) -> Result<(), ExecutionError>;
 
 /// The three external verification operations used by a foreground run.
 #[derive(Clone, Copy, Debug)]
@@ -1666,7 +1667,13 @@ fn run_mutations(
         &selected,
         &mut observations,
     );
-    results(plan, observations, &sources, completion, report)
+    results(
+        plan,
+        observations,
+        &sources,
+        completion.map_err(Into::into),
+        report,
+    )
 }
 
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
@@ -1806,13 +1813,15 @@ mod tests {
             reason = "test assertions inspect named keys on report objects"
         )]
         use super::super::{Options, Request, Verification, verify_with_options};
+        use crate::execution::ExecutionError;
+        use std::io;
 
         #[test]
         fn tags_all_functions_and_diff_and_function_requests() {
             let tools = Verification {
                 inventory: |_| Ok(Vec::new()),
                 foundation: |_, _| Ok(Vec::new()),
-                evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unused")),
+                evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
             };
             let all_rep = verify_with_options(
                 Request::AllFunctions,
@@ -2119,10 +2128,12 @@ mod proptests {
                 coverage in any::<bool>(),
                 mutate in any::<bool>(),
             ) {
+                use crate::execution::ExecutionError;
+                use std::io;
                 let tools = Verification {
                     inventory: |_| Ok(Vec::new()),
                     foundation: |_, _| Ok(Vec::new()),
-                    evaluate: |_, _, _, _, _| Err(anyhow::anyhow!("unused")),
+                    evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
                 };
                 let opts = Options {
                     coverage,

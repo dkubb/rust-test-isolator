@@ -1,8 +1,7 @@
 //! Attribute compiler type errors to the precise expression introduced by a mutation.
 
-use super::Challenge;
 use super::harness::PackageId;
-use anyhow::{Context as _, Result};
+use super::{Challenge, ExecutionError};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -59,14 +58,14 @@ pub(super) fn type_rejection(
     root: &Path,
     item: &Challenge,
     records: &[Value],
-    selected_package: impl FnOnce() -> Result<PackageId>,
-) -> Result<Option<Value>> {
+    selected_package: impl FnOnce() -> Result<PackageId, ExecutionError>,
+) -> Result<Option<Value>, ExecutionError> {
     let candidate = &item.candidate;
     let file = root.join(&candidate.file);
     let end = candidate
         .start
         .checked_add(candidate.replacement.len())
-        .context("mutation end exceeds address space")?;
+        .ok_or(ExecutionError::MutationEndOverflow)?;
     let mut evidence = Vec::new();
     let mut owner = None;
     for record in records {
@@ -172,7 +171,7 @@ mod test_support {
     use crate::mutation::{MutantId, MutationCampaign};
     use crate::workspace::{SourcePath, TargetKind};
     use core::slice;
-    use std::fs;
+    use std::{fs, io};
 
     /// Only well-formed error records can support structural rejection.
     #[expect(
@@ -208,7 +207,9 @@ mod test_support {
             .get_mut("package_id")
             .expect("fixture package") = Value::Null;
         let result = type_rejection(root, item, &[missing_owner], || {
-            anyhow::bail!("invalid diagnostic reached package selection")
+            Err(super::ExecutionError::Io(io::Error::other(
+                "invalid diagnostic reached package selection",
+            )))
         });
         assert!(matches!(result, Ok(None)));
     }
