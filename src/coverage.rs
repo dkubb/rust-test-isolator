@@ -15,9 +15,9 @@
 
 extern crate alloc;
 
-use crate::artifacts::{self, validate_cached_targets};
+use crate::artifacts::{self, ArtifactsError, validate_cached_targets};
 use crate::checkout::{
-    Checkout, TimedOutput, TimeoutBudget, hash_file, hash_files, run_bounded,
+    Checkout, CheckoutError, TimedOutput, TimeoutBudget, hash_file, hash_files, run_bounded,
     validate_checkout_file, validate_checkout_symlink, validate_rustc_inputs_with_out_dirs,
 };
 use crate::execution::{has_result, result_body};
@@ -25,20 +25,397 @@ use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
 use crate::workspace::TargetKind;
 use crate::{FunctionSpan, Journal};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
-use anyhow::{Context as _, Result, ensure};
+use alloc::string::FromUtf8Error;
+use core::fmt;
 use core::iter::repeat_with;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::env;
+use std::env::{self, JoinPathsError};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 use std::time::UNIX_EPOCH;
+
+/// Role of a compiled test binary expected in the coverage binary map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared across crate-internal coverage error handling without exposing publicly"
+)]
+pub(crate) enum BinaryRole {
+    /// Compiled test binary executed in aggregate mode.
+    CompiledTest,
+    /// Instrumented binary executed by a coverage client worker.
+    CoverageClient,
+    /// Built external `[[test]]` binary.
+    ExternalTest,
+    /// Primary instrumented binary passed to `llvm-cov export`.
+    LlvmCovExport,
+    /// Built production target test binary.
+    ProductionTest,
+}
+
+impl fmt::Display for BinaryRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match *self {
+            Self::CompiledTest => "compiled test binary",
+            Self::CoverageClient => "instrumented binary for coverage client",
+            Self::ExternalTest => "built external test binary",
+            Self::LlvmCovExport => "instrumented binary for llvm-cov export",
+            Self::ProductionTest => "built production test binary",
+        })
+    }
+}
+
+/// Kind of `cargo test --no-run` build that failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared across crate-internal coverage error handling without exposing publicly"
+)]
+pub(crate) enum TestBuildKind {
+    /// Coverage-instrumented build using a nightly LLVM toolchain.
+    Instrumented,
+    /// Coverage-instrumented build whose nightly toolchain is older than workspace MSRV.
+    InstrumentedMsrvMismatch(String),
+    /// Plain aggregate test build without coverage instrumentation.
+    Plain,
+}
+
+impl TestBuildKind {
+    /// Human-readable phase label for diagnostics.
+    const fn label(&self) -> &'static str {
+        match *self {
+            Self::Instrumented | Self::InstrumentedMsrvMismatch(_) => "instrumented build",
+            Self::Plain => "test build",
+        }
+    }
+
+    /// Render the optional MSRV hint for instrumented builds.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow toolchain string without triggering clippy::ref_patterns"
+    )]
+    fn msrv_hint(&self) -> String {
+        match self {
+            Self::InstrumentedMsrvMismatch(toolchain) => format!(
+                " (coverage toolchain `{toolchain}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)"
+            ),
+            Self::Instrumented | Self::Plain => String::new(),
+        }
+    }
+}
+
+/// Failure building, listing, executing, or attributing isolated coverage or aggregate test runs.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared across crate-internal coverage error handling without exposing publicly"
+)]
+pub(crate) enum CoverageError {
+    /// Cargo emitted more than one matching test binary for the selected target.
+    #[error("ambiguous test artifact for {target}")]
+    AmbiguousTestArtifact {
+        /// Cargo target name.
+        target: String,
+    },
+    /// Multiple public owners shared the same canonical test prefix.
+    #[error("ambiguous test prefix `{canonical}` shared by multiple public owners")]
+    AmbiguousTestPrefix {
+        /// Colliding canonical test module prefix.
+        canonical: String,
+    },
+    /// Cargo target resolution or cached artifact validation failed.
+    #[error(transparent)]
+    Artifacts(#[from] ArtifactsError),
+    /// Checkout supervision or input attestation failed.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Worker thread measuring isolated client coverage panicked.
+    #[error("coverage worker panicked")]
+    CoverageWorkerPanicked,
+    /// Test binary reported the same test name more than once in `--list`.
+    #[error("duplicate test name in listing for {target}: {name}")]
+    DuplicateTestName {
+        /// Duplicated test name.
+        name: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// `rustc --print sysroot` returned an empty path.
+    #[error("rustc returned an empty sysroot")]
+    EmptySysroot,
+    /// `rustc --print target-libdir` returned an empty path.
+    #[error("rustc returned an empty target-libdir")]
+    EmptyTargetLibdir,
+    /// Reading filesystem metadata for a cached artifact or timestamp failed.
+    #[error("reading metadata for {}", path.display())]
+    FileMetadata {
+        /// Path inspected.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Reading modification timestamp from filesystem metadata failed.
+    #[error("reading mtime for {}", path.display())]
+    FileMtime {
+        /// Path inspected.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// UTF-8 decoding failed for an owned command output buffer.
+    #[error(transparent)]
+    FromUtf8(#[from] FromUtf8Error),
+    /// Filesystem or subprocess I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Joining dynamic-library search paths failed.
+    #[error(transparent)]
+    JoinPaths(#[from] JoinPathsError),
+    /// JSON serialization or deserialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// `llvm-cov export` exited with a non-zero status.
+    #[error("llvm-cov export failed for {}: {diagnostic}", file.display())]
+    LlvmCovExportFailed {
+        /// Captured `llvm-cov` output.
+        diagnostic: String,
+        /// Source file exported.
+        file: PathBuf,
+    },
+    /// `llvm-profdata merge` exited with a non-zero status.
+    #[error("llvm-profdata merge failed: {diagnostic}")]
+    LlvmProfdataMergeFailed {
+        /// Captured `llvm-profdata` output.
+        diagnostic: String,
+    },
+    /// Test listing emitted a name that is not a valid `::`-separated Rust path.
+    #[error("malformed test name in listing for {target}: {name}")]
+    MalformedTestName {
+        /// Malformed test name.
+        name: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Cargo compiler-artifact `manifest_path` had no parent directory.
+    #[error("manifest_path has no parent")]
+    ManifestHasNoParent,
+    /// Cargo compiler-artifact record lacked a `manifest_path` string.
+    #[error("missing artifact manifest_path")]
+    MissingArtifactManifestPath,
+    /// Expected compiled test binary was absent from the built binary map.
+    #[error("missing {role}")]
+    MissingBuiltBinary {
+        /// Closed role of the missing binary.
+        role: BinaryRole,
+    },
+    /// Expected cached client coverage metrics were absent after worker completion.
+    #[error(
+        "missing cached {} client coverage metrics",
+        if *public { "public" } else { "private" }
+    )]
+    MissingCachedClientMetrics {
+        /// Whether the missing client entry belonged to a public function.
+        public: bool,
+    },
+    /// `llvm-profdata` or `llvm-cov` was missing from the configured nightly toolchain.
+    #[error(
+        "missing llvm-tools-preview in {} (install with `rustup component add llvm-tools-preview --toolchain {toolchain}`)",
+        bin_dir.display()
+    )]
+    MissingLlvmTools {
+        /// Toolchain `bin` directory searched.
+        bin_dir: PathBuf,
+        /// Configured nightly toolchain name.
+        toolchain: String,
+    },
+    /// `rustc -vV` output omitted its `host:` line.
+    #[error("rustc -vV omitted host triple")]
+    MissingRustcHostTriple,
+    /// Cargo build emitted no matching test binary for the selected target.
+    #[error("Cargo did not emit test binary for {target}")]
+    MissingTestBinary {
+        /// Cargo target name.
+        target: String,
+    },
+    /// Single test name exceeded the per-subprocess argument byte budget.
+    #[error("test name exceeds single-argument batch budget ({bytes} > {max_bytes}): {name}")]
+    OversizedTestName {
+        /// Byte size of the argument plus NUL terminator.
+        bytes: usize,
+        /// Configured batch budget in bytes.
+        max_bytes: usize,
+        /// Oversized test name.
+        name: String,
+    },
+    /// Proc-macro span collapse mapped a function's coverage regions to a single line outside its span.
+    #[error(
+        "proc-macro span collapse prevented line/branch coverage attribution for {identity} in {}:{start_line}-{end_line} (LLVM mapped `{symbol}` to collapsed line {collapsed_line}; upgrade the proc-macro crate such as verin to preserve token spans)",
+        file.display()
+    )]
+    ProcMacroSpanCollapse {
+        /// Line number to which LLVM collapsed the function regions.
+        collapsed_line: usize,
+        /// Inclusive end line of the function span.
+        end_line: usize,
+        /// Workspace-relative source file.
+        file: PathBuf,
+        /// Qualified function identity.
+        identity: String,
+        /// Inclusive start line of the function span.
+        start_line: usize,
+        /// Mangled or demangled LLVM symbol name.
+        symbol: String,
+    },
+    /// Canonicalizing a `cargo:rerun-if-changed` input path failed.
+    #[error("cannot resolve rerun-if-changed input {}", path.display())]
+    RerunInputResolve {
+        /// Declared rerun-if-changed path.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// `rustc --print target-libdir --print sysroot` exited non-zero.
+    #[error("rustc could not report test library directories: {diagnostic}")]
+    RustcLibraryDirsFailed {
+        /// Captured `rustc` output.
+        diagnostic: String,
+    },
+    /// `rustc --print sysroot` failed for the coverage toolchain.
+    #[error("rustc --print sysroot failed for coverage toolchain: {diagnostic}")]
+    RustcSysrootFailed {
+        /// Captured `rustc` output.
+        diagnostic: String,
+    },
+    /// `rustc -vV` failed for the coverage toolchain.
+    #[error("rustc -vV failed for coverage toolchain: {diagnostic}")]
+    RustcVersionFailed {
+        /// Captured `rustc` output.
+        diagnostic: String,
+    },
+    /// Retrying after evicting stale cached local artifacts still left stale artifacts behind.
+    #[error("cached local Cargo artifact could not be refreshed for {package}/{target}")]
+    StaleArtifactRefreshFailed {
+        /// Cargo package name.
+        package: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Executing exact tests against an instrumented binary exited non-zero.
+    #[error("coverage test execution failed ({tests:?}): {diagnostic}")]
+    SuiteExecutionFailed {
+        /// Captured test output.
+        diagnostic: String,
+        /// Executed test names.
+        tests: Vec<String>,
+    },
+    /// Executing exact tests against an instrumented binary timed out.
+    #[error("coverage test execution timed out after {secs}s ({tests:?}): {diagnostic}")]
+    SuiteExecutionTimedOut {
+        /// Captured partial test output.
+        diagnostic: String,
+        /// Idle timeout duration in seconds.
+        secs: u64,
+        /// Executed test names.
+        tests: Vec<String>,
+    },
+    /// `cargo test --no-run` failed for the selected target.
+    #[error(
+        "{} failed for {package}/{target}{}: {detail}",
+        kind.label(),
+        kind.msrv_hint()
+    )]
+    TestBuildFailed {
+        /// Filtered compiler diagnostic output.
+        detail: String,
+        /// Closed build mode and optional instrumented MSRV metadata.
+        kind: TestBuildKind,
+        /// Cargo package name.
+        package: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Test binary `--list --format terse` exited non-zero.
+    #[error("test listing failed for {target}: {diagnostic}")]
+    TestListingFailed {
+        /// Captured test binary output.
+        diagnostic: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Empty-filter test listing sentinel exited non-zero.
+    #[error("test listing sentinel failed for {target}: {diagnostic}")]
+    TestListingSentinelFailed {
+        /// Captured test binary output.
+        diagnostic: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Empty-filter test listing sentinel timed out.
+    #[error("test listing sentinel timed out after {secs}s for {target}: {diagnostic}")]
+    TestListingSentinelTimedOut {
+        /// Captured partial output.
+        diagnostic: String,
+        /// Idle timeout duration in seconds.
+        secs: u64,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Test binary `--list --format terse` timed out.
+    #[error("test listing timed out after {secs}s for {target}: {diagnostic}")]
+    TestListingTimedOut {
+        /// Captured partial output.
+        diagnostic: String,
+        /// Idle timeout duration in seconds.
+        secs: u64,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Test listing emitted a kind other than `test` or `benchmark`.
+    #[error("unexpected test listing kind `{kind}` for {target}: {row}")]
+    UnexpectedListingKind {
+        /// Observed listing kind.
+        kind: String,
+        /// Full listing line.
+        row: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Test binary wrote unexpected bytes to stdout during the empty-filter sentinel probe.
+    #[error("test binary emitted unexpected stdout during startup for {target}: {stdout}")]
+    UnexpectedStartupStdout {
+        /// Observed stdout text.
+        stdout: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// Test listing row lacked its `: <kind>` delimiter.
+    #[error("unrecognized test listing row for {target}: {row}")]
+    UnrecognizedListingRow {
+        /// Full listing line.
+        row: String,
+        /// Cargo target name.
+        target: String,
+    },
+    /// An unselected sibling module failed to index, preventing uniqueness proof for `canonical`.
+    #[error(
+        "cannot verify uniqueness of test prefix `{canonical}` because an unselected module failed to index"
+    )]
+    UnverifiablePrefixUniqueness {
+        /// Canonical test module prefix.
+        canonical: String,
+    },
+}
 
 /// Default nightly toolchain providing LLVM branch coverage instrumentation.
 const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
@@ -231,7 +608,7 @@ fn diagnostic(output: &Output) -> String {
 }
 
 /// Locate `llvm-profdata` and `llvm-cov` in the configured nightly toolchain.
-fn resolve_llvm_tools(root: &Path) -> Result<LlvmTools> {
+fn resolve_llvm_tools(root: &Path) -> Result<LlvmTools, CoverageError> {
     let toolchain = env::var_os("RTI_COVERAGE_TOOLCHAIN")
         .unwrap_or_else(|| OsString::from(DEFAULT_COVERAGE_TOOLCHAIN));
     let sysroot_out = Command::new("rustc")
@@ -239,11 +616,11 @@ fn resolve_llvm_tools(root: &Path) -> Result<LlvmTools> {
         .env("RUSTUP_TOOLCHAIN", &toolchain)
         .args(["--print", "sysroot"])
         .output()?;
-    ensure!(
-        sysroot_out.status.success(),
-        "rustc --print sysroot failed for coverage toolchain: {}",
-        diagnostic(&sysroot_out)
-    );
+    if !sysroot_out.status.success() {
+        return Err(CoverageError::RustcSysrootFailed {
+            diagnostic: diagnostic(&sysroot_out),
+        });
+    }
     let sysroot_raw = String::from_utf8(sysroot_out.stdout)?;
     let sysroot = sysroot_raw.trim();
 
@@ -252,29 +629,29 @@ fn resolve_llvm_tools(root: &Path) -> Result<LlvmTools> {
         .env("RUSTUP_TOOLCHAIN", &toolchain)
         .arg("-vV")
         .output()?;
-    ensure!(
-        version_out.status.success(),
-        "rustc -vV failed for coverage toolchain: {}",
-        diagnostic(&version_out)
-    );
+    if !version_out.status.success() {
+        return Err(CoverageError::RustcVersionFailed {
+            diagnostic: diagnostic(&version_out),
+        });
+    }
     let version_text = String::from_utf8(version_out.stdout)?;
     let host = version_text
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(str::trim)
-        .context("rustc -vV omitted host triple")?;
+        .ok_or(CoverageError::MissingRustcHostTriple)?;
     let bin_dir = Path::new(sysroot)
         .join("lib/rustlib")
         .join(host)
         .join("bin");
     let profdata = bin_dir.join("llvm-profdata");
     let cov = bin_dir.join("llvm-cov");
-    ensure!(
-        profdata.is_file() && cov.is_file(),
-        "missing llvm-tools-preview in {} (install with `rustup component add llvm-tools-preview --toolchain {}`)",
-        bin_dir.display(),
-        toolchain.to_string_lossy()
-    );
+    if !(profdata.is_file() && cov.is_file()) {
+        return Err(CoverageError::MissingLlvmTools {
+            bin_dir,
+            toolchain: toolchain.to_string_lossy().into_owned(),
+        });
+    }
     Ok(LlvmTools {
         cov,
         profdata,
@@ -617,11 +994,17 @@ struct VerifiedArtifactCache {
 }
 
 /// Read the modification timestamp (nanoseconds since UNIX epoch) of `path`.
-fn file_mtime_nanos(path: &Path) -> Result<u128> {
+fn file_mtime_nanos(path: &Path) -> Result<u128, CoverageError> {
     let modified = fs::metadata(path)
-        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .map_err(|source| CoverageError::FileMetadata {
+            path: path.to_path_buf(),
+            source,
+        })?
         .modified()
-        .with_context(|| format!("reading mtime for {}", path.display()))?;
+        .map_err(|source| CoverageError::FileMtime {
+            path: path.to_path_buf(),
+            source,
+        })?;
     Ok(modified
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -657,7 +1040,7 @@ struct PreOutDirState {
 fn snapshot_cached_out_dir_state(
     root: &Path,
     effective_target: &Path,
-) -> Result<BTreeMap<PathBuf, PreOutDirState>> {
+) -> Result<BTreeMap<PathBuf, PreOutDirState>, CoverageError> {
     let cache_path = effective_target.join(".rti-verified-artifacts.json");
     let cache: VerifiedArtifactCache = fs::read_to_string(&cache_path)
         .ok()
@@ -687,7 +1070,7 @@ fn snapshot_cached_out_dir_state(
 }
 
 /// Hash every regular file inside `dir` keyed by its path relative to `dir` using one batched Git call.
-fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>> {
+fn hash_dir_files(root: &Path, dir: &Path) -> Result<BTreeMap<String, String>, CoverageError> {
     let mut files = Vec::new();
     let mut rels = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -778,7 +1161,7 @@ fn collect_rerun_blobs(
     git_dir: &Path,
     allowed_out_dirs: &[PathBuf],
     rerun_inputs: &[PathBuf],
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, String>, CoverageError> {
     let root = checkout.root();
     let mut blobs = BTreeMap::new();
     let mut ext_rerun_paths = Vec::new();
@@ -822,12 +1205,13 @@ fn collect_rerun_blobs(
                 continue;
             }
         }
-        let canon = rerun_path.canonicalize().with_context(|| {
-            format!(
-                "cannot resolve rerun-if-changed input {}",
-                rerun_path.display()
-            )
-        })?;
+        let canon =
+            rerun_path
+                .canonicalize()
+                .map_err(|source| CoverageError::RerunInputResolve {
+                    path: rerun_path.clone(),
+                    source,
+                })?;
         let allow_external_hash = allowed_out_dirs.iter().any(|dir| canon.starts_with(dir))
             || canon.starts_with(git_dir)
             || !canon.starts_with(canonical_checkout);
@@ -858,7 +1242,7 @@ fn validate_local_artifacts(
     effective_target: &Path,
     records: &[Value],
     pre_out_states: &BTreeMap<PathBuf, PreOutDirState>,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), CoverageError> {
     let root = checkout.root();
     let canonical_checkout = root.canonicalize()?;
     let git_dir = canonical_checkout.join(".git");
@@ -1040,7 +1424,7 @@ fn dynamic_library_path(
     binary: &Path,
     toolchain: Option<&OsStr>,
     extra_linked_paths: &[PathBuf],
-) -> Result<OsString> {
+) -> Result<OsString, CoverageError> {
     let mut command = Command::new("rustc");
     command
         .current_dir(root)
@@ -1049,21 +1433,21 @@ fn dynamic_library_path(
         command.env("RUSTUP_TOOLCHAIN", channel);
     }
     let output = command.output()?;
-    ensure!(
-        output.status.success(),
-        "rustc could not report test library directories: {}",
-        diagnostic(&output)
-    );
+    if !output.status.success() {
+        return Err(CoverageError::RustcLibraryDirsFailed {
+            diagnostic: diagnostic(&output),
+        });
+    }
     let text = String::from_utf8(output.stdout)?;
     let mut lines = text.lines();
     let target_libdir = lines
         .next()
         .filter(|line| !line.is_empty())
-        .context("rustc returned an empty target-libdir")?;
+        .ok_or(CoverageError::EmptyTargetLibdir)?;
     let sysroot = lines
         .next()
         .filter(|line| !line.is_empty())
-        .context("rustc returned an empty sysroot")?;
+        .ok_or(CoverageError::EmptySysroot)?;
     let mut paths = Vec::new();
     if let Some(deps) = binary.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         paths.push(deps.to_path_buf());
@@ -1119,7 +1503,7 @@ fn list_instrumented_tests(
     library_path: &OsStr,
     cargo_env: &[(String, String)],
     target_name: &str,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeSet<String>, CoverageError> {
     let budget = batch_budget(1);
     let mut sentinel = Command::new(binary_path);
     apply_test_runtime_env(&mut sentinel, package_dir, library_path, cargo_env);
@@ -1129,23 +1513,25 @@ fn list_instrumented_tests(
     let sentinel_out = match checkout.run_with_timeout(&mut sentinel, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
-            anyhow::bail!(
-                "test listing sentinel timed out after {}s for {target_name}: {}",
-                budget.idle.as_secs(),
-                diagnostic(&output)
-            );
+            return Err(CoverageError::TestListingSentinelTimedOut {
+                diagnostic: diagnostic(&output),
+                secs: budget.idle.as_secs(),
+                target: target_name.to_owned(),
+            });
         }
     };
-    ensure!(
-        sentinel_out.status.success(),
-        "test listing sentinel failed for {target_name}: {}",
-        diagnostic(&sentinel_out)
-    );
-    ensure!(
-        sentinel_out.stdout.is_empty(),
-        "test binary emitted unexpected stdout during startup for {target_name}: {}",
-        String::from_utf8_lossy(&sentinel_out.stdout)
-    );
+    if !sentinel_out.status.success() {
+        return Err(CoverageError::TestListingSentinelFailed {
+            diagnostic: diagnostic(&sentinel_out),
+            target: target_name.to_owned(),
+        });
+    }
+    if !sentinel_out.stdout.is_empty() {
+        return Err(CoverageError::UnexpectedStartupStdout {
+            stdout: String::from_utf8_lossy(&sentinel_out.stdout).into_owned(),
+            target: target_name.to_owned(),
+        });
+    }
 
     let mut command = Command::new(binary_path);
     apply_test_runtime_env(&mut command, package_dir, library_path, cargo_env);
@@ -1155,35 +1541,49 @@ fn list_instrumented_tests(
     let list_out = match checkout.run_with_timeout(&mut command, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
-            anyhow::bail!(
-                "test listing timed out after {}s for {target_name}: {}",
-                budget.idle.as_secs(),
-                diagnostic(&output)
-            );
+            return Err(CoverageError::TestListingTimedOut {
+                diagnostic: diagnostic(&output),
+                secs: budget.idle.as_secs(),
+                target: target_name.to_owned(),
+            });
         }
     };
-    ensure!(
-        list_out.status.success(),
-        "test listing failed for {target_name}: {}",
-        diagnostic(&list_out)
-    );
+    if !list_out.status.success() {
+        return Err(CoverageError::TestListingFailed {
+            diagnostic: diagnostic(&list_out),
+            target: target_name.to_owned(),
+        });
+    }
     let mut tests = BTreeSet::new();
     for row in String::from_utf8(list_out.stdout)?.lines() {
-        let (name, kind) = row
-            .rsplit_once(": ")
-            .with_context(|| format!("unrecognized test listing row for {target_name}: {row}"))?;
-        ensure!(
-            is_valid_test_path(name),
-            "malformed test name in listing for {target_name}: {name}"
-        );
+        let (name, kind) =
+            row.rsplit_once(": ")
+                .ok_or_else(|| CoverageError::UnrecognizedListingRow {
+                    row: row.to_owned(),
+                    target: target_name.to_owned(),
+                })?;
+        if !is_valid_test_path(name) {
+            return Err(CoverageError::MalformedTestName {
+                name: name.to_owned(),
+                target: target_name.to_owned(),
+            });
+        }
         match kind {
-            "test" => ensure!(
-                tests.insert(name.to_owned()),
-                "duplicate test name in listing for {target_name}: {name}"
-            ),
+            "test" => {
+                if !tests.insert(name.to_owned()) {
+                    return Err(CoverageError::DuplicateTestName {
+                        name: name.to_owned(),
+                        target: target_name.to_owned(),
+                    });
+                }
+            }
             "benchmark" => {}
             other => {
-                anyhow::bail!("unexpected test listing kind `{other}` for {target_name}: {row}")
+                return Err(CoverageError::UnexpectedListingKind {
+                    kind: other.to_owned(),
+                    row: row.to_owned(),
+                    target: target_name.to_owned(),
+                });
             }
         }
     }
@@ -1206,7 +1606,7 @@ fn run_cargo_test_build(
     instrumentation: Option<&LlvmTools>,
     package: &str,
     spec: BinarySpec<'_>,
-) -> Result<(Vec<Value>, String, &'static str)> {
+) -> Result<(Vec<Value>, String, &'static str), CoverageError> {
     let root = checkout.root();
     let mut command = Command::new("cargo");
     command
@@ -1249,21 +1649,21 @@ fn run_cargo_test_build(
     let output = checkout.run(&mut command, &[])?;
     if !output.status.success() {
         let detail = build_diagnostic(&output);
-        let hint = match instrumentation {
-            Some(tools) if detail.contains("rust-version") || detail.contains("requires rustc") => {
-                format!(
-                    " (coverage toolchain `{}` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly)",
-                    tools.toolchain.to_string_lossy()
+        let kind = instrumentation.map_or(TestBuildKind::Plain, |tools| {
+            if detail.contains("rust-version") || detail.contains("requires rustc") {
+                TestBuildKind::InstrumentedMsrvMismatch(
+                    tools.toolchain.to_string_lossy().into_owned(),
                 )
+            } else {
+                TestBuildKind::Instrumented
             }
-            Some(_) | None => String::new(),
-        };
-        let label = if instrumentation.is_some() {
-            "instrumented build"
-        } else {
-            "test build"
-        };
-        anyhow::bail!("{label} failed for {package}/{target_name}{hint}: {detail}");
+        });
+        return Err(CoverageError::TestBuildFailed {
+            detail,
+            kind,
+            package: package.to_owned(),
+            target: target_name.to_owned(),
+        });
     }
     let stdout = String::from_utf8(output.stdout)?;
     let records: Vec<Value> = stdout
@@ -1282,7 +1682,7 @@ fn build_test_binary(
     instrumentation: Option<&LlvmTools>,
     package: &str,
     spec: BinarySpec<'_>,
-) -> Result<InstrumentedBinary> {
+) -> Result<InstrumentedBinary, CoverageError> {
     let root = checkout.root();
     let pre_out_states = snapshot_cached_out_dir_state(root, effective_target)?;
     let (mut records, target_name, expected_kind) =
@@ -1299,35 +1699,42 @@ fn build_test_binary(
         records = rebuilt;
         let (rebuilt_out_dirs, remaining_stale) =
             validate_local_artifacts(checkout, effective_target, &records, &retry_pre_states)?;
-        ensure!(
-            remaining_stale.is_empty(),
-            "cached local Cargo artifact could not be refreshed for {package}/{target_name}"
-        );
+        if !remaining_stale.is_empty() {
+            return Err(CoverageError::StaleArtifactRefreshFailed {
+                package: package.to_owned(),
+                target: target_name,
+            });
+        }
         allowed_out_dirs = rebuilt_out_dirs;
     }
-    let mut artifacts = records.iter().filter(|record| {
-        record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+    let mut artifacts = records.iter().filter_map(|record| {
+        (record.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
             && record.pointer("/profile/test").and_then(Value::as_bool) == Some(true)
             && record.pointer("/target/name").and_then(Value::as_str) == Some(target_name.as_str())
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind))
-            && record.get("executable").and_then(Value::as_str).is_some()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected_kind)))
+        .then(|| {
+            record
+                .get("executable")
+                .and_then(Value::as_str)
+                .map(|executable| (record, executable))
+        })
+        .flatten()
     });
-    let artifact = artifacts
-        .next()
-        .with_context(|| format!("Cargo did not emit test binary for {target_name}"))?;
-    ensure!(
-        artifacts.next().is_none(),
-        "ambiguous test artifact for {target_name}"
-    );
-    let path = PathBuf::from(
-        artifact
-            .get("executable")
-            .and_then(Value::as_str)
-            .context("invalid test executable path")?,
-    );
+    let (artifact, executable) =
+        artifacts
+            .next()
+            .ok_or_else(|| CoverageError::MissingTestBinary {
+                target: target_name.clone(),
+            })?;
+    if artifacts.next().is_some() {
+        return Err(CoverageError::AmbiguousTestArtifact {
+            target: target_name,
+        });
+    }
+    let path = PathBuf::from(executable);
     let _verified = validate_rustc_inputs_with_out_dirs(
         root,
         checkout.tree(),
@@ -1339,11 +1746,11 @@ fn build_test_binary(
         artifact
             .get("manifest_path")
             .and_then(Value::as_str)
-            .context("missing artifact manifest_path")?,
+            .ok_or(CoverageError::MissingArtifactManifestPath)?,
     );
     let package_dir = manifest_path
         .parent()
-        .context("manifest_path has no parent")?
+        .ok_or(CoverageError::ManifestHasNoParent)?
         .to_owned();
     let pkg_id = artifact.get("package_id").and_then(Value::as_str);
     let mut cargo_env = package_cargo_env(project, package, manifest_path, &package_dir);
@@ -1381,7 +1788,7 @@ fn build_target_binaries<'item>(
     project: Option<&Value>,
     instrumentation: Option<&LlvmTools>,
     items: &[TargetItem<'item>],
-) -> Result<BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>> {
+) -> Result<BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>, CoverageError> {
     let mut binaries: BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary> =
         BTreeMap::new();
     for item in items {
@@ -1481,7 +1888,11 @@ pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> (usize, usize) {
 }
 
 /// Run exact test names against an instrumented binary and write a `.profraw` file.
-fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Path) -> Result<()> {
+fn run_suite_profile(
+    binary: &InstrumentedBinary,
+    tests: &[String],
+    profraw: &Path,
+) -> Result<(), CoverageError> {
     let mut command = Command::new(&binary.path);
     apply_test_runtime_env(
         &mut command,
@@ -1500,18 +1911,19 @@ fn run_suite_profile(binary: &InstrumentedBinary, tests: &[String], profraw: &Pa
     let output = match run_bounded(&mut command, budget)? {
         TimedOutput::Exited(output) => output,
         TimedOutput::TimedOut(output) => {
-            anyhow::bail!(
-                "coverage test execution timed out after {}s ({tests:?}): {}",
-                budget.idle.as_secs(),
-                diagnostic(&output)
-            );
+            return Err(CoverageError::SuiteExecutionTimedOut {
+                diagnostic: diagnostic(&output),
+                secs: budget.idle.as_secs(),
+                tests: tests.to_vec(),
+            });
         }
     };
-    ensure!(
-        output.status.success(),
-        "coverage test execution failed ({tests:?}): {}",
-        diagnostic(&output)
-    );
+    if !output.status.success() {
+        return Err(CoverageError::SuiteExecutionFailed {
+            diagnostic: diagnostic(&output),
+            tests: tests.to_vec(),
+        });
+    }
     Ok(())
 }
 
@@ -1522,7 +1934,7 @@ fn export_profile_json(
     profdata: &Path,
     binaries: &[&Path],
     abs_file: &Path,
-) -> Result<Value> {
+) -> Result<Value, CoverageError> {
     let mut merge = Command::new(&tools.profdata);
     merge.args(["merge", "-sparse"]);
     for raw in profraws {
@@ -1530,14 +1942,16 @@ fn export_profile_json(
     }
     merge.arg("-o").arg(profdata);
     let merge_out = merge.output()?;
-    ensure!(
-        merge_out.status.success(),
-        "llvm-profdata merge failed: {}",
-        diagnostic(&merge_out)
-    );
+    if !merge_out.status.success() {
+        return Err(CoverageError::LlvmProfdataMergeFailed {
+            diagnostic: diagnostic(&merge_out),
+        });
+    }
     let (primary, extras) = binaries
         .split_first()
-        .context("missing instrumented binary for llvm-cov export")?;
+        .ok_or(CoverageError::MissingBuiltBinary {
+            role: BinaryRole::LlvmCovExport,
+        })?;
     let mut export = Command::new(&tools.cov);
     export
         .args(["export", "--format=text", "--instr-profile"])
@@ -1548,12 +1962,12 @@ fn export_profile_json(
     }
     export.arg(abs_file);
     let export_out = export.output()?;
-    ensure!(
-        export_out.status.success(),
-        "llvm-cov export failed for {}: {}",
-        abs_file.display(),
-        diagnostic(&export_out)
-    );
+    if !export_out.status.success() {
+        return Err(CoverageError::LlvmCovExportFailed {
+            diagnostic: diagnostic(&export_out),
+            file: abs_file.to_path_buf(),
+        });
+    }
     Ok(serde_json::from_slice(&export_out.stdout)?)
 }
 
@@ -2081,7 +2495,7 @@ fn check_proc_macro_span_collapse(
     lines: (usize, usize),
     metric: Option<Metrics>,
     collapsed: &[(String, usize)],
-) -> Result<()> {
+) -> Result<(), CoverageError> {
     let Some(measured) = metric else {
         return Ok(());
     };
@@ -2096,15 +2510,14 @@ fn check_proc_macro_span_collapse(
     if let Some(entry) = collapsed.iter().find(|entry| {
         !span_range.contains(&entry.1) && symbol_matches_identity(&entry.0, item.identity)
     }) {
-        anyhow::bail!(
-            "proc-macro span collapse prevented line/branch coverage attribution for {} in {}:{}-{} (LLVM mapped `{}` to collapsed line {}; upgrade the proc-macro crate such as verin to preserve token spans)",
-            item.identity,
-            item.file.display(),
-            lines.0,
-            lines.1,
-            entry.0,
-            entry.1
-        );
+        return Err(CoverageError::ProcMacroSpanCollapse {
+            collapsed_line: entry.1,
+            end_line: lines.1,
+            file: item.file.to_path_buf(),
+            identity: item.identity.to_owned(),
+            start_line: lines.0,
+            symbol: entry.0.clone(),
+        });
     }
     Ok(())
 }
@@ -2156,12 +2569,13 @@ pub(crate) fn allowed_external_prefixes(
     shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
     is_unit: bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<String>, CoverageError> {
     if let Some(entry) = collisions {
-        ensure!(
-            !entry.ambiguous_canonicals.contains(canonical),
-            "ambiguous test prefix `{canonical}` shared by multiple public owners"
-        );
+        if entry.ambiguous_canonicals.contains(canonical) {
+            return Err(CoverageError::AmbiguousTestPrefix {
+                canonical: canonical.to_owned(),
+            });
+        }
         for module in &entry.incomplete_modules {
             let tail = if module.is_empty() {
                 Some(canonical)
@@ -2170,10 +2584,11 @@ pub(crate) fn allowed_external_prefixes(
             };
             let collides = tail
                 .is_some_and(|rest| rest.starts_with("tests::") || rest.starts_with("proptests::"));
-            ensure!(
-                !collides,
-                "cannot verify uniqueness of test prefix `{canonical}` because an unselected module failed to index"
-            );
+            if collides {
+                return Err(CoverageError::UnverifiablePrefixUniqueness {
+                    canonical: canonical.to_owned(),
+                });
+            }
         }
     }
     let mut prefixes = vec![canonical.to_owned()];
@@ -2199,7 +2614,7 @@ fn resolve_suite_binary<'bin>(
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
     is_unit: bool,
-) -> Result<(&'bin InstrumentedBinary, Vec<String>)> {
+) -> Result<(&'bin InstrumentedBinary, Vec<String>), CoverageError> {
     let prefixes =
         allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
     let inline_tests = indexed_tests(production, &[canonical_prefix.to_owned()]);
@@ -2233,7 +2648,7 @@ fn measure_client(
     unit_prefix: &str,
     prop_prefix: &str,
     external_shorthand: &str,
-) -> Result<ClientMetrics> {
+) -> Result<ClientMetrics, CoverageError> {
     let (unit_binary, unit_tests) = resolve_suite_binary(
         binary,
         external_unit,
@@ -2447,7 +2862,7 @@ fn populate_client_cache(
     items: &[TargetItem<'_>],
     max_workers: Option<NonZeroUsize>,
     fail_fast: bool,
-) -> Result<BTreeMap<ClientKey, ClientMetrics>> {
+) -> Result<BTreeMap<ClientKey, ClientMetrics>, CoverageError> {
     let jobs = collect_client_jobs(root, span_index, items);
     let workers = max_workers
         .map_or_else(
@@ -2457,73 +2872,79 @@ fn populate_client_cache(
         .min(jobs.len().max(1));
     let cursor = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
-    let results: Result<Vec<Vec<(ClientKey, ClientMetrics)>>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| -> Result<Vec<(ClientKey, ClientMetrics)>> {
-                let mut local = Vec::new();
-                loop {
-                    if fail_fast && stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let index = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(index) else {
-                        break;
-                    };
-                    let key = &job.key;
-                    let bin_key = (
-                        key.0.as_str(),
-                        BinarySpec::Production(key.1, key.2.as_str()),
-                    );
-                    let binary = binaries
-                        .get(&bin_key)
-                        .context("missing instrumented binary for coverage client")?;
-                    let external_unit = job.external_unit.as_deref().and_then(|name| {
-                        binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
-                    });
-                    let external_property = job.external_property.as_deref().and_then(|name| {
-                        binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
-                    });
-                    let target_collisions =
-                        shorthand_table.get(&(key.0.clone(), key.1, key.2.clone()));
-                    let spans = span_index
-                        .by_file
-                        .get(&key.3)
-                        .map_or(&[][..], Vec::as_slice);
-                    let metrics = measure_client(
-                        cov_work,
-                        tools,
-                        binary,
-                        external_unit,
-                        external_property,
-                        target_collisions,
-                        index,
-                        &key.3,
-                        spans,
-                        &key.4,
-                        &key.5,
-                        &key.6,
-                    )?;
-                    if fail_fast
-                        && let Some(slot) = job.public_slot
-                        && !metrics.slot_covered(slot)
-                    {
-                        stopped.store(true, Ordering::Relaxed);
-                    }
-                    local.push((key.clone(), metrics));
-                }
-                Ok(local)
-            }));
-        }
-        let mut batches = Vec::with_capacity(workers);
-        for handle in handles {
-            let batch = handle
-                .join()
-                .map_err(|panic| anyhow::anyhow!("coverage worker panicked: {panic:?}"))??;
-            batches.push(batch);
-        }
-        Ok(batches)
-    });
+    let results: Result<Vec<Vec<(ClientKey, ClientMetrics)>>, CoverageError> =
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(
+                    || -> Result<Vec<(ClientKey, ClientMetrics)>, CoverageError> {
+                        let mut local = Vec::new();
+                        loop {
+                            if fail_fast && stopped.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let index = cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = jobs.get(index) else {
+                                break;
+                            };
+                            let key = &job.key;
+                            let bin_key = (
+                                key.0.as_str(),
+                                BinarySpec::Production(key.1, key.2.as_str()),
+                            );
+                            let binary = binaries.get(&bin_key).ok_or(
+                                CoverageError::MissingBuiltBinary {
+                                    role: BinaryRole::CoverageClient,
+                                },
+                            )?;
+                            let external_unit = job.external_unit.as_deref().and_then(|name| {
+                                binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                            });
+                            let external_property =
+                                job.external_property.as_deref().and_then(|name| {
+                                    binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                                });
+                            let target_collisions =
+                                shorthand_table.get(&(key.0.clone(), key.1, key.2.clone()));
+                            let spans = span_index
+                                .by_file
+                                .get(&key.3)
+                                .map_or(&[][..], Vec::as_slice);
+                            let metrics = measure_client(
+                                cov_work,
+                                tools,
+                                binary,
+                                external_unit,
+                                external_property,
+                                target_collisions,
+                                index,
+                                &key.3,
+                                spans,
+                                &key.4,
+                                &key.5,
+                                &key.6,
+                            )?;
+                            if fail_fast
+                                && let Some(slot) = job.public_slot
+                                && !metrics.slot_covered(slot)
+                            {
+                                stopped.store(true, Ordering::Relaxed);
+                            }
+                            local.push((key.clone(), metrics));
+                        }
+                        Ok(local)
+                    },
+                ));
+            }
+            let mut batches = Vec::with_capacity(workers);
+            for handle in handles {
+                let batch = handle
+                    .join()
+                    .map_err(|_panic| CoverageError::CoverageWorkerPanicked)??;
+                batches.push(batch);
+            }
+            Ok(batches)
+        });
     let mut cache = BTreeMap::new();
     for batch in results? {
         for (key, metrics) in batch {
@@ -2562,7 +2983,7 @@ fn measure_public_item(
     item: &TargetItem<'_>,
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
-) -> Result<(bool, Value)> {
+) -> Result<(bool, Value), CoverageError> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
     let unit_prefix = item.unit_prefixes.first().map_or("", String::as_str);
@@ -2579,7 +3000,7 @@ fn measure_public_item(
     );
     let client = cache
         .get(&key)
-        .context("missing cached public client coverage metrics")?;
+        .ok_or(CoverageError::MissingCachedClientMetrics { public: true })?;
     let unit_metric = client
         .unit
         .1
@@ -2642,7 +3063,7 @@ fn measure_private_item(
     item: &TargetItem<'_>,
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
-) -> Result<(bool, Value)> {
+) -> Result<(bool, Value), CoverageError> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
     let mut covering_clients = Vec::new();
@@ -2668,7 +3089,7 @@ fn measure_private_item(
         );
         let client = cache
             .get(&key)
-            .context("missing cached private client coverage metrics")?;
+            .ok_or(CoverageError::MissingCachedClientMetrics { public: false })?;
         let unit_metric = client
             .unit
             .1
@@ -2739,7 +3160,7 @@ pub(crate) fn run(
     jobs: Option<NonZeroUsize>,
     fail_fast: bool,
     journal: &Journal,
-) -> Result<Summary> {
+) -> Result<Summary, CoverageError> {
     let root = checkout.root();
     let tools = resolve_llvm_tools(root)?;
     let (_, effective_target) = artifacts::cargo_target(root, cargo_target)?;
@@ -2828,13 +3249,15 @@ fn resolve_suite_entries<'item>(
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
     is_unit: bool,
-) -> Result<Vec<SuiteGroup<'item>>> {
+) -> Result<Vec<SuiteGroup<'item>>, CoverageError> {
     let prefixes =
         allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, is_unit)?;
     let mut resolved = Vec::new();
     let prod = binaries
         .get(&prod_key)
-        .context("missing built production test binary")?;
+        .ok_or(CoverageError::MissingBuiltBinary {
+            role: BinaryRole::ProductionTest,
+        })?;
     let inline = indexed_tests(prod, &[canonical_prefix.to_owned()]);
     if !inline.is_empty() {
         resolved.push((prod_key, inline));
@@ -2842,7 +3265,9 @@ fn resolve_suite_entries<'item>(
     if let Some(ext_key) = external_key {
         let ext = binaries
             .get(&ext_key)
-            .context("missing built external test binary")?;
+            .ok_or(CoverageError::MissingBuiltBinary {
+                role: BinaryRole::ExternalTest,
+            })?;
         let found = indexed_tests(ext, &prefixes);
         if !found.is_empty() {
             resolved.push((ext_key, found));
@@ -2968,7 +3393,7 @@ fn plan_aggregate_tests<'item>(
     binaries: &BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>,
     items: &[TargetItem<'item>],
     shorthand_table: &ExternalShorthandTable,
-) -> Result<AggregateTestPlan<'item>> {
+) -> Result<AggregateTestPlan<'item>, CoverageError> {
     let effective_table = item_external_collisions(items, shorthand_table);
     let mut plan = AggregateTestPlan {
         by_binary: BTreeMap::new(),
@@ -3070,16 +3495,21 @@ fn plan_aggregate_tests<'item>(
 }
 
 /// Partition sorted test names into bounded argument batches well below OS `ARG_MAX`.
-fn batch_test_names<'name>(tests: &'name BTreeSet<String>) -> Result<Vec<Vec<&'name str>>> {
+fn batch_test_names<'name>(
+    tests: &'name BTreeSet<String>,
+) -> Result<Vec<Vec<&'name str>>, CoverageError> {
     let mut batches: Vec<Vec<&'name str>> = Vec::new();
     let mut current: Vec<&'name str> = Vec::new();
     let mut current_bytes: usize = 0;
     for name in tests {
         let entry_bytes = name.len().wrapping_add(1);
-        ensure!(
-            entry_bytes <= MAX_ARG_BYTES,
-            "test name exceeds single-argument batch budget ({entry_bytes} > {MAX_ARG_BYTES}): {name}"
-        );
+        if entry_bytes > MAX_ARG_BYTES {
+            return Err(CoverageError::OversizedTestName {
+                bytes: entry_bytes,
+                max_bytes: MAX_ARG_BYTES,
+                name: name.clone(),
+            });
+        }
         if !current.is_empty() && current_bytes.wrapping_add(entry_bytes) > MAX_ARG_BYTES {
             batches.push(current);
             current = Vec::new();
@@ -3222,7 +3652,7 @@ pub(crate) fn run_tests(
     jobs: Option<NonZeroUsize>,
     fail_fast: bool,
     journal: &Journal,
-) -> Result<TestSummary> {
+) -> Result<TestSummary, CoverageError> {
     let (_, effective_target) = artifacts::cargo_target(checkout.root(), cargo_target)?;
     fs::create_dir_all(&effective_target)?;
     let binaries = build_target_binaries(checkout, &effective_target, project, None, items)?;
@@ -3233,7 +3663,11 @@ pub(crate) fn run_tests(
 
     if !fail_fast || plan.missing.is_empty() {
         'binaries: for (&key, tests) in &plan.by_binary {
-            let binary = binaries.get(&key).context("missing compiled test binary")?;
+            let binary = binaries
+                .get(&key)
+                .ok_or(CoverageError::MissingBuiltBinary {
+                    role: BinaryRole::CompiledTest,
+                })?;
             let target_name = match key.1 {
                 BinarySpec::ExternalTest(name) | BinarySpec::Production(_, name) => name,
             };
@@ -4110,9 +4544,16 @@ mod tests {
             let err =
                 check_proc_macro_span_collapse(&item, (229, 236), Some(missed_empty), &collapsed)
                     .expect_err("collapsed symbol outside span must fail closed");
-            let msg = format!("{err:#}");
-            assert!(msg.contains("proc-macro span collapse"), "{msg}");
-            assert!(msg.contains("247"), "{msg}");
+            let rendered = err.to_string();
+            assert!(rendered.contains("proc-macro span collapse"), "{rendered}");
+            assert!(rendered.contains("collapsed line 247"), "{rendered}");
+            assert!(matches!(
+                err,
+                super::super::CoverageError::ProcMacroSpanCollapse {
+                    collapsed_line: 247, end_line: 236, file, identity, start_line: 229, symbol,
+                } if file == Path::new("crates/symbiote-babl/src/domain.rs")
+                    && identity == "domain::GitOid::is_sha1" && symbol.contains("GitOid7is_sha1")
+            ));
 
             // A collapsed symbol inside the function's own line range must not trigger.
             check_proc_macro_span_collapse(&item, (240, 250), Some(missed_empty), &collapsed)
@@ -4346,7 +4787,17 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             assert_eq!(flattened, names);
 
             let oversized = BTreeSet::from(["x".repeat(MAX_ARG_BYTES)]);
-            let _err = batch_test_names(&oversized).expect_err("oversized test name rejected");
+            let err = batch_test_names(&oversized).expect_err("oversized test name rejected");
+            assert!(matches!(
+                err,
+                super::super::CoverageError::OversizedTestName {
+                    bytes,
+                    max_bytes,
+                    name,
+                } if bytes == MAX_ARG_BYTES.wrapping_add(1)
+                    && max_bytes == MAX_ARG_BYTES
+                    && name.len() == MAX_ARG_BYTES
+            ));
 
             let ok = "\
 running 2 tests
@@ -4398,6 +4849,98 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 missing_line,
                 &["a::tests::f::one", "a::tests::f::two"]
             ));
+        }
+    }
+
+    mod coverage_error {
+        #[test]
+        fn displays_context_and_source_chain_without_duplication() {
+            use super::super::CoverageError;
+            use core::error::Error as _;
+            use std::io;
+            use std::path::PathBuf;
+
+            let meta = CoverageError::FileMetadata {
+                path: PathBuf::from("target/out/stamp"),
+                source: io::Error::new(io::ErrorKind::NotFound, "missing stamp"),
+            };
+            assert_eq!(meta.to_string(), "reading metadata for target/out/stamp");
+            assert!(meta.source().is_some());
+            assert_eq!(
+                crate::format_error_chain(&meta),
+                "reading metadata for target/out/stamp: missing stamp"
+            );
+
+            let mtime = CoverageError::FileMtime {
+                path: PathBuf::from("target/out/stamp"),
+                source: io::Error::new(io::ErrorKind::Unsupported, "no mtime"),
+            };
+            assert_eq!(mtime.to_string(), "reading mtime for target/out/stamp");
+            assert_eq!(
+                crate::format_error_chain(&mtime),
+                "reading mtime for target/out/stamp: no mtime"
+            );
+
+            assert_eq!(
+                CoverageError::MissingCachedClientMetrics { public: true }.to_string(),
+                "missing cached public client coverage metrics"
+            );
+            assert_eq!(
+                CoverageError::MissingCachedClientMetrics { public: false }.to_string(),
+                "missing cached private client coverage metrics"
+            );
+            assert_eq!(
+                CoverageError::MissingBuiltBinary {
+                    role: super::super::BinaryRole::ExternalTest,
+                }
+                .to_string(),
+                "missing built external test binary"
+            );
+            assert_eq!(
+                CoverageError::TestBuildFailed {
+                    detail: String::from("compile error"),
+                    kind: super::super::TestBuildKind::Plain,
+                    package: String::from("demo"),
+                    target: String::from("demo"),
+                }
+                .to_string(),
+                "test build failed for demo/demo: compile error"
+            );
+            assert_eq!(
+                CoverageError::TestBuildFailed {
+                    detail: String::from("compile error"),
+                    kind: super::super::TestBuildKind::Instrumented,
+                    package: String::from("demo"),
+                    target: String::from("demo"),
+                }
+                .to_string(),
+                "instrumented build failed for demo/demo: compile error"
+            );
+            assert_eq!(
+                CoverageError::TestBuildFailed {
+                    detail: String::from("requires rustc 1.90"),
+                    kind: super::super::TestBuildKind::InstrumentedMsrvMismatch(String::from(
+                        "nightly-2026-01-01"
+                    )),
+                    package: String::from("demo"),
+                    target: String::from("demo"),
+                }
+                .to_string(),
+                "instrumented build failed for demo/demo (coverage toolchain `nightly-2026-01-01` is older than workspace MSRV; set RTI_COVERAGE_TOOLCHAIN to a compatible nightly): requires rustc 1.90"
+            );
+
+            let rerun = CoverageError::RerunInputResolve {
+                path: PathBuf::from("assets/schema.json"),
+                source: io::Error::new(io::ErrorKind::NotFound, "missing asset"),
+            };
+            assert_eq!(
+                rerun.to_string(),
+                "cannot resolve rerun-if-changed input assets/schema.json"
+            );
+            assert_eq!(
+                crate::format_error_chain(&rerun),
+                "cannot resolve rerun-if-changed input assets/schema.json: missing asset"
+            );
         }
     }
 }
