@@ -1116,10 +1116,6 @@ mod test_support {
     }
 
     /// Resolve a production identity from a snapshot that differs from the live editor.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fixture exercises exact, normalized, generic-omitted, and error selector paths"
-    )]
     pub(super) fn named(name: &str) {
         use super::named_function;
         use crate::selection::source_targets;
@@ -1208,6 +1204,12 @@ mod test_support {
             identity
         );
 
+        named_generics_and_hints(&root, child, parser, name);
+    }
+
+    /// Exercise generic-query normalization, unknown-function hints, and mismatched test-module hints.
+    fn named_generics_and_hints(root: &Path, child: &Path, parser: &super::Target, name: &str) {
+        use super::named_function;
         // Generic impls match regardless of whitespace around angle brackets and accept unambiguous omitted generics.
         let generic_source_text = format!(
             "pub struct Policy<R>(core::marker::PhantomData<R>); \
@@ -1222,12 +1224,12 @@ mod test_support {
         let omitted = format!("parser::Policy::{name}");
         let spaced = format!("parser::Policy < R >::{name}");
         for query in [&compact, &omitted, &spaced] {
-            let resolved = named_function(&root, child, parser, query, &generic_source)
+            let resolved = named_function(root, child, parser, query, &generic_source)
                 .expect("normalized generic query");
             assert_eq!(resolved.name, name);
         }
         let trait_resolved = named_function(
-            &root,
+            root,
             child,
             parser,
             "parser::<Fifo as Ranker>::rank",
@@ -1251,7 +1253,7 @@ mod test_support {
             super::normalize_identity("serde::<(A , B) as ::core::fmt::Display>::fmt"),
             "serde::<(A,B) as ::core::fmt::Display>::fmt"
         );
-        let missing = named_function(&root, child, parser, "parser::missing", &generic_source)
+        let missing = named_function(root, child, parser, "parser::missing", &generic_source)
             .expect_err("unknown function reports available candidates");
         assert!(
             missing.contains("no production function parser::missing")
@@ -1264,7 +1266,7 @@ mod test_support {
         let before_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn a() {} } }\n";
         let after_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn b() {} } }\n";
         let orphan_suite = super::select_source(
-            &root,
+            root,
             child,
             parser,
             &|path| Ok((path == child).then(|| before_mod.as_bytes().to_vec())),
@@ -1852,6 +1854,24 @@ mod test_support {
         assert!(compare(&baseline, "", "").is_err());
         assert!(compare(&baseline, &changed, "").is_err());
         private_helper_lifecycle(&baseline, old);
+        check_suite_ownership(first, second, old, new);
+        nested_owners(first);
+        let aliases = format!(
+            "impl<A> Foo<A>{{ pub fn {first}()->u16{{{old}}} }} impl<B> Foo<B>{{pub fn {first}() {{}}}}"
+        );
+        let new_aliases = aliases.replace(&format!("{{{old}}}"), &format!("{{{new}}}"));
+        assert!(
+            compare(&aliases, &new_aliases, &new_aliases)
+                .expect_err("ambiguous prefix")
+                .contains("ambiguous test owner")
+        );
+    }
+
+    /// Exercise private direct-test rejection, named test edits, orphan test modules, and test additions.
+    fn check_suite_ownership(first: &str, second: &str, old: u16, new: u16) {
+        let compare = |before: &str, after: &str, current: &str| {
+            changed_functions(Path::new("src/input.rs"), &[], before, after, current)
+        };
         for class in ["tests", "proptests"] {
             let private = format!(
                 "pub fn {first}() {{}} fn helper()->u16{{{old}}} #[cfg(test)] mod {class} {{mod helper {{}}}}"
@@ -1887,15 +1907,5 @@ mod test_support {
                 1
             );
         }
-        nested_owners(first);
-        let aliases = format!(
-            "impl<A> Foo<A>{{ pub fn {first}()->u16{{{old}}} }} impl<B> Foo<B>{{pub fn {first}() {{}}}}"
-        );
-        let new_aliases = aliases.replace(&format!("{{{old}}}"), &format!("{{{new}}}"));
-        assert!(
-            compare(&aliases, &new_aliases, &new_aliases)
-                .expect_err("ambiguous prefix")
-                .contains("ambiguous test owner")
-        );
     }
 }
