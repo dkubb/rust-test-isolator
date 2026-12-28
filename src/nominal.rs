@@ -20,22 +20,311 @@
 )]
 
 extern crate alloc;
-use crate::artifacts::cargo_target;
-use crate::checkout::{Checkout, GitBlobId, GitTreeId, git_command};
-use crate::foundation::verifier_enabled;
-use crate::workspace::graph::workspace_member_packages;
+use crate::artifacts::{ArtifactsError, cargo_target};
+use crate::checkout::{
+    Checkout, CheckoutError, GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError, git_command,
+};
+use crate::foundation::{FoundationError, verifier_enabled};
+use crate::workspace::{WorkspaceError, graph::workspace_member_packages};
 use alloc::collections::{BTreeMap, BTreeSet};
-use anyhow::{Context as _, Result, bail, ensure};
-use core::str;
+use alloc::string::FromUtf8Error;
+use core::fmt;
+use core::str::{self, Utf8Error};
 use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Command, ExitCode, Output};
+use toml::de::Error as TomlDeError;
+
+/// Compiler expansion phase recorded in a parent evidence receipt.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ExpansionPhase {
+    /// Ordinary library target expansion.
+    #[verin(wire = "library")]
+    Library,
+    /// Test target expansion.
+    #[verin(wire = "tests")]
+    Tests,
+    /// Verus-verified library expansion.
+    #[verin(wire = "verus")]
+    Verus,
+}
+
+/// Required Cargo metadata field inspected during parent capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CargoField {
+    /// Top-level `packages` array in `cargo metadata`.
+    Packages,
+    /// Local path dependency `manifest_path` string.
+    LocalDependencyPath,
+    /// Package `targets` array.
+    ParentTargets,
+    /// Top-level `target_directory` string.
+    TargetDirectory,
+    /// Package `name` string.
+    PackageName,
+    /// Top-level `workspace_root` string.
+    WorkspaceRoot,
+}
+
+impl CargoField {
+    /// Human-readable field label for diagnostics.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Packages => "Cargo packages",
+            Self::LocalDependencyPath => "local dependency path",
+            Self::ParentTargets => "parent targets",
+            Self::TargetDirectory => "Cargo target directory",
+            Self::PackageName => "package name",
+            Self::WorkspaceRoot => "Cargo workspace root",
+        }
+    }
+}
+
+impl fmt::Display for CargoField {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Failure capturing or verifying parent compiler evidence for newly introduced nominal types.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "NominalError is the public module error type"
+)]
+pub enum NominalError {
+    /// Cargo emitted more than one test artifact executable while checking parent compiler inputs.
+    #[error("ambiguous parent compiler inputs")]
+    AmbiguousCompilerInputs,
+    /// Cargo passed more than one `--extern vstd=...` argument to the Verus expansion proxy.
+    #[error("Cargo supplied ambiguous vstd externs")]
+    AmbiguousVstdExterns,
+    /// Cargo target or cached artifact validation failed.
+    #[error(transparent)]
+    Artifacts(#[from] ArtifactsError),
+    /// Captured Cargo input file bytes differed from the captured checkout tree.
+    #[error("Cargo input {name} differs from the captured checkout")]
+    CargoInputDiffers {
+        /// Repository-relative input path.
+        name: String,
+    },
+    /// Parent Cargo input resolved through a symlink or indirect path.
+    #[error("parent Cargo input uses an indirect path")]
+    CargoInputIndirectPath,
+    /// Parent expansion depended on a file outside the captured checkout root.
+    #[error("parent expansion depends on mutable paths outside the captured checkout")]
+    CargoInputOutsideCheckout {
+        /// Underlying prefix-strip error.
+        #[source]
+        source: StripPrefixError,
+    },
+    /// Parent Cargo input path was not valid UTF-8.
+    #[error("unsupported parent Cargo input path")]
+    CargoInputUnsupportedPath,
+    /// Cargo expansion produced empty stdout for a required target phase.
+    #[error("Cargo omitted the {phase} expansion")]
+    CargoOmittedExpansion {
+        /// Expansion phase (`library`, `tests`, or `verus`).
+        phase: ExpansionPhase,
+    },
+    /// `RUSTC_WRAPPER` invocation omitted the compiler executable argument.
+    #[error("Cargo omitted rustc")]
+    CargoOmittedRustc,
+    /// `cargo test --no-run` omitted the compiled test executable artifact.
+    #[error("compiler omitted the parent test artifact")]
+    CargoOmittedTestArtifact,
+    /// Cargo target directory changed between initial metadata discovery and capture.
+    #[error("Cargo target directory changed while starting parent capture")]
+    CargoTargetChanged,
+    /// Checkout supervision or Git snapshot operation failed.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Working tree had uncommitted modifications during `--capture-parent`.
+    #[error("capture-parent requires the checked-out HEAD source tree")]
+    CheckoutNotHead,
+    /// External Git, Cargo, rustup, or rustc command exited with a non-zero status.
+    #[error("{phase} failed: {stderr}")]
+    CommandFailed {
+        /// Human-readable operation phase name.
+        phase: &'static str,
+        /// Captured standard error text.
+        stderr: String,
+    },
+    /// Compiler binaries or configuration changed during `--capture-parent`.
+    #[error("compiler or configuration changed during parent capture")]
+    CompilerChangedDuringCapture,
+    /// Active compiler binaries or configuration differed from the captured receipt.
+    #[error("parent evidence compiler or configuration changed")]
+    CompilerConfigChanged,
+    /// Local compiler environment fingerprint differed from the one recorded during capture.
+    #[error(
+        "parent compiler environment changed; repeat capture and verification under the same environment"
+    )]
+    CompilerEnvironmentChanged,
+    /// Unsupported explicit compiler environment override was set.
+    #[error("explicit compiler override {key} is unsupported for parent evidence")]
+    CompilerOverrideUnsupported {
+        /// Environment variable name.
+        key: &'static str,
+    },
+    /// Cargo configuration defined a custom rustc or wrapper override.
+    #[error("configured custom compilers are unsupported for parent evidence")]
+    CustomCargoCompilerUnsupported,
+    /// Supplied parent receipt referred to a different Git tree than `before_treeish`.
+    #[error("parent evidence refers to a different source tree")]
+    DifferentSourceTree,
+    /// Required tool executable could not be found on `PATH`.
+    #[error("cannot locate executable {name} on PATH")]
+    ExecutableNotFound {
+        /// Executable basename.
+        name: String,
+    },
+    /// Checking introduced names against one expanded parent target failed.
+    #[error("checking {names:?} against the parent {phase} expansion")]
+    ExpansionCheckFailed {
+        /// Newly introduced nominal identifiers.
+        names: BTreeSet<String>,
+        /// Target expansion phase.
+        phase: ExpansionPhase,
+        /// Underlying name-collision or tokenization error.
+        #[source]
+        source: Box<Self>,
+    },
+    /// Foundation verifier metadata check failed.
+    #[error(transparent)]
+    Foundation(#[from] FoundationError),
+    /// UTF-8 decoding failed for an owned command output buffer.
+    #[error(transparent)]
+    FromUtf8(#[from] FromUtf8Error),
+    /// Git blob OID failed domain validation.
+    #[error(transparent)]
+    GitBlobId(#[from] GitBlobIdError),
+    /// Git tree OID failed domain validation.
+    #[error(transparent)]
+    GitTreeId(#[from] GitTreeIdError),
+    /// Cargo configuration used an unsupported `include` directive.
+    #[error("included external Cargo configuration is unsupported for parent evidence")]
+    IncludedCargoConfigUnsupported,
+    /// Parent receipt omitted one or more required expansion phases.
+    #[error("incomplete parent compiler evidence")]
+    IncompleteEvidence,
+    /// An introduced nominal name already appeared in the prior source or macro expansion.
+    #[error("existing source or macro expansion contains introduced name {name}")]
+    IntroducedNameAlreadyExists {
+        /// Colliding identifier name.
+        name: String,
+    },
+    /// Cargo metadata package `source` field had an unexpected JSON type.
+    #[error("invalid Cargo package source")]
+    InvalidCargoPackageSource,
+    /// `RTI_PARENT_EVIDENCE` environment variable contained non-UTF-8 bytes.
+    #[error("RTI_PARENT_EVIDENCE must be valid Unicode")]
+    InvalidEvidenceEncoding,
+    /// Tokenizing Rust source or expanded output failed.
+    #[error("invalid Rust tokens in parent evidence: {detail}")]
+    InvalidRustTokens {
+        /// Underlying `proc_macro2` lexer error message.
+        detail: String,
+    },
+    /// Filesystem or process I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// JSON serialization or deserialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Package had non-library targets, disabled tests, or required features.
+    #[error("parent evidence currently requires a library-only package")]
+    LibraryOnlyPackageRequired,
+    /// `git ls-tree -z` record lacked its tab delimiter.
+    #[error("malformed Git inventory record")]
+    MalformedGitInventoryRecord,
+    /// Required Cargo metadata field was absent or had the wrong JSON type.
+    #[error("missing {field}")]
+    MissingCargoField {
+        /// Missing metadata field.
+        field: CargoField,
+    },
+    /// Spawned `git hash-object --stdin` process lacked a stdin pipe.
+    #[error("missing Git digest input")]
+    MissingGitDigestInput,
+    /// Local worktree environment fingerprint file for the receipt could not be read.
+    #[error("missing local environment binding for this parent capture")]
+    MissingLocalEnvironmentBinding {
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Stored parent expansion blob was empty.
+    #[error("missing parent {phase} expansion")]
+    MissingParentExpansion {
+        /// Expansion phase.
+        phase: ExpansionPhase,
+    },
+    /// `PATH` environment variable was unset.
+    #[error("PATH is missing")]
+    MissingPathEnv,
+    /// Verus installation directory lacked `libvstd.rlib`.
+    #[error("missing verified vstd")]
+    MissingVerifiedVstd,
+    /// Canonicalized `verus` binary path had no parent directory.
+    #[error("Verus has no installation directory")]
+    MissingVerusInstallDir,
+    /// Cargo did not pass `--extern vstd=...` for the verified expansion.
+    #[error("Cargo did not select vstd for the verified expansion")]
+    MissingVstdSelection,
+    /// Newly introduced names could not be closed statically and require `RTI_PARENT_EVIDENCE`.
+    #[error(
+        "new names {names:?} require explicit parent compiler evidence; run rti --capture-parent at {before_treeish} and pass RTI_PARENT_EVIDENCE"
+    )]
+    ParentEvidenceRequired {
+        /// Left-endpoint Git revision for `--capture-parent`.
+        before_treeish: String,
+        /// Newly introduced nominal identifiers.
+        names: BTreeSet<String>,
+    },
+    /// Persisting the local environment fingerprint temporary file failed.
+    #[error("failed to persist temporary file")]
+    PersistTemporaryFile {
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Parent capture currently requires a single-package workspace.
+    #[error("parent evidence currently requires one workspace package")]
+    SingleWorkspacePackageRequired,
+    /// Parsing a `Cargo.toml` or `.cargo/config.toml` file failed.
+    #[error(transparent)]
+    Toml(#[from] TomlDeError),
+    /// Non-ASCII identifiers require Unicode NFC normalization not yet implemented.
+    #[error("Unicode name resolution needs normalized parent evidence")]
+    UnicodeNormalizationRequired,
+    /// Prior Git tree contained a symlink, submodule, or unsupported object entry.
+    #[error("unsupported Git input in prior source: {path}")]
+    UnsupportedGitInput {
+        /// Repository-relative path.
+        path: String,
+    },
+    /// UTF-8 decoding failed for a borrowed byte slice.
+    #[error(transparent)]
+    Utf8(#[from] Utf8Error),
+    /// `cargo-verus` on `PATH` did not match the installation directory of `verus`.
+    #[error("cargo-verus and verus use different installations")]
+    VerusInstallMismatch,
+    /// Workspace package resolution failed.
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    /// Cargo `workspace_root` resolved outside the captured checkout directory.
+    #[error("Cargo workspace is outside the checkout root")]
+    WorkspaceOutsideCheckout,
+}
 
 /// A Git object containing the actual compiler's expanded source for each observed target.
 #[derive(Serialize, Deserialize)]
@@ -48,21 +337,22 @@ struct Receipt {
     /// Active package, feature resolution and target membership reported at capture.
     project: GitBlobId,
     /// The Git blobs containing compiler stdout for each required target.
-    expansions: BTreeMap<String, GitBlobId>,
+    expansions: BTreeMap<ExpansionPhase, GitBlobId>,
 }
 
 /// Require a completed external operation and retain its diagnostic on failure.
-fn success(output: Output, phase: &str) -> Result<Vec<u8>> {
-    ensure!(
-        output.status.success(),
-        "{phase} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn success(output: Output, phase: &'static str) -> Result<Vec<u8>, NominalError> {
+    if !output.status.success() {
+        return Err(NominalError::CommandFailed {
+            phase,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
     Ok(output.stdout)
 }
 
 /// Read or write one content-addressed object in the checkout's Git database.
-fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, NominalError> {
     success(
         git_command(root).args(arguments).output()?,
         "Git parent evidence",
@@ -70,7 +360,7 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
 }
 
 /// Store exact bytes without adding an entry to the project index or working tree.
-fn store(root: &Path, contents: &[u8]) -> Result<GitBlobId> {
+fn store(root: &Path, contents: &[u8]) -> Result<GitBlobId, NominalError> {
     let mut temp = tempfile::NamedTempFile::new()?;
     temp.write_all(contents)?;
     let raw = success(
@@ -86,12 +376,12 @@ fn store(root: &Path, contents: &[u8]) -> Result<GitBlobId> {
 }
 
 /// Read a referenced blob by full hexadecimal object identity.
-fn object(root: &Path, identity: &GitBlobId) -> Result<Vec<u8>> {
+fn object(root: &Path, identity: &GitBlobId) -> Result<Vec<u8>, NominalError> {
     git(root, &["cat-file", "blob", identity.as_inner()])
 }
 
 /// Compute a single local fingerprint of all inherited compiler inputs without writing their values to disk.
-fn ambient_inputs(root: &Path) -> Result<Vec<u8>> {
+fn ambient_inputs(root: &Path) -> Result<Vec<u8>, NominalError> {
     use std::process::Stdio;
 
     let sorted: BTreeMap<_, _> = env::vars_os()
@@ -103,7 +393,10 @@ fn ambient_inputs(root: &Path) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut input = child.stdin.take().context("missing Git digest input")?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or(NominalError::MissingGitDigestInput)?;
     for (key, value) in sorted {
         input.write_all(key.as_encoded_bytes())?;
         input.write_all(&[0])?;
@@ -118,20 +411,23 @@ fn ambient_inputs(root: &Path) -> Result<Vec<u8>> {
 }
 
 /// Keep the combined environment fingerprint local to the physical Git worktree that captured the receipt.
-fn local_binding(root: &Path, receipt: &GitBlobId) -> Result<PathBuf> {
-    let directory = git(root, &["rev-parse", "--absolute-git-dir"])?;
-    Ok(Path::new(str::from_utf8(&directory)?.trim_end())
-        .join("rti-parent-environments")
-        .join(receipt.as_inner()))
+fn local_binding(root: &Path, receipt: &GitBlobId) -> Result<(PathBuf, PathBuf), NominalError> {
+    let git_dir = git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let directory = Path::new(str::from_utf8(&git_dir)?.trim_end()).join("rti-parent-environments");
+    let path = directory.join(receipt.as_inner());
+    Ok((directory, path))
 }
 
 /// Collect identifiers recursively; literal strings and comment text do not name Rust types.
-fn identifiers(source: &str) -> Result<BTreeSet<String>> {
-    let mut pending = vec![
-        source
-            .parse::<TokenStream>()
-            .map_err(|err| anyhow::anyhow!("invalid Rust tokens in parent evidence: {err}"))?,
-    ];
+fn identifiers(source: &str) -> Result<BTreeSet<String>, NominalError> {
+    let mut pending =
+        vec![
+            source
+                .parse::<TokenStream>()
+                .map_err(|error| NominalError::InvalidRustTokens {
+                    detail: error.to_string(),
+                })?,
+        ];
     let mut names = BTreeSet::new();
     while let Some(stream) = pending.pop() {
         for token in stream {
@@ -142,10 +438,9 @@ fn identifiers(source: &str) -> Result<BTreeSet<String>> {
                     let name = raw.strip_prefix("r#").unwrap_or(&raw);
                     // ASCII names are already NFC. Decline other identifier spellings until
                     // normalization is available for both raw and compiler-emitted identifiers.
-                    ensure!(
-                        name.is_ascii(),
-                        "Unicode name resolution needs normalized parent evidence"
-                    );
+                    if !name.is_ascii() {
+                        return Err(NominalError::UnicodeNormalizationRequired);
+                    }
                     names.insert(name.to_owned());
                 }
                 TokenTree::Literal(_) | TokenTree::Punct(_) => {}
@@ -156,16 +451,20 @@ fn identifiers(source: &str) -> Result<BTreeSet<String>> {
 }
 
 /// A previous source spelling prevents accepting that name as fresh.
-fn check_names(names: &BTreeSet<String>, source: &str) -> Result<()> {
+fn check_names(names: &BTreeSet<String>, source: &str) -> Result<(), NominalError> {
     let previous = identifiers(source)?;
     if let Some(name) = names.intersection(&previous).next() {
-        anyhow::bail!("existing source or macro expansion contains introduced name {name}");
+        return Err(NominalError::IntroducedNameAlreadyExists { name: name.clone() });
     }
     Ok(())
 }
 
 /// Enumerate the entire captured tree, including unchanged modules and test code.
-fn source_inventory(root: &Path, tree: &GitTreeId, names: &BTreeSet<String>) -> Result<bool> {
+fn source_inventory(
+    root: &Path,
+    tree: &GitTreeId,
+    names: &BTreeSet<String>,
+) -> Result<bool, NominalError> {
     let records = git(root, &["ls-tree", "-r", "-z", tree.as_inner()])?;
     let mut simple = true;
     let mut root_manifest = false;
@@ -176,13 +475,15 @@ fn source_inventory(root: &Path, tree: &GitTreeId, names: &BTreeSet<String>) -> 
     {
         let (info, path) = str::from_utf8(row)?
             .split_once('\t')
-            .context("malformed Git inventory record")?;
+            .ok_or(NominalError::MalformedGitInventoryRecord)?;
         let folded = path.to_ascii_lowercase();
         let spelling = folded.as_str();
         simple &= path.is_ascii();
         let fields: Vec<_> = info.split_whitespace().collect();
         let ["100644" | "100755", "blob", raw_identity] = *fields.as_slice() else {
-            anyhow::bail!("unsupported Git input in prior source: {path}");
+            return Err(NominalError::UnsupportedGitInput {
+                path: path.to_owned(),
+            });
         };
         let identity = GitBlobId::try_new(raw_identity.to_owned())?;
         if spelling == "cargo.toml" || spelling.ends_with("/cargo.toml") {
@@ -233,7 +534,7 @@ fn source_inventory(root: &Path, tree: &GitTreeId, names: &BTreeSet<String>) -> 
 }
 
 /// Identify the source tree referenced by a Git tree or commit object.
-fn tree_id(root: &Path, treeish: &str) -> Result<GitTreeId> {
+fn tree_id(root: &Path, treeish: &str) -> Result<GitTreeId, NominalError> {
     Ok(GitTreeId::try_new(
         str::from_utf8(&git(
             root,
@@ -250,13 +551,17 @@ fn tree_id(root: &Path, treeish: &str) -> Result<GitTreeId> {
 }
 
 /// Observe the configured executable through the same running checkout.
-fn observed(checkout: &Checkout, command: &mut Command, phase: &str) -> Result<Vec<u8>> {
+fn observed(
+    checkout: &Checkout,
+    command: &mut Command,
+    phase: &'static str,
+) -> Result<Vec<u8>, NominalError> {
     command.current_dir(checkout.root());
     success(checkout.run(command, &[])?, phase)
 }
 
 /// Identify a binary or configuration file by its actual bytes.
-fn file_identity(root: &Path, path: &Path) -> Result<String> {
+fn file_identity(root: &Path, path: &Path) -> Result<String, NominalError> {
     Ok(str::from_utf8(&success(
         git_command(root)
             .args(["hash-object", "--no-filters", "--"])
@@ -269,9 +574,9 @@ fn file_identity(root: &Path, path: &Path) -> Result<String> {
 }
 
 /// Resolve the same first executable on PATH that a supervised child will launch.
-fn launcher(root: &Path, name: &str) -> Result<PathBuf> {
+fn launcher(root: &Path, name: &str) -> Result<PathBuf, NominalError> {
     use std::os::unix::fs::PermissionsExt as _;
-    let directories = env::var_os("PATH").context("PATH is missing")?;
+    let directories = env::var_os("PATH").ok_or(NominalError::MissingPathEnv)?;
     for directory in env::split_paths(&directories) {
         let path = root.join(directory).join(name);
         if fs::metadata(&path)
@@ -280,20 +585,22 @@ fn launcher(root: &Path, name: &str) -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    anyhow::bail!("cannot locate executable {name} on PATH");
+    Err(NominalError::ExecutableNotFound {
+        name: name.to_owned(),
+    })
 }
 
 /// Locate the verifier installation selected by the supervised compiler.
-fn verus_bundle(root: &Path) -> Result<PathBuf> {
+fn verus_bundle(root: &Path) -> Result<PathBuf, NominalError> {
     Ok(launcher(root, "verus")?
         .canonicalize()?
         .parent()
-        .context("Verus has no installation directory")?
+        .ok_or(NominalError::MissingVerusInstallDir)?
         .to_path_buf())
 }
 
 /// Identify Cargo configuration inputs and fail when a custom driver or include cannot be inspected.
-fn cargo_configuration(root: &Path) -> Result<BTreeMap<String, String>> {
+fn cargo_configuration(root: &Path) -> Result<BTreeMap<String, String>, NominalError> {
     let mut identity = BTreeMap::new();
     let mut directories: Vec<_> = root.ancestors().map(|path| path.join(".cargo")).collect();
     if let Some(home) = env::var_os("CARGO_HOME")
@@ -308,18 +615,16 @@ fn cargo_configuration(root: &Path) -> Result<BTreeMap<String, String>> {
             let path = directory.join(file);
             if path.try_exists()? {
                 let config: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
-                if let Some(build) = config.get("build").and_then(toml::Value::as_table) {
-                    ensure!(
-                        ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"]
-                            .into_iter()
-                            .all(|key| !build.contains_key(key)),
-                        "configured custom compilers are unsupported for parent evidence"
-                    );
+                if let Some(build) = config.get("build").and_then(toml::Value::as_table)
+                    && ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"]
+                        .into_iter()
+                        .any(|key| build.contains_key(key))
+                {
+                    return Err(NominalError::CustomCargoCompilerUnsupported);
                 }
-                ensure!(
-                    !config.contains_key("include"),
-                    "included external Cargo configuration is unsupported for parent evidence"
-                );
+                if config.contains_key("include") {
+                    return Err(NominalError::IncludedCargoConfigUnsupported);
+                }
                 identity.insert(
                     format!("config {}", path.display()),
                     file_identity(root, &path)?,
@@ -352,7 +657,10 @@ fn custom_compiler_input(name: &str) -> bool {
 }
 
 /// Bind compiler binaries, target flags and Cargo configuration without publishing their values.
-fn configuration(checkout: &Checkout, verified: bool) -> Result<BTreeMap<String, String>> {
+fn configuration(
+    checkout: &Checkout,
+    verified: bool,
+) -> Result<BTreeMap<String, String>, NominalError> {
     let root = checkout.root();
     for key in [
         "RUSTC",
@@ -362,10 +670,9 @@ fn configuration(checkout: &Checkout, verified: bool) -> Result<BTreeMap<String,
         "CARGO_BUILD_RUSTC_WRAPPER",
         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     ] {
-        ensure!(
-            env::var_os(key).is_none_or(|value| value.is_empty()),
-            "explicit compiler override {key} is unsupported for parent evidence"
-        );
+        if env::var_os(key).is_some_and(|value| !value.is_empty()) {
+            return Err(NominalError::CompilerOverrideUnsupported { key });
+        }
     }
     let mut identity = BTreeMap::new();
     for tool in ["cargo", "rustc"] {
@@ -399,11 +706,11 @@ fn configuration(checkout: &Checkout, verified: bool) -> Result<BTreeMap<String,
     identity.extend(cargo_configuration(root)?);
     if verified {
         let bundle = verus_bundle(root)?;
-        ensure!(
-            file_identity(root, &launcher(root, "cargo-verus")?)?
-                == file_identity(root, &bundle.join("cargo-verus"))?,
-            "cargo-verus and verus use different installations"
-        );
+        if file_identity(root, &launcher(root, "cargo-verus")?)?
+            != file_identity(root, &bundle.join("cargo-verus"))?
+        {
+            return Err(NominalError::VerusInstallMismatch);
+        }
         for filename in [
             "verus",
             "rust_verify",
@@ -437,41 +744,49 @@ fn configuration(checkout: &Checkout, verified: bool) -> Result<BTreeMap<String,
 ///
 /// # Errors
 ///
-/// Returns an error if the tool cannot be launched or Cargo didn't name a Verus prelude.
+/// Returns [`NominalError`] if the tool cannot be launched or Cargo didn't name a Verus prelude.
 #[inline]
-pub fn expand_verus<Args>(bundle: &Path, args: Args) -> Result<ExitCode>
+pub fn expand_verus<Args>(bundle: &Path, args: Args) -> Result<ExitCode, NominalError>
 where
     Args: IntoIterator<Item = OsString>,
 {
     use std::os::unix::process::CommandExt as _;
     let mut rustc = args.into_iter();
-    let program = rustc.next().context("Cargo omitted rustc")?;
+    let program = rustc.next().ok_or(NominalError::CargoOmittedRustc)?;
     let mut flags: Vec<_> = rustc.collect();
     if flags.iter().any(|arg| arg == "-Zunpretty=expanded") {
         let replacement = bundle.join("libvstd.rlib");
-        ensure!(replacement.is_file(), "missing verified vstd");
+        if !replacement.is_file() {
+            return Err(NominalError::MissingVerifiedVstd);
+        }
         let mut found = false;
         let mut previous_extern = false;
         for flag in &mut flags {
             if previous_extern && flag.to_str().is_some_and(|arg| arg.starts_with("vstd=")) {
-                ensure!(!found, "Cargo supplied ambiguous vstd externs");
+                if found {
+                    return Err(NominalError::AmbiguousVstdExterns);
+                }
                 *flag = OsString::from(format!("vstd={}", replacement.display()));
                 found = true;
             }
             previous_extern = flag == "--extern";
         }
-        ensure!(
-            found,
-            "Cargo did not select vstd for the verified expansion"
-        );
+        if !found {
+            return Err(NominalError::MissingVstdSelection);
+        }
         flags.push("-L".into());
         flags.push(format!("dependency={}", bundle.display()).into());
     }
-    Err(Command::new(program).args(flags).exec().into())
+    Err(NominalError::Io(Command::new(program).args(flags).exec()))
 }
 
 /// Run a Rust compilation that prints the program after macro expansion.
-fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> Result<GitBlobId> {
+fn expansion(
+    checkout: &Checkout,
+    package: &str,
+    target: &Path,
+    phase: ExpansionPhase,
+) -> Result<GitBlobId, NominalError> {
     use crate::checkout::validate_rustc_inputs;
     let mut command = Command::new("cargo");
     command.args([
@@ -480,7 +795,11 @@ fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> 
         "--offline",
         "-p",
         package,
-        if phase == "tests" { "--tests" } else { "--lib" },
+        if phase == ExpansionPhase::Tests {
+            "--tests"
+        } else {
+            "--lib"
+        },
         "--",
         "-Zunpretty=expanded",
     ]);
@@ -488,7 +807,7 @@ fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> 
         .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_BUILD_BUILD_DIR", target);
-    if phase == "verus" {
+    if phase == ExpansionPhase::Verus {
         let bundle = verus_bundle(checkout.root())?;
         command
             .env("RUSTC_WRAPPER", env::current_exe()?)
@@ -510,56 +829,64 @@ fn expansion(checkout: &Checkout, package: &str, target: &Path, phase: &str) -> 
     command.arg(format!("--emit=dep-info={}", dependency.display()));
     let bytes = observed(checkout, &mut command, "expand the parent target")?;
     validate_rustc_inputs(checkout.root(), checkout.tree(), &dependency, &dependency)?;
-    ensure!(!bytes.is_empty(), "Cargo omitted the {phase} expansion");
+    if bytes.is_empty() {
+        return Err(NominalError::CargoOmittedExpansion { phase });
+    }
     identifiers(str::from_utf8(&bytes)?)?;
     store(checkout.root(), &bytes)
 }
 
 /// Match a Cargo input to the actual bytes of the corresponding file in the captured Git tree.
-fn captured_input(checkout: &Checkout, path: &Path) -> Result<()> {
+fn captured_input(checkout: &Checkout, path: &Path) -> Result<(), NominalError> {
     let root = checkout.root();
     let file = path.canonicalize()?;
     let relative = file
         .strip_prefix(root)
-        .context("parent expansion depends on mutable paths outside the captured checkout")?;
-    ensure!(
-        root.join(relative) == path,
-        "parent Cargo input uses an indirect path"
-    );
+        .map_err(|source| NominalError::CargoInputOutsideCheckout { source })?;
+    if root.join(relative) != path {
+        return Err(NominalError::CargoInputIndirectPath);
+    }
     let name = relative
         .to_str()
-        .context("unsupported parent Cargo input path")?;
+        .ok_or(NominalError::CargoInputUnsupportedPath)?;
     let previous = git(
         root,
         &["cat-file", "blob", &format!("{}:{name}", checkout.tree())],
     )?;
-    ensure!(
-        previous == fs::read(path)?,
-        "Cargo input {name} differs from the captured checkout"
-    );
+    if previous != fs::read(path)? {
+        return Err(NominalError::CargoInputDiffers {
+            name: name.to_owned(),
+        });
+    }
     Ok(())
 }
 
 /// Check that the actual test compiler read only files from the capture and used its own local artifacts.
-fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Path) -> Result<()> {
+fn compiler_inputs(
+    checkout: &Checkout,
+    project: &Value,
+    name: &str,
+    target: &Path,
+) -> Result<(), NominalError> {
     use crate::artifacts::validate_cached_targets;
     use crate::checkout::validate_test_inputs;
 
-    for package in project
-        .get("packages")
-        .and_then(Value::as_array)
-        .context("missing Cargo packages")?
-    {
+    for package in project.get("packages").and_then(Value::as_array).ok_or(
+        NominalError::MissingCargoField {
+            field: CargoField::Packages,
+        },
+    )? {
         match package.get("source") {
             Some(&Value::Null) => {
-                let manifest = package
-                    .get("manifest_path")
-                    .and_then(Value::as_str)
-                    .context("missing local dependency path")?;
+                let manifest = package.get("manifest_path").and_then(Value::as_str).ok_or(
+                    NominalError::MissingCargoField {
+                        field: CargoField::LocalDependencyPath,
+                    },
+                )?;
                 captured_input(checkout, Path::new(manifest))?;
             }
             Some(&Value::String(_)) => {}
-            _ => bail!("invalid Cargo package source"),
+            _ => return Err(NominalError::InvalidCargoPackageSource),
         }
     }
     captured_input(checkout, &checkout.root().join("Cargo.lock"))?;
@@ -595,11 +922,10 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
     });
     let executable = executables
         .next()
-        .context("compiler omitted the parent test artifact")?;
-    ensure!(
-        executables.next().is_none(),
-        "ambiguous parent compiler inputs"
-    );
+        .ok_or(NominalError::CargoOmittedTestArtifact)?;
+    if executables.next().is_some() {
+        return Err(NominalError::AmbiguousCompilerInputs);
+    }
     Ok(validate_test_inputs(
         checkout.root(),
         checkout.tree(),
@@ -608,30 +934,31 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
 }
 
 /// Resolve the precise default library and reject target configurations this capture cannot cover.
-fn library_package(project: &Value) -> Result<&Value> {
+fn library_package(project: &Value) -> Result<&Value, NominalError> {
     let members = workspace_member_packages(project)?;
     let package = members
         .first()
         .copied()
         .filter(|_| members.len() == 1)
-        .context("parent evidence currently requires one workspace package")?;
-    let targets = package
-        .get("targets")
-        .and_then(Value::as_array)
-        .context("missing parent targets")?;
+        .ok_or(NominalError::SingleWorkspacePackageRequired)?;
+    let targets = package.get("targets").and_then(Value::as_array).ok_or(
+        NominalError::MissingCargoField {
+            field: CargoField::ParentTargets,
+        },
+    )?;
     let target = targets
         .first()
         .filter(|_| targets.len() == 1)
-        .context("parent evidence currently requires a library-only package")?;
+        .ok_or(NominalError::LibraryOnlyPackageRequired)?;
     let no_required_features = target
         .get("required-features")
         .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
-    ensure!(
-        no_required_features
-            && target.get("test").and_then(Value::as_bool) == Some(true)
-            && target.get("kind") == Some(&serde_json::json!(["lib"])),
-        "parent evidence currently requires a library-only package"
-    );
+    if !(no_required_features
+        && target.get("test").and_then(Value::as_bool) == Some(true)
+        && target.get("kind") == Some(&serde_json::json!(["lib"])))
+    {
+        return Err(NominalError::LibraryOnlyPackageRequired);
+    }
     Ok(package)
 }
 
@@ -639,9 +966,9 @@ fn library_package(project: &Value) -> Result<&Value> {
 ///
 /// # Errors
 ///
-/// Returns an error for a dirty checkout, an unsupported target graph, or an incomplete compilation.
+/// Returns [`NominalError`] for a dirty checkout, an unsupported target graph, or an incomplete compilation.
 #[inline]
-pub fn capture(directory: &Path) -> Result<GitBlobId> {
+pub fn capture(directory: &Path) -> Result<GitBlobId, NominalError> {
     let root = directory.canonicalize()?;
     let discovery = success(
         Command::new("cargo")
@@ -662,14 +989,15 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
         initial
             .get("target_directory")
             .and_then(Value::as_str)
-            .context("missing Cargo target directory")?,
+            .ok_or(NominalError::MissingCargoField {
+                field: CargoField::TargetDirectory,
+            })?,
     );
     let checkout = Checkout::capture(&root, configured, &[])?;
     let head = tree_id(&root, "HEAD")?;
-    ensure!(
-        &head == checkout.tree(),
-        "capture-parent requires the checked-out HEAD source tree"
-    );
+    if &head != checkout.tree() {
+        return Err(NominalError::CheckoutNotHead);
+    }
     let raw = observed(
         &checkout,
         Command::new("cargo").args(["metadata", "--locked", "--offline", "--format-version", "1"]),
@@ -678,24 +1006,23 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
     let project: Value = serde_json::from_slice(&raw)?;
     check_workspace(&root, &project)?;
     let package = library_package(&project)?;
-    let name = package
-        .get("name")
-        .and_then(Value::as_str)
-        .context("missing package name")?;
+    let name =
+        package
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or(NominalError::MissingCargoField {
+                field: CargoField::PackageName,
+            })?;
     let verified = verifier_enabled(package)?;
-    ensure!(
-        project.get("target_directory") == initial.get("target_directory"),
-        "Cargo target directory changed while starting parent capture"
-    );
+    if project.get("target_directory") != initial.get("target_directory") {
+        return Err(NominalError::CargoTargetChanged);
+    }
     let (_, target) = cargo_target(&root, configured)?;
     let original_configuration = configuration(&checkout, verified)?;
     compiler_inputs(&checkout, &project, name, &target)?;
     let mut expansions = BTreeMap::new();
-    for phase in ["library", "tests"] {
-        expansions.insert(
-            phase.to_owned(),
-            expansion(&checkout, name, &target, phase)?,
-        );
+    for phase in [ExpansionPhase::Library, ExpansionPhase::Tests] {
+        expansions.insert(phase, expansion(&checkout, name, &target, phase)?);
     }
     if verified {
         observed(
@@ -707,14 +1034,13 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
             "verify the actual parent package",
         )?;
         expansions.insert(
-            "verus".to_owned(),
-            expansion(&checkout, name, &target, "verus")?,
+            ExpansionPhase::Verus,
+            expansion(&checkout, name, &target, ExpansionPhase::Verus)?,
         );
     }
-    ensure!(
-        original_configuration == configuration(&checkout, verified)?,
-        "compiler or configuration changed during parent capture"
-    );
+    if original_configuration != configuration(&checkout, verified)? {
+        return Err(NominalError::CompilerChangedDuringCapture);
+    }
     let receipt = Receipt {
         tree: head,
         configuration: original_configuration,
@@ -723,27 +1049,29 @@ pub fn capture(directory: &Path) -> Result<GitBlobId> {
     };
     checkout.finish()?;
     let id = store(&root, &serde_json::to_vec(&receipt)?)?;
-    let binding = local_binding(&root, &id)?;
-    let binding_directory = binding
-        .parent()
-        .context("missing private parent-capture directory")?;
-    fs::create_dir_all(binding_directory)?;
-    let mut stored = tempfile::NamedTempFile::new_in(binding_directory)?;
+    let (binding_directory, binding) = local_binding(&root, &id)?;
+    fs::create_dir_all(&binding_directory)?;
+    let mut stored = tempfile::NamedTempFile::new_in(&binding_directory)?;
     stored.write_all(&ambient_inputs(&root)?)?;
-    stored.persist(binding)?;
+    stored
+        .persist(binding)
+        .map_err(|error| NominalError::PersistTemporaryFile {
+            source: error.error,
+        })?;
     Ok(id)
 }
 
 /// Require a Cargo workspace rooted at the checkout that identifies its inputs.
-fn check_workspace(root: &Path, project: &Value) -> Result<()> {
+fn check_workspace(root: &Path, project: &Value) -> Result<(), NominalError> {
     let workspace = project
         .get("workspace_root")
         .and_then(Value::as_str)
-        .context("missing Cargo workspace root")?;
-    ensure!(
-        Path::new(workspace).canonicalize()? == root,
-        "Cargo workspace is outside the checkout root"
-    );
+        .ok_or(NominalError::MissingCargoField {
+            field: CargoField::WorkspaceRoot,
+        })?;
+    if Path::new(workspace).canonicalize()? != root {
+        return Err(NominalError::WorkspaceOutsideCheckout);
+    }
     Ok(())
 }
 
@@ -753,13 +1081,13 @@ pub(crate) fn qualify(
     before_treeish: &str,
     names: &BTreeSet<String>,
     project: &Value,
-) -> Result<Option<String>> {
+) -> Result<Option<String>, NominalError> {
     check_workspace(checkout.root(), project)?;
     let evidence = env::var_os("RTI_PARENT_EVIDENCE")
         .map(|value| {
-            value.into_string().map_err(|_invalid_value| {
-                anyhow::anyhow!("RTI_PARENT_EVIDENCE must be valid Unicode")
-            })
+            value
+                .into_string()
+                .map_err(|_invalid_value| NominalError::InvalidEvidenceEncoding)
         })
         .transpose()?;
     enforced(checkout, before_treeish, names, evidence.as_deref())
@@ -771,14 +1099,13 @@ fn enforced(
     before_treeish: &str,
     names: &BTreeSet<String>,
     evidence: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Option<String>, NominalError> {
     if names.is_empty() {
         return Ok(None);
     }
-    ensure!(
-        names.iter().all(|name| name.is_ascii()),
-        "Unicode name resolution needs normalized parent evidence"
-    );
+    if !names.iter().all(|name| name.is_ascii()) {
+        return Err(NominalError::UnicodeNormalizationRequired);
+    }
     let root = checkout.root();
     let before = tree_id(root, before_treeish)?;
     if evidence.is_none()
@@ -793,44 +1120,47 @@ fn enforced(
     }
     let id = GitBlobId::try_new(
         evidence
-            .with_context(|| {
-                format!(
-                    "new names {names:?} require explicit parent compiler evidence; run rti --capture-parent at {before_treeish} and pass RTI_PARENT_EVIDENCE"
-                )
+            .ok_or_else(|| NominalError::ParentEvidenceRequired {
+                before_treeish: before_treeish.to_owned(),
+                names: names.clone(),
             })?
             .to_owned(),
     )?;
     let receipt: Receipt = serde_json::from_slice(&object(root, &id)?)?;
-    ensure!(
-        receipt.tree == before,
-        "parent evidence refers to a different source tree"
-    );
+    if receipt.tree != before {
+        return Err(NominalError::DifferentSourceTree);
+    }
     let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
     let package = library_package(&metadata)?;
     let verified = verifier_enabled(package)?;
-    let mut expected = BTreeSet::from(["library", "tests"]);
+    let mut expected = BTreeSet::from([ExpansionPhase::Library, ExpansionPhase::Tests]);
     if verified {
-        expected.insert("verus");
+        expected.insert(ExpansionPhase::Verus);
     }
-    ensure!(
-        expected == receipt.expansions.keys().map(String::as_str).collect(),
-        "incomplete parent compiler evidence"
-    );
-    ensure!(
-        configuration(checkout, verified)? == receipt.configuration,
-        "parent evidence compiler or configuration changed"
-    );
-    let expected_inputs = fs::read(local_binding(root, &id)?)
-        .context("missing local environment binding for this parent capture")?;
-    ensure!(
-        expected_inputs == ambient_inputs(root)?,
-        "parent compiler environment changed; repeat capture and verification under the same environment"
-    );
+    if expected != receipt.expansions.keys().copied().collect() {
+        return Err(NominalError::IncompleteEvidence);
+    }
+    if configuration(checkout, verified)? != receipt.configuration {
+        return Err(NominalError::CompilerConfigChanged);
+    }
+    let (_, binding) = local_binding(root, &id)?;
+    let expected_inputs = fs::read(binding)
+        .map_err(|source| NominalError::MissingLocalEnvironmentBinding { source })?;
+    if expected_inputs != ambient_inputs(root)? {
+        return Err(NominalError::CompilerEnvironmentChanged);
+    }
     for (phase, identity) in receipt.expansions {
         let bytes = object(root, &identity)?;
-        ensure!(!bytes.is_empty(), "missing parent {phase} expansion");
-        check_names(names, str::from_utf8(&bytes)?)
-            .with_context(|| format!("checking {names:?} against the parent {phase} expansion"))?;
+        if bytes.is_empty() {
+            return Err(NominalError::MissingParentExpansion { phase });
+        }
+        check_names(names, str::from_utf8(&bytes)?).map_err(|source| {
+            NominalError::ExpansionCheckFailed {
+                names: names.clone(),
+                phase,
+                source: Box::new(source),
+            }
+        })?;
     }
     Ok(Some(format!(
         "qualified fresh names {names:?} against parent compiler receipt {id}"
