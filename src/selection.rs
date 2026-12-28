@@ -27,14 +27,320 @@ mod external;
 mod index;
 mod visibility;
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use core::ops::Range;
-use std::path::{Path, PathBuf};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+};
+use core::{error::Error, fmt, ops::Range, str::Utf8Error};
+use std::{
+    io,
+    path::{Path, PathBuf, StripPrefixError},
+};
 
+use crate::ParseError;
+use crate::foundation::FoundationError;
 pub use crate::workspace::{Target, source_targets, source_targets_at};
-use crate::workspace::{TargetKind, regular_relative_path};
+use crate::workspace::{TargetKind, WorkspaceError, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
 use index::{Definition, Index};
+
+/// Failure selecting changed production functions or attributing test modules.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "SelectionError is the public module error type"
+)]
+pub enum SelectionError {
+    /// Explicit `#[path = "..."]` attribute on an external test module used an absolute path.
+    #[error("absolute module path on {name} is unsupported")]
+    AbsoluteModulePath {
+        /// Module identifier carrying the absolute path attribute.
+        name: String,
+    },
+    /// Normalized or generic-stripped query matched multiple production functions.
+    #[error("ambiguous production function {identity} in {} (matches: {matches})", path.display())]
+    AmbiguousFunction {
+        /// Function identity requested by the caller.
+        identity: String,
+        /// Comma-separated matching identities.
+        matches: String,
+        /// Source file searched.
+        path: PathBuf,
+    },
+    /// Two executable definitions in the same file resolved to the same qualified identity.
+    #[error("ambiguous source declaration {identity}")]
+    AmbiguousSourceDeclaration {
+        /// Colliding qualified identity.
+        identity: String,
+    },
+    /// Two test modules resolved to the same suite module key.
+    #[error("ambiguous test module {label}")]
+    AmbiguousTestModule {
+        /// Qualified suite module label.
+        label: String,
+    },
+    /// Two public functions in the same module shared or shadowed the same test contract prefix.
+    #[error("ambiguous test owner for {identity}")]
+    AmbiguousTestOwner {
+        /// Function identity whose test owner is ambiguous.
+        identity: String,
+    },
+    /// Public function or sole module function was deleted or renamed with no executable postimage.
+    #[error("deleted or renamed function {identity} has no executable postimage")]
+    DeletedFunction {
+        /// Removed function identity.
+        identity: String,
+    },
+    /// Policy byte range was contained by zero or multiple executable functions.
+    #[error("expected exactly one executable containing the policy edit in {}", path.display())]
+    ExpectedOneEditOwner {
+        /// Source file containing the edit.
+        path: PathBuf,
+    },
+    /// External test module declaration matched zero or both `<name>.rs` and `<name>/mod.rs`.
+    #[error("expected one source file for external test module {}", path.display())]
+    ExpectedOneExternalTestFile {
+        /// Expected module stem or custom path.
+        path: PathBuf,
+    },
+    /// Production-only query was given an external test file or a file not owned by `target`.
+    #[error("expected a production source file: {}", path.display())]
+    ExpectedProductionSource {
+        /// Path supplied to the query.
+        path: PathBuf,
+    },
+    /// Underlying selection error attributed to a specific owning file.
+    #[error("{}", path.display())]
+    FileContext {
+        /// Owning source file path.
+        path: PathBuf,
+        /// Underlying selection error.
+        #[source]
+        source: Box<Self>,
+    },
+    /// String formatting failed while computing a function fingerprint.
+    #[error(transparent)]
+    Fmt(#[from] fmt::Error),
+    /// Foundation nominal binding analysis failed.
+    #[error(transparent)]
+    Foundation(#[from] FoundationError),
+    /// Function selected from the diff was absent from the current working tree.
+    #[error("{identity} is missing in the current source")]
+    FunctionMissingInCurrent {
+        /// Selected function identity missing in working source.
+        identity: String,
+    },
+    /// Policy edit byte span was empty, inverted, out of bounds, or on a non-production target.
+    #[error("invalid production edit span {start}..{end} for {}", path.display())]
+    InvalidEditSpan {
+        /// Exclusive byte offset.
+        end: usize,
+        /// Source file path.
+        path: PathBuf,
+        /// Inclusive byte offset.
+        start: usize,
+    },
+    /// Shifting a function span past a BOM or shebang overflowed `usize`.
+    #[error("invalid function span")]
+    InvalidFunctionSpan,
+    /// Span reported by the parser fell outside the source string or was empty.
+    #[error("invalid source range for {identity}")]
+    InvalidSourceRange {
+        /// Qualified function identity.
+        identity: String,
+    },
+    /// Filesystem I/O failed while resolving a snapshot or reading a source file.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Filesystem I/O failed on a specific path while resolving external test files.
+    #[error("{}", path.display())]
+    IoAtPath {
+        /// Path that failed I/O.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// Inline module item unexpectedly lacked its braced body.
+    #[error("missing module body")]
+    MissingModuleBody,
+    /// Requested production function was not found in a file with zero discovered functions.
+    #[error(
+        "no production function {identity} in {} (no production functions discovered)",
+        path.display()
+    )]
+    NoFunctionsDiscovered {
+        /// Function identity requested by the caller.
+        identity: String,
+        /// Source file searched.
+        path: PathBuf,
+    },
+    /// External test or source file traversed a symlink or non-regular path.
+    #[error("{} is not a regular source path", path.display())]
+    NonRegularSourcePath {
+        /// Non-regular path rejected.
+        path: PathBuf,
+    },
+    /// Out-of-line test module encountered during single-file indexing without external expansion.
+    #[error("out-of-line {name} module requires cross-file test-owner resolution")]
+    OutOfLineModule {
+        /// Test module identifier (`tests`, `proptests`, etc.).
+        name: String,
+    },
+    /// Out-of-line child test module inside a suite lacked its expanded body.
+    #[error("out-of-line test module {name} requires cross-file ownership")]
+    OutOfLineTestModule {
+        /// Child test module identifier.
+        name: String,
+    },
+    /// Requested test file existed but was not reached through the owning file's test modules.
+    #[error(
+        "{} is outside the declared test modules of {}",
+        wanted.display(),
+        owner.display()
+    )]
+    OutsideDeclaredTestModules {
+        /// Owning production file path.
+        owner: PathBuf,
+        /// Requested external file path.
+        wanted: PathBuf,
+    },
+    /// Parsing Rust or Verus source failed.
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    /// Parsing an external test module file failed.
+    #[error("{}", path.display())]
+    ParseAtPath {
+        /// External test file path.
+        path: PathBuf,
+        /// Underlying parse error.
+        #[source]
+        source: ParseError,
+    },
+    /// Private function had a directly named test module instead of going through a public owner.
+    #[error("private function {identity} has a directly named test module")]
+    PrivateDirectTestModule {
+        /// Private function identity.
+        identity: String,
+    },
+    /// External test module declarations formed an include cycle.
+    #[error("recursive module includes {}", path.display())]
+    RecursiveModule {
+        /// Repeated module file path.
+        path: PathBuf,
+    },
+    /// Source file shebang reported by the parser did not match the input prefix.
+    #[error("parsed shebang differs from source")]
+    ShebangMismatch,
+    /// Caller-supplied snapshot reader failed while loading a source file.
+    #[error(transparent)]
+    SourceRead(Box<dyn Error + Send + Sync>),
+    /// Stripping the workspace root prefix from a target path failed.
+    #[error(transparent)]
+    StripPrefix(#[from] StripPrefixError),
+    /// Target's resolved source path did not match the requested file.
+    #[error("target does not own requested source {}", path.display())]
+    TargetDoesNotOwnSource {
+        /// Requested path.
+        path: PathBuf,
+    },
+    /// Changed test module had no matching public owner while candidate public owners exist.
+    #[error(
+        "changed test module {label} has no public owner (public owners in module: {candidates})"
+    )]
+    TestModuleNoMatchingPublicOwner {
+        /// Comma-separated candidate public owner contracts in the module.
+        candidates: String,
+        /// Changed test module label.
+        label: String,
+    },
+    /// Changed test module belonged to a module with no public functions at all.
+    #[error("changed test module {label} has no public owner (no public functions in module)")]
+    TestModuleNoPublicOwner {
+        /// Changed test module label.
+        label: String,
+    },
+    /// Bare `verus!` wrapper appeared alongside an unexpanded macro without unambiguous binding.
+    #[error(
+        "unbound Verus wrapper `{path}` alongside an unexpanded macro; qualify as `::vstd::prelude::verus!` or `::verin::verus!`"
+    )]
+    UnboundVerusWrapper {
+        /// Macro invocation path tokens.
+        path: String,
+    },
+    /// Requested production function was not found among discovered functions in the file.
+    #[error("no production function {identity} in {} (available: {available})", path.display())]
+    UnknownProductionFunction {
+        /// Comma-separated normalized identities available in the file.
+        available: String,
+        /// Function identity requested by the caller.
+        identity: String,
+        /// Source file searched.
+        path: PathBuf,
+    },
+    /// `impl` block targeted a `Self` type syntax unsupported by canonical owner naming.
+    #[error("unsupported impl owner {tokens} at line {line}")]
+    UnsupportedImplOwner {
+        /// One-based line number of the unsupported `Self` type.
+        line: usize,
+        /// Token rendering of the unsupported `Self` type.
+        tokens: String,
+    },
+    /// Generic specialization argument on `Self` used unsupported syntax.
+    #[error("unsupported impl specialization {tokens} at line {line}")]
+    UnsupportedImplSpecialization {
+        /// One-based line number of the specialization type.
+        line: usize,
+        /// Token rendering of the specialization type.
+        tokens: String,
+    },
+    /// Generic argument on an implemented trait used unsupported carrier syntax.
+    #[error("unsupported trait carrier {tokens} at line {line}")]
+    UnsupportedTraitCarrier {
+        /// One-based line number of the generic argument.
+        line: usize,
+        /// Token rendering of the generic argument.
+        tokens: String,
+    },
+    /// Implemented trait used parenthesized `Fn(...)` arguments.
+    #[error("unsupported trait owner {tokens} at line {line}")]
+    UnsupportedTraitOwner {
+        /// One-based line number of the trait path.
+        line: usize,
+        /// Token rendering of the trait path.
+        tokens: String,
+    },
+    /// Source or external test file bytes were not valid UTF-8.
+    #[error("{}", path.display())]
+    Utf8AtPath {
+        /// File path containing invalid UTF-8.
+        path: PathBuf,
+        /// Underlying UTF-8 error.
+        #[source]
+        source: Utf8Error,
+    },
+    /// Parsing a `verus!` wrapper macro body failed.
+    #[error("Verus macro parse failed")]
+    VerusMacroParse(#[source] verus_syn::Error),
+    /// Parsing a `verus!` wrapper macro body while computing residual declarations failed.
+    #[error("Verus parse")]
+    VerusParse(#[source] verus_syn::Error),
+    /// Workspace path or module-graph resolution failed.
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+}
+
+impl SelectionError {
+    /// Wrap a caller-supplied snapshot reader error into [`SelectionError::SourceRead`].
+    #[inline]
+    pub fn source_read<E>(error: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        Self::SourceRead(Box::new(error))
+    }
+}
 
 /// An executable declaration anchored in the working source under test.
 #[derive(Debug, Eq, PartialEq)]
@@ -212,7 +518,7 @@ pub fn changed_functions(
     before: &str,
     after: &str,
     working: &str,
-) -> Result<Selection, String> {
+) -> Result<Selection, SelectionError> {
     let old = Index::parse(module, before)?;
     let new = Index::parse(module, after)?;
     let current = Index::parse(module, working)?;
@@ -232,32 +538,28 @@ pub fn select_source<Before, After, Working>(
     before: &Before,
     after: &After,
     working: &Working,
-) -> Result<Selection, String>
+) -> Result<Selection, SelectionError>
 where
-    Before: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
-    After: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
-    Working: Fn(&Path) -> Result<Option<Vec<u8>>, String> + ?Sized,
+    Before: Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized,
+    After: Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized,
+    Working: Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError> + ?Sized,
 {
     use std::path::Component;
     let (canonical, relative) = if path
         .components()
         .any(|part| matches!(part, Component::ParentDir))
     {
-        regular_relative_path(root, path).map_err(|error| error.to_string())?
+        regular_relative_path(root, path)?
     } else {
         captured_relative_path(root, path)?
     };
     if canonical.join(&relative) != target.source().file() {
-        return Err(format!(
-            "target does not own requested source {}",
-            path.display()
-        ));
+        return Err(SelectionError::TargetDoesNotOwnSource {
+            path: path.to_path_buf(),
+        });
     }
     let owner = target.owner().unwrap_or_else(|| target.source());
-    let owner_path = owner
-        .file()
-        .strip_prefix(&canonical)
-        .map_err(|error| error.to_string())?;
+    let owner_path = owner.file().strip_prefix(&canonical)?;
     let old = external::parse(owner, &canonical, &relative, before)?;
     let new = external::parse(owner, &canonical, &relative, after)?;
     let current = external::parse(owner, &canonical, &relative, working)?;
@@ -272,24 +574,21 @@ where
 }
 
 /// Require the same scoped nominal bindings in the selected and working file.
-pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, String> {
+pub(crate) fn same_nominal_names(selected: &str, working: &str) -> Result<bool, SelectionError> {
     use crate::{foundation::nominal_bindings, parser::parse_file};
-    Ok(
-        nominal_bindings(parse_file(selected).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?
-            == nominal_bindings(parse_file(working).map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?,
-    )
+    Ok(nominal_bindings(parse_file(selected)?)? == nominal_bindings(parse_file(working)?)?)
 }
 
 /// Compare nominal declarations using the same Rust/Verus parser as executable selection.
-pub(crate) fn introduced_nominals(before: &str, after: &str) -> Result<BTreeSet<String>, String> {
+pub(crate) fn introduced_nominals(
+    before: &str,
+    after: &str,
+) -> Result<BTreeSet<String>, SelectionError> {
     use crate::{foundation::introduced_nominal_syntax, parser::parse_file};
-    introduced_nominal_syntax(
-        parse_file(before).map_err(|error| error.to_string())?,
-        parse_file(after).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    Ok(introduced_nominal_syntax(
+        parse_file(before)?,
+        parse_file(after)?,
+    )?)
 }
 
 /// Collect per-target external test shorthands and canonical prefix ambiguities in `tests/unit`
@@ -301,8 +600,8 @@ pub(crate) fn external_shorthand_table(
     root: &Path,
     targets: &[Target],
     selected_files: &BTreeSet<PathBuf>,
-    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<ExternalShorthandTable, String> {
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
+) -> Result<ExternalShorthandTable, SelectionError> {
     type TargetKey = (String, TargetKind, String);
     type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(String, String, String, String)>>;
 
@@ -409,14 +708,13 @@ pub(crate) fn all_functions_in_source(
     root: &Path,
     path: &Path,
     target: &Target,
-    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<Vec<Function>, String> {
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
+) -> Result<Vec<Function>, SelectionError> {
     let (canonical, relative) = captured_relative_path(root, path)?;
     if target.owner().is_some() || target.source().file() != canonical.join(&relative) {
-        return Err(format!(
-            "expected a production source file: {}",
-            path.display()
-        ));
+        return Err(SelectionError::ExpectedProductionSource {
+            path: path.to_path_buf(),
+        });
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
     let owners = ModuleOwners::from_index(&index);
@@ -506,14 +804,13 @@ pub(crate) fn named_function(
     path: &Path,
     target: &Target,
     identity: &str,
-    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<Function, String> {
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
+) -> Result<Function, SelectionError> {
     let (canonical, relative) = captured_relative_path(root, path)?;
     if target.owner().is_some() || target.source().file() != canonical.join(&relative) {
-        return Err(format!(
-            "expected a production source file: {}",
-            path.display()
-        ));
+        return Err(SelectionError::ExpectedProductionSource {
+            path: path.to_path_buf(),
+        });
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
     if let Some(function) = index.functions.get(identity) {
@@ -529,15 +826,16 @@ pub(crate) fn named_function(
         [(key, function)] => return resolve(&relative, key, function, &index),
         [] => {}
         many => {
-            let names = many
+            let matches = many
                 .iter()
                 .map(|&(key, _)| normalize_identity(key))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!(
-                "ambiguous production function {identity} in {} (matches: {names})",
-                path.display()
-            ));
+            return Err(SelectionError::AmbiguousFunction {
+                identity: identity.to_owned(),
+                matches,
+                path: path.to_path_buf(),
+            });
         }
     }
     let stripped_query = strip_type_generics(&normalized_query);
@@ -550,10 +848,10 @@ pub(crate) fn named_function(
         [(key, function)] => resolve(&relative, key, function, &index),
         [] => {
             if index.functions.is_empty() {
-                Err(format!(
-                    "no production function {identity} in {} (no production functions discovered)",
-                    path.display()
-                ))
+                Err(SelectionError::NoFunctionsDiscovered {
+                    identity: identity.to_owned(),
+                    path: path.to_path_buf(),
+                })
             } else {
                 let available = index
                     .functions
@@ -561,22 +859,24 @@ pub(crate) fn named_function(
                     .map(|key| normalize_identity(key))
                     .collect::<Vec<_>>()
                     .join(", ");
-                Err(format!(
-                    "no production function {identity} in {} (available: {available})",
-                    path.display()
-                ))
+                Err(SelectionError::UnknownProductionFunction {
+                    available,
+                    identity: identity.to_owned(),
+                    path: path.to_path_buf(),
+                })
             }
         }
         many => {
-            let names = many
+            let matches = many
                 .iter()
                 .map(|&(key, _)| normalize_identity(key))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(format!(
-                "ambiguous production function {identity} in {} (matches: {names})",
-                path.display()
-            ))
+            Err(SelectionError::AmbiguousFunction {
+                identity: identity.to_owned(),
+                matches,
+                path: path.to_path_buf(),
+            })
         }
     }
 }
@@ -593,9 +893,8 @@ pub fn resolve_edit(
     target: &Target,
     working: &str,
     span: Range<usize>,
-) -> Result<Function, String> {
-    let (canonical, relative) =
-        regular_relative_path(root, path).map_err(|error| error.to_string())?;
+) -> Result<Function, SelectionError> {
+    let (canonical, relative) = regular_relative_path(root, path)?;
     resolve_edit_at(&canonical, &relative, target, working, span, &|file| {
         external::working_file(&canonical, &relative, working, file)
     })
@@ -608,27 +907,25 @@ pub(crate) fn resolve_edit_at(
     target: &Target,
     working: &str,
     span: Range<usize>,
-    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<Function, String> {
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
+) -> Result<Function, SelectionError> {
     let (canonical, relative) = captured_relative_path(root, path)?;
     let Some(edit_span) = EditSpan::new(span.start, span.end) else {
-        return Err(format!(
-            "invalid production edit span {}..{} for {}",
-            span.start,
-            span.end,
-            path.display()
-        ));
+        return Err(SelectionError::InvalidEditSpan {
+            end: span.end,
+            path: path.to_path_buf(),
+            start: span.start,
+        });
     };
     if target.source().file() != canonical.join(&relative)
         || target.owner().is_some()
         || working.get(edit_span.range()).is_none()
     {
-        return Err(format!(
-            "invalid production edit span {}..{} for {}",
-            span.start,
-            span.end,
-            path.display()
-        ));
+        return Err(SelectionError::InvalidEditSpan {
+            end: span.end,
+            path: path.to_path_buf(),
+            start: span.start,
+        });
     }
     let index = external::parse(target.source(), &canonical, &relative, read)?;
     let owners: Vec<_> = index
@@ -637,16 +934,15 @@ pub(crate) fn resolve_edit_at(
         .filter(|(_, function)| contains_edit(function.span, edit_span))
         .collect();
     let [(name, owner)] = owners.as_slice() else {
-        return Err(format!(
-            "expected exactly one executable containing the policy edit in {}",
-            path.display()
-        ));
+        return Err(SelectionError::ExpectedOneEditOwner {
+            path: path.to_path_buf(),
+        });
     };
     resolve(&relative, name, owner, &index)
 }
 
 /// Resolve a snapshot root and workspace-relative source path without consulting live files.
-fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), SelectionError> {
     use crate::workspace::graph::{normalize_relative, workspace_relative};
     use std::{fs, io::ErrorKind};
     let canonical = match fs::canonicalize(root) {
@@ -654,23 +950,28 @@ fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)
         Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => {
             root.to_path_buf()
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(SelectionError::Io(error)),
     };
-    let raw = workspace_relative(root, &canonical, path).map_err(|error| error.to_string())?;
-    let normalized = normalize_relative(raw, false, path).map_err(|error| error.to_string())?;
+    let raw = workspace_relative(root, &canonical, path)?;
+    let normalized = normalize_relative(raw, false, path)?;
     Ok((canonical, normalized))
 }
 
 /// Compare indexed revisions and project selected identities onto the working source.
-fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Selection, String> {
+fn select(
+    path: &Path,
+    old: Index,
+    new: Index,
+    current: &Index,
+) -> Result<Selection, SelectionError> {
     let mut selected = BTreeSet::new();
     let mut deleted_private: Vec<(&str, &[String])> = Vec::new();
     for (name, definition) in &old.functions {
         if !new.functions.contains_key(name) {
             if definition.public {
-                return Err(format!(
-                    "deleted or renamed function {name} has no executable postimage"
-                ));
+                return Err(SelectionError::DeletedFunction {
+                    identity: name.clone(),
+                });
             }
             deleted_private.push((name.as_str(), definition.module.as_slice()));
         }
@@ -709,16 +1010,12 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
                 .map(|definition| definition.contract.join("::"))
                 .collect();
             if candidates.is_empty() {
-                return Err(format!(
-                    "changed test module {} has no public owner (no public functions in module)",
-                    key.label()
-                ));
+                return Err(SelectionError::TestModuleNoPublicOwner { label: key.label() });
             }
-            return Err(format!(
-                "changed test module {} has no public owner (public owners in module: {})",
-                key.label(),
-                candidates.join(", ")
-            ));
+            return Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                candidates: candidates.join(", "),
+                label: key.label(),
+            });
         }
         selected.extend(owners.map(|(name, _)| name.clone()));
     }
@@ -737,9 +1034,9 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
             .filter(|(_, definition)| definition.public && definition.module.as_slice() == module)
             .peekable();
         if public_owners.peek().is_none() {
-            return Err(format!(
-                "deleted or renamed function {name} has no executable postimage"
-            ));
+            return Err(SelectionError::DeletedFunction {
+                identity: name.to_owned(),
+            });
         }
         selected.extend(public_owners.map(|(owner, _)| owner.clone()));
     }
@@ -748,10 +1045,11 @@ fn select(path: &Path, old: Index, new: Index, current: &Index) -> Result<Select
     let owners = ModuleOwners::from_index(current);
     let mut functions = Vec::with_capacity(selected.len());
     for identity in selected {
-        let definition = current
-            .functions
-            .get(&identity)
-            .ok_or_else(|| format!("{identity} is missing in the current source"))?;
+        let definition = current.functions.get(&identity).ok_or_else(|| {
+            SelectionError::FunctionMissingInCurrent {
+                identity: identity.clone(),
+            }
+        })?;
         functions.push(resolve_with(path, &identity, definition, current, &owners)?);
     }
     Ok(Selection {
@@ -769,7 +1067,7 @@ fn resolve(
     identity: &str,
     function: &Definition,
     current: &Index,
-) -> Result<Function, String> {
+) -> Result<Function, SelectionError> {
     let owners = ModuleOwners::from_index(current);
     resolve_with(path, identity, function, current, &owners)
 }
@@ -781,16 +1079,16 @@ fn resolve_with(
     function: &Definition,
     current: &Index,
     owners: &ModuleOwners<'_>,
-) -> Result<Function, String> {
+) -> Result<Function, SelectionError> {
     if !function.public
         && current.suites.keys().any(|key| {
             (key.module.as_slice(), key.owner.as_slice())
                 == (function.module.as_slice(), function.contract.as_slice())
         })
     {
-        return Err(format!(
-            "private function {identity} has a directly named test module"
-        ));
+        return Err(SelectionError::PrivateDirectTestModule {
+            identity: identity.to_owned(),
+        });
     }
     let mut unit_prefixes = Vec::new();
     let mut property_prefixes = Vec::new();
@@ -801,7 +1099,9 @@ fn resolve_with(
                 continue;
             }
             if owners.ambiguous.contains(id) {
-                return Err(format!("ambiguous test owner for {id}"));
+                return Err(SelectionError::AmbiguousTestOwner {
+                    identity: id.to_owned(),
+                });
             }
             unit_prefixes.push(owner.prefix("tests"));
             property_prefixes.push(owner.prefix("proptests"));
@@ -833,7 +1133,7 @@ mod tests {
         use super::super::{all_functions_in_source, source_targets_at};
         use crate::workspace::WorkspaceError;
         use serde_json::json;
-        use std::{io, path::Path};
+        use std::path::Path;
 
         #[test]
         fn collects_public_and_private_functions_while_skipping_entrypoints_and_non_production() {
@@ -860,9 +1160,7 @@ mod tests {
                     "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join(file)}]
                 }]
             });
-            let read_ws = |path: &Path| {
-                read(path).map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
-            };
+            let read_ws = |path: &Path| read(path).map_err(WorkspaceError::source_read);
             let prod_targets = source_targets_at(root, file, &metadata, &read_ws).expect("prod");
             let test_targets =
                 source_targets_at(root, test_file, &metadata, &read_ws).expect("tests");
@@ -890,18 +1188,22 @@ mod tests {
 
         #[test]
         fn reports_only_new_nominal_names() {
+            use super::super::SelectionError;
+            use crate::foundation::FoundationError;
             assert_eq!(
-                introduced_nominals("struct Existing;", "struct Existing;"),
-                Ok(BTreeSet::new())
+                introduced_nominals("struct Existing;", "struct Existing;").ok(),
+                Some(BTreeSet::new())
             );
             assert_eq!(
-                introduced_nominals("struct Existing;", "struct Existing; struct Added;"),
-                Ok(BTreeSet::from([String::from("Added")]))
+                introduced_nominals("struct Existing;", "struct Existing; struct Added;").ok(),
+                Some(BTreeSet::from([String::from("Added")]))
             );
-            assert!(
-                introduced_nominals("struct Existing;", "struct Renamed;")
-                    .is_err_and(|err| err.contains("Existing"))
-            );
+            assert!(matches!(
+                introduced_nominals("struct Existing;", "struct Renamed;"),
+                Err(SelectionError::Foundation(
+                    FoundationError::NominalBindingChanged { name }
+                )) if name == "Existing"
+            ));
         }
     }
     mod named_function {
@@ -917,10 +1219,13 @@ mod tests {
         fn compares_nominal_bindings() {
             let selected = "struct Record;";
             assert_eq!(
-                same_nominal_names(selected, "struct Record { value: u8 }"),
-                Ok(true)
+                same_nominal_names(selected, "struct Record { value: u8 }").ok(),
+                Some(true)
             );
-            assert_eq!(same_nominal_names(selected, "struct Renamed;"), Ok(false));
+            assert_eq!(
+                same_nominal_names(selected, "struct Renamed;").ok(),
+                Some(false)
+            );
         }
     }
     mod select_source {
@@ -964,6 +1269,63 @@ mod tests {
             assert_eq!(names.next(), None);
         }
     }
+
+    /// Formatting, source preservation, and `{:#}` chain rendering for `SelectionError`.
+    mod selection_error {
+        use super::super::{ParseError, SelectionError};
+        use core::error::Error as _;
+        use proc_macro2::Span;
+        use std::{io, path::PathBuf};
+
+        #[test]
+        fn formats_nested_file_context_and_hints_without_duplication() {
+            let nested = SelectionError::FileContext {
+                path: PathBuf::from("src/lib.rs"),
+                source: Box::new(SelectionError::from(ParseError::Syntax {
+                    column: 8,
+                    line: 1,
+                    ordinary: syn::Error::new(Span::call_site(), "expected fn"),
+                    verus: verus_syn::Error::new(Span::call_site(), "unexpected eof"),
+                })),
+            };
+            assert_eq!(nested.to_string(), "src/lib.rs");
+            assert!(nested.source().is_some());
+            let chain = format!("{:#}", anyhow::Error::from(nested));
+            assert_eq!(
+                chain,
+                "src/lib.rs: source parse failed at 1:8 (ordinary Rust: expected fn): unexpected eof"
+            );
+            assert_eq!(chain.matches("unexpected eof").count(), 1);
+            assert_eq!(chain.matches("expected fn").count(), 1);
+
+            let unknown = SelectionError::UnknownProductionFunction {
+                available: String::from("alpha, beta"),
+                identity: String::from("missing"),
+                path: PathBuf::from("src/lib.rs"),
+            };
+            assert_eq!(
+                unknown.to_string(),
+                "no production function missing in src/lib.rs (available: alpha, beta)"
+            );
+
+            let orphan = SelectionError::TestModuleNoMatchingPublicOwner {
+                candidates: String::from("alpha, beta"),
+                label: String::from("tests::wrong"),
+            };
+            assert_eq!(
+                orphan.to_string(),
+                "changed test module tests::wrong has no public owner (public owners in module: alpha, beta)"
+            );
+
+            let read_err = SelectionError::source_read(io::Error::other("missing blob"));
+            assert_eq!(read_err.to_string(), "missing blob");
+            assert!(matches!(
+                read_err,
+                SelectionError::SourceRead(inner)
+                    if inner.downcast_ref::<io::Error>().is_some()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -977,7 +1339,7 @@ mod proptests {
         use crate::workspace::WorkspaceError;
         use proptest::{prop_assert, prop_assert_eq};
         use serde_json::json;
-        use std::{io, path::Path};
+        use std::path::Path;
 
         proptest::proptest! {
             #![proptest_config(cases())]
@@ -1013,7 +1375,7 @@ mod proptests {
                 });
                 let read_ws = |path: &Path| {
                     read(path)
-                        .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+                        .map_err(WorkspaceError::source_read)
                 };
                 let prod_targets =
                     source_targets_at(root, file, &metadata, &read_ws).expect("prod");
@@ -1048,8 +1410,8 @@ mod proptests {
                 let before = "struct Existing;";
                 let after = format!("{before} struct {added};");
                 let renamed = format!("struct Renamed{suffix};");
-                prop_assert_eq!(introduced_nominals(before, before), Ok(BTreeSet::new()));
-                prop_assert_eq!(introduced_nominals(before, &after), Ok(BTreeSet::from([added])));
+                prop_assert_eq!(introduced_nominals(before, before).ok(), Some(BTreeSet::new()));
+                prop_assert_eq!(introduced_nominals(before, &after).ok(), Some(BTreeSet::from([added])));
                 prop_assert!(introduced_nominals(before, &renamed).is_err());
             }
         }
@@ -1073,8 +1435,8 @@ mod proptests {
                 let selected = format!("struct Selected{suffix};");
                 let same = format!("struct Selected{suffix} {{ value: u8 }}");
                 let different = format!("struct Working{suffix};");
-                prop_assert_eq!(same_nominal_names(&selected, &same), Ok(true));
-                prop_assert_eq!(same_nominal_names(&selected, &different), Ok(false));
+                prop_assert_eq!(same_nominal_names(&selected, &same).ok(), Some(true));
+                prop_assert_eq!(same_nominal_names(&selected, &different).ok(), Some(false));
             }
         }
     }
@@ -1125,7 +1487,7 @@ mod test_support {
     use super::changed_functions;
     use crate::workspace::WorkspaceError;
     use proptest::test_runner::{Config, FileFailurePersistence};
-    use std::{io, path::Path};
+    use std::path::Path;
 
     /// Keep replay seeds under the checkout's declared regression output.
     pub(super) fn cases() -> Config {
@@ -1192,16 +1554,19 @@ mod test_support {
         };
         let direct = named_function(&root, file, target, "helper", &private_suite)
             .expect_err("private helpers belong to the public suite");
-        assert_eq!(
+        assert!(matches!(
             direct,
-            "private function helper has a directly named test module"
-        );
+            super::SelectionError::PrivateDirectTestModule { identity } if identity == "helper"
+        ));
         assert!(named_function(&root, tests, target, name, &read).is_err());
         let test_targets = source_targets(&root, tests, &metadata).expect("external module");
         let test_target = test_targets.first().expect("test target");
         let rejected = named_function(&root, tests, test_target, "internal", &read)
             .expect_err("test fixture owner");
-        assert_eq!(rejected, "expected a production source file: tests.rs");
+        assert!(matches!(
+            rejected,
+            super::SelectionError::ExpectedProductionSource { path } if path == tests
+        ));
 
         // Use the physical child file and the same qualified method spelling as the CLI.
         let child = Path::new("parser.rs");
@@ -1278,12 +1643,17 @@ mod test_support {
         );
         let missing = named_function(root, child, parser, "parser::missing", &generic_source)
             .expect_err("unknown function reports available candidates");
-        assert!(
-            missing.contains("no production function parser::missing")
-                && missing.contains(&compact)
-                && missing.contains("parser::<Fifo as Ranker>::rank"),
-            "{missing}"
-        );
+        assert!(matches!(
+            missing,
+            super::SelectionError::UnknownProductionFunction {
+                available,
+                identity: found_identity,
+                path,
+            } if found_identity == "parser::missing"
+                && path == child
+                && available.contains(&compact)
+                && available.contains("parser::<Fifo as Ranker>::rank")
+        ));
 
         // A changed test module with no matching owner lists candidate public owners in that module.
         let before_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn a() {} } }\n";
@@ -1297,10 +1667,11 @@ mod test_support {
             &|path| Ok((path == child).then(|| after_mod.as_bytes().to_vec())),
         )
         .expect_err("mismatched test module reports public owner hints");
-        assert!(
-            orphan_suite.contains("has no public owner") && orphan_suite.contains("expected_owner"),
-            "{orphan_suite}"
-        );
+        assert!(matches!(
+            orphan_suite,
+            super::SelectionError::TestModuleNoMatchingPublicOwner { candidates, label }
+                if label.contains("wrong_name") && candidates.contains("expected_owner")
+        ));
     }
 
     /// Exercise real policy-owner boundaries and historical suite changes against the same target.
@@ -1351,11 +1722,15 @@ mod test_support {
         fs::write(root.join(test_file), &fixture).expect("external fixture helper");
         let offset = fixture.find("true").expect("fixture expression");
         let fixture_end = offset.checked_add(4).expect("bounded fixture expression");
-        assert!(
+        assert!(matches!(
             resolve_edit(root, test_file, test, &fixture, offset..fixture_end)
-                .expect_err("a test fixture helper cannot own an equivalent policy")
-                .contains("invalid production edit span")
-        );
+                .expect_err("a test fixture helper cannot own an equivalent policy"),
+            super::SelectionError::InvalidEditSpan {
+                end: found_end,
+                path,
+                start: found_start,
+            } if path == test_file && found_start == offset && found_end == fixture_end
+        ));
         assert!(
             resolve_edit(
                 root,
@@ -1394,9 +1769,7 @@ mod test_support {
             })
         };
         let metadata = json!({"workspace_members":["p"],"packages":[{"id":"p","name":"p","targets":[{"name":"p","kind":["lib"],"src_path":root.join(path)}]}]});
-        let read_ws = |file: &Path| {
-            read(file).map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
-        };
+        let read_ws = |file: &Path| read(file).map_err(WorkspaceError::source_read);
         let targets = source_targets_at(root, path, &metadata, &read_ws).expect("captured graph");
         let target = targets.first().expect("owner");
         let body = module.find(name).expect("public function");
@@ -1452,19 +1825,26 @@ mod test_support {
             (test_file, target, tests, 1..2),
             (test_file, test_target, tests, 1..2),
         ] {
-            assert!(
+            let expected_start = span.start;
+            let expected_end = span.end;
+            assert!(matches!(
                 resolve_edit_at(root, file, candidate, source, span, &read)
-                    .expect_err("invalid captured production edit")
-                    .contains("invalid production edit span")
-            );
+                    .expect_err("invalid captured production edit"),
+                super::SelectionError::InvalidEditSpan {
+                    end: found_end,
+                    path: found_path,
+                    start: found_start,
+                } if found_path == file
+                    && found_start == expected_start
+                    && found_end == expected_end
+            ));
         }
         let offset = module.find("helper").expect("helper");
         let span = offset..offset.checked_add(1).expect("valid edit");
-        assert!(
-            resolve_edit_at(root, path, target, &module, span, &read)
-                .expect_err("private owner")
-                .contains("private function helper")
-        );
+        assert!(matches!(
+            resolve_edit_at(root, path, target, &module, span, &read).expect_err("private owner"),
+            super::SelectionError::PrivateDirectTestModule { identity } if identity == "helper"
+        ));
     }
 
     /// Keep dependent production functions and test submodules on the same Git revision.
@@ -1578,7 +1958,7 @@ mod test_support {
         root: &Path,
         tests: &Path,
         target: &super::Target,
-        read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+        read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, super::SelectionError>,
     ) {
         use super::select_source;
         use std::os::unix::fs::symlink;
@@ -1593,7 +1973,7 @@ mod test_support {
         _root: &Path,
         _tests: &Path,
         _target: &super::Target,
-        _read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+        _read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, super::SelectionError>,
     ) {
     }
 
@@ -1636,8 +2016,7 @@ mod test_support {
         };
         let metadata = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":root.join(file)}]}]});
         let targets = source_targets_at(root, tests, &metadata, &|requested| {
-            read_map(&after, requested)
-                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            read_map(&after, requested).map_err(WorkspaceError::source_read)
         })
         .expect("virtual verus test target");
         let target = targets.first().expect("one target");
@@ -1674,10 +2053,10 @@ mod test_support {
             &|requested| read_map(&after, requested),
         )
         .expect_err("missing relative root must be rejected");
-        assert!(
-            !relative_error.contains("target does not own"),
-            "missing relative root should fail before target check: {relative_error}"
-        );
+        assert!(matches!(
+            relative_error,
+            super::SelectionError::Io(_) | super::SelectionError::Workspace(_)
+        ));
     }
 
     /// Snapshot-only files on an existing checkout root must work without live disk files.
@@ -1700,8 +2079,7 @@ mod test_support {
         let live_root = live_tmp.path();
         let live_meta = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":live_root.join(file)}]}]});
         let live_targets = source_targets_at(live_root, file, &live_meta, &|requested| {
-            read_map(after, requested)
-                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            read_map(after, requested).map_err(WorkspaceError::source_read)
         })
         .expect("live snapshot target");
         let live_target = live_targets.first().expect("one live snapshot target");
@@ -1737,10 +2115,10 @@ mod test_support {
             &|requested| read_map(after, requested),
         )
         .expect_err("non-directory root prefix must be rejected");
-        assert!(
-            !non_dir_error.contains("target does not own"),
-            "non-directory root should fail before target check: {non_dir_error}"
-        );
+        assert!(matches!(
+            non_dir_error,
+            super::SelectionError::Io(_) | super::SelectionError::Workspace(_)
+        ));
     }
 
     /// Identify nested suite namespaces, attributes, and public prefix overlaps.
@@ -1786,11 +2164,12 @@ mod test_support {
         }
         let overlap = format!("pub fn foo()->u8{{1}} struct Foo; impl Foo{{pub fn {first}(){{}}}}");
         let overlapping_edit = overlap.replace("{1}", "{2}");
-        assert!(
+        assert!(matches!(
             compare(&overlap, &overlapping_edit, &overlapping_edit)
-                .expect_err("test prefix collision")
-                .contains("ambiguous")
-        );
+                .expect_err("test prefix collision"),
+            super::SelectionError::AmbiguousTestOwner { identity }
+                if identity == "foo" || identity == format!("Foo::{first}")
+        ));
         let fixtures = format!(
             "pub fn {first}(){{}} #[cfg(test)] mod test_support{{mod nested{{pub fn fixture()->u8{{1}}}}}}"
         );
@@ -1824,11 +2203,11 @@ mod test_support {
             .expect("dead private helper removal widens to module public owners");
         assert_eq!(removed_scope.functions.len(), 2);
         let private_only = format!("fn helper()->u16{{{old}}}");
-        assert!(
+        assert!(matches!(
             compare(&private_only, "", "")
-                .expect_err("deleting sole private function has no executable postimage")
-                .contains("has no executable postimage")
-        );
+                .expect_err("deleting sole private function has no executable postimage"),
+            super::SelectionError::DeletedFunction { identity } if identity == "helper"
+        ));
     }
 
     /// Check the expected scope, target and types of edits for independent generated names.
@@ -1888,11 +2267,11 @@ mod test_support {
             "impl<A> Foo<A>{{ pub fn {first}()->u16{{{old}}} }} impl<B> Foo<B>{{pub fn {first}() {{}}}}"
         );
         let new_aliases = aliases.replace(&format!("{{{old}}}"), &format!("{{{new}}}"));
-        assert!(
-            compare(&aliases, &new_aliases, &new_aliases)
-                .expect_err("ambiguous prefix")
-                .contains("ambiguous test owner")
-        );
+        assert!(matches!(
+            compare(&aliases, &new_aliases, &new_aliases).expect_err("ambiguous prefix"),
+            super::SelectionError::AmbiguousTestOwner { identity }
+                if identity.contains(first)
+        ));
     }
 
     /// Exercise private direct-test rejection, named test edits, orphan test modules, and test additions.
@@ -1908,11 +2287,10 @@ mod test_support {
             let edited_valid = valid.replace(&format!("{{{old}}}"), &format!("{{{new}}}"));
             assert!(compare(&valid, &edited_valid, &edited_valid).is_ok());
             let mutant = private.replace(&format!("{{{old}}}"), &format!("{{{new}}}"));
-            assert!(
-                compare(&private, &mutant, &mutant)
-                    .expect_err("private test module")
-                    .contains("private function helper")
-            );
+            assert!(matches!(
+                compare(&private, &mutant, &mutant).expect_err("private test module"),
+                super::SelectionError::PrivateDirectTestModule { identity } if identity == "helper"
+            ));
             let named = format!(
                 "pub fn {first}(){{}} pub fn {second}(){{}} #[cfg(test)] mod {class} {{mod {first} {{#[test] fn case(){{let _={old};}}}}}}"
             );

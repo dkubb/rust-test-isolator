@@ -28,7 +28,7 @@ use crate::coverage::{self, TargetItem};
 use crate::execution::Observation;
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
-use crate::selection::{self, Function, Target};
+use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
     TargetKind, WorkspaceError, all_production_targets_at,
     graph::{
@@ -504,7 +504,7 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
         )
     })?;
     ensure!(
-        adapter(selection::same_nominal_names(original, working)).with_context(|| format!(
+        selection::same_nominal_names(original, working).with_context(|| format!(
             "failed to compare nominal bindings in {}",
             change.path.display()
         ))?,
@@ -526,12 +526,11 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     let mut sources = BTreeMap::new();
     for target in targets {
         let relative = target.source().file().strip_prefix(root)?.to_owned();
-        let functions = adapter(selection::all_functions_in_source(
-            root,
-            &relative,
-            &target,
-            &|path| checkout.working_file(path),
-        ))?;
+        let functions = selection::all_functions_in_source(root, &relative, &target, &|path| {
+            checkout
+                .working_file(path)
+                .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+        })?;
         if functions.is_empty() {
             continue;
         }
@@ -588,13 +587,11 @@ fn named_scope(
             found.len()
         )
     })?;
-    let function = adapter(selection::named_function(
-        checkout.root(),
-        file,
-        &target,
-        identity,
-        &|path| checkout.working_file(path),
-    ))?;
+    let function = selection::named_function(checkout.root(), file, &target, identity, &|path| {
+        checkout
+            .working_file(path)
+            .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+    })?;
     Ok(Scope {
         owners: vec![Owner { target, function }],
         declarations: Vec::new(),
@@ -721,14 +718,26 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
         };
         let before = source(&change.path, change.before.as_deref())?;
         let after = checked_rust_source(change)?;
-        let result = adapter(selection::select_source(
+        let result = selection::select_source(
             root,
             path,
             &target,
-            &|file| comparison.before(file),
-            &|file| comparison.after(file),
-            &|file| comparison.working(file),
-        ))?;
+            &|file| {
+                comparison
+                    .before(file)
+                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+            },
+            &|file| {
+                comparison
+                    .after(file)
+                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+            },
+            &|file| {
+                comparison
+                    .working(file)
+                    .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+            },
+        )?;
         if result.declarations_changed || result.functions.is_empty() {
             let verified = verifies_functions(project, &target, path, &result.functions)?;
             let (old, new) = if result.functions.is_empty() {
@@ -1124,14 +1133,14 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
     let bytes = adapter(read(candidate.file.as_path()))?
         .context("policy source missing from the captured checkout")?;
     let working = str::from_utf8(&bytes)?;
-    let function = adapter(selection::resolve_edit_at(
+    let function = selection::resolve_edit_at(
         root,
         candidate.file.as_path(),
         &target,
         working,
         candidate.start..candidate.end,
-        &read,
-    ))?;
+        &|path| read(path).map_err(|msg| SelectionError::source_read(io::Error::other(msg))),
+    )?;
     let campaign = if function.verus {
         MutationCampaign::Exec
     } else {
@@ -1432,7 +1441,7 @@ fn nominal_check(
         ) else {
             continue;
         };
-        names.extend(adapter(selection::introduced_nominals(before, after))?);
+        names.extend(selection::introduced_nominals(before, after)?);
     }
     if names.is_empty() {
         return Ok(None);
@@ -1522,12 +1531,16 @@ fn target_collisions_for_keys(
             target_keys.contains(&(target.package.clone(), target.kind, target.name.clone()))
         })
         .collect();
-    adapter(selection::external_shorthand_table(
+    Ok(selection::external_shorthand_table(
         root,
         &relevant,
         selected_files,
-        &|path| checkout.working_file(path),
-    ))
+        &|path| {
+            checkout
+                .working_file(path)
+                .map_err(|msg| SelectionError::source_read(io::Error::other(msg)))
+        },
+    )?)
 }
 
 /// Compute per-target shorthand and canonical-prefix collisions across every target in `scope`.

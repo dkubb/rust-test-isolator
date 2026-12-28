@@ -7,6 +7,7 @@
     reason = "the corpus includes both supported and unsupported syntax"
 )]
 use super::Index;
+use crate::selection::SelectionError;
 
 /// Exercise canonical, imported, opaque and shadowed spellings through the real selector.
 pub(super) fn macro_paths(prefix: &str) {
@@ -224,11 +225,12 @@ pub(super) fn keyword_source(name: &str) {
     );
     let private = "fn r#match()->u8{1} #[cfg(test)] mod tests {mod r#match {}} pub fn exposed(){}";
     let edited = private.replace("{1}", "{2}");
-    assert!(
+    assert!(matches!(
         changed_functions(Path::new("src/lib.rs"), &[], private, &edited, &edited)
-            .expect_err("direct private owner")
-            .contains("private function match")
-    );
+            .expect_err("direct private owner"),
+        SelectionError::PrivateDirectTestModule { identity }
+            if identity == "match"
+    ));
     let raw_module = format!("mod r#type {{pub fn {name}(){{let tracked=1;}}}}");
     let raw_index = Index::parse(&[], &raw_module).expect("raw module");
     assert!(raw_index.functions.contains_key(&format!("type::{name}")));
@@ -589,10 +591,11 @@ fn reference_impl_owners(owner: &str) {
         &format!("impl External for <{owner} as Trait>::Type {{ fn f() {{}} }}"),
     )
     .expect_err("qualified impl target must fail closed");
-    assert!(
-        qualified_err.contains("unsupported impl owner") && qualified_err.contains("at line 1"),
-        "{qualified_err}"
-    );
+    assert!(matches!(
+        qualified_err,
+        SelectionError::UnsupportedImplOwner { line: 1, tokens }
+            if tokens.contains(owner)
+    ));
 }
 
 /// Exercise reference impl targets, concrete `Self` specializations, keyword-stripped trait paths,
@@ -721,11 +724,17 @@ fn keyword_and_wrapper_rules(owner: &str) {
         "foreign!(); verin::verus! { pub fn f() {} }",
     ] {
         let error = Index::parse(&[], bad_wrapper).expect_err("unbound Verus wrapper must fail");
-        assert!(error.contains("unbound Verus wrapper"), "{error}");
+        assert!(
+            matches!(
+                error,
+                SelectionError::UnboundVerusWrapper { path } if !path.is_empty()
+            ),
+            "{bad_wrapper}"
+        );
     }
     let broken =
         Index::parse(&[], "use vstd::prelude::*; verus! { fn }").expect_err("broken Verus syntax");
-    assert!(broken.contains("Verus macro parse failed"), "{broken}");
+    assert!(matches!(broken, SelectionError::VerusMacroParse(_)));
     assert!(Index::parse(&[], "foreign!(); #[cold] vstd::prelude::verus! { fn }").is_ok());
     assert!(Index::parse(&[], "verus! named { fn }").is_ok());
     let local_safe = Index::parse(

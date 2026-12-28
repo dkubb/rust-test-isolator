@@ -1,5 +1,6 @@
 //! Index executable definitions, named suites and declaration-only projections.
 
+use super::SelectionError;
 use super::alloc::collections::{BTreeMap, BTreeSet};
 use crate::FunctionSpan;
 use crate::foundation::is_verus_wrapper;
@@ -158,7 +159,7 @@ impl Owner {
         clippy::wildcard_enum_match_arm,
         reason = "unsupported type syntax has no test owner"
     )]
-    fn contract(&self, name: &str) -> Result<Vec<String>, String> {
+    fn contract(&self, name: &str) -> Result<Vec<String>, SelectionError> {
         let mut contract = self.self_contract_components()?;
         let Some(path) = &self.trait_path else {
             contract.push(name.to_owned());
@@ -179,31 +180,28 @@ impl Owner {
                         match argument {
                             GenericArgument::Type(carrier) => {
                                 let Some(parts) = Self::carrier_components(carrier) else {
-                                    return Err(format!(
-                                        "unsupported trait carrier {} at line {}",
-                                        tokens(argument),
-                                        argument.span().start().line
-                                    ));
+                                    return Err(SelectionError::UnsupportedTraitCarrier {
+                                        line: argument.span().start().line,
+                                        tokens: tokens(argument),
+                                    });
                                 };
                                 contract.extend(parts);
                             }
                             GenericArgument::Lifetime(_) => {}
                             _ => {
-                                return Err(format!(
-                                    "unsupported trait carrier {} at line {}",
-                                    tokens(argument),
-                                    argument.span().start().line
-                                ));
+                                return Err(SelectionError::UnsupportedTraitCarrier {
+                                    line: argument.span().start().line,
+                                    tokens: tokens(argument),
+                                });
                             }
                         }
                     }
                 }
                 PathArguments::Parenthesized(_) => {
-                    return Err(format!(
-                        "unsupported trait owner {} at line {}",
-                        tokens(path),
-                        path.span().start().line
-                    ));
+                    return Err(SelectionError::UnsupportedTraitOwner {
+                        line: path.span().start().line,
+                        tokens: tokens(path),
+                    });
                 }
             }
         }
@@ -211,14 +209,13 @@ impl Owner {
     }
 
     /// An impl method has a canonical owner for nominal paths, references, arrays, slices, and tuples.
-    fn from_impl(item: ItemImpl) -> Result<Self, String> {
+    fn from_impl(item: ItemImpl) -> Result<Self, SelectionError> {
         use verus_syn::{GenericParam, ext::IdentExt as _};
         let Some(self_target) = Self::unwrap_self_target(&item.self_ty) else {
-            return Err(format!(
-                "unsupported impl owner {} at line {}",
-                tokens(&item.self_ty),
-                item.self_ty.span().start().line
-            ));
+            return Err(SelectionError::UnsupportedImplOwner {
+                line: item.self_ty.span().start().line,
+                tokens: tokens(&item.self_ty),
+            });
         };
         let impl_params = item
             .generics
@@ -263,7 +260,7 @@ impl Owner {
     }
 
     /// Project the owner-type prefix of a test contract before trait and method names.
-    fn self_contract_components(&self) -> Result<Vec<String>, String> {
+    fn self_contract_components(&self) -> Result<Vec<String>, SelectionError> {
         match &self.self_target {
             SelfTarget::Path(path) => {
                 let mut contract = path_components(path);
@@ -312,7 +309,7 @@ impl Owner {
     fn specialization_components(
         ty: &Type,
         impl_params: &BTreeSet<String>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, SelectionError> {
         use verus_syn::ext::IdentExt as _;
         match ty {
             Type::Path(carrier) if carrier.qself.is_none() => {
@@ -356,11 +353,10 @@ impl Owner {
                 }
                 Ok(parts)
             }
-            _ => Err(format!(
-                "unsupported impl specialization {} at line {}",
-                tokens(ty),
-                ty.span().start().line
-            )),
+            _ => Err(SelectionError::UnsupportedImplSpecialization {
+                line: ty.span().start().line,
+                tokens: tokens(ty),
+            }),
         }
     }
 
@@ -389,7 +385,7 @@ impl Index {
         module: &[String],
         source: &str,
         parsed: verus_syn::File,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SelectionError> {
         let mut index = Self::default();
         let attrs = attr_tokens(&parsed.attrs);
         let mut decl = parsed.clone();
@@ -403,12 +399,15 @@ impl Index {
         let without_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
         let body = without_bom
             .strip_prefix(parsed.shebang.as_deref().unwrap_or_default())
-            .ok_or("parsed shebang differs from source")?;
+            .ok_or(SelectionError::ShebangMismatch)?;
         index.items(module, parsed.items, false, &attrs, body)?;
         let prefix = source.len().abs_diff(body.len());
         if prefix != 0 {
             for function in index.functions.values_mut() {
-                function.span = function.span.shift(prefix).ok_or("invalid function span")?;
+                function.span = function
+                    .span
+                    .shift(prefix)
+                    .ok_or(SelectionError::InvalidFunctionSpan)?;
             }
         }
         Ok(index)
@@ -432,18 +431,23 @@ impl Index {
         context: &str,
         source: &str,
         verus: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), SelectionError> {
         let name = sig.ident.to_string().trim_start_matches("r#").to_owned();
         let mut path = module.to_vec();
         path.extend(owner.map(Owner::identity));
         path.push(name.clone());
         let identity = path.join("::");
         let range = span.byte_range();
-        let function_span = FunctionSpan::new(range.start, range.end)
-            .ok_or_else(|| format!("invalid source range for {identity}"))?;
+        let function_span = FunctionSpan::new(range.start, range.end).ok_or_else(|| {
+            SelectionError::InvalidSourceRange {
+                identity: identity.clone(),
+            }
+        })?;
         let raw = source
             .get(range)
-            .ok_or_else(|| format!("invalid source range for {identity}"))?;
+            .ok_or_else(|| SelectionError::InvalidSourceRange {
+                identity: identity.clone(),
+            })?;
         let text = syntax.to_string();
         let (uses_macro, uses_location_macro) = if text.contains('!') {
             classify_macros(syntax)
@@ -458,8 +462,7 @@ impl Index {
         let mut fingerprint = format!("{context} {spelling}");
         let fn_start = span.start();
         if uses_location_macro {
-            write!(fingerprint, " {}:{}", fn_start.line, fn_start.column)
-                .map_err(|error| error.to_string())?;
+            write!(fingerprint, " {}:{}", fn_start.line, fn_start.column)?;
         }
         // Record call positions relative to the enclosing function so edits earlier in the file
         // do not falsely select unchanged functions below them while intra-function edits still do.
@@ -469,8 +472,7 @@ impl Index {
                 " call@{}:{}",
                 site.line.abs_diff(fn_start.line),
                 site.column
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
         }
         let value = Definition {
             module: module.to_vec(),
@@ -487,7 +489,7 @@ impl Index {
             verus,
         };
         if self.functions.insert(identity.clone(), value).is_some() {
-            return Err(format!("ambiguous source declaration {identity}"));
+            return Err(SelectionError::AmbiguousSourceDeclaration { identity });
         }
         Ok(())
     }
@@ -504,7 +506,7 @@ impl Index {
         verus: bool,
         context: &str,
         source: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SelectionError> {
         let mut methods = mem::take(&mut item.items)
             .into_iter()
             .filter_map(|member| match member {
@@ -550,7 +552,7 @@ impl Index {
         verus: bool,
         context: &str,
         source: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SelectionError> {
         let unexpanded_macro = has_unexpanded_macro(&items);
         for declaration in items {
             match declaration {
@@ -571,7 +573,7 @@ impl Index {
                 }
                 Item::Macro(item) if is_verus_wrapper(&item) => {
                     let parsed = verus_syn::parse2::<verus_syn::File>(item.mac.tokens.clone())
-                        .map_err(|error| format!("Verus macro parse failed: {error}"))?;
+                        .map_err(SelectionError::VerusMacroParse)?;
                     let header = format!(
                         "{} {} {}",
                         attr_tokens(&item.attrs),
@@ -591,7 +593,10 @@ impl Index {
                     use verus_syn::ext::IdentExt as _;
                     item.ident = item.ident.unraw();
                     let name = item.ident.to_string();
-                    let (_, body) = item.content.as_mut().ok_or("missing module body")?;
+                    let (_, body) = item
+                        .content
+                        .as_mut()
+                        .ok_or(SelectionError::MissingModuleBody)?;
                     let contents = mem::take(body);
                     item.attrs.retain(|attr| !is_plain_doc_attr(attr));
                     let header = tokens(&item);
@@ -618,10 +623,9 @@ impl Index {
                     self.trait_block(module, item, verus, context, source)?;
                 }
                 Item::Mod(external) if is_test_module(&external) => {
-                    return Err(format!(
-                        "out-of-line {} module requires cross-file test-owner resolution",
-                        external.ident
-                    ));
+                    return Err(SelectionError::OutOfLineModule {
+                        name: external.ident.to_string(),
+                    });
                 }
                 _ => {}
             }
@@ -630,8 +634,8 @@ impl Index {
     }
 
     /// Index source without expanding arbitrary user macros or executing build code.
-    pub(super) fn parse(module: &[String], source: &str) -> Result<Self, String> {
-        let parsed = parse_file(source).map_err(|error| error.to_string())?;
+    pub(super) fn parse(module: &[String], source: &str) -> Result<Self, SelectionError> {
+        let parsed = parse_file(source)?;
         Self::from_source(module, source, parsed)
     }
 
@@ -643,19 +647,20 @@ impl Index {
         owner: &[String],
         header: &str,
         items: Vec<Item>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SelectionError> {
         let mut direct = header.to_owned();
         let mut supplies_tests = items.is_empty() || class == "test_support";
         for item in items {
             if class == "test_support" {
                 direct.push_str(&tokens(&item));
             } else if let Item::Mod(mut child) = item {
-                let (_, body) = child.content.as_mut().ok_or_else(|| {
-                    format!(
-                        "out-of-line test module {} requires cross-file ownership",
-                        child.ident
-                    )
-                })?;
+                let (_, body) =
+                    child
+                        .content
+                        .as_mut()
+                        .ok_or_else(|| SelectionError::OutOfLineTestModule {
+                            name: child.ident.to_string(),
+                        })?;
                 let contents = mem::take(body);
                 let mut nested = owner.to_vec();
                 nested.push(child.ident.to_string().trim_start_matches("r#").to_owned());
@@ -681,7 +686,7 @@ impl Index {
         };
         let label = key.label();
         if self.suites.insert(key, direct).is_some() {
-            return Err(format!("ambiguous test module {label}"));
+            return Err(SelectionError::AmbiguousTestModule { label });
         }
         Ok(())
     }
@@ -698,7 +703,7 @@ impl Index {
         verus: bool,
         context: &str,
         source: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SelectionError> {
         let mut methods = mem::take(&mut item.items)
             .into_iter()
             .filter_map(|member| match member {
@@ -1003,7 +1008,7 @@ fn has_unexpanded_macro(items: &[Item]) -> bool {
 fn check_unbound_verus_wrapper(
     item: &verus_syn::ItemMacro,
     unexpanded_macro: bool,
-) -> Result<(), String> {
+) -> Result<(), SelectionError> {
     use crate::foundation::is_known_verus_wrapper_path;
     if !item.attrs.is_empty() || item.ident.is_some() {
         return Ok(());
@@ -1013,12 +1018,10 @@ fn check_unbound_verus_wrapper(
     }
     let path = tokens(&item.mac.path);
     if let Err(error) = verus_syn::parse2::<verus_syn::File>(item.mac.tokens.clone()) {
-        return Err(format!("Verus macro parse failed: {error}"));
+        return Err(SelectionError::VerusMacroParse(error));
     }
     if unexpanded_macro {
-        return Err(format!(
-            "unbound Verus wrapper `{path}` alongside an unexpanded macro; qualify as `::vstd::prelude::verus!` or `::verin::verus!`"
-        ));
+        return Err(SelectionError::UnboundVerusWrapper { path });
     }
     Ok(())
 }
@@ -1028,7 +1031,7 @@ fn check_unbound_verus_wrapper(
     clippy::wildcard_enum_match_arm,
     reason = "unhandled syntax stays in the declaration projection"
 )]
-fn residual(items: Vec<Item>) -> Result<Vec<Item>, String> {
+fn residual(items: Vec<Item>) -> Result<Vec<Item>, SelectionError> {
     use crate::foundation::{covered_impl_header, is_verus_wrapper};
     let mut remaining = Vec::new();
     for mut item in items {
@@ -1063,7 +1066,7 @@ fn residual(items: Vec<Item>) -> Result<Vec<Item>, String> {
             }
             Item::Macro(mac) if is_verus_wrapper(mac) => {
                 let mut file: verus_syn::File = verus_syn::parse2(mac.mac.tokens.clone())
-                    .map_err(|error| format!("Verus parse: {error}"))?;
+                    .map_err(SelectionError::VerusParse)?;
                 file.items = residual(file.items)?;
                 if file.items.is_empty() && file.attrs.is_empty() && mac.attrs.is_empty() {
                     continue;
