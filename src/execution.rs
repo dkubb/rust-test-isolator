@@ -26,10 +26,16 @@
 )]
 
 mod compiler;
+mod error;
 mod harness;
 #[cfg(test)]
 mod test_support;
 mod verify;
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "ExecutionError is the public module error type"
+)]
+pub use error::ExecutionError;
 pub(crate) use harness::{has_result, result_body};
 pub use verify::verus_cargo_proxy;
 

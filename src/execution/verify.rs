@@ -1,14 +1,14 @@
 //! Recheck each selected Cargo target while reusing the dependencies of its normal Verus build.
 
 use super::{
-    Campaign, Challenge,
+    Campaign, Challenge, ExecutionError,
     compiler::{has_type_rejection_line, type_rejection},
     harness::package_id,
     receipt,
 };
 use crate::CheckEvidence;
 use crate::workspace::TargetKind;
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use core::result::Result as ParseResult;
 use serde_json::json;
 use std::env;
@@ -34,16 +34,18 @@ pub(super) enum TargetOutcome {
 /// gets a rustc display option; dependencies keep their regular fingerprints.
 ///
 /// # Errors
-/// Returns an error if the worker arguments, environment or Cargo subprocess are unavailable.
+/// Returns [`ExecutionError`] if the worker arguments, environment, or Cargo subprocess are unavailable.
 #[inline]
-pub fn verus_cargo_proxy<Arguments>(mut args: Arguments) -> Result<ExitCode>
+pub fn verus_cargo_proxy<Arguments>(mut args: Arguments) -> ParseResult<ExitCode, ExecutionError>
 where
     Arguments: Iterator<Item = OsString>,
 {
-    let operation = args.next().context("missing inner Cargo command")?;
+    let operation = args
+        .next()
+        .ok_or(ExecutionError::MissingInnerCargoCommand)?;
     let real = env::var_os("RTI_ORIGINAL_CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let mut command = Command::new(&real);
-    let flags = |name: &str| env::var(name).map_err(anyhow::Error::from);
+    let flags = |name: &str| env::var(name).map_err(ExecutionError::from);
     forward(
         &mut command,
         operation,
@@ -60,9 +62,9 @@ fn forward(
     operation: OsString,
     args: impl Iterator<Item = OsString>,
     real: &OsString,
-    flag: impl Fn(&str) -> Result<String>,
+    flag: impl Fn(&str) -> ParseResult<String, ExecutionError>,
     refresh: Option<OsString>,
-) -> Result<ExitCode> {
+) -> ParseResult<ExitCode, ExecutionError> {
     command
         .env_remove("RTI_VERUS_CARGO_PROXY")
         .env_remove("RTI_VERUS_CAP_LINTS")
@@ -90,7 +92,7 @@ fn forward(
                 Ok(TargetKind::Bin) => {
                     command.arg("--bin").arg(flag("RTI_VERUS_TARGET_NAME")?);
                 }
-                Err(_) => bail!("unsupported Verus target {target}"),
+                Err(_) => return Err(ExecutionError::UnsupportedVerusTarget { target }),
             }
             command
                 .args(["--", "--diagnostic-width"])
@@ -112,14 +114,15 @@ fn forward(
         Some("metadata") => {
             command.arg(operation).args(args);
         }
-        _ => bail!(
-            "unexpected cargo-verus operation {}",
-            operation.to_string_lossy()
-        ),
+        _ => {
+            return Err(ExecutionError::UnexpectedCargoVerusOperation {
+                operation: operation.to_string_lossy().into_owned(),
+            });
+        }
     }
     let status = command.status()?;
     Ok(ExitCode::from(u8::try_from(
-        status.code().context("Cargo was interrupted")?,
+        status.code().ok_or(ExecutionError::CargoInterrupted)?,
     )?))
 }
 
@@ -339,7 +342,13 @@ mod test_support {
 
     /// Check translation of metadata and compilation arguments, and propagation of nonzero statuses.
     pub(super) fn proxy(code: u8) {
-        super::verus_cargo_proxy(iter::empty()).expect_err("a missing Cargo operation is rejected");
+        use std::io;
+
+        assert!(matches!(
+            super::verus_cargo_proxy(iter::empty())
+                .expect_err("a missing Cargo operation is rejected"),
+            super::ExecutionError::MissingInnerCargoCommand
+        ));
         let dir = tempfile::tempdir().expect("fixture directory");
         let program = dir.path().join("cargo");
         let arguments = dir.path().join("args");
@@ -347,6 +356,11 @@ mod test_support {
             &program,
             &format!("echo \"$@\" > \"$ARGS_FILE\"\nexit {code}"),
         );
+        let unexpected = || {
+            Err(super::ExecutionError::Io(io::Error::other(
+                "unexpected flag",
+            )))
+        };
         let invoke = |operation: &str, kind: &str| {
             forward(
                 Command::new(&program).env("ARGS_FILE", &arguments),
@@ -357,10 +371,16 @@ mod test_support {
                     "RTI_VERUS_CARGO_PROXY" => Ok(kind.into()),
                     "RTI_VERUS_TARGET_NAME" => Ok("checker".into()),
                     "RTI_VERUS_WIDTH" => Ok("91".into()),
-                    _ => anyhow::bail!("unexpected flag"),
+                    _ => unexpected(),
                 },
                 None,
             )
+        };
+        let read_args = || {
+            fs::read_to_string(&arguments)
+                .expect("read arguments")
+                .trim_end()
+                .to_owned()
         };
         for (operation, kind, expected) in [
             ("metadata", "lib", "metadata --locked"),
@@ -379,24 +399,14 @@ mod test_support {
                 invoke(operation, kind).expect("valid forwarding"),
                 ExitCode::from(code)
             );
-            assert_eq!(
-                fs::read_to_string(&arguments)
-                    .expect("read arguments")
-                    .trim_end(),
-                expected
-            );
+            assert_eq!(read_args(), expected);
         }
         for kind in ["cdylib", "dylib", "proc-macro", "rlib", "staticlib"] {
             assert_eq!(
                 invoke("build", kind).expect("library target"),
                 ExitCode::from(code)
             );
-            assert_eq!(
-                fs::read_to_string(&arguments)
-                    .expect("library arguments")
-                    .trim_end(),
-                "rustc --locked --lib -- --diagnostic-width 91"
-            );
+            assert_eq!(read_args(), "rustc --locked --lib -- --diagnostic-width 91");
         }
         assert_eq!(
             forward(
@@ -409,7 +419,7 @@ mod test_support {
                     "RTI_VERUS_CAP_LINTS" => Ok("1".into()),
                     "RTI_VERUS_TARGET_NAME" => Ok("checker".into()),
                     "RTI_VERUS_WIDTH" => Ok("91".into()),
-                    _ => anyhow::bail!("unexpected flag"),
+                    _ => unexpected(),
                 },
                 None,
             )
@@ -417,13 +427,19 @@ mod test_support {
             ExitCode::from(code)
         );
         assert_eq!(
-            fs::read_to_string(&arguments)
-                .expect("read capped arguments")
-                .trim_end(),
+            read_args(),
             "rustc --locked --lib -- --diagnostic-width 91 --cap-lints allow"
         );
-        invoke("bad", "lib").expect_err("unknown Cargo operation");
-        invoke("build", "integration-test").expect_err("unsupported Cargo target");
+        assert!(matches!(
+            invoke("bad", "lib").expect_err("unknown Cargo operation"),
+            super::ExecutionError::UnexpectedCargoVerusOperation { operation }
+                if operation == "bad"
+        ));
+        assert!(matches!(
+            invoke("build", "integration-test").expect_err("unsupported Cargo target"),
+            super::ExecutionError::UnsupportedVerusTarget { target }
+                if target == "integration-test"
+        ));
     }
 
     /// Bind proof evidence to the selected package and library target.
