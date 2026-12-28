@@ -25,7 +25,7 @@ use crate::checkout::{Checkout, GitBlobId, GitTreeId, git_command};
 use crate::foundation::verifier_enabled;
 use crate::workspace::graph::workspace_member_packages;
 use alloc::collections::{BTreeMap, BTreeSet};
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use core::str;
 use proc_macro2::{TokenStream, TokenTree};
 use serde::{Deserialize, Serialize};
@@ -610,7 +610,7 @@ fn compiler_inputs(checkout: &Checkout, project: &Value, name: &str, target: &Pa
 
 /// Resolve the precise default library and reject target configurations this capture cannot cover.
 fn library_package(project: &Value) -> Result<&Value> {
-    let members = workspace_member_packages(project).map_err(|error| anyhow!(error))?;
+    let members = workspace_member_packages(project)?;
     let package = members
         .first()
         .copied()

@@ -85,7 +85,7 @@ fn relative_custom_path(attribute_base: &Path, name: &str, path: &str) -> Result
     if Path::new(path).is_absolute() {
         return Err(format!("absolute module path on {name} is unsupported"));
     }
-    resolve_module_path(attribute_base, path)
+    resolve_module_path(attribute_base, path).map_err(|error| error.to_string())
 }
 
 /// Load an out-of-line test module file along with its child and attribute directories.
@@ -170,7 +170,8 @@ fn expand(
         if !test && module.content.is_none() {
             continue;
         }
-        let custom = explicit_module_path(&module.attrs, &name)?;
+        let custom =
+            explicit_module_path(&module.attrs, &name).map_err(|error| error.to_string())?;
         if let Some((_, body)) = &mut module.content {
             let inline_dir = match custom.as_deref() {
                 Some(path) => relative_custom_path(attribute_base, &name, path)?,
@@ -263,10 +264,16 @@ mod test_support {
     )]
     extern crate alloc;
     use super::parse;
-    use crate::{selection::source_targets_at, workspace::graph::ModuleFile};
+    use crate::{
+        selection::source_targets_at,
+        workspace::{WorkspaceError, graph::ModuleFile},
+    };
     use alloc::collections::BTreeMap;
     use serde_json::json;
-    use std::path::{Path, PathBuf};
+    use std::{
+        io,
+        path::{Path, PathBuf},
+    };
 
     /// Distinguish supplied bytes, disk bytes, missing files, and symbolic links.
     pub(super) fn current_source(name: &str) {
@@ -346,6 +353,7 @@ mod test_support {
         };
         let targets = source_targets_at(root, lib, &metadata, &|requested| {
             read_from(&image, requested)
+                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
         })
         .expect("captured library target");
         let owner = targets.first().expect("one owner").source();
@@ -481,6 +489,7 @@ mod test_support {
         ]);
         let sibling_targets = source_targets_at(root, &nested_test, metadata, &|requested| {
             read_from(&sibling_image, requested)
+                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
         })
         .expect("target for explicit #[path] test file");
         let sibling_owner = sibling_targets

@@ -28,7 +28,7 @@ use crate::execution::Observation;
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::selection::{self, Function, Target};
 use crate::workspace::{
-    TargetKind, all_production_targets_at,
+    TargetKind, WorkspaceError, all_production_targets_at,
     graph::{
         ExternalTestTargets, external_test_targets, is_non_workspace_manifest,
         non_production_rust_reason, normalize_relative, testable_target_sources,
@@ -44,6 +44,7 @@ use core::str;
 use serde_json::{Value, json};
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -249,20 +250,20 @@ fn cargo_target(project: &Value) -> Result<&Path> {
 /// Map tracked and newly created Rust sources to their exact Proptest seed locations.
 fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
     let mut sources = BTreeSet::new();
-    for package in adapter(workspace_member_packages(project))? {
+    for package in workspace_member_packages(project)? {
         let manifest = Path::new(
             package["manifest_path"]
                 .as_str()
                 .context("missing package manifest")?,
         );
-        let raw_manifest = adapter(workspace_relative(root, root, manifest))?;
-        let normalized_manifest = adapter(normalize_relative(raw_manifest, true, manifest))?;
+        let raw_manifest = workspace_relative(root, root, manifest)?;
+        let normalized_manifest = normalize_relative(raw_manifest, true, manifest)?;
         let directory = normalized_manifest
             .parent()
             .context("manifest has no parent")?
             .to_owned();
         sources.insert((directory.clone(), directory.join("src")));
-        for relative_entry in adapter(testable_target_sources(root, root, package))? {
+        for relative_entry in testable_target_sources(root, root, package)? {
             ensure!(
                 relative_entry.starts_with(&directory),
                 "target source lies outside its package"
@@ -433,7 +434,7 @@ fn source<'source>(path: &Path, bytes: Option<&'source [u8]>) -> Result<Option<&
 
 /// Check whether a workspace member package enables Verus verification in Cargo metadata.
 fn package_verifies(project: &Value, package_name: &str) -> Result<bool> {
-    let package = adapter(workspace_member_packages(project))?
+    let package = workspace_member_packages(project)?
         .into_iter()
         .find(|package| package["name"].as_str() == Some(package_name))
         .context("missing Verus owner package")?;
@@ -515,9 +516,11 @@ fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
 /// Resolve every production function (public and private) across all workspace library and binary targets.
 fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
     let root = checkout.root();
-    let targets = adapter(all_production_targets_at(root, project, &|path| {
-        checkout.working_file(path)
-    }))?;
+    let targets = all_production_targets_at(root, project, &|path| {
+        checkout
+            .working_file(path)
+            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+    })?;
     let mut by_identity = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for target in targets {
@@ -572,12 +575,11 @@ fn named_scope(
             file.display()
         )
     })?;
-    let targets = adapter(selection::source_targets_at(
-        checkout.root(),
-        file,
-        project,
-        &|path| checkout.working_file(path),
-    ))?;
+    let targets = selection::source_targets_at(checkout.root(), file, project, &|path| {
+        checkout
+            .working_file(path)
+            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+    })?;
     let [target]: [Target; 1] = targets.try_into().map_err(|found: Vec<Target>| {
         anyhow::anyhow!(
             "{} belongs to {} build targets; expected one",
@@ -598,13 +600,6 @@ fn named_scope(
         skipped: Vec::new(),
         sources: BTreeMap::from([(file.to_owned(), String::from_utf8(source)?)]),
     })
-}
-
-/// Whether a `source_targets_at` error means the Rust file is unclaimed by any testable production target.
-fn is_unclaimed_target_error(message: &str) -> bool {
-    message.starts_with("no library or binary declares source ")
-        || message.contains("requires non-default features")
-        || message.contains("disables unit tests")
 }
 
 /// Classify a changed non-Rust file as a foundation declaration or a skippable auxiliary file.
@@ -649,25 +644,28 @@ fn resolve_rust_target(
     project: &Value,
     skipped: &mut Vec<SkippedFile>,
 ) -> Result<Option<Target>> {
-    let targets =
-        match selection::source_targets_at(root, path, project, &|file| comparison.working(file)) {
-            Ok(targets) => targets,
-            Err(target_error) if is_unclaimed_target_error(&target_error) => {
-                if let Some(reason) =
-                    adapter(non_production_rust_reason(root, path, project, &|file| {
-                        comparison.working(file)
-                    }))?
-                {
-                    skipped.push(SkippedFile {
-                        path: path.to_owned(),
-                        reason,
-                    });
-                    return Ok(None);
-                }
-                return adapter(Err(target_error));
+    let targets = match selection::source_targets_at(root, path, project, &|file| {
+        comparison
+            .working(file)
+            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+    }) {
+        Ok(targets) => targets,
+        Err(target_error) if target_error.is_unclaimed_target() => {
+            if let Some(reason) = non_production_rust_reason(root, path, project, &|file| {
+                comparison
+                    .working(file)
+                    .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            })? {
+                skipped.push(SkippedFile {
+                    path: path.to_owned(),
+                    reason,
+                });
+                return Ok(None);
             }
-            Err(target_error) => return adapter(Err(target_error)),
-        };
+            return Err(target_error.into());
+        }
+        Err(target_error) => return Err(target_error.into()),
+    };
     ensure!(
         targets.len() == 1,
         "{} belongs to {} build targets; target identity is ambiguous",
@@ -694,7 +692,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             continue;
         }
         if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-            if adapter(is_non_workspace_manifest(root, path, project))? {
+            if is_non_workspace_manifest(root, path, project)? {
                 skipped.push(SkippedFile {
                     path: path.clone(),
                     reason: "non-workspace Cargo manifest",
@@ -862,13 +860,13 @@ fn qualify_manifests(
             .file_name()
             .is_some_and(|name| name == "Cargo.toml")
     }) {
-        if adapter(is_non_workspace_manifest(root, &change.path, project))? {
+        if is_non_workspace_manifest(root, &change.path, project)? {
             continue;
         }
         let parent = change.path.parent().context("manifest has no directory")?;
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-        let expected_manifest = adapter(normalize_relative(&change.path, true, &change.path))?;
-        let package = adapter(workspace_member_packages(project))?
+        let expected_manifest = normalize_relative(&change.path, true, &change.path)?;
+        let package = workspace_member_packages(project)?
             .into_iter()
             .find(|entry| {
                 entry["manifest_path"]
@@ -1057,7 +1055,7 @@ fn challenges(
         let external = if owner.target.kind == TargetKind::Bin {
             ExternalTestTargets::default()
         } else {
-            adapter(external_test_targets(project, &owner.target.package))?
+            external_test_targets(project, &owner.target.package)?
         };
         let campaign = if function.verus {
             MutationCampaign::Exec
@@ -1106,12 +1104,11 @@ fn challenges(
 fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> Result<Owner> {
     let root = checkout.root();
     let read = |path: &Path| checkout.working_file(path);
-    let targets = adapter(selection::source_targets_at(
-        root,
-        candidate.file.as_path(),
-        project,
-        &read,
-    ))?;
+    let targets = selection::source_targets_at(root, candidate.file.as_path(), project, &|path| {
+        checkout
+            .working_file(path)
+            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+    })?;
     let mut matching = targets
         .into_iter()
         .filter(|target| target.package == candidate.package);
@@ -1190,7 +1187,7 @@ fn include_policy(
                 let external = if owner.target.kind == TargetKind::Bin {
                     ExternalTestTargets::default()
                 } else {
-                    adapter(external_test_targets(project, &owner.target.package))?
+                    external_test_targets(project, &owner.target.package)?
                 };
                 let description = owner.describe();
                 let functions = scope.as_array_mut().context("invalid scope")?;
@@ -1494,7 +1491,7 @@ fn package_external_tests<'scope>(
         if owner.target.kind != TargetKind::Bin {
             let pkg = owner.target.package.as_str();
             if let Entry::Vacant(entry) = external_by_package.entry(pkg) {
-                let targets = adapter(external_test_targets(project, pkg))?;
+                let targets = external_test_targets(project, pkg)?;
                 let _inserted = entry.insert(targets);
             }
         }
@@ -1513,9 +1510,11 @@ fn target_collisions_for_keys(
         return Ok(selection::ExternalShorthandTable::new());
     }
     let root = checkout.root();
-    let targets = adapter(all_production_targets_at(root, project, &|path| {
-        checkout.working_file(path)
-    }))?;
+    let targets = all_production_targets_at(root, project, &|path| {
+        checkout
+            .working_file(path)
+            .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+    })?;
     let relevant: Vec<_> = targets
         .into_iter()
         .filter(|target| {

@@ -9,7 +9,7 @@
     reason = "the resolver must report unsupported path inputs"
 )]
 
-use super::super::super::source_targets;
+use super::super::super::{WorkspaceError, source_targets};
 use super::super::{normalize_relative, source_targets_at, workspace_relative};
 use serde_json::json;
 use std::{
@@ -36,11 +36,11 @@ pub(in crate::workspace) fn alias_stripping(name: &str) {
         relative.as_path()
     );
     let outside = PathBuf::from(format!("/elsewhere/src/{name}.rs"));
-    assert!(
-        workspace_relative(root, canonical, &outside)
-            .expect_err("outside path")
-            .contains("outside the workspace")
-    );
+    assert!(matches!(
+        workspace_relative(root, canonical, &outside).expect_err("outside path"),
+        WorkspaceError::SourceOutsideWorkspacePrefix { path, source }
+            if path == outside && !source.to_string().is_empty()
+    ));
 }
 
 /// Collapse current-dir components and enforce parent-dir policy.
@@ -56,23 +56,20 @@ pub(in crate::workspace) fn path_normalization(name: &str) {
         normalize_relative(&parented, true, &parented).expect("parent collapsed"),
         expected
     );
-    assert!(
-        normalize_relative(&parented, false, &parented)
-            .expect_err("captured parent refused")
-            .contains("parent component")
-    );
+    assert!(matches!(
+        normalize_relative(&parented, false, &parented).expect_err("captured parent refused"),
+        WorkspaceError::CapturedParentComponent { path } if path == parented
+    ));
     let escaped = PathBuf::from(format!("src/../../{name}.rs"));
-    assert!(
-        normalize_relative(&escaped, true, &escaped)
-            .expect_err("workspace escape refused")
-            .contains("outside the workspace")
-    );
+    assert!(matches!(
+        normalize_relative(&escaped, true, &escaped).expect_err("workspace escape refused"),
+        WorkspaceError::SourceOutsideWorkspace { path } if path == escaped
+    ));
     let rooted = PathBuf::from(format!("/root/{name}.rs"));
-    assert!(
-        normalize_relative(&rooted, true, &rooted)
-            .expect_err("rooted relative refused")
-            .contains("outside the workspace")
-    );
+    assert!(matches!(
+        normalize_relative(&rooted, true, &rooted).expect_err("rooted relative refused"),
+        WorkspaceError::SourceOutsideWorkspace { path } if path == rooted
+    ));
 }
 
 /// Exercise live checkout aliases, relative parent paths, sibling Cargo targets and symlink refusal.
@@ -105,28 +102,29 @@ pub(in crate::workspace) fn live_path_controls(name: &str) {
     .expect("live parent step");
     assert_eq!(live_parent.first().expect("live parent target").name, "m");
     assert!(source_targets(&root, Path::new("crates/missing/lib.rs"), &meta).is_err());
-    assert!(
+    assert!(matches!(
         source_targets_at(
             &root,
             Path::new("crates/shared/sub/../lib.rs"),
             &meta,
             &|rel| Ok((rel == Path::new("crates/shared/lib.rs")).then(Vec::new)),
         )
-        .expect_err("snapshot refuses parent component")
-        .contains("parent component")
-    );
+        .expect_err("snapshot refuses parent component"),
+        WorkspaceError::CapturedParentComponent { path }
+            if path == Path::new("crates/shared/sub/../lib.rs")
+    ));
 
     // Stepping `..` or `.` through a regular file is rejected, and workspace escape fails before stat.
-    assert!(
+    assert!(matches!(
         source_targets(&root, Path::new("../outside.rs"), &meta)
-            .expect_err("workspace escape rejected before stat")
-            .contains("outside the workspace")
-    );
-    assert!(
+            .expect_err("workspace escape rejected before stat"),
+        WorkspaceError::SourceOutsideWorkspace { path } if path == Path::new("../outside.rs")
+    ));
+    assert!(matches!(
         source_targets(&root, Path::new("crates/shared/lib.rs/../lib.rs"), &meta)
-            .expect_err("parent through regular file")
-            .contains("expected a regular source path")
-    );
+            .expect_err("parent through regular file"),
+        WorkspaceError::NonRegularPath { path } if path == root.join("crates/shared/lib.rs")
+    ));
     assert!(source_targets(&root, Path::new("crates/shared/lib.rs/."), &meta).is_err());
 
     // Out-of-workspace Cargo target src_path (external absolute and escaping `..`) is rejected.
@@ -135,11 +133,12 @@ pub(in crate::workspace) fn live_path_controls(name: &str) {
         root.join("crates/../../outside/lib.rs"),
     ] {
         let bad_target = json!({"workspace_members":["m"],"packages":[{"id":"m","name":"m","targets":[{"name":"m","kind":["lib"],"src_path":outside_src}]}]});
-        assert!(
+        assert!(matches!(
             source_targets(&root, Path::new("crates/shared/lib.rs"), &bad_target)
-                .expect_err("out-of-workspace src_path")
-                .contains("outside the workspace")
-        );
+                .expect_err("out-of-workspace src_path"),
+            WorkspaceError::TargetOutsideWorkspace { path, source }
+                if path == outside_src && !source.to_string().is_empty()
+        ));
     }
 
     // Cargo target-kind filtering admits bin/proc-macro and ignores test/example/bench/custom-build.
@@ -178,38 +177,39 @@ fn unix_live_path_controls(root: &Path, meta: &serde_json::Value) {
 
     let linked_file = root.join("crates/shared/alias.rs");
     symlink("lib.rs", &linked_file).expect("symlinked source file");
-    assert!(
+    assert!(matches!(
         source_targets(root, Path::new("crates/shared/alias.rs"), meta)
-            .expect_err("symlinked input file refused")
-            .contains("expected a regular source path")
-    );
+            .expect_err("symlinked input file refused"),
+        WorkspaceError::NonRegularPath { path } if path == linked_file
+    ));
 
     let linked_dir = root.join("crates/linked");
     symlink(root.join("crates/a"), &linked_dir).expect("symlinked member dir");
     let bad_meta = json!({"workspace_members":["m"],"packages":[{"id":"m","name":"m","targets":[{"name":"m","kind":["lib"],"src_path":root.join("crates/linked/../shared/lib.rs")}]}]});
-    assert!(
+    assert!(matches!(
         source_targets(root, Path::new("crates/shared/lib.rs"), &bad_meta)
-            .expect_err("symlinked parent dir refused")
-            .contains("expected a regular source path")
-    );
+            .expect_err("symlinked parent dir refused"),
+        WorkspaceError::NonRegularPath { path } if path == linked_dir
+    ));
 
     fs::write(root.join("crates/shared/lib.rs"), "mod ghost;").expect("dangling module decl");
     fs::create_dir_all(root.join("crates/shared/ghost")).expect("nested ghost dir");
     fs::write(root.join("crates/shared/ghost/mod.rs"), "").expect("nested ghost mod");
     symlink("missing.rs", root.join("crates/shared/ghost.rs")).expect("dangling module symlink");
-    assert!(
+    assert!(matches!(
         source_targets(root, Path::new("crates/shared/ghost/mod.rs"), meta)
-            .expect_err("dangling symlink cannot be silently skipped")
-            .contains("expected a regular source path")
-    );
+            .expect_err("dangling symlink cannot be silently skipped"),
+        WorkspaceError::NonRegularPath { path } if path == root.join("crates/shared/ghost.rs")
+    ));
 
     fs::write(root.join("crates/shared/lib.rs"), "mod linked_sub;").expect("symlinked subdir decl");
     fs::create_dir_all(root.join("crates/shared/real_sub")).expect("real subdir");
     fs::write(root.join("crates/shared/real_sub/mod.rs"), "").expect("real subdir mod");
     symlink("real_sub", root.join("crates/shared/linked_sub")).expect("symlinked child dir");
-    assert!(
+    assert!(matches!(
         source_targets(root, Path::new("crates/shared/lib.rs"), meta)
-            .expect_err("symlinked child module directory refused")
-            .contains("expected a regular source path")
-    );
+            .expect_err("symlinked child module directory refused"),
+        WorkspaceError::NonRegularPath { path }
+            if path == root.join("crates/shared/linked_sub/mod.rs")
+    ));
 }

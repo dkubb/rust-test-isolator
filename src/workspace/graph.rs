@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
+use super::WorkspaceError;
 use super::alloc::collections::BTreeSet;
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
@@ -196,20 +197,18 @@ pub(crate) fn all_production_targets_at<Read>(
     root: &Path,
     metadata: &Value,
     read: &Read,
-) -> Result<Vec<Target>, String>
+) -> Result<Vec<Target>, WorkspaceError>
 where
-    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
 {
     use std::io::ErrorKind;
     let canonical = match root.canonicalize() {
         Ok(existing) => existing,
         Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(WorkspaceError::Io(error)),
     };
     let reader = |absolute: &Path| {
-        let relative = absolute
-            .strip_prefix(&canonical)
-            .map_err(|error| error.to_string())?;
+        let relative = absolute.strip_prefix(&canonical)?;
         read(relative)
     };
     let mut found = BTreeSet::new();
@@ -217,7 +216,7 @@ where
         let default_features = default_package_features(package)?;
         let targets = package["targets"]
             .as_array()
-            .ok_or("invalid Cargo metadata targets")?;
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "targets" })?;
         for target in targets {
             let Some(kind) = target_kind(target)? else {
                 continue;
@@ -228,10 +227,13 @@ where
             }
             let (_, relative) = target_source_path(root, &canonical, target)?;
             let source = canonical.join(&relative);
-            let target_directory = source.parent().ok_or("target source has no directory")?;
+            let target_directory = source
+                .parent()
+                .ok_or(WorkspaceError::TargetSourceNoDirectory)?;
             let mut modules = BTreeSet::new();
-            let input = reader(&source)?
-                .ok_or_else(|| format!("missing Cargo source {}", source.display()))?;
+            let input = reader(&source)?.ok_or_else(|| WorkspaceError::MissingCargoSource {
+                path: source.clone(),
+            })?;
             find_file(
                 &source,
                 target_directory,
@@ -271,15 +273,15 @@ pub fn source_targets_at<Read>(
     path: &Path,
     metadata: &Value,
     read: &Read,
-) -> Result<Vec<Target>, String>
+) -> Result<Vec<Target>, WorkspaceError>
 where
-    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
 {
     use std::io::ErrorKind;
     let canonical = match root.canonicalize() {
         Ok(existing) => existing,
         Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(WorkspaceError::Io(error)),
     };
     let raw = workspace_relative(root, &canonical, path)?;
     let requested = normalize_relative(raw, false, path)?;
@@ -303,17 +305,15 @@ pub(crate) fn workspace_relative<'input>(
     root: &Path,
     canonical: &Path,
     path: &'input Path,
-) -> Result<&'input Path, String> {
+) -> Result<&'input Path, WorkspaceError> {
     if !path.is_absolute() {
         return Ok(path);
     }
     path.strip_prefix(root)
         .or_else(|_| path.strip_prefix(canonical))
-        .map_err(|error| {
-            format!(
-                "source path {} is outside the workspace: {error}",
-                path.display()
-            )
+        .map_err(|source| WorkspaceError::SourceOutsideWorkspacePrefix {
+            path: path.to_path_buf(),
+            source,
         })
 }
 
@@ -326,7 +326,7 @@ pub(crate) fn normalize_relative(
     relative: &Path,
     allow_parent: bool,
     display: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, WorkspaceError> {
     use std::path::Component;
     let mut normalized = PathBuf::new();
     for component in relative.components() {
@@ -335,23 +335,20 @@ pub(crate) fn normalize_relative(
             Component::Normal(part) => normalized.push(part),
             Component::ParentDir if allow_parent => {
                 if !normalized.pop() {
-                    return Err(format!(
-                        "source path {} is outside the workspace",
-                        display.display()
-                    ));
+                    return Err(WorkspaceError::SourceOutsideWorkspace {
+                        path: display.to_path_buf(),
+                    });
                 }
             }
             Component::ParentDir => {
-                return Err(format!(
-                    "captured source path cannot contain a parent component: {}",
-                    display.display()
-                ));
+                return Err(WorkspaceError::CapturedParentComponent {
+                    path: display.to_path_buf(),
+                });
             }
             Component::Prefix(_) | Component::RootDir => {
-                return Err(format!(
-                    "source path {} is outside the workspace",
-                    display.display()
-                ));
+                return Err(WorkspaceError::SourceOutsideWorkspace {
+                    path: display.to_path_buf(),
+                });
             }
         }
     }
@@ -365,14 +362,12 @@ pub(super) fn source_targets_from(
     requested: &Path,
     display: &Path,
     metadata: &Value,
-    verify_declared: &impl Fn(&Path) -> Result<(), String>,
-    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<Vec<Target>, String> {
+    verify_declared: &impl Fn(&Path) -> Result<(), WorkspaceError>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
+) -> Result<Vec<Target>, WorkspaceError> {
     let wanted = canonical.join(requested);
     let reader = |absolute: &Path| {
-        let relative = absolute
-            .strip_prefix(canonical)
-            .map_err(|error| error.to_string())?;
+        let relative = absolute.strip_prefix(canonical)?;
         read(relative)
     };
     let mut found = BTreeSet::new();
@@ -381,7 +376,7 @@ pub(super) fn source_targets_from(
         let default_features = default_package_features(package)?;
         let targets = package["targets"]
             .as_array()
-            .ok_or("invalid Cargo metadata targets")?;
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "targets" })?;
         for target in targets {
             let Some(kind) = target_kind(target)? else {
                 continue;
@@ -399,10 +394,13 @@ pub(super) fn source_targets_from(
             let (raw_relative, relative) = target_source_path(root, canonical, target)?;
             verify_declared(raw_relative)?;
             let source = canonical.join(&relative);
-            let target_directory = source.parent().ok_or("target source has no directory")?;
+            let target_directory = source
+                .parent()
+                .ok_or(WorkspaceError::TargetSourceNoDirectory)?;
             let mut modules = BTreeSet::new();
-            let input = reader(&source)?
-                .ok_or_else(|| format!("missing Cargo source {}", source.display()))?;
+            let input = reader(&source)?.ok_or_else(|| WorkspaceError::MissingCargoSource {
+                path: source.clone(),
+            })?;
             find_file(
                 &source,
                 target_directory,
@@ -415,11 +413,10 @@ pub(super) fn source_targets_from(
                 &input,
             )?;
             if modules.len() > 1 {
-                return Err(format!(
-                    "multiple module paths to {} in {}",
-                    display.display(),
-                    field(target, "name")?
-                ));
+                return Err(WorkspaceError::MultipleModulePaths {
+                    path: display.to_path_buf(),
+                    target: field(target, "name")?.to_owned(),
+                });
             }
             for (source_file, owner) in modules {
                 found.insert(Target {
@@ -436,15 +433,18 @@ pub(super) fn source_targets_from(
     if found.is_empty() {
         return match skipped_match {
             Some((TargetEligibility::InactiveFeatures, name)) => {
-                Err(format!("Cargo target {name} requires non-default features"))
+                Err(WorkspaceError::TargetRequiresNonDefaultFeatures {
+                    name: name.to_owned(),
+                })
             }
-            Some((TargetEligibility::TestsDisabled, name)) => Err(format!(
-                "Cargo target {name} disables unit tests (test = false)"
-            )),
-            Some((TargetEligibility::Testable, _)) | None => Err(format!(
-                "no library or binary declares source {}",
-                display.display()
-            )),
+            Some((TargetEligibility::TestsDisabled, name)) => {
+                Err(WorkspaceError::TargetDisablesTests {
+                    name: name.to_owned(),
+                })
+            }
+            Some((TargetEligibility::Testable, _)) | None => Err(WorkspaceError::UnownedSource {
+                path: display.to_path_buf(),
+            }),
         };
     }
     Ok(found.into_iter().collect())
@@ -455,18 +455,20 @@ pub(super) fn source_targets_from(
     clippy::redundant_pub_crate,
     reason = "shared with driver metadata validation"
 )]
-pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>, String> {
+pub(crate) fn workspace_member_packages(metadata: &Value) -> Result<Vec<&Value>, WorkspaceError> {
     let packages = metadata
         .get("packages")
         .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata packages")?;
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "packages" })?;
     let members = metadata
         .get("workspace_members")
         .and_then(Value::as_array)
-        .ok_or("invalid Cargo metadata members")?;
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "members" })?;
     let mut member_ids = BTreeSet::new();
     for entry in members {
-        let id = entry.as_str().ok_or("invalid Cargo metadata members")?;
+        let id = entry
+            .as_str()
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "members" })?;
         member_ids.insert(id);
     }
     let mut selected = Vec::new();
@@ -487,7 +489,7 @@ fn member_manifest_paths(
     root: &Path,
     canonical: &Path,
     metadata: &Value,
-) -> Result<BTreeSet<PathBuf>, String> {
+) -> Result<BTreeSet<PathBuf>, WorkspaceError> {
     let mut manifests = BTreeSet::new();
     for package in workspace_member_packages(metadata)? {
         let declared = Path::new(field(package, "manifest_path")?);
@@ -507,7 +509,7 @@ pub(crate) fn is_non_workspace_manifest(
     root: &Path,
     path: &Path,
     metadata: &Value,
-) -> Result<bool, String> {
+) -> Result<bool, WorkspaceError> {
     use std::io::ErrorKind;
     if path.file_name().is_none_or(|name| name != "Cargo.toml") {
         return Ok(false);
@@ -515,7 +517,7 @@ pub(crate) fn is_non_workspace_manifest(
     let canonical = match root.canonicalize() {
         Ok(existing) => existing,
         Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(WorkspaceError::Io(error)),
     };
     let raw = workspace_relative(root, &canonical, path)?;
     let normalized = normalize_relative(raw, true, path)?;
@@ -552,15 +554,15 @@ pub(crate) fn non_production_rust_reason<Read>(
     path: &Path,
     metadata: &Value,
     read: &Read,
-) -> Result<Option<&'static str>, String>
+) -> Result<Option<&'static str>, WorkspaceError>
 where
-    Read: Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    Read: Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
 {
     use std::io::ErrorKind;
     let canonical = match root.canonicalize() {
         Ok(existing) => existing,
         Err(error) if error.kind() == ErrorKind::NotFound && root.is_absolute() => root.to_owned(),
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(WorkspaceError::Io(error)),
     };
     let raw = workspace_relative(root, &canonical, path)?;
     let requested = normalize_relative(raw, false, path)?;
@@ -574,7 +576,7 @@ where
         let pkg_dir = pkg_manifest.parent().unwrap_or_else(|| Path::new(""));
         let targets = package["targets"]
             .as_array()
-            .ok_or("invalid Cargo metadata targets")?;
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "targets" })?;
         for target in targets {
             let kind = target_kind(target)?;
             let (_, target_rel) = target_source_path(root, &canonical, target)?;
@@ -620,7 +622,7 @@ where
 pub(crate) fn external_test_targets(
     metadata: &Value,
     package_name: &str,
-) -> Result<ExternalTestTargets, String> {
+) -> Result<ExternalTestTargets, WorkspaceError> {
     let mut found = ExternalTestTargets::default();
     let Some(package) = workspace_member_packages(metadata)?
         .into_iter()
@@ -631,11 +633,11 @@ pub(crate) fn external_test_targets(
     let default_features = default_package_features(package)?;
     let targets = package["targets"]
         .as_array()
-        .ok_or("invalid Cargo metadata targets")?;
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "targets" })?;
     for target in targets {
         let is_integration_test = target["kind"]
             .as_array()
-            .ok_or("invalid Cargo metadata kind")?
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "kind" })?
             .iter()
             .any(|kind| kind.as_str() == Some("test"));
         if !is_integration_test {
@@ -665,11 +667,11 @@ pub(crate) fn testable_target_sources(
     root: &Path,
     canonical: &Path,
     package: &Value,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>, WorkspaceError> {
     let default_features = default_package_features(package)?;
     let targets = package["targets"]
         .as_array()
-        .ok_or("invalid Cargo metadata targets")?;
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "targets" })?;
     let mut sources = Vec::new();
     for target in targets {
         let Some(_) = target_kind(target)? else {
@@ -686,13 +688,15 @@ pub(crate) fn testable_target_sources(
 }
 
 /// Parse a Cargo target's `kind` array, failing closed on malformed non-string entries.
-fn target_kind(target: &Value) -> Result<Option<TargetKind>, String> {
+fn target_kind(target: &Value) -> Result<Option<TargetKind>, WorkspaceError> {
     let kinds = target["kind"]
         .as_array()
-        .ok_or("invalid Cargo metadata kind")?;
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "kind" })?;
     let mut parsed = None;
     for entry in kinds {
-        let raw = entry.as_str().ok_or("invalid Cargo metadata kind")?;
+        let raw = entry
+            .as_str()
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "kind" })?;
         if parsed.is_none() {
             parsed = TargetKind::parse(raw).ok();
         }
@@ -701,17 +705,19 @@ fn target_kind(target: &Value) -> Result<Option<TargetKind>, String> {
 }
 
 /// Compute the transitive set of local package features enabled by `features.default`.
-fn default_package_features(package: &Value) -> Result<BTreeSet<&str>, String> {
+fn default_package_features(package: &Value) -> Result<BTreeSet<&str>, WorkspaceError> {
     let Some(raw) = package.get("features") else {
         return Ok(BTreeSet::new());
     };
-    let table = raw.as_object().ok_or("invalid Cargo metadata features")?;
+    let table = raw
+        .as_object()
+        .ok_or(WorkspaceError::InvalidMetadataField { field: "features" })?;
     for entries in table.values() {
         let list = entries
             .as_array()
-            .ok_or("invalid Cargo metadata features")?;
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "features" })?;
         if list.iter().any(|entry| entry.as_str().is_none()) {
-            return Err("invalid Cargo metadata features".to_owned());
+            return Err(WorkspaceError::InvalidMetadataField { field: "features" });
         }
     }
     let mut enabled = BTreeSet::new();
@@ -745,18 +751,20 @@ fn default_package_features(package: &Value) -> Result<BTreeSet<&str>, String> {
 fn target_eligibility(
     default_features: &BTreeSet<&str>,
     target: &Value,
-) -> Result<TargetEligibility, String> {
+) -> Result<TargetEligibility, WorkspaceError> {
     let active = match target.get("required-features") {
         None => true,
         Some(value) => {
             let features = value
                 .as_array()
-                .ok_or("invalid Cargo metadata required-features")?;
+                .ok_or(WorkspaceError::InvalidMetadataField {
+                    field: "required-features",
+                })?;
             let mut satisfied = true;
             for entry in features {
-                let feature = entry
-                    .as_str()
-                    .ok_or("invalid Cargo metadata required-features")?;
+                let feature = entry.as_str().ok_or(WorkspaceError::InvalidMetadataField {
+                    field: "required-features",
+                })?;
                 if !default_features.contains(feature) {
                     satisfied = false;
                 }
@@ -766,7 +774,9 @@ fn target_eligibility(
     };
     let testable = match target.get("test") {
         None => true,
-        Some(value) => value.as_bool().ok_or("invalid Cargo metadata test")?,
+        Some(value) => value
+            .as_bool()
+            .ok_or(WorkspaceError::InvalidMetadataField { field: "test" })?,
     };
     if !active {
         Ok(TargetEligibility::InactiveFeatures)
@@ -782,22 +792,20 @@ fn target_source_path<'target>(
     root: &Path,
     canonical: &Path,
     target: &'target Value,
-) -> Result<(&'target Path, PathBuf), String> {
+) -> Result<(&'target Path, PathBuf), WorkspaceError> {
     let declared = Path::new(field(target, "src_path")?);
     let raw_relative = declared
         .strip_prefix(root)
         .or_else(|_| declared.strip_prefix(canonical))
-        .map_err(|error| {
-            format!(
-                "Cargo target {} is outside the workspace: {error}",
-                declared.display()
-            )
+        .map_err(|error| WorkspaceError::TargetOutsideWorkspace {
+            path: declared.to_path_buf(),
+            source: Box::new(WorkspaceError::StripPrefix(error)),
         })?;
     let relative = normalize_relative(raw_relative, true, declared).map_err(|error| {
-        format!(
-            "Cargo target {} is outside the workspace: {error}",
-            declared.display()
-        )
+        WorkspaceError::TargetOutsideWorkspace {
+            path: declared.to_path_buf(),
+            source: Box::new(error),
+        }
     })?;
     Ok((raw_relative, relative))
 }
@@ -841,10 +849,12 @@ pub(crate) fn module_path(meta: &Meta) -> bool {
 }
 
 /// Read a required string field from Cargo metadata.
-fn field<'record>(record: &'record Value, key: &str) -> Result<&'record str, String> {
+fn field<'record>(record: &'record Value, key: &str) -> Result<&'record str, WorkspaceError> {
     record[key]
         .as_str()
-        .ok_or_else(|| format!("Cargo metadata missing {key}"))
+        .ok_or_else(|| WorkspaceError::MissingMetadataField {
+            key: key.to_owned(),
+        })
 }
 
 /// Search an external module while detecting recursive path declarations.
@@ -860,9 +870,9 @@ fn find_file(
     test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
-    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<(), WorkspaceError> {
     use core::str::from_utf8;
     let source = ModuleFile {
         file: file.to_owned(),
@@ -870,19 +880,28 @@ fn find_file(
         module: module.to_vec(),
     };
     if chain.iter().any(|ancestor| ancestor.file == source.file) {
-        return Err(format!("recursive module includes {}", file.display()));
+        return Err(WorkspaceError::RecursiveModule {
+            path: file.to_path_buf(),
+        });
     }
     if wanted.map_or_else(|| test_owner.is_none(), |expected| source.file == expected) {
         let owner = test_owner.and_then(|index| chain.get(index)).cloned();
         modules.insert((source.clone(), owner));
     }
     chain.push(source);
-    let input = from_utf8(bytes).map_err(|error| format!("{}: {error}", file.display()))?;
-    let parsed = parse_file(input).map_err(|error| format!("{}: {error}", file.display()))?;
+    let input = from_utf8(bytes).map_err(|err| WorkspaceError::Utf8 {
+        path: file.to_path_buf(),
+        source: err,
+    })?;
+    let parsed = parse_file(input).map_err(|err| WorkspaceError::Parse {
+        path: file.to_path_buf(),
+        source: err,
+    })?;
     visit_items(
         parsed.items,
         directory,
-        file.parent().ok_or("module has no parent directory")?,
+        file.parent()
+            .ok_or(WorkspaceError::ModuleNoParentDirectory)?,
         module,
         wanted,
         test_owner,
@@ -902,25 +921,29 @@ fn find_file(
 pub(crate) fn explicit_module_path(
     attrs: &[verus_syn::Attribute],
     name: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, WorkspaceError> {
     let mut custom = None;
     for attr in attrs {
         if ident_is(attr.path(), "path") {
             let Meta::NameValue(value) = &attr.meta else {
-                return Err("invalid module path attribute".into());
+                return Err(WorkspaceError::InvalidModulePathAttribute);
             };
             let Expr::Lit(lit) = &value.value else {
-                return Err("unsupported module path attribute".into());
+                return Err(WorkspaceError::UnsupportedModulePathAttribute);
             };
             let Lit::Str(path) = &lit.lit else {
-                return Err("module path must be a string".into());
+                return Err(WorkspaceError::ModulePathNotString);
             };
             if !lit.attrs.is_empty() || custom.replace(path.value()).is_some() {
-                return Err(format!("ambiguous module path on {name}"));
+                return Err(WorkspaceError::AmbiguousModulePath {
+                    name: name.to_owned(),
+                });
             }
         }
         if ident_is(attr.path(), "cfg_attr") && module_path(&attr.meta) {
-            return Err(format!("conditional module path on {name} is ambiguous"));
+            return Err(WorkspaceError::ConditionalModulePath {
+                name: name.to_owned(),
+            });
         }
     }
     Ok(custom)
@@ -931,7 +954,7 @@ pub(crate) fn explicit_module_path(
     clippy::redundant_pub_crate,
     reason = "shared with the sibling selection module"
 )]
-pub(crate) fn resolve_module_path(directory: &Path, path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_module_path(directory: &Path, path: &str) -> Result<PathBuf, WorkspaceError> {
     use std::path::Component;
     let mut resolved = directory.to_owned();
     let mut entered_child = false;
@@ -941,12 +964,12 @@ pub(crate) fn resolve_module_path(directory: &Path, path: &str) -> Result<PathBu
     {
         if component == Component::ParentDir {
             if entered_child {
-                return Err(format!(
-                    "cannot resolve a parent step through a child module directory: {path}"
-                ));
+                return Err(WorkspaceError::ParentThroughChildDir {
+                    path: path.to_owned(),
+                });
             }
             if !resolved.pop() {
-                return Err("module path escapes filesystem root".into());
+                return Err(WorkspaceError::ModulePathEscapesRoot);
             }
         } else {
             entered_child |= matches!(component, Component::Normal(_));
@@ -970,8 +993,8 @@ fn visit_items(
     test_owner: Option<usize>,
     chain: &mut Vec<ModuleFile>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
-    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, String>,
-) -> Result<(), String> {
+    read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
+) -> Result<(), WorkspaceError> {
     use verus_syn::ext::IdentExt as _;
     for declaration in items {
         if let Item::Macro(mac) = &declaration {
@@ -979,7 +1002,7 @@ fn visit_items(
                 continue;
             }
             let nested: verus_syn::File = verus_syn::parse2(mac.mac.tokens.clone())
-                .map_err(|error| format!("Verus module parse: {error}"))?;
+                .map_err(WorkspaceError::VerusModuleParse)?;
             visit_items(
                 nested.items,
                 directory,
@@ -1035,7 +1058,7 @@ fn visit_items(
                 let route = resolve_module_path(attribute_base, &path)?;
                 let base = route
                     .parent()
-                    .ok_or("module file has no directory")?
+                    .ok_or(WorkspaceError::ModuleFileNoDirectory)?
                     .to_owned();
                 read(&route)?.map(|bytes| (route, base, bytes))
             } else {
@@ -1043,10 +1066,9 @@ fn visit_items(
                 let index = child_dir.join("mod.rs");
                 match (read(&flat)?, read(&index)?) {
                     (Some(_), Some(_)) => {
-                        return Err(format!(
-                            "multiple source files for module {}",
-                            nested.join("::")
-                        ));
+                        return Err(WorkspaceError::MultipleModuleSources {
+                            module: nested.join("::"),
+                        });
                     }
                     (Some(bytes), None) => Some((flat, child_dir, bytes)),
                     (None, Some(bytes)) => Some((index, child_dir, bytes)),
