@@ -23,15 +23,139 @@
 #[cfg(test)]
 pub(crate) mod test_support;
 use crate::checkout::{Checkout, CheckoutError, Edit, GitTreeId};
-use crate::mutation::Candidate;
-use anyhow::{Context as _, Result, ensure};
+use crate::mutation::{Candidate, CandidateError, MutantId};
+use core::fmt;
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Command, Output};
+use toml::{de::Error as TomlDeError, ser::Error as TomlSerError};
+
+/// Unsupported `.verus-mutants.toml` custom oracle configuration key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CustomCampaignKey {
+    /// Custom `manual_mutant` campaign table.
+    ManualMutant,
+    /// Custom `operator_oracles` campaign table.
+    OperatorOracles,
+}
+
+impl CustomCampaignKey {
+    /// Wire key name inside `.verus-mutants.toml`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualMutant => "manual_mutant",
+            Self::OperatorOracles => "operator_oracles",
+        }
+    }
+}
+
+impl fmt::Display for CustomCampaignKey {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Failure validating the mutation runner, writing its configuration, or listing candidate mutations.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "DiscoveryError is the public module error type"
+)]
+pub enum DiscoveryError {
+    /// Discovered candidate failed span or substitution validation.
+    #[error(transparent)]
+    Candidate(#[from] CandidateError),
+    /// Checkout supervision failed while running mutation discovery.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Canonicalizing the checkout root before mutation inventory failed.
+    #[error("resolve checkout for mutation inventory")]
+    CheckoutResolve {
+        /// Underlying filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Project `.verus-mutants.toml` configured custom campaign oracles unsupported by RTI.
+    #[error("custom {key} campaigns need an explicit RTI evidence adapter")]
+    CustomCampaignAdapter {
+        /// Unsupported configuration key.
+        key: CustomCampaignKey,
+    },
+    /// Mutation inventory reported the same mutant identifier more than once.
+    #[error("duplicate inventory entry {id}")]
+    DuplicateInventoryEntry {
+        /// Duplicated mutant identifier.
+        id: MutantId,
+    },
+    /// `RTI_MUTANTS` environment variable was set to an empty string.
+    #[error(
+        "RTI_MUTANTS is set to an empty path; point it to the `cargo-verus-mutants` executable or unset it"
+    )]
+    EmptyRunnerPath,
+    /// Project `.verus-mutants.toml` `[verification]` entry was not a TOML table.
+    #[error("invalid verification configuration")]
+    InvalidVerificationConfig,
+    /// Runner stdout could not be parsed as a JSON candidate list.
+    #[error("parsing mutant inventory: {diagnostic}")]
+    InventoryParse {
+        /// Captured process exit status and output streams.
+        diagnostic: String,
+        /// Underlying JSON deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Filesystem or path resolution I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Mutation runner exited with a non-zero status while listing mutants.
+    #[error("listing mutants: {diagnostic}")]
+    ListingFailed {
+        /// Captured process exit status and output streams.
+        diagnostic: String,
+    },
+    /// Temporary evidence directory path was not valid UTF-8.
+    #[error("non-UTF8 evidence path")]
+    NonUtf8EvidencePath,
+    /// Current `rti` executable path was not valid UTF-8.
+    #[error("non-UTF8 RTI path")]
+    NonUtf8RtiPath,
+    /// Explicit `RTI_MUTANTS` path did not exist or lacked execute permissions.
+    #[error(
+        "mutation runner `{}` (from RTI_MUTANTS) does not exist or is not executable",
+        path.display()
+    )]
+    RunnerNotExecutable {
+        /// Resolved runner path.
+        path: PathBuf,
+    },
+    /// Mutation runner executable was not found on `PATH`.
+    #[error(
+        "mutation runner `{}` ({}expected on PATH) not found; install `cargo-verus-mutants` or set RTI_MUTANTS to its executable path",
+        path.display(),
+        if *explicit { "from RTI_MUTANTS " } else { "" }
+    )]
+    RunnerNotFound {
+        /// Whether the runner name came from `RTI_MUTANTS`.
+        explicit: bool,
+        /// Unresolved runner name.
+        path: PathBuf,
+    },
+    /// Project `.verus-mutants.toml` already defined a `rust_mutants` table.
+    #[error("project rust_mutants override requires explicit RTI compatibility")]
+    RustMutantsOverride,
+    /// Parsing `.verus-mutants.toml` failed.
+    #[error(transparent)]
+    TomlDeserialize(#[from] TomlDeError),
+    /// Serializing generated `runner.toml` failed.
+    #[error(transparent)]
+    TomlSerialize(#[from] TomlSerError),
+}
 
 /// The runner process and source attestation belong to the same captured checkout.
 pub trait Supervision {
@@ -77,25 +201,25 @@ fn is_executable_file(path: &Path) -> bool {
 /// Resolve and validate the mutation runner executable before starting coverage or mutation.
 ///
 /// # Errors
-/// Returns an actionable diagnostic naming the expected binary and `RTI_MUTANTS` when absent.
+/// Returns [`DiscoveryError`] naming the expected binary and `RTI_MUTANTS` when absent.
 #[inline]
-pub fn preflight_runner(requested: Option<&OsStr>, search_path: Option<&OsStr>) -> Result<PathBuf> {
+pub fn preflight_runner(
+    requested: Option<&OsStr>,
+    search_path: Option<&OsStr>,
+) -> Result<PathBuf, DiscoveryError> {
     let explicit = requested.is_some();
     let path = PathBuf::from(requested.unwrap_or_else(|| OsStr::new("cargo-verus-mutants")));
-    ensure!(
-        !path.as_os_str().is_empty(),
-        "RTI_MUTANTS is set to an empty path; point it to the `cargo-verus-mutants` executable or unset it"
-    );
+    if path.as_os_str().is_empty() {
+        return Err(DiscoveryError::EmptyRunnerPath);
+    }
     if path
         .parent()
         .is_some_and(|parent| !parent.as_os_str().is_empty())
     {
         let resolved = absolute(&path)?;
-        ensure!(
-            is_executable_file(&resolved),
-            "mutation runner `{}` (from RTI_MUTANTS) does not exist or is not executable",
-            resolved.display()
-        );
+        if !is_executable_file(&resolved) {
+            return Err(DiscoveryError::RunnerNotExecutable { path: resolved });
+        }
         return Ok(resolved);
     }
     if let Some(paths) = search_path {
@@ -106,19 +230,15 @@ pub fn preflight_runner(requested: Option<&OsStr>, search_path: Option<&OsStr>) 
             }
         }
     }
-    let source = if explicit { "from RTI_MUTANTS " } else { "" };
-    anyhow::bail!(
-        "mutation runner `{}` ({source}expected on PATH) not found; install `cargo-verus-mutants` or set RTI_MUTANTS to its executable path",
-        path.display()
-    );
+    Err(DiscoveryError::RunnerNotFound { explicit, path })
 }
 
 /// Validate the configured mutation runner against the current environment.
 ///
 /// # Errors
-/// Returns an actionable error if `RTI_MUTANTS` or `cargo-verus-mutants` is missing.
+/// Returns [`DiscoveryError`] if `RTI_MUTANTS` or `cargo-verus-mutants` is missing.
 #[inline]
-pub fn preflight() -> Result<PathBuf> {
+pub fn preflight() -> Result<PathBuf, DiscoveryError> {
     preflight_runner(
         env::var_os("RTI_MUTANTS").as_deref(),
         env::var_os("PATH").as_deref(),
@@ -131,7 +251,7 @@ pub(crate) fn runner(
     action: &str,
     config: &Path,
     requested: Option<OsString>,
-) -> Result<Command> {
+) -> Result<Command, DiscoveryError> {
     let path = PathBuf::from(requested.unwrap_or_else(|| "cargo-verus-mutants".into()));
     let program = if path
         .parent()
@@ -154,7 +274,7 @@ pub(crate) fn runner(
 }
 
 /// Install RTI evidence callbacks while preserving project mutation operators.
-pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, DiscoveryError> {
     let project = root.join(".verus-mutants.toml");
     let mut config = if project.try_exists()? {
         fs::read_to_string(project)?.parse::<toml::Table>()?
@@ -162,18 +282,20 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
         toml::Table::new()
     };
     // Alternate oracles can check a different property entirely. An RTI verdict must use its own evidence.
-    for key in ["manual_mutant", "operator_oracles"] {
-        ensure!(
-            !config.contains_key(key),
-            "custom {key} campaigns need an explicit RTI evidence adapter"
-        );
+    for key in [
+        CustomCampaignKey::ManualMutant,
+        CustomCampaignKey::OperatorOracles,
+    ] {
+        if config.contains_key(key.as_str()) {
+            return Err(DiscoveryError::CustomCampaignAdapter { key });
+        }
     }
     let executable = env::current_exe()?;
-    let callback = |phase, key| -> Result<toml::Value> {
+    let callback = |phase, key| -> Result<toml::Value, DiscoveryError> {
         Ok(toml::Value::try_from(vec![
-            executable.to_str().context("non-UTF8 RTI path")?,
+            executable.to_str().ok_or(DiscoveryError::NonUtf8RtiPath)?,
             "__oracle",
-            dir.to_str().context("non-UTF8 evidence path")?,
+            dir.to_str().ok_or(DiscoveryError::NonUtf8EvidencePath)?,
             phase,
             key,
         ])?)
@@ -182,7 +304,7 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
         .entry("verification")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
-        .context("invalid verification configuration")?;
+        .ok_or(DiscoveryError::InvalidVerificationConfig)?;
     verification.insert(
         "baseline_command".into(),
         callback("baseline", "{package}")?,
@@ -206,10 +328,9 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
     oracle.insert("kind".into(), "command".into());
     oracle.insert("command".into(), callback("auto", "{package}")?);
     ordinary.insert("oracle".into(), oracle.into());
-    ensure!(
-        !config.contains_key("rust_mutants"),
-        "project rust_mutants override requires explicit RTI compatibility"
-    );
+    if config.contains_key("rust_mutants") {
+        return Err(DiscoveryError::RustMutantsOverride);
+    }
     config.insert("rust_mutants".into(), ordinary.into());
     let path = dir.join("runner.toml");
     fs::write(&path, toml::to_string(&config)?)?;
@@ -219,16 +340,16 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf> {
 /// Capture the fork’s complete Verus and ordinary Rust inventory.
 ///
 /// # Errors
-/// Returns an error when discovery fails or repeats a mutation ID.
+/// Returns [`DiscoveryError`] when discovery fails or repeats a mutation ID.
 #[inline]
-pub fn inventory<Supervisor>(checkout: &Supervisor) -> Result<Vec<Candidate>>
+pub fn inventory<Supervisor>(checkout: &Supervisor) -> Result<Vec<Candidate>, DiscoveryError>
 where
     Supervisor: Supervision,
 {
     let root = checkout
         .source_root()
         .canonicalize()
-        .context("resolve checkout for mutation inventory")?;
+        .map_err(|source| DiscoveryError::CheckoutResolve { source })?;
     let area = root.join("target/rti");
     fs::create_dir_all(&area)?;
     let temp = tempfile::tempdir_in(area)?;
@@ -237,21 +358,25 @@ where
         &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"))?,
         &[],
     )?;
-    ensure!(
-        output.status.success(),
-        "listing mutants: {}",
-        diagnostic(&output)
-    );
-    let list: Vec<Candidate> = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parsing mutant inventory: {}", diagnostic(&output)))?;
+    if !output.status.success() {
+        return Err(DiscoveryError::ListingFailed {
+            diagnostic: diagnostic(&output),
+        });
+    }
+    let list: Vec<Candidate> = serde_json::from_slice(&output.stdout).map_err(|source| {
+        DiscoveryError::InventoryParse {
+            diagnostic: diagnostic(&output),
+            source,
+        }
+    })?;
     let mut ids = BTreeSet::new();
     for candidate in &list {
         candidate.validate()?;
-        ensure!(
-            ids.insert(&candidate.id),
-            "duplicate inventory entry {}",
-            candidate.id
-        );
+        if !ids.insert(&candidate.id) {
+            return Err(DiscoveryError::DuplicateInventoryEntry {
+                id: candidate.id.clone(),
+            });
+        }
     }
     Ok(list)
 }
@@ -301,10 +426,11 @@ mod tests {
             clippy::expect_used,
             reason = "fixture executables must be created cleanly"
         )]
-        use super::super::preflight_runner;
+        use super::super::{DiscoveryError, preflight_runner};
         use std::ffi::OsStr;
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
 
         #[test]
         fn validates_explicit_and_path_executables_with_actionable_errors() {
@@ -322,20 +448,89 @@ mod tests {
             );
             let missing_path = dir.path().join("missing-runner");
             let err_explicit = preflight_runner(Some(missing_path.as_os_str()), None)
-                .expect_err("missing explicit runner")
-                .to_string();
-            assert!(err_explicit.contains("RTI_MUTANTS"), "{err_explicit}");
-            let err_default = preflight_runner(None, Some(OsStr::new("")))
-                .expect_err("missing default runner")
-                .to_string();
+                .expect_err("missing explicit runner");
+            assert!(err_explicit.to_string().contains("RTI_MUTANTS"));
+            assert!(matches!(
+                err_explicit,
+                super::super::DiscoveryError::RunnerNotExecutable { path }
+                    if path == missing_path
+            ));
+            let err_default =
+                preflight_runner(None, Some(OsStr::new(""))).expect_err("missing default runner");
             assert!(
-                err_default.contains("cargo-verus-mutants") && err_default.contains("RTI_MUTANTS"),
-                "{err_default}"
+                err_default.to_string().contains("cargo-verus-mutants")
+                    && err_default.to_string().contains("RTI_MUTANTS")
             );
-            let err_empty = preflight_runner(Some(OsStr::new("")), None)
-                .expect_err("empty RTI_MUTANTS")
-                .to_string();
-            assert!(err_empty.contains("RTI_MUTANTS"), "{err_empty}");
+            assert!(matches!(
+                err_default,
+                DiscoveryError::RunnerNotFound { explicit: false, path }
+                    if path == Path::new("cargo-verus-mutants")
+            ));
+            let err_empty =
+                preflight_runner(Some(OsStr::new("")), None).expect_err("empty RTI_MUTANTS");
+            assert_eq!(
+                err_empty.to_string(),
+                "RTI_MUTANTS is set to an empty path; point it to the `cargo-verus-mutants` executable or unset it"
+            );
+            assert!(matches!(
+                err_empty,
+                super::super::DiscoveryError::EmptyRunnerPath
+            ));
+        }
+    }
+    mod discovery_error {
+        use super::super::DiscoveryError;
+        use crate::format_error_chain;
+        use std::io;
+
+        #[test]
+        fn formats_sources_without_duplicating_causes() {
+            use super::super::CustomCampaignKey;
+            use std::path::PathBuf;
+
+            let resolve = DiscoveryError::CheckoutResolve {
+                source: io::Error::other("missing dir"),
+            };
+            assert_eq!(
+                resolve.to_string(),
+                "resolve checkout for mutation inventory"
+            );
+            let chain = format_error_chain(&resolve);
+            assert_eq!(
+                chain,
+                "resolve checkout for mutation inventory: missing dir"
+            );
+            assert_eq!(chain.matches("missing dir").count(), 1);
+            assert_eq!(
+                DiscoveryError::RunnerNotFound {
+                    explicit: true,
+                    path: PathBuf::from("custom-mutants"),
+                }
+                .to_string(),
+                "mutation runner `custom-mutants` (from RTI_MUTANTS expected on PATH) not found; install `cargo-verus-mutants` or set RTI_MUTANTS to its executable path"
+            );
+            assert_eq!(
+                DiscoveryError::RunnerNotFound {
+                    explicit: false,
+                    path: PathBuf::from("cargo-verus-mutants"),
+                }
+                .to_string(),
+                "mutation runner `cargo-verus-mutants` (expected on PATH) not found; install `cargo-verus-mutants` or set RTI_MUTANTS to its executable path"
+            );
+            assert_eq!(
+                DiscoveryError::CustomCampaignAdapter {
+                    key: CustomCampaignKey::ManualMutant,
+                }
+                .to_string(),
+                "custom manual_mutant campaigns need an explicit RTI evidence adapter"
+            );
+            assert_eq!(
+                DiscoveryError::CustomCampaignAdapter {
+                    key: CustomCampaignKey::OperatorOracles,
+                }
+                .to_string(),
+                "custom operator_oracles campaigns need an explicit RTI evidence adapter"
+            );
         }
     }
     mod runner {
@@ -375,7 +570,7 @@ mod tests {
                 test_support::{Stub, challenge},
             };
             use crate::checkout::CheckoutError;
-            use crate::mutation::MutantId;
+            use crate::mutation::{CandidateError, MutantId};
             use serde_json::json;
             use std::process::Command;
 
@@ -397,11 +592,19 @@ mod tests {
                         .output()
                         .map_err(CheckoutError::Io)
                 });
-                let error = inventory(&child).err().map(|error| error.to_string());
-                assert_eq!(
+                let error = inventory(&child);
+                assert!(matches!(
                     error,
-                    Some(format!("invalid byte span {start}..{end} for VM-invalid"))
-                );
+                    Err(super::super::DiscoveryError::Candidate(
+                        CandidateError::InvalidByteSpan {
+                            start: observed_start,
+                            end: observed_end,
+                            id,
+                        }
+                    )) if observed_start == start
+                        && observed_end == end
+                        && id.as_inner() == "VM-invalid"
+                ));
             }
             Ok(())
         }
@@ -442,10 +645,11 @@ mod proptests {
             clippy::expect_used,
             reason = "generated fixture executable names are valid path components"
         )]
-        use super::super::preflight_runner;
+        use super::super::{DiscoveryError, preflight_runner};
         use std::ffi::OsStr;
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
 
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(4))]
@@ -462,9 +666,16 @@ mod proptests {
                 );
                 let missing = format!("{name}_missing");
                 let err = preflight_runner(Some(OsStr::new(&missing)), Some(dir.path().as_os_str()))
-                    .expect_err("missing binary")
-                    .to_string();
-                proptest::prop_assert!(err.contains(&missing) && err.contains("RTI_MUTANTS"));
+                    .expect_err("missing binary");
+                let rendered = err.to_string();
+                proptest::prop_assert!(rendered.contains(&missing));
+                proptest::prop_assert!(rendered.contains("from RTI_MUTANTS expected on PATH"));
+                let matched = matches!(
+                    err,
+                    DiscoveryError::RunnerNotFound { explicit: true, path }
+                        if path == Path::new(&missing)
+                );
+                proptest::prop_assert!(matched);
             }
         }
     }

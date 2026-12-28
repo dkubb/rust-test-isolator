@@ -6,6 +6,7 @@
 )]
 
 use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use crate::discovery::DiscoveryError;
 use crate::foundation::FoundationError;
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
@@ -69,8 +70,10 @@ fn command(root: &Path, program: &str, args: &[&str]) -> TestResult<String> {
 }
 
 /// Reject unexpected mutation discovery invocations in fixture tests.
-fn unexpected_discovery(_: &Checkout) -> AnyhowResult<Vec<Candidate>> {
-    anyhow::bail!("unexpected mutation discovery")
+fn unexpected_discovery(_: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
+    Err(DiscoveryError::Io(io::Error::other(
+        "unexpected mutation discovery",
+    )))
 }
 
 /// Reject unexpected mutation evaluation invocations in fixture tests.
@@ -85,21 +88,24 @@ fn unexpected_evaluate(
 }
 
 /// Return one selected mutation and four controls outside the selected scope.
-fn inventory(checkout: &Checkout) -> AnyhowResult<Vec<Candidate>> {
+fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
+    let other = |msg: &str| DiscoveryError::Io(io::Error::other(msg));
     let root = checkout.root();
     let source = fs::read_to_string(root.join("src/lib.rs"))?;
     let (start, matched) = source
         .match_indices('>')
         .next()
-        .ok_or_else(|| anyhow::anyhow!("missing comparison"))?;
+        .ok_or_else(|| other("missing comparison"))?;
     let end = start
         .checked_add(matched.len())
-        .ok_or_else(|| anyhow::anyhow!("invalid comparison span"))?;
+        .ok_or_else(|| other("invalid comparison span"))?;
     let candidate = Candidate {
-        id: MutantId::try_new("selected".to_owned())?,
+        id: MutantId::try_new("selected".to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         campaign: MutationCampaign::Rust,
         package: "trial".to_owned(),
-        file: SourcePath::try_new("src/lib.rs".to_owned())?,
+        file: SourcePath::try_new("src/lib.rs".to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         function: None,
         start,
         end,
@@ -108,31 +114,36 @@ fn inventory(checkout: &Checkout) -> AnyhowResult<Vec<Candidate>> {
     };
     let outside = source
         .find("true")
-        .ok_or_else(|| anyhow::anyhow!("missing second function"))?;
+        .ok_or_else(|| other("missing second function"))?;
     Ok(vec![
         Candidate {
-            id: MutantId::try_new("other-function".to_owned())?,
+            id: MutantId::try_new("other-function".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
             original: "true".into(),
             replacement: "false".into(),
             start: outside,
             end: outside
                 .checked_add("true".len())
-                .ok_or_else(|| anyhow::anyhow!("invalid second function span"))?,
+                .ok_or_else(|| other("invalid second function span"))?,
             ..candidate.clone()
         },
         Candidate {
-            id: MutantId::try_new("other-package".to_owned())?,
+            id: MutantId::try_new("other-package".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
             package: "another".into(),
             ..candidate.clone()
         },
         Candidate {
-            id: MutantId::try_new("other-generator".to_owned())?,
+            id: MutantId::try_new("other-generator".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
             campaign: MutationCampaign::Exec,
             ..candidate.clone()
         },
         Candidate {
-            id: MutantId::try_new("other-file".to_owned())?,
-            file: SourcePath::try_new("src/other.rs".to_owned())?,
+            id: MutantId::try_new("other-file".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+            file: SourcePath::try_new("src/other.rs".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
             ..candidate.clone()
         },
         candidate,
@@ -441,9 +452,12 @@ fn check_malformed(root: &Path, tools: &Verification) -> TestResult {
             let mut listed = inventory(checkout)?;
             let mut invalid = listed
                 .last()
-                .ok_or_else(|| anyhow::anyhow!("missing valid inventory control"))?
+                .ok_or_else(|| {
+                    DiscoveryError::Io(io::Error::other("missing valid inventory control"))
+                })?
                 .clone();
-            invalid.id = MutantId::try_new("invalid-after-valid".to_owned())?;
+            invalid.id = MutantId::try_new("invalid-after-valid".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?;
             invalid.start = usize::MAX - 1;
             invalid.end = usize::MAX;
             listed.push(invalid);
@@ -503,11 +517,12 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             let mut items = inventory(checkout)?;
             let candidate = items
                 .last()
-                .ok_or_else(|| anyhow::anyhow!("missing inventory fixture"))?
+                .ok_or_else(|| DiscoveryError::Io(io::Error::other("missing inventory fixture")))?
                 .clone();
             for (id, replacement) in [("first", "<="), ("last", "==")] {
                 items.push(Candidate {
-                    id: MutantId::try_new(id.to_owned())?,
+                    id: MutantId::try_new(id.to_owned())
+                        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
                     replacement: replacement.into(),
                     ..candidate.clone()
                 });
@@ -850,9 +865,10 @@ lint = "clippy::bool_comparison"
             let mut candidates = inventory(checkout)?;
             let mut extra = candidates
                 .last()
-                .ok_or_else(|| anyhow::anyhow!("missing source mutation"))?
+                .ok_or_else(|| DiscoveryError::Io(io::Error::other("missing source mutation")))?
                 .clone();
-            extra.id = MutantId::try_new("source-only".to_owned())?;
+            extra.id = MutantId::try_new("source-only".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?;
             extra.replacement = "<=".into();
             candidates.push(extra);
             Ok(candidates)
@@ -930,7 +946,7 @@ fn check_policy_campaign(root: &Path, tools: &Verification) -> TestResult {
             let selected = candidates
                 .iter_mut()
                 .find(|entry| entry.id.as_inner() == "selected")
-                .ok_or_else(|| anyhow::anyhow!("missing source mutation"))?;
+                .ok_or_else(|| DiscoveryError::Io(io::Error::other("missing source mutation")))?;
             selected.campaign = MutationCampaign::Exec;
             Ok(candidates)
         },
@@ -1272,7 +1288,7 @@ pub(super) fn declarations(name: &str, verified_first: bool, invalid_byte: u8) -
     command(&root, "git", &["add", "."])?;
     commit(&root, "initialize two packages")?;
     let tools = Verification {
-        inventory: |_| anyhow::bail!("reached inventory"),
+        inventory: |_| Err(DiscoveryError::Io(io::Error::other("reached inventory"))),
         evaluate: unexpected_evaluate,
         foundation: |_, _| {
             Err(FoundationError::runner(io::Error::other(
@@ -1396,7 +1412,7 @@ pub(super) fn nested_module_routers(name: &str) -> TestResult {
     command(&root, "git", &["add", "."])?;
     commit(&root, "Initial")?;
     let tools = Verification {
-        inventory: |_| anyhow::bail!("reached discovery"),
+        inventory: |_| Err(DiscoveryError::Io(io::Error::other("reached discovery"))),
         evaluate: unexpected_evaluate,
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };

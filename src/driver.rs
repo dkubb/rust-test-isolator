@@ -25,6 +25,7 @@ use crate::Journal;
 use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
 use crate::contains_edit;
 use crate::coverage::{self, TargetItem};
+use crate::discovery::DiscoveryError;
 use crate::execution::Observation;
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
@@ -60,7 +61,7 @@ type Evaluate = fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>)
 #[derive(Clone, Copy, Debug)]
 pub struct Verification {
     /// Discover the native mutations in this working tree.
-    pub inventory: fn(&Checkout) -> Result<Vec<Candidate>>,
+    pub inventory: fn(&Checkout) -> Result<Vec<Candidate>, DiscoveryError>,
     /// Verify declarative changes with the project's tools.
     pub foundation: fn(&Checkout, &Value) -> Result<Vec<String>, FoundationError>,
     /// Run the selected campaign and return its independently recorded observations.

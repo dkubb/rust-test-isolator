@@ -136,21 +136,35 @@ pub(super) fn discovery(name: &str) {
                 item.candidate.id
             );
         } else if mode == "failed" {
-            let failure = result.expect_err("failed native command").to_string();
-            assert!(
-                failure.contains("status exit status: 2\nstdout:\n")
-                    && failure.contains("\nstderr:\nsample fork error")
-                    && failure.contains("sample stdout")
-            );
+            let failure = result.expect_err("failed native command");
+            assert!(failure.to_string().starts_with("listing mutants: "));
+            assert!(matches!(
+                failure,
+                super::DiscoveryError::ListingFailed { diagnostic }
+                    if diagnostic.contains("status exit status: 2\nstdout:\n")
+                        && diagnostic.contains("\nstderr:\nsample fork error")
+                        && diagnostic.contains("sample stdout")
+            ));
         } else if mode == "invalid-json" {
-            let failure = result.expect_err("invalid native JSON").to_string();
+            let failure = result.expect_err("invalid native JSON");
             assert!(
-                failure.contains("parsing mutant inventory")
-                    && failure.contains("truncated")
-                    && failure.contains("sample fork error")
+                failure
+                    .to_string()
+                    .starts_with("parsing mutant inventory: ")
             );
+            assert!(matches!(
+                failure,
+                super::DiscoveryError::InventoryParse { diagnostic, source }
+                    if diagnostic.contains("truncated")
+                        && diagnostic.contains("sample fork error")
+                        && !source.to_string().is_empty()
+            ));
         } else {
-            result.expect_err("duplicate inventory must fail");
+            assert!(matches!(
+                result.expect_err("duplicate inventory must fail"),
+                super::DiscoveryError::DuplicateInventoryEntry { id }
+                    if id == item.candidate.id
+            ));
         }
     }
 }
@@ -290,6 +304,12 @@ pub(super) fn configuration(name: &str) {
         error.to_string(),
         "custom operator_oracles campaigns need an explicit RTI evidence adapter"
     );
+    assert!(matches!(
+        error,
+        super::DiscoveryError::CustomCampaignAdapter {
+            key: super::CustomCampaignKey::OperatorOracles
+        }
+    ));
 }
 
 /// Preserve exact stream boundaries even when the child omits a trailing newline.
