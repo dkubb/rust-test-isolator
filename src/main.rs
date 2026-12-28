@@ -11,12 +11,12 @@
 
 mod cli;
 
-use rust_test_isolator::{checkout, discovery, driver, execution, foundation};
+use rust_test_isolator::{checkout, discovery, driver, execution, format_error_chain, foundation};
 use std::{env, ffi::OsString, io, process::ExitCode};
 
 use {
-    ctrlc as _, notify as _, proc_macro2 as _, quote as _, rustix as _, serde as _, syn as _,
-    tempfile as _, thiserror as _, toml as _, verin as _, verus_syn as _, vstd as _,
+    anyhow as _, ctrlc as _, notify as _, proc_macro2 as _, quote as _, rustix as _, serde as _,
+    syn as _, tempfile as _, toml as _, verin as _, verus_syn as _, vstd as _,
 };
 
 /// Select the invoking process's role, then preserve its status for the shell.
@@ -39,7 +39,7 @@ fn main() -> cli::Invocation {
         .map(OsString::into_string)
         .collect::<Result<Vec<_>, _>>();
     let Ok(args) = arguments else {
-        return cli::Invocation(Err(anyhow::anyhow!("RTI arguments must be valid UTF-8")));
+        return cli::Invocation(Err(cli::CliError::InvalidUtf8Arguments));
     };
     if let Some(outcome) = checkout::lifecycle_callback(
         env::var_os(checkout::LIFECYCLE_SOCKET),
@@ -53,12 +53,10 @@ fn main() -> cli::Invocation {
         |request, options| {
             let root = if options.mutate {
                 discovery::preflight()
-                    .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
-                    .and_then(|_| {
-                        checkout::root().map_err(|err| format!("{:#}", anyhow::Error::from(err)))
-                    })
+                    .map_err(|err| format_error_chain(&err))
+                    .and_then(|_| checkout::root().map_err(|err| format_error_chain(&err)))
             } else {
-                checkout::root().map_err(|err| format!("{:#}", anyhow::Error::from(err)))
+                checkout::root().map_err(|err| format_error_chain(&err))
             };
             driver::verify_with_options(
                 request,
@@ -77,7 +75,7 @@ fn main() -> cli::Invocation {
                 },
             )
         },
-        |dir, phase, key| execution::oracle(dir, phase, key).map_err(Into::into),
+        |dir, phase, key| Ok(execution::oracle(dir, phase, key)?),
         || Ok(nominal::capture(&checkout::root()?)?.into_inner()),
     ))
 }

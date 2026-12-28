@@ -397,7 +397,9 @@ verin::verus! {
 } // verus!
 
 /// Render an error and its full `.source()` chain as a single `": "`-delimited string.
-pub(crate) fn format_error_chain(error: &dyn Error) -> String {
+#[inline]
+#[must_use]
+pub fn format_error_chain(error: &dyn Error) -> String {
     let mut rendered = error.to_string();
     let mut current = error.source();
     while let Some(source) = current {
@@ -406,4 +408,86 @@ pub(crate) fn format_error_chain(error: &dyn Error) -> String {
         current = source.source();
     }
     rendered
+}
+
+#[cfg(test)]
+mod format_error_chain_fixture {
+    #![expect(
+        clippy::question_mark_used,
+        reason = "thiserror::Error derive generates `?` when unwrapping Option<Box<Self>> source"
+    )]
+    #![expect(
+        clippy::redundant_pub_crate,
+        reason = "fixture shared only between root unit and property test modules"
+    )]
+
+    /// Synthetic nested error node used by `format_error_chain` unit and property tests.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{message}")]
+    pub(super) struct ChainNode {
+        /// Display text for this node.
+        message: String,
+        /// Optional nested cause.
+        #[source]
+        source: Option<Box<Self>>,
+    }
+
+    /// Construct a nested error chain from outer-most to inner-most message.
+    pub(super) fn build_chain<S>(parts: &[S]) -> ChainNode
+    where
+        S: AsRef<str>,
+    {
+        let mut iter = parts.iter().rev();
+        let mut node = ChainNode {
+            message: iter.next().map_or_default(|part| part.as_ref().to_owned()),
+            source: None,
+        };
+        for part in iter {
+            node = ChainNode {
+                message: part.as_ref().to_owned(),
+                source: Some(Box::new(node)),
+            };
+        }
+        node
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod format_error_chain {
+        use super::super::format_error_chain;
+        use super::super::format_error_chain_fixture::build_chain;
+
+        #[test]
+        fn formats_zero_one_and_multiple_causes_including_adjacent_identical_text() {
+            assert_eq!(format_error_chain(&build_chain(&["leaf"])), "leaf");
+            assert_eq!(
+                format_error_chain(&build_chain(&["outer", "inner"])),
+                "outer: inner"
+            );
+            assert_eq!(
+                format_error_chain(&build_chain(&["same", "same", "leaf"])),
+                "same: same: leaf"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod format_error_chain {
+        use super::super::format_error_chain;
+        use super::super::format_error_chain_fixture::build_chain;
+        use proptest::collection::vec as prop_vec;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(32))]
+            #[test]
+            fn matches_colon_space_join_of_messages(parts in prop_vec("[a-z0-9 ]{0,12}", 1..6)) {
+                assert_eq!(format_error_chain(&build_chain(&parts)), parts.join(": "));
+            }
+        }
+    }
 }

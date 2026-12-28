@@ -1,12 +1,134 @@
 //! Translate command-line requests and reports at the process boundary.
 
+use core::fmt;
+use core::num::{NonZeroUsize, ParseIntError};
+use rust_test_isolator::checkout::CheckoutError;
+use rust_test_isolator::execution::ExecutionError;
+use rust_test_isolator::format_error_chain;
+use rust_test_isolator::nominal::NominalError;
+use serde_json::Value;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::{ExitCode, Termination};
 
-use anyhow::{Result, ensure};
-use core::num::NonZeroUsize;
-use serde_json::Value;
+/// Conflicting or duplicate CLI mode-toggle flag group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "used inside CliError shared only with main.rs"
+)]
+pub(super) enum ToggleConflict {
+    /// `--coverage` / `--no-coverage` specified more than once.
+    Coverage,
+    /// `--fast` conflicted with `--coverage` or `--no-coverage`.
+    FastCoverage,
+    /// `--fast` conflicted with `--mutate` or `--no-mutate`.
+    FastMutate,
+    /// `--mutate` / `--no-mutate` specified more than once.
+    Mutate,
+}
+
+impl fmt::Display for ToggleConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match *self {
+            Self::Coverage => "--coverage / --no-coverage",
+            Self::FastCoverage => "--fast / --coverage / --no-coverage",
+            Self::FastMutate => "--fast / --mutate / --no-mutate",
+            Self::Mutate => "--mutate / --no-mutate",
+        })
+    }
+}
+
+/// Recognized single-occurrence CLI flag supplied more than once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "used inside CliError shared only with main.rs"
+)]
+pub(super) enum RepeatedFlag {
+    /// Repeated `--fail-fast`.
+    FailFast,
+    /// Repeated `--jobs`.
+    Jobs,
+    /// Repeated `--json`.
+    Json,
+    /// Repeated `--verbose`.
+    Verbose,
+}
+
+impl fmt::Display for RepeatedFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match *self {
+            Self::FailFast => "--fail-fast",
+            Self::Jobs => "--jobs",
+            Self::Json => "--json",
+            Self::Verbose => "--verbose",
+        })
+    }
+}
+
+/// Failure parsing CLI arguments or running a top-level subprocess or foreground command.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "CliError is the CLI boundary error type shared only with main.rs"
+)]
+pub(super) enum CliError {
+    /// Checkout supervision or root discovery failed.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Duplicate or contradictory mode toggle flags were supplied.
+    #[error("duplicate or conflicting {conflict}")]
+    ConflictingToggle {
+        /// Closed toggle group that conflicted.
+        conflict: ToggleConflict,
+    },
+    /// Repeated single-occurrence CLI flag.
+    #[error("duplicate {flag}")]
+    DuplicateFlag {
+        /// Repeated CLI flag.
+        flag: RepeatedFlag,
+    },
+    /// Empty Git revision string was supplied.
+    #[error("empty Git reference")]
+    EmptyGitReference,
+    /// Mutation oracle or Verus Cargo proxy failed.
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
+    /// `--function` lacked valid `FILE` and `QUALIFIED_NAME` arguments.
+    #[error("expected --function FILE QUALIFIED_NAME")]
+    ExpectedFunctionArgs,
+    /// `--jobs` lacked its integer value argument.
+    #[error("expected --jobs N")]
+    ExpectedJobsValue,
+    /// `--jobs` argument was not a positive integer.
+    #[error("expected positive integer for --jobs")]
+    InvalidJobsValue {
+        /// Underlying integer parse error.
+        #[source]
+        source: ParseIntError,
+    },
+    /// Process CLI arguments contained non-UTF-8 OS strings.
+    #[error("RTI arguments must be valid UTF-8")]
+    InvalidUtf8Arguments,
+    /// Writing CLI output failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Serializing the JSON report failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Parent evidence capture or Verus expansion proxy failed.
+    #[error(transparent)]
+    Nominal(#[from] NominalError),
+    /// Internal `__oracle` callback did not receive its three positional arguments.
+    #[error("__oracle requires a run directory, phase and key")]
+    OracleArgsRequired,
+    /// CLI arguments violated the supported usage grammar.
+    #[error(
+        "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
+    )]
+    Usage,
+}
 
 /// The result of one invocation, including errors that must be printed before exit.
 #[derive(Debug)]
@@ -15,14 +137,14 @@ use serde_json::Value;
     clippy::redundant_pub_crate,
     reason = "the parent entry point wraps results from each native subprocess role"
 )]
-pub(super) struct Invocation(pub(super) Result<ExitCode>);
+pub(super) struct Invocation(pub(super) Result<ExitCode, CliError>);
 
 impl Termination for Invocation {
     fn report(self) -> ExitCode {
         match self.0 {
             Ok(status) => status,
             Err(error) => {
-                let _diagnostic = writeln!(io::stderr().lock(), "{error:#}");
+                let _diagnostic = writeln!(io::stderr().lock(), "{}", format_error_chain(&error));
                 ExitCode::from(2)
             }
         }
@@ -43,23 +165,37 @@ struct ParsedArgs<'args> {
 }
 
 /// Parse one positive `--jobs` worker count.
-fn parse_jobs(raw: &str) -> Result<NonZeroUsize> {
+fn parse_jobs(raw: &str) -> Result<NonZeroUsize, CliError> {
     raw.parse::<NonZeroUsize>()
-        .map_err(|error| anyhow::anyhow!("expected positive integer for --jobs: {error}"))
+        .map_err(|source| CliError::InvalidJobsValue { source })
+}
+
+/// Record one single-occurrence boolean CLI flag, rejecting repeats.
+const fn set_flag(slot: &mut bool, flag: RepeatedFlag) -> Result<(), CliError> {
+    if *slot {
+        return Err(CliError::DuplicateFlag { flag });
+    }
+    *slot = true;
+    Ok(())
 }
 
 /// Record one `--flag` / `--no-flag` toggle, rejecting duplicate or contradictory spellings.
-fn set_toggle(slot: &mut Option<bool>, value: bool, label: &str) -> Result<()> {
-    ensure!(slot.is_none(), "duplicate or conflicting {label}");
+const fn set_toggle(
+    slot: &mut Option<bool>,
+    value: bool,
+    conflict: ToggleConflict,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::ConflictingToggle { conflict });
+    }
     *slot = Some(value);
     Ok(())
 }
 
 /// Parse foreground CLI flags and selection arguments.
-fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
+fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
     use super::driver::{Options, Request};
 
-    let usage = "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions";
     let mut json = false;
     let mut verbose = false;
     let mut jobs = None;
@@ -70,63 +206,58 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>> {
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
         match arg.as_str() {
-            "--json" => {
-                ensure!(!json, "duplicate --json");
-                json = true;
-            }
-            "--verbose" => {
-                ensure!(!verbose, "duplicate --verbose");
-                verbose = true;
-            }
-            "--fail-fast" => {
-                ensure!(!fail_fast, "duplicate --fail-fast");
-                fail_fast = true;
-            }
+            "--json" => set_flag(&mut json, RepeatedFlag::Json)?,
+            "--verbose" => set_flag(&mut verbose, RepeatedFlag::Verbose)?,
+            "--fail-fast" => set_flag(&mut fail_fast, RepeatedFlag::FailFast)?,
             "--jobs" => {
-                ensure!(jobs.is_none(), "duplicate --jobs");
-                let raw = arguments
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("expected --jobs N"))?;
+                if jobs.is_some() {
+                    return Err(CliError::DuplicateFlag {
+                        flag: RepeatedFlag::Jobs,
+                    });
+                }
+                let raw = arguments.next().ok_or(CliError::ExpectedJobsValue)?;
                 jobs = Some(parse_jobs(raw)?);
             }
             arg_with_value if arg_with_value.starts_with("--jobs=") => {
-                ensure!(jobs.is_none(), "duplicate --jobs");
+                if jobs.is_some() {
+                    return Err(CliError::DuplicateFlag {
+                        flag: RepeatedFlag::Jobs,
+                    });
+                }
                 jobs = Some(parse_jobs(arg_with_value.trim_start_matches("--jobs="))?);
             }
             "--fast" => {
-                set_toggle(
-                    &mut coverage_flag,
-                    false,
-                    "--fast / --coverage / --no-coverage",
-                )?;
-                set_toggle(&mut mutate_flag, false, "--fast / --mutate / --no-mutate")?;
+                set_toggle(&mut coverage_flag, false, ToggleConflict::FastCoverage)?;
+                set_toggle(&mut mutate_flag, false, ToggleConflict::FastMutate)?;
             }
-            "--coverage" => set_toggle(&mut coverage_flag, true, "--coverage / --no-coverage")?,
-            "--no-coverage" => set_toggle(&mut coverage_flag, false, "--coverage / --no-coverage")?,
-            "--mutate" => set_toggle(&mut mutate_flag, true, "--mutate / --no-mutate")?,
-            "--no-mutate" => set_toggle(&mut mutate_flag, false, "--mutate / --no-mutate")?,
+            "--coverage" => set_toggle(&mut coverage_flag, true, ToggleConflict::Coverage)?,
+            "--no-coverage" => set_toggle(&mut coverage_flag, false, ToggleConflict::Coverage)?,
+            "--mutate" => set_toggle(&mut mutate_flag, true, ToggleConflict::Mutate)?,
+            "--no-mutate" => set_toggle(&mut mutate_flag, false, ToggleConflict::Mutate)?,
             "--all-functions" => {
-                ensure!(selection.is_none(), "{usage}");
+                if selection.is_some() {
+                    return Err(CliError::Usage);
+                }
                 selection = Some(Request::AllFunctions);
             }
             "--function" if selection.is_none() => {
                 let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
-                    anyhow::bail!("expected --function FILE QUALIFIED_NAME");
+                    return Err(CliError::ExpectedFunctionArgs);
                 };
                 for value in [file, identity] {
-                    ensure!(
-                        !value.is_empty() && !value.starts_with('-'),
-                        "expected --function FILE QUALIFIED_NAME"
-                    );
+                    if value.is_empty() || value.starts_with('-') {
+                        return Err(CliError::ExpectedFunctionArgs);
+                    }
                 }
                 selection = Some(Request::Function { file, identity });
             }
             reference => {
-                ensure!(!reference.is_empty(), "empty Git reference");
-                ensure!(
-                    !reference.starts_with('-') && selection.is_none(),
-                    "{usage}"
-                );
+                if reference.is_empty() {
+                    return Err(CliError::EmptyGitReference);
+                }
+                if reference.starts_with('-') || selection.is_some() {
+                    return Err(CliError::Usage);
+                }
                 selection = Some(Request::Diff(Some(reference)));
             }
         }
@@ -155,9 +286,9 @@ pub(super) fn invoke(
     args: &[String],
     out: &mut impl io::Write,
     run: impl FnOnce(super::driver::Request<'_>, super::driver::Options) -> Value,
-    oracle: impl FnOnce(&Path, &str, &str) -> Result<()>,
-    capture: impl FnOnce() -> Result<String>,
-) -> Result<ExitCode> {
+    oracle: impl FnOnce(&Path, &str, &str) -> Result<(), CliError>,
+    capture: impl FnOnce() -> Result<String, CliError>,
+) -> Result<ExitCode, CliError> {
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "match the CLI argument slice by reference"
@@ -168,7 +299,7 @@ pub(super) fn invoke(
             return Ok(ExitCode::SUCCESS);
         }
         [entry, ..] if entry == "__oracle" => {
-            anyhow::bail!("__oracle requires a run directory, phase and key");
+            return Err(CliError::OracleArgsRequired);
         }
         [entry] if entry == "--capture-parent" => {
             writeln!(out, "{}", capture()?)?;
@@ -359,17 +490,16 @@ mod test_support {
         clippy::field_scoped_visibility_modifiers,
         reason = "only the sibling suites inspect these observations"
     )]
-    use super::invoke;
+    use super::{CliError, invoke};
+    use proptest::test_runner::{Config, FileFailurePersistence};
+    use serde_json::{Value, json};
+    use std::io;
     use std::path::Path;
     use std::process::ExitCode;
 
-    use anyhow::Result;
-    use proptest::test_runner::{Config, FileFailurePersistence};
-    use serde_json::{Value, json};
-
     pub(super) struct Response {
         pub(super) capture_called: bool,
-        pub(super) code: Result<ExitCode>,
+        pub(super) code: Result<ExitCode, CliError>,
         pub(super) oracle: Option<(String, String, String)>,
         pub(super) output: String,
         pub(super) selections: Vec<Option<String>>,
@@ -556,7 +686,7 @@ mod test_support {
                 report
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| anyhow::anyhow!("parent capture failed"))
+                    .ok_or_else(|| CliError::Io(io::Error::other("parent capture failed")))
             },
         );
         Response {
@@ -765,18 +895,30 @@ mod tests {
     mod invocation {
         mod termination {
             mod report {
-                use crate::cli::Invocation;
+                use crate::cli::{CliError, Invocation};
+                use rust_test_isolator::format_error_chain;
                 use std::process::{ExitCode, Termination as _};
 
                 #[test]
                 fn forwards_nonzero_and_reports_errors() {
+                    use core::num::IntErrorKind;
+
                     assert_eq!(
                         Invocation(Ok(ExitCode::from(101))).report(),
                         ExitCode::from(101)
                     );
+                    assert_eq!(Invocation(Err(CliError::Usage)).report(), ExitCode::from(2));
+                    let bad_jobs =
+                        super::super::super::super::parse_jobs("0").expect_err("zero jobs fails");
+                    assert!(matches!(
+                        &bad_jobs,
+                        CliError::InvalidJobsValue { source } if *source.kind() == IntErrorKind::Zero
+                    ));
+                    assert_eq!(bad_jobs.to_string(), "expected positive integer for --jobs");
+                    let chain = format_error_chain(&bad_jobs);
                     assert_eq!(
-                        Invocation(Err(anyhow::anyhow!("fixture error"))).report(),
-                        ExitCode::from(2)
+                        chain,
+                        "expected positive integer for --jobs: number would be zero for non-zero type"
                     );
                 }
             }
@@ -791,6 +933,7 @@ mod proptests {
         reason = "valid generated requests must report their status and JSON"
     )]
     mod invoke {
+        use crate::cli::CliError;
         use crate::cli::test_support::{cases, explicit, parent_receipt, request, sample};
         use proptest::prelude::*;
         use serde_json::Value;
@@ -828,7 +971,11 @@ mod proptests {
                 prop_assert_eq!(help.selections,Vec::<Option<String>>::new());
                 prop_assert!(help.output.contains("Usage: rti "));
                 let callback=request(&["__oracle",&reference,"baseline","package"],&Value::Null);
-                prop_assert!(request(&["__oracle", &reference], &Value::Null).code.expect_err("short oracle").to_string().contains("__oracle requires"));
+                let short_oracle = matches!(
+                    request(&["__oracle", &reference], &Value::Null).code,
+                    Err(CliError::OracleArgsRequired)
+                );
+                prop_assert!(short_oracle);
                 prop_assert_eq!(callback.oracle,Some((reference.clone(),"baseline".into(),"package".into())));
                 for args in [vec![reference.as_str(),"x","y","z"],vec!["--json","--json"],vec!["--bogus"],vec![""]] {
                     let invalid=request(&args,&Value::Null);
