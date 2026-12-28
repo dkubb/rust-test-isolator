@@ -5,7 +5,7 @@
     reason = "borrow exactly one owner, challenge or observation from a slice"
 )]
 
-use super::{Candidate, Challenge, Checkout, Journal, Observation, Verification, run};
+use super::{Candidate, Challenge, Checkout, DriverError, Journal, Observation, Verification, run};
 use crate::discovery::DiscoveryError;
 use crate::execution::ExecutionError;
 use crate::foundation::FoundationError;
@@ -1158,26 +1158,42 @@ pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> TestRes
     ensure!(checked_rust_source(&matching)? == Some(original.as_str()));
     ensure!(checked_rust_source(&change(None, None))?.is_none());
 
-    for (candidate, message) in [
-        (
-            change(Some(&original), None),
-            "selected Rust file is absent from the working tree at",
+    let absent_change = change(Some(&original), None);
+    let absent = checked_rust_source(&absent_change);
+    ensure!(
+        matches!(
+            &absent,
+            Err(err @ DriverError::SelectedRustFileAbsent { path: actual })
+                if actual == &path
+                    && err.to_string()
+                        == format!("selected Rust file is absent from the working tree at {}", path.display())
         ),
-        (
-            change(None, Some(&original)),
-            "selected Rust file was restored in the working tree at",
+        "{absent:?}"
+    );
+    let restored_change = change(None, Some(&original));
+    let restored = checked_rust_source(&restored_change);
+    ensure!(
+        matches!(
+            &restored,
+            Err(err @ DriverError::SelectedRustFileRestored { path: actual })
+                if actual == &path
+                    && err.to_string()
+                        == format!("selected Rust file was restored in the working tree at {}", path.display())
         ),
-        (
-            change(Some(&original), Some(&declaration)),
-            "selected nominal type names differ in the working tree at",
+        "{restored:?}"
+    );
+    let diff_change = change(Some(&original), Some(&declaration));
+    let diff = checked_rust_source(&diff_change);
+    ensure!(
+        matches!(
+            &diff,
+            Err(err @ DriverError::SelectedNominalNamesDiffer { path: actual })
+                if actual == &path
+                    && err.to_string()
+                        == format!("selected nominal type names differ in the working tree at {}", path.display())
         ),
-    ] {
-        let result = checked_rust_source(&candidate);
-        ensure!(
-            matches!(&result, Err(error) if error.to_string() == format!("{message} {}", path.display())),
-            "{result:?}"
-        );
-    }
+        "{diff:?}"
+    );
     Ok(())
 }
 
