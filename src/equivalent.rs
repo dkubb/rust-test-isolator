@@ -20,21 +20,201 @@
     reason = "separate Cargo execution, configuration, and attribution"
 )]
 
-use crate::checkout::GitBlobId;
-use crate::mutation::{Challenge, MutantId};
+extern crate alloc;
+
+use crate::checkout::{CheckoutError, GitBlobId, GitBlobIdError};
+use crate::mutation::{CandidateError, Challenge, MutantId};
 use crate::workspace::{SourcePath, TargetKind};
-use anyhow::{Context as _, Result, bail, ensure};
-use core::str;
+use alloc::collections::BTreeMap;
+use alloc::string::FromUtf8Error;
+use core::str::{self, Utf8Error};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use toml::de::Error as TomlDeError;
+
+/// Failure validating, baselining, checking, or replaying equivalence policy claims.
+#[derive(Debug, thiserror::Error)]
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "EquivalentError is the public module error type"
+)]
+pub enum EquivalentError {
+    /// More than one policy entry matched the same mutant ID.
+    #[error("ambiguous equivalence claim for {id}")]
+    AmbiguousClaim {
+        /// Conflicting mutant identifier.
+        id: MutantId,
+    },
+    /// Original lint build emitted zero or multiple matching package IDs.
+    #[error("ambiguous or absent package in original lint build")]
+    AmbiguousOrAbsentPackage,
+    /// More than one live inventory candidate matched a reviewed policy ID.
+    #[error("ambiguous reviewed mutant {id}")]
+    AmbiguousReviewedMutant {
+        /// Conflicting mutant identifier.
+        id: MutantId,
+    },
+    /// Live working file did not match the reviewed substitution applied to `source_blob`.
+    #[error("applied source differs from the reviewed mutation {id}")]
+    AppliedSourceDiffers {
+        /// Mutant identifier whose applied source disagreed with the policy.
+        id: MutantId,
+    },
+    /// Candidate validation failed.
+    #[error(transparent)]
+    Candidate(#[from] CandidateError),
+    /// Checkout snapshot or Git blob query failed.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Policy claim existed at baseline time but disappeared before checking the mutant.
+    #[error("equivalence claim disappeared for {id}")]
+    ClaimDisappeared {
+        /// Mutant identifier whose claim disappeared.
+        id: MutantId,
+    },
+    /// Policy claim's `source_blob` or original bytes disagreed with the live file.
+    #[error("equivalence claim belongs to different source for {id}")]
+    ClaimSourceMismatch {
+        /// Mutant identifier whose claim did not match the original source.
+        id: MutantId,
+    },
+    /// Policy document defined duplicate entries for the same mutant ID.
+    #[error("duplicate equivalence policy ID")]
+    DuplicatePolicyId,
+    /// `DYLINT_RUSTFLAGS` environment variable contained non-UTF-8 bytes.
+    #[error("DYLINT_RUSTFLAGS must be UTF-8")]
+    DylintRustflagsNotUtf8,
+    /// Clippy rule omitted the required `clippy::` prefix.
+    #[error("expected a named Clippy lint")]
+    ExpectedClippyLint,
+    /// UTF-8 decoding failed for an owned command output buffer.
+    #[error(transparent)]
+    FromUtf8(#[from] FromUtf8Error),
+    /// Git blob OID failed domain validation.
+    #[error(transparent)]
+    GitBlobId(#[from] GitBlobIdError),
+    /// `git hash-object` failed for a repository file.
+    #[error("cannot identify {}", path.display())]
+    GitHashFailed {
+        /// Path passed to `git hash-object`.
+        path: PathBuf,
+    },
+    /// `git hash-object --stdin` failed on the reconstructed original bytes.
+    #[error("cannot identify reconstructed original")]
+    GitHashReconstructedFailed,
+    /// Cargo or Dylint omitted or contradicted its `build-finished` JSON record.
+    #[error("lint command emitted an incomplete Cargo result (exit {code})")]
+    IncompleteCargoResult {
+        /// Observed process exit status code.
+        code: i32,
+    },
+    /// Diagnostic JSON record lacked a usable `manifest_path` directory.
+    #[error("invalid lint manifest")]
+    InvalidLintManifest,
+    /// Policy lint name segment failed domain validation.
+    #[error("invalid policy lint name")]
+    InvalidPolicyLintName {
+        /// Underlying lint segment validation error.
+        #[source]
+        source: LintSegmentError,
+    },
+    /// Filesystem or process I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// JSON serialization or deserialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Lint subprocess terminated by signal without an exit code.
+    #[error("lint command interrupted")]
+    LintCommandInterrupted,
+    /// Lint subprocess exited non-zero without emitting any compiler error diagnostic.
+    #[error("lint tool failed without a compiler error")]
+    LintFailedWithoutError,
+    /// Lint subprocess exited 0 while still emitting compiler error diagnostics.
+    #[error("lint returned success with compiler errors")]
+    LintSucceededWithErrors,
+    /// Cargo compiler-artifact record lacked a `manifest_path` string.
+    #[error("missing Cargo manifest path")]
+    MissingCargoManifestPath,
+    /// Cargo compiler-artifact record lacked a `package_id` string.
+    #[error("missing Cargo package ID")]
+    MissingCargoPackageId,
+    /// Reviewed equivalence rule had an empty or whitespace-only justification.
+    #[error("missing equivalence justification for {id}")]
+    MissingJustification {
+        /// Mutant identifier lacking a justification.
+        id: MutantId,
+    },
+    /// Before and after policy documents had no differing claims to replay.
+    #[error("no changed equivalence claims to replay")]
+    NoChangedClaims,
+    /// Original unmutated lint build failed or triggered the reviewed lint.
+    #[error("original lint policy failed for {id}")]
+    OriginalLintFailed {
+        /// Mutant identifier whose original baseline lint failed.
+        id: MutantId,
+    },
+    /// Policy file, Dylint library, or lint arguments changed between baseline and check.
+    #[error("policy configuration changed for {id}")]
+    PolicyConfigurationChanged {
+        /// Mutant identifier whose policy configuration drifted.
+        id: MutantId,
+    },
+    /// Reviewed mutant ID was not present in the current working inventory.
+    #[error("reviewed mutant {id} is absent from the working inventory")]
+    ReviewedMutantAbsent {
+        /// Missing mutant identifier.
+        id: MutantId,
+    },
+    /// Live inventory candidate differed from the reviewed substitution fields.
+    #[error("reviewed substitution no longer matches {id}")]
+    ReviewedSubstitutionMismatch {
+        /// Mutant identifier whose substitution drifted.
+        id: MutantId,
+    },
+    /// Policy entry's substitution fields or justification did not match the candidate.
+    #[error("stale or unjustified equivalence claim for {id}")]
+    StaleOrUnjustifiedClaim {
+        /// Mutant identifier with a stale or unjustified claim.
+        id: MutantId,
+    },
+    /// Live file bytes or Git blob OID disagreed with the policy's `source_blob`.
+    #[error("stale source blob for reviewed mutant {id}")]
+    StaleSourceBlob {
+        /// Mutant identifier with a stale source blob.
+        id: MutantId,
+    },
+    /// Parsing `.rti-equivalents.toml` or `Cargo.toml` failed.
+    #[error(transparent)]
+    Toml(#[from] TomlDeError),
+    /// Lint subprocess exited with an unexpected status code.
+    #[error("unexpected lint exit {code}")]
+    UnexpectedLintExit {
+        /// Observed non-zero exit code.
+        code: i32,
+    },
+    /// Compiler diagnostic while checking the mutant did not match the reviewed target, lint, or span.
+    #[error("unrelated compiler diagnostic while checking {id}")]
+    UnrelatedDiagnostic {
+        /// Mutant identifier whose lint check produced an unrelated diagnostic.
+        id: MutantId,
+    },
+    /// UTF-8 decoding failed for a borrowed byte slice.
+    #[error(transparent)]
+    Utf8(#[from] Utf8Error),
+    /// Working checkout's `.rti-equivalents.toml` differed from the requested `after` document.
+    #[error("working equivalence policy differs from the requested change")]
+    WorkingPolicyDiffers,
+}
 
 /// Non-empty snake-case lint name segment accepted for Clippy or Dylint policy rules.
 #[verin::domain(non_empty, each_char(ascii_lowercase | ascii_digit | '_'))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LintSegment(String);
+pub struct LintSegment(String);
 
 /// Repository policy entries accepted by the project reviewers.
 const CONFIG: &str = ".rti-equivalents.toml";
@@ -74,22 +254,22 @@ struct Rule {
     /// Exact rustc JSON diagnostic code.
     lint: String,
     /// Compiled library for a Dylint rule. Clippy rules have no library.
-    dylint_library: Option<PathBuf>,
+    dylint_library: Option<String>,
 }
 
 /// Identify the literal bytes using the repository’s Git object format.
-fn blob(root: &Path, path: &Path) -> Result<GitBlobId> {
+fn blob(root: &Path, path: &Path) -> Result<GitBlobId, EquivalentError> {
     use crate::checkout::git_command;
 
     let result = git_command(root)
         .args(["hash-object", "--no-filters", "--"])
         .arg(path)
         .output()?;
-    ensure!(
-        result.status.success(),
-        "cannot identify {}",
-        path.display()
-    );
+    if !result.status.success() {
+        return Err(EquivalentError::GitHashFailed {
+            path: path.to_path_buf(),
+        });
+    }
     Ok(GitBlobId::try_new(
         String::from_utf8(result.stdout)?.trim_end().to_owned(),
     )?)
@@ -100,7 +280,7 @@ fn matches_original(
     root: &Path,
     candidate: &super::mutation::Candidate,
     expected: &GitBlobId,
-) -> Result<bool> {
+) -> Result<bool, EquivalentError> {
     let bytes = fs::read(root.join(&candidate.file))?;
     Ok(
         bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
@@ -109,7 +289,7 @@ fn matches_original(
 }
 
 /// Undo the claimed substitution in memory and compare the reconstructed file to the reviewed blob.
-fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool> {
+fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool, EquivalentError> {
     use crate::checkout::git_command;
     use std::io::{Seek as _, Write as _};
 
@@ -129,10 +309,9 @@ fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool> {
         .args(["hash-object", "--stdin"])
         .stdin(original)
         .output()?;
-    ensure!(
-        result.status.success(),
-        "cannot identify reconstructed original"
-    );
+    if !result.status.success() {
+        return Err(EquivalentError::GitHashReconstructedFailed);
+    }
     Ok(
         GitBlobId::try_new(String::from_utf8(result.stdout)?.trim_end().to_owned())?
             == rule.source_blob,
@@ -140,7 +319,7 @@ fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool> {
 }
 
 /// Resolve the runner candidate to at most one applicable reviewed claim.
-fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>> {
+fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>, EquivalentError> {
     if !root.join(CONFIG).try_exists()? {
         return Ok(None);
     }
@@ -153,21 +332,22 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>> {
     let Some(rule) = matching.next() else {
         return Ok(None);
     };
-    ensure!(
-        matching.next().is_none(),
-        "ambiguous equivalence claim for {}",
-        candidate.id
-    );
+    if matching.next().is_some() {
+        return Err(EquivalentError::AmbiguousClaim {
+            id: candidate.id.clone(),
+        });
+    }
     candidate.validate()?;
-    ensure!(
-        rule.file == candidate.file
-            && rule.start == candidate.start
-            && rule.original == candidate.original
-            && rule.replacement == candidate.replacement
-            && !rule.justification.trim().is_empty(),
-        "stale or unjustified equivalence claim for {}",
-        candidate.id
-    );
+    if !(rule.file == candidate.file
+        && rule.start == candidate.start
+        && rule.original == candidate.original
+        && rule.replacement == candidate.replacement
+        && !rule.justification.trim().is_empty())
+    {
+        return Err(EquivalentError::StaleOrUnjustifiedClaim {
+            id: candidate.id.clone(),
+        });
+    }
     Ok(Some(rule))
 }
 
@@ -180,26 +360,19 @@ struct Invocation {
 }
 
 /// Build the same Cargo command for the original and mutated target.
-fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation> {
-    let (mut args, name) = if let Some(lib) = rule.dylint_library.as_ref() {
-        (
-            vec![
-                "dylint",
-                "--lib-path",
-                lib.to_str().context("invalid Dylint library path")?,
-                "--",
-            ],
-            rule.lint.as_str(),
-        )
+fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation, EquivalentError> {
+    let (mut args, name) = if let Some(lib) = rule.dylint_library.as_deref() {
+        (vec!["dylint", "--lib-path", lib, "--"], rule.lint.as_str())
     } else {
         (
             vec!["clippy"],
             rule.lint
                 .strip_prefix("clippy::")
-                .context("expected a named Clippy lint")?,
+                .ok_or(EquivalentError::ExpectedClippyLint)?,
         )
     };
-    let _segment = LintSegment::try_new(name.to_owned()).context("invalid policy lint name")?;
+    let _segment = LintSegment::try_new(name.to_owned())
+        .map_err(|source| EquivalentError::InvalidPolicyLintName { source })?;
     args.extend([
         "--locked",
         "--message-format=json",
@@ -221,7 +394,7 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation> {
         let configured = env::var_os("DYLINT_RUSTFLAGS").unwrap_or_default();
         let flags = configured
             .to_str()
-            .context("DYLINT_RUSTFLAGS must be UTF-8")?;
+            .ok_or(EquivalentError::DylintRustflagsNotUtf8)?;
         Some(format!("{flags} -D {name} {DIAGNOSTIC_PATHS}"))
     } else {
         args.extend(["--", "-D", &rule.lint, DIAGNOSTIC_PATHS]);
@@ -238,10 +411,14 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation> {
     clippy::indexing_slicing,
     reason = "JSON field lookup returns null for absent fields"
 )]
-fn configuration(root: &Path, rule: &Rule, command: &Invocation) -> Result<Value> {
+fn configuration(root: &Path, rule: &Rule, command: &Invocation) -> Result<Value, EquivalentError> {
     let mut evidence = json!({
         "policy_blob": blob(root, Path::new(CONFIG))?,
-        "dylint_library_blob": rule.dylint_library.as_ref().map(|path| blob(root, path)).transpose()?,
+        "dylint_library_blob": rule
+            .dylint_library
+            .as_deref()
+            .map(|path| blob(root, Path::new(path)))
+            .transpose()?,
         "cargo_arguments": command.arguments
     });
     if let Some(flags) = command.dylint_flags.as_deref() {
@@ -262,7 +439,13 @@ struct Run {
 }
 
 /// Retain raw output and require a completed Cargo invocation.
-fn run(root: &Path, cargo: &Path, dir: &Path, stem: &str, invocation: &Invocation) -> Result<Run> {
+fn run(
+    root: &Path,
+    cargo: &Path,
+    dir: &Path,
+    stem: &str,
+    invocation: &Invocation,
+) -> Result<Run, EquivalentError> {
     let mut command = Command::new(cargo);
     if let Some(flags) = invocation.dylint_flags.as_deref() {
         command.env("DYLINT_RUSTFLAGS", flags);
@@ -273,7 +456,10 @@ fn run(root: &Path, cargo: &Path, dir: &Path, stem: &str, invocation: &Invocatio
         .output()?;
     fs::write(dir.join(format!("{stem}.stdout")), &output.stdout)?;
     fs::write(dir.join(format!("{stem}.stderr")), &output.stderr)?;
-    let code = output.status.code().context("lint command interrupted")?;
+    let code = output
+        .status
+        .code()
+        .ok_or(EquivalentError::LintCommandInterrupted)?;
     let records = str::from_utf8(&output.stdout)?
         .lines()
         .map(serde_json::from_str)
@@ -281,14 +467,14 @@ fn run(root: &Path, cargo: &Path, dir: &Path, stem: &str, invocation: &Invocatio
     let mut finished = records
         .iter()
         .filter(|record| record["reason"] == "build-finished");
-    ensure!(
-        finished
-            .next()
-            .and_then(|record| record["success"].as_bool())
-            == Some(code == SUCCESS)
-            && finished.next().is_none(),
-        "lint command emitted an incomplete Cargo result (exit {code})"
-    );
+    if !(finished
+        .next()
+        .and_then(|record| record["success"].as_bool())
+        == Some(code == SUCCESS)
+        && finished.next().is_none())
+    {
+        return Err(EquivalentError::IncompleteCargoResult { code });
+    }
     Ok(Run { code, records })
 }
 
@@ -316,33 +502,38 @@ fn diagnostic(record: &Value) -> bool {
 /// Establish the approved tool, package and configuration on the original source.
 ///
 /// # Errors
-/// Returns an error if the policy or original lint build cannot be validated.
+///
+/// Returns [`EquivalentError`] if the policy or original lint build cannot be validated.
 #[inline]
 #[expect(
     clippy::indexing_slicing,
     reason = "JSON field lookup returns null for absent fields"
 )]
-pub fn baseline(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> Result<()> {
+pub fn baseline(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+) -> Result<(), EquivalentError> {
     let Some(rule) = policy(root, item)? else {
         return Ok(());
     };
-    ensure!(
-        matches_original(root, &item.candidate, &rule.source_blob)?,
-        "equivalence claim belongs to different source for {}",
-        rule.id
-    );
+    if !matches_original(root, &item.candidate, &rule.source_blob)? {
+        return Err(EquivalentError::ClaimSourceMismatch { id: rule.id });
+    }
     let args = invocation(&rule, item)?;
     let config = configuration(root, &rule, &args)?;
     let stem = format!("{}.policy-original", rule.id);
     let checked = run(root, cargo, output, &stem, &args)?;
-    ensure!(
-        checked.code == SUCCESS
-            && !checked.records.iter().any(|record| diagnostic(record)
+    if checked.code != SUCCESS
+        || checked.records.iter().any(|record| {
+            diagnostic(record)
                 || (record["reason"] == "compiler-message"
-                    && record["message"]["code"]["code"] == rule.lint)),
-        "original lint policy failed for {}",
-        rule.id
-    );
+                    && record["message"]["code"]["code"] == rule.lint)
+        })
+    {
+        return Err(EquivalentError::OriginalLintFailed { id: rule.id });
+    }
     let mut packages = Vec::new();
     for record in checked
         .records
@@ -351,7 +542,7 @@ pub fn baseline(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> R
     {
         let path = record["manifest_path"]
             .as_str()
-            .context("missing Cargo manifest path")?;
+            .ok_or(EquivalentError::MissingCargoManifestPath)?;
         let manifest = fs::read_to_string(path)?.parse::<toml::Table>()?;
         if manifest
             .get("package")
@@ -362,14 +553,14 @@ pub fn baseline(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> R
             packages.push(
                 record["package_id"]
                     .as_str()
-                    .context("missing Cargo package ID")?,
+                    .ok_or(EquivalentError::MissingCargoPackageId)?,
             );
         }
     }
     packages.sort_unstable();
     packages.dedup();
     let &[package] = packages.as_slice() else {
-        bail!("ambiguous or absent package in original lint build")
+        return Err(EquivalentError::AmbiguousOrAbsentPackage);
     };
     fs::write(
         output.join(format!("{stem}.json")),
@@ -445,32 +636,35 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
 /// Return evidence only when this exact mutant triggers the approved diagnostic on the edited bytes.
 ///
 /// # Errors
-/// Returns an error if the claimed policy, diagnostics or original evidence cannot be attributed.
+///
+/// Returns [`EquivalentError`] if the claimed policy, diagnostics, or original evidence cannot be attributed.
 #[inline]
 #[expect(
     clippy::indexing_slicing,
     reason = "JSON field lookup returns null for absent fields"
 )]
-pub fn check(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> Result<Option<Value>> {
+pub fn check(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+) -> Result<Option<Value>, EquivalentError> {
     let id = &item.candidate.id;
     let baseline_path = output.join(format!("{id}.policy-original.json"));
     let Some(rule) = policy(root, item)? else {
-        ensure!(
-            !baseline_path.try_exists()?,
-            "equivalence claim disappeared for {id}"
-        );
+        if baseline_path.try_exists()? {
+            return Err(EquivalentError::ClaimDisappeared { id: id.clone() });
+        }
         return Ok(None);
     };
     let baseline: Value = serde_json::from_slice(&fs::read(baseline_path)?)?;
     let args = invocation(&rule, item)?;
-    ensure!(
-        baseline["configuration"] == configuration(root, &rule, &args)?,
-        "policy configuration changed for {id}"
-    );
-    ensure!(
-        matches_applied(root, output, &rule)?,
-        "applied source differs from the reviewed mutation {id}"
-    );
+    if baseline["configuration"] != configuration(root, &rule, &args)? {
+        return Err(EquivalentError::PolicyConfigurationChanged { id: id.clone() });
+    }
+    if !matches_applied(root, output, &rule)? {
+        return Err(EquivalentError::AppliedSourceDiffers { id: id.clone() });
+    }
     let stem = format!("{id}.policy-mutant");
     let checked = run(root, cargo, output, &stem, &args)?;
     let errors: Vec<_> = checked
@@ -479,42 +673,38 @@ pub fn check(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> Resu
         .filter(|record| diagnostic(record))
         .collect();
     if checked.code == SUCCESS {
-        ensure!(
-            errors.is_empty(),
-            "lint returned success with compiler errors"
-        );
+        if !errors.is_empty() {
+            return Err(EquivalentError::LintSucceededWithErrors);
+        }
         return Ok(None);
     }
-    ensure!(
-        checked.code
-            == if rule.dylint_library.is_some() {
-                DYLINT_ERROR
-            } else {
-                CLIPPY_ERROR
-            },
-        "unexpected lint exit {}",
-        checked.code
-    );
-    ensure!(
-        !errors.is_empty(),
-        "lint tool failed without a compiler error"
-    );
+    let expected_code = if rule.dylint_library.is_some() {
+        DYLINT_ERROR
+    } else {
+        CLIPPY_ERROR
+    };
+    if checked.code != expected_code {
+        return Err(EquivalentError::UnexpectedLintExit { code: checked.code });
+    }
+    if errors.is_empty() {
+        return Err(EquivalentError::LintFailedWithoutError);
+    }
     for record in &errors {
         let manifest = record["manifest_path"]
             .as_str()
             .and_then(|path| Path::new(path).parent())
-            .context("invalid lint manifest")?;
-        ensure!(
-            record["package_id"] == baseline["package_id"]
-                && selected_target(record, item)
-                && record["message"]["code"]["code"] == rule.lint
-                && record["message"]["spans"]
-                    .as_array()
-                    .is_some_and(|spans| spans
-                        .iter()
-                        .any(|span| covers_edit(root, span, item, manifest))),
-            "unrelated compiler diagnostic while checking {id}"
-        );
+            .ok_or(EquivalentError::InvalidLintManifest)?;
+        if !(record["package_id"] == baseline["package_id"]
+            && selected_target(record, item)
+            && record["message"]["code"]["code"] == rule.lint
+            && record["message"]["spans"].as_array().is_some_and(|spans| {
+                spans
+                    .iter()
+                    .any(|span| covers_edit(root, span, item, manifest))
+            }))
+        {
+            return Err(EquivalentError::UnrelatedDiagnostic { id: id.clone() });
+        }
     }
     Ok(Some(
         json!({"id":id,"lint":rule.lint,"justification":rule.justification, "source_blob":rule.source_blob,
@@ -534,7 +724,8 @@ pub struct PolicyCase {
 /// Join every changed or removed claim to a uniquely identified live substitution.
 ///
 /// # Errors
-/// Returns an error if the requested policy differs from working source or a claim cannot be matched.
+///
+/// Returns [`EquivalentError`] if the requested policy differs from working source or a claim cannot be matched.
 #[inline]
 pub fn changed(
     root: &Path,
@@ -542,7 +733,7 @@ pub fn changed(
     after: Option<&str>,
     working: Option<&str>,
     inventory: &[super::mutation::Candidate],
-) -> Result<Vec<PolicyCase>> {
+) -> Result<Vec<PolicyCase>, EquivalentError> {
     replay(before, after, working, inventory, |candidate, expected| {
         matches_original(root, candidate, expected)
     })
@@ -551,14 +742,15 @@ pub fn changed(
 /// Reassess policy claims against the exact unfiltered source captured for the foreground run.
 ///
 /// # Errors
-/// Fails if a reviewed substitution or its source no longer matches the captured checkout.
+///
+/// Returns [`EquivalentError`] if a reviewed substitution or its source no longer matches the captured checkout.
 #[inline]
 pub fn changed_at(
     checkout: &super::checkout::Checkout,
     before: Option<&str>,
     after: Option<&str>,
     inventory: &[super::mutation::Candidate],
-) -> Result<Vec<PolicyCase>> {
+) -> Result<Vec<PolicyCase>, EquivalentError> {
     let policy = checkout.working_file(Path::new(CONFIG))?;
     let working = policy.as_deref().map(str::from_utf8).transpose()?;
     replay(before, after, working, inventory, |candidate, expected| {
@@ -576,22 +768,19 @@ fn replay(
     after: Option<&str>,
     working: Option<&str>,
     inventory: &[super::mutation::Candidate],
-    matches_source: impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool>,
-) -> Result<Vec<PolicyCase>> {
-    extern crate alloc;
+    matches_source: impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
+) -> Result<Vec<PolicyCase>, EquivalentError> {
     use super::mutation::Candidate;
-    use alloc::collections::BTreeMap;
 
     /// Reject duplicate identifiers before comparing the two sets of reviewed claims.
-    fn entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>> {
+    fn entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>, EquivalentError> {
         let mut rules = BTreeMap::new();
         if let Some(document) = text {
             for rule in toml::from_str::<Policies>(document)?.equivalent {
                 let id = rule.id.clone();
-                ensure!(
-                    rules.insert(id, rule).is_none(),
-                    "duplicate equivalence policy ID"
-                );
+                if rules.insert(id, rule).is_some() {
+                    return Err(EquivalentError::DuplicatePolicyId);
+                }
             }
         }
         Ok(rules)
@@ -601,46 +790,45 @@ fn replay(
     fn bind(
         rule: &Rule,
         inventory: &[Candidate],
-        matches_source: &impl Fn(&Candidate, &GitBlobId) -> Result<bool>,
-    ) -> Result<Candidate> {
+        matches_source: &impl Fn(&Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
+    ) -> Result<Candidate, EquivalentError> {
         let mut matches = inventory.iter().filter(|entry| entry.id == rule.id);
-        let entry = matches.next().with_context(|| {
-            format!(
-                "reviewed mutant {} is absent from the working inventory",
-                rule.id
-            )
-        })?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous reviewed mutant {}",
-            rule.id
-        );
+        let entry = matches
+            .next()
+            .ok_or_else(|| EquivalentError::ReviewedMutantAbsent {
+                id: rule.id.clone(),
+            })?;
+        if matches.next().is_some() {
+            return Err(EquivalentError::AmbiguousReviewedMutant {
+                id: rule.id.clone(),
+            });
+        }
         entry.validate()?;
-        ensure!(
-            entry.file == rule.file
-                && entry.start == rule.start
-                && entry.original == rule.original
-                && entry.replacement == rule.replacement,
-            "reviewed substitution no longer matches {}",
-            rule.id
-        );
-        ensure!(
-            matches_source(entry, &rule.source_blob)?,
-            "stale source blob for reviewed mutant {}",
-            rule.id
-        );
-        ensure!(
-            !rule.justification.trim().is_empty(),
-            "missing equivalence justification for {}",
-            rule.id
-        );
+        if !(entry.file == rule.file
+            && entry.start == rule.start
+            && entry.original == rule.original
+            && entry.replacement == rule.replacement)
+        {
+            return Err(EquivalentError::ReviewedSubstitutionMismatch {
+                id: rule.id.clone(),
+            });
+        }
+        if !matches_source(entry, &rule.source_blob)? {
+            return Err(EquivalentError::StaleSourceBlob {
+                id: rule.id.clone(),
+            });
+        }
+        if rule.justification.trim().is_empty() {
+            return Err(EquivalentError::MissingJustification {
+                id: rule.id.clone(),
+            });
+        }
         Ok(entry.clone())
     }
 
-    ensure!(
-        after == working,
-        "working equivalence policy differs from the requested change"
-    );
+    if after != working {
+        return Err(EquivalentError::WorkingPolicyDiffers);
+    }
     let mut old = entries(before)?;
     let mut cases = Vec::new();
     for (id, rule) in entries(after)? {
@@ -662,7 +850,9 @@ fn replay(
             expects_lint: false,
         });
     }
-    ensure!(!cases.is_empty(), "no changed equivalence claims to replay");
+    if cases.is_empty() {
+        return Err(EquivalentError::NoChangedClaims);
+    }
     Ok(cases)
 }
 
