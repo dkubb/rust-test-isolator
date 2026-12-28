@@ -35,6 +35,18 @@ pub struct Journal {
     identity: events::Identity,
 }
 
+/// Independent test suite class executed against each target or mutant.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum SuiteClass {
+    /// Property-based test suite.
+    #[verin(wire = "property")]
+    Property,
+    /// Boundary unit test suite.
+    #[verin(wire = "unit")]
+    Unit,
+}
+
 /// The outcome of a completed unit test run against one mutant.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
