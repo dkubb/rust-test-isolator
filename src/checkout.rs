@@ -29,6 +29,7 @@
     reason = "the checkout module follows the repository's named-file layout"
 )]
 mod campaign;
+mod error;
 mod git;
 mod oid;
 #[cfg(test)]
@@ -47,6 +48,11 @@ use std::process::{Command, Output};
 
 pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
 pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
+#[expect(
+    clippy::module_name_repetitions,
+    reason = "CheckoutError is the public module error type"
+)]
+pub use error::CheckoutError;
 pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.

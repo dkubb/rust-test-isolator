@@ -44,11 +44,7 @@ fn main() -> cli::Invocation {
         env::var_os(checkout::LIFECYCLE_SOCKET),
         args.iter().cloned(),
     ) {
-        return cli::Invocation(
-            outcome
-                .map(|()| ExitCode::SUCCESS)
-                .map_err(anyhow::Error::msg),
-        );
+        return cli::Invocation(outcome.map(|()| ExitCode::SUCCESS).map_err(Into::into));
     }
     cli::Invocation(cli::invoke(
         &args,
