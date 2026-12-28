@@ -13,6 +13,7 @@ pub(in crate::workspace) mod path_controls;
 
 use super::super::source_targets;
 use super::{source_targets_at, testable_target_sources, workspace_member_packages};
+use crate::workspace::WorkspaceError;
 use proptest::test_runner::{Config, FileFailurePersistence};
 use serde_json::json;
 use std::{
@@ -149,27 +150,31 @@ pub(super) fn explicit_path_cases(name: &str) {
         parse_attrs(&format!("#[r#path = \"custom/{name}.rs\"] mod {name};")).expect("raw path"),
         Some(format!("custom/{name}.rs"))
     );
-    for (source, expected) in [
-        (format!("#[path(a)] mod {name};"), "invalid module path"),
-        (
-            format!("#[path = concat!(\"{name}.rs\")] mod {name};"),
-            "unsupported module path",
-        ),
-        (format!("#[path = 1] mod {name};"), "must be a string"),
-        (
-            format!("#[path = \"{name}.rs\"] #[path = \"other.rs\"] mod {name};"),
-            "ambiguous module path",
-        ),
-        (
-            format!("#[cfg_attr(test, path = \"{name}.rs\")] mod {name};"),
-            "conditional module path",
-        ),
-    ] {
-        assert!(
-            parse_attrs(&source).expect_err(&source).contains(expected),
-            "{source}"
-        );
-    }
+    assert!(matches!(
+        parse_attrs(&format!("#[path(a)] mod {name};")).expect_err("invalid module path"),
+        WorkspaceError::InvalidModulePathAttribute
+    ));
+    assert!(matches!(
+        parse_attrs(&format!("#[path = concat!(\"{name}.rs\")] mod {name};"))
+            .expect_err("unsupported module path"),
+        WorkspaceError::UnsupportedModulePathAttribute
+    ));
+    assert!(matches!(
+        parse_attrs(&format!("#[path = 1] mod {name};")).expect_err("non-string module path"),
+        WorkspaceError::ModulePathNotString
+    ));
+    assert!(matches!(
+        parse_attrs(&format!(
+            "#[path = \"{name}.rs\"] #[path = \"other.rs\"] mod {name};"
+        ))
+        .expect_err("ambiguous module path"),
+        WorkspaceError::AmbiguousModulePath { name: found } if found == name
+    ));
+    assert!(matches!(
+        parse_attrs(&format!("#[cfg_attr(test, path = \"{name}.rs\")] mod {name};"))
+            .expect_err("conditional module path"),
+        WorkspaceError::ConditionalModulePath { name: found } if found == name
+    ));
     let mut annotated: verus_syn::ItemMod =
         verus_syn::parse_str(&format!("#[path = \"{name}.rs\"] mod {name};")).expect("annotated");
     let extra: verus_syn::ItemMod =
@@ -180,11 +185,10 @@ pub(super) fn explicit_path_cases(name: &str) {
     {
         lit.attrs.extend(extra.attrs);
     }
-    assert!(
-        super::explicit_module_path(&annotated.attrs, name)
-            .expect_err("annotated path literal")
-            .contains("ambiguous module path")
-    );
+    assert!(matches!(
+        super::explicit_module_path(&annotated.attrs, name).expect_err("annotated path literal"),
+        WorkspaceError::AmbiguousModulePath { name: found } if found == name
+    ));
 }
 
 /// Exercise relative path resolution, `.` filtering, leading `..`, mid-path `..`, and root escape.
@@ -199,16 +203,16 @@ pub(super) fn resolve_path_cases(name: &str) {
             .expect("leading parent allowed"),
         Path::new(&format!("src/tests/{name}.rs"))
     );
-    assert!(
+    assert!(matches!(
         super::resolve_module_path(Path::new("src"), &format!("child/../{name}.rs"))
-            .expect_err("parent after child rejected")
-            .contains("child module directory")
-    );
-    assert!(
+            .expect_err("parent after child rejected"),
+        WorkspaceError::ParentThroughChildDir { path } if path == format!("child/../{name}.rs")
+    ));
+    assert!(matches!(
         super::resolve_module_path(Path::new("src"), &format!("../../{name}.rs"))
-            .expect_err("escape rejected")
-            .contains("escapes filesystem root")
-    );
+            .expect_err("escape rejected"),
+        WorkspaceError::ModulePathEscapesRoot
+    ));
 }
 
 /// Verify depth-1, depth-2 external, nested `#[cfg(test)]`, and inline `#[cfg(test)]` owner provenance.
@@ -236,11 +240,11 @@ pub(super) fn owner_provenance(name: &str) {
         "#[cfg(test)] mod test_support; #[cfg(not(test))] mod test_support;",
     )
     .expect("mixed ownership");
-    assert!(
-        source_targets(&root, &support, &meta)
-            .expect_err("mixed owner roles are ambiguous")
-            .contains("multiple module paths")
-    );
+    assert!(matches!(
+        source_targets(&root, &support, &meta).expect_err("mixed owner roles are ambiguous"),
+        WorkspaceError::MultipleModulePaths { path, target }
+            if path == support && target == "p"
+    ));
 
     // Depth-2 external submodule (`tests.rs -> mod child;`) and nested `#[cfg(test)] mod tests;`
     // inside `tests.rs` both retain `lib.rs` as their production owner.
@@ -354,11 +358,12 @@ pub(super) fn module_routing_controls(name: &str) {
         ),
     )
     .expect("ambiguous cfg directory");
-    assert!(
+    assert!(matches!(
         source_targets(&root, Path::new(&format!("src/{name}.rs")), &meta)
-            .expect_err("different child dirs refused")
-            .contains("multiple module paths")
-    );
+            .expect_err("different child dirs refused"),
+        WorkspaceError::MultipleModulePaths { path, target }
+            if path == Path::new(&format!("src/{name}.rs")) && target == "p"
+    ));
 
     // Plain inline module without #[path] resolves children under directory/<name>/.
     fs::create_dir_all(root.join("src/plain")).expect("plain inline dir");
@@ -437,29 +442,30 @@ fn attribute_and_cycle_controls(root: &Path, lib: &Path, meta: &serde_json::Valu
     ] {
         fs::write(lib, &bad_cfg).expect("ambiguous cfg_attr");
         assert!(
-            source_targets(root, Path::new(&format!("src/{name}.rs")), meta)
-                .expect_err("conditional path refused")
-                .contains("conditional module path"),
+            matches!(
+                source_targets(root, Path::new(&format!("src/{name}.rs")), meta)
+                    .expect_err("conditional path refused"),
+                WorkspaceError::ConditionalModulePath { name: found } if found == name
+            ),
             "{bad_cfg}"
         );
     }
 
     // Querying a file that participates in a cycle still rejects recursion.
     fs::write(lib, r#"#[path="lib.rs"] mod again;"#).expect("self cycle");
-    assert!(
-        source_targets(root, Path::new("src/lib.rs"), meta)
-            .expect_err("self cycle on queried file")
-            .contains("recursive module")
-    );
+    assert!(matches!(
+        source_targets(root, Path::new("src/lib.rs"), meta).expect_err("self cycle on queried file"),
+        WorkspaceError::RecursiveModule { path } if path == lib
+    ));
     fs::write(lib, "mod a;").expect("two-file cycle root");
     fs::write(root.join("src/a.rs"), "mod b;").expect("cycle a");
     fs::create_dir_all(root.join("src/a")).expect("cycle a dir");
     fs::write(root.join("src/a/b.rs"), r#"#[path="../a.rs"] mod back;"#).expect("cycle b");
-    assert!(
+    assert!(matches!(
         source_targets(root, Path::new("src/a.rs"), meta)
-            .expect_err("two-file cycle on queried file")
-            .contains("recursive module")
-    );
+            .expect_err("two-file cycle on queried file"),
+        WorkspaceError::RecursiveModule { path } if path == root.join("src/a.rs")
+    ));
 }
 
 /// Resolve an edited module exclusively from its pinned tree, including virtual roots.
@@ -499,10 +505,10 @@ pub(super) fn captured_target(name: &str) {
     let reason = invalid_root
         .canonicalize()
         .expect_err("a source file cannot contain a checkout");
-    assert_eq!(
+    assert!(matches!(
         source_targets_at(&invalid_root, Path::new(&file), &meta, &read).expect_err("invalid root"),
-        reason.to_string()
-    );
+        WorkspaceError::Io(err) if err.kind() == reason.kind()
+    ));
 }
 
 /// Two workspace packages can each import the same physical source file.
@@ -527,7 +533,11 @@ fn reject_symlink_module(root: &Path, library: &Path, metadata: &serde_json::Val
     fs::write(library, format!(r#"#[path="alias.rs"] mod {owner};"#)).expect("module declaration");
     let error = source_targets(root, Path::new("src/child.rs"), metadata)
         .expect_err("reading an aliased source would misattribute its owner");
-    assert!(error.contains("expected a regular source path"), "{error}");
+    assert!(matches!(
+        error,
+        WorkspaceError::NonRegularPath { path }
+            if path == root.canonicalize().expect("canonical root").join("src/alias.rs")
+    ));
 }
 
 /// Reject aliased sources, unreadable paths, and ambiguous path attributes.
@@ -543,11 +553,11 @@ fn ambiguous_paths(root: &Path, library: &Path, metadata: &serde_json::Value, ow
         format!(r#"#[path="child.rs/inner.rs"] mod {owner};"#),
     )
     .expect("write inaccessible module declaration");
-    assert_eq!(
+    assert!(matches!(
         source_targets(root, Path::new("src/child.rs"), metadata)
             .expect_err("propagate the unreadable path"),
-        reason.to_string()
-    );
+        WorkspaceError::Io(err) if err.kind() == reason.kind()
+    ));
     for paths in [
         r#"#[path="alias/../child.rs"]"#,
         r#"#[path="child.rs"] #[path="orphan.rs"]"#,
@@ -620,28 +630,30 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
         format!("#[path=\"child.rs\"] mod {owner}; #[path=\"child.rs\"] mod second;"),
     )
     .expect("temporary workspace fixture");
-    assert!(
-        resolve("src/child.rs")
-            .expect_err("ambiguous or unsupported source scope")
-            .contains("multiple module paths")
-    );
+    assert!(matches!(
+        resolve("src/child.rs").expect_err("ambiguous or unsupported source scope"),
+        WorkspaceError::MultipleModulePaths {
+            path,
+            target: found_target
+        } if path.ends_with("src/child.rs") && found_target == "pkg"
+    ));
     fs::write(&library, "mod sub;").expect("temporary workspace fixture");
     fs::write(root.join("src/sub.rs"), "").expect("temporary workspace fixture");
-    assert!(
-        resolve("src/sub/deep.rs")
-            .expect_err("ambiguous or unsupported source scope")
-            .contains("multiple source files")
-    );
+    assert!(matches!(
+        resolve("src/sub/deep.rs").expect_err("ambiguous or unsupported source scope"),
+        WorkspaceError::MultipleModuleSources {
+            module: found_module
+        } if found_module == "sub"
+    ));
     fs::write(
         &library,
         format!("#[cfg_attr(thing, path=\"child.rs\")] mod {owner};"),
     )
     .expect("temporary workspace fixture");
-    assert!(
-        resolve("src/child.rs")
-            .expect_err("ambiguous or unsupported source scope")
-            .contains("conditional module path")
-    );
+    assert!(matches!(
+        resolve("src/child.rs").expect_err("ambiguous or unsupported source scope"),
+        WorkspaceError::ConditionalModulePath { name } if name == owner
+    ));
     fs::write(
         &library,
         format!("#[cfg_attr(thing, cold)] #[path=\"child.rs\"] mod {owner};"),
@@ -650,11 +662,10 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
     assert!(resolve("src/child.rs").is_ok());
     fs::write(&library, "other!{ nonsense code } mod untouched;")
         .expect("temporary workspace fixture");
-    assert!(
-        resolve("src/child.rs")
-            .expect_err("ambiguous or unsupported source scope")
-            .contains("no library or binary declares")
-    );
+    assert!(matches!(
+        resolve("src/child.rs").expect_err("ambiguous or unsupported source scope"),
+        WorkspaceError::UnownedSource { path } if path == Path::new("src/child.rs")
+    ));
 }
 
 /// Exercise `required-features`, `features.default` closure, and `test = false` target eligibility.
@@ -678,17 +689,18 @@ pub(in crate::workspace) fn target_eligibility_controls(feature: &str) {
     //    while an undeclared orphan file must not be misattributed to an inactive target.
     let inactive_err = source_targets(root, Path::new("fuzz/wire_input.rs"), &metadata)
         .expect_err("inactive feature-gated target must fail closed");
-    assert!(
-        inactive_err.contains("wire-input")
-            && inactive_err.contains("requires non-default features"),
-        "{inactive_err}"
-    );
+    assert!(matches!(
+        inactive_err,
+        WorkspaceError::TargetRequiresNonDefaultFeatures { name }
+            if name == "wire-input"
+    ));
     let orphan_err = source_targets(root, Path::new("src/orphan.rs"), &metadata)
         .expect_err("undeclared orphan must fail closed");
-    assert!(
-        orphan_err.contains("no library or binary declares"),
-        "{orphan_err}"
-    );
+    assert!(matches!(
+        orphan_err,
+        WorkspaceError::UnownedSource { path }
+            if path == Path::new("src/orphan.rs")
+    ));
 
     // 4. Weak dep? syntax must not activate a feature; transitive default + non-weak dep/feat must.
     let enabled = source_targets(root, Path::new("src/bin/enabled_cli.rs"), &metadata)
@@ -697,24 +709,25 @@ pub(in crate::workspace) fn target_eligibility_controls(feature: &str) {
     assert_eq!(enabled.first().expect("cli").name, "enabled-cli");
     let weak_err = source_targets(root, Path::new("src/bin/weak_only.rs"), &metadata)
         .expect_err("weak feature syntax must not enable required-features");
-    assert!(
-        weak_err.contains("requires non-default features"),
-        "{weak_err}"
-    );
+    assert!(matches!(
+        weak_err,
+        WorkspaceError::TargetRequiresNonDefaultFeatures { name } if name == "weak-only"
+    ));
     let ext_err = source_targets(root, Path::new("src/bin/ext_only.rs"), &metadata)
         .expect_err("external crate dep/feat must not enable a local feature");
-    assert!(
-        ext_err.contains("requires non-default features"),
-        "{ext_err}"
-    );
+    assert!(matches!(
+        ext_err,
+        WorkspaceError::TargetRequiresNonDefaultFeatures { name } if name == "ext-only"
+    ));
 
     // 5. Active target with test = false must fail closed when selected, naming the target.
     let untestable_err = source_targets(root, Path::new("src/bin/no_tests.rs"), &metadata)
         .expect_err("test = false target must fail closed");
-    assert!(
-        untestable_err.contains("no-tests") && untestable_err.contains("test = false"),
-        "{untestable_err}"
-    );
+    assert!(matches!(
+        untestable_err,
+        WorkspaceError::TargetDisablesTests { name }
+            if name == "no-tests"
+    ));
 
     malformed_target_metadata(root);
 }

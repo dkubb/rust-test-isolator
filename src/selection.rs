@@ -243,7 +243,7 @@ where
         .components()
         .any(|part| matches!(part, Component::ParentDir))
     {
-        regular_relative_path(root, path)?
+        regular_relative_path(root, path).map_err(|error| error.to_string())?
     } else {
         captured_relative_path(root, path)?
     };
@@ -591,7 +591,8 @@ pub fn resolve_edit(
     working: &str,
     span: Range<usize>,
 ) -> Result<Function, String> {
-    let (canonical, relative) = regular_relative_path(root, path)?;
+    let (canonical, relative) =
+        regular_relative_path(root, path).map_err(|error| error.to_string())?;
     resolve_edit_at(&canonical, &relative, target, working, span, &|file| {
         external::working_file(&canonical, &relative, working, file)
     })
@@ -652,8 +653,8 @@ fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)
         }
         Err(error) => return Err(error.to_string()),
     };
-    let raw = workspace_relative(root, &canonical, path)?;
-    let normalized = normalize_relative(raw, false, path)?;
+    let raw = workspace_relative(root, &canonical, path).map_err(|error| error.to_string())?;
+    let normalized = normalize_relative(raw, false, path).map_err(|error| error.to_string())?;
     Ok((canonical, normalized))
 }
 
@@ -827,8 +828,9 @@ mod tests {
             reason = "fixture target and source must resolve cleanly"
         )]
         use super::super::{all_functions_in_source, source_targets_at};
+        use crate::workspace::WorkspaceError;
         use serde_json::json;
-        use std::path::Path;
+        use std::{io, path::Path};
 
         #[test]
         fn collects_public_and_private_functions_while_skipping_entrypoints_and_non_production() {
@@ -855,8 +857,12 @@ mod tests {
                     "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join(file)}]
                 }]
             });
-            let prod_targets = source_targets_at(root, file, &metadata, &read).expect("prod");
-            let test_targets = source_targets_at(root, test_file, &metadata, &read).expect("tests");
+            let read_ws = |path: &Path| {
+                read(path).map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+            };
+            let prod_targets = source_targets_at(root, file, &metadata, &read_ws).expect("prod");
+            let test_targets =
+                source_targets_at(root, test_file, &metadata, &read_ws).expect("tests");
             let prod = prod_targets.first().expect("one prod target");
             let test_target = test_targets.first().expect("one test target");
 
@@ -965,9 +971,10 @@ mod proptests {
             reason = "generated valid Rust names must resolve cleanly"
         )]
         use super::super::{all_functions_in_source, source_targets_at, test_support::cases};
+        use crate::workspace::WorkspaceError;
         use proptest::{prop_assert, prop_assert_eq};
         use serde_json::json;
-        use std::path::Path;
+        use std::{io, path::Path};
 
         proptest::proptest! {
             #![proptest_config(cases())]
@@ -1001,8 +1008,14 @@ mod proptests {
                         "targets": [{"name": "pkg", "kind": ["lib"], "src_path": root.join(file)}]
                     }]
                 });
-                let prod_targets = source_targets_at(root, file, &metadata, &read).expect("prod");
-                let test_targets = source_targets_at(root, test_file, &metadata, &read).expect("tests");
+                let read_ws = |path: &Path| {
+                    read(path)
+                        .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+                };
+                let prod_targets =
+                    source_targets_at(root, file, &metadata, &read_ws).expect("prod");
+                let test_targets =
+                    source_targets_at(root, test_file, &metadata, &read_ws).expect("tests");
                 let prod = prod_targets.first().expect("one prod");
                 let test_target = test_targets.first().expect("one test");
                 let selected = all_functions_in_source(root, file, prod, &read).expect("selected");
@@ -1107,8 +1120,9 @@ mod test_support {
         reason = "these scenarios assert rejection or acceptance of input"
     )]
     use super::changed_functions;
+    use crate::workspace::WorkspaceError;
     use proptest::test_runner::{Config, FileFailurePersistence};
-    use std::path::Path;
+    use std::{io, path::Path};
 
     /// Keep replay seeds under the checkout's declared regression output.
     pub(super) fn cases() -> Config {
@@ -1377,13 +1391,16 @@ mod test_support {
             })
         };
         let metadata = json!({"workspace_members":["p"],"packages":[{"id":"p","name":"p","targets":[{"name":"p","kind":["lib"],"src_path":root.join(path)}]}]});
-        let targets = source_targets_at(root, path, &metadata, &read).expect("captured graph");
+        let read_ws = |file: &Path| {
+            read(file).map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
+        };
+        let targets = source_targets_at(root, path, &metadata, &read_ws).expect("captured graph");
         let target = targets.first().expect("owner");
         let body = module.find(name).expect("public function");
         let end = body.checked_add(name.len()).expect("bounded public name");
         let test_file = Path::new("src/tests.rs");
         let test_targets =
-            source_targets_at(root, test_file, &metadata, &read).expect("test graph");
+            source_targets_at(root, test_file, &metadata, &read_ws).expect("test graph");
         let test_target = test_targets.first().expect("external test target");
         assert_eq!(
             resolve_edit_at(root, path, target, &module, body..end, &read)
@@ -1617,6 +1634,7 @@ mod test_support {
         let metadata = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":root.join(file)}]}]});
         let targets = source_targets_at(root, tests, &metadata, &|requested| {
             read_map(&after, requested)
+                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
         })
         .expect("virtual verus test target");
         let target = targets.first().expect("one target");
@@ -1680,6 +1698,7 @@ mod test_support {
         let live_meta = json!({"workspace_members":["pkg"],"packages":[{"id":"pkg","name":"pkg","targets":[{"name":"pkg","kind":["lib"],"src_path":live_root.join(file)}]}]});
         let live_targets = source_targets_at(live_root, file, &live_meta, &|requested| {
             read_map(after, requested)
+                .map_err(|msg| WorkspaceError::source_read(io::Error::other(msg)))
         })
         .expect("live snapshot target");
         let live_target = live_targets.first().expect("one live snapshot target");
