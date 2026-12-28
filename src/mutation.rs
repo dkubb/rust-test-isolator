@@ -25,10 +25,6 @@ pub struct MutantId(String);
 
 /// One substitution advertised by the pinned mutation runner.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the mutation protocol exposes every field to callers"
-)]
 pub struct Candidate {
     /// Generator that owns the substitution.
     pub campaign: MutationCampaign,
@@ -52,10 +48,6 @@ pub struct Candidate {
 
 /// Failure validating a mutation candidate's byte span or substitution.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "candidate validation fails only on invalid byte spans or unchanged replacements"
-)]
 pub enum CandidateError {
     /// Byte interval is empty, inverted, or disagrees with the original bytes' length.
     #[error("invalid byte span {start}..{end} for {id}")]
@@ -77,10 +69,6 @@ pub enum CandidateError {
 
 /// A selected candidate and its independently attributable test scopes.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "callers assemble the selected candidate, target and two suite scopes"
-)]
 pub struct Challenge {
     /// The exact substitution selected for execution.
     pub candidate: Candidate,

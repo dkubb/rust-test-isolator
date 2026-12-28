@@ -57,10 +57,6 @@ const REPORT_VERSION: u64 = 1;
 
 /// Evidence returned for one restored mutant.
 #[derive(Debug, Deserialize, Serialize)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "independent execution adapters return all evidence fields"
-)]
 pub struct Observation {
     /// Identifier of the mutation that actually ran.
     pub id: MutantId,

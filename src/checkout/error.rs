@@ -19,10 +19,6 @@ use crate::mutation::MutantId;
 
 /// Outcome of attempting to restore an active mutated file after a campaign failure.
 #[derive(Debug)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "campaign failure recovery is either skipped, restores the file, or fails"
-)]
 pub enum RecoveryOutcome {
     /// Active-mutant restoration was attempted and failed.
     Failed(Box<CheckoutError>),

@@ -58,10 +58,6 @@ type Evaluate = fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>)
 
 /// The three external verification operations used by a foreground run.
 #[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "callers supply all three verification operations"
-)]
 pub struct Verification {
     /// Discover the native mutations in this working tree.
     pub inventory: fn(&Checkout) -> Result<Vec<Candidate>>,
@@ -73,10 +69,6 @@ pub struct Verification {
 
 /// The request that selects which functions to challenge in the captured working tree.
 #[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "each scope has a distinct source of evidence and a defined CLI form"
-)]
 pub enum Request<'request> {
     /// Every public production function across all workspace library and binary targets.
     AllFunctions,
@@ -93,10 +85,6 @@ pub enum Request<'request> {
 
 /// Execution phases requested for a foreground run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "foreground execution phases are explicitly chosen by CLI callers"
-)]
 pub struct Options {
     /// Run isolated per-function LLVM branch coverage for unit and property suites.
     pub coverage: bool,

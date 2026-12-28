@@ -60,10 +60,6 @@ pub enum PropertyOutcome {
 /// Evidence collected against one mutation on one source tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the verifier exhaustively checks the accepted evidence"
-)]
 pub enum CheckEvidence {
     /// A configured lint rejected an equivalent mutation.
     EquivalentByLint,
