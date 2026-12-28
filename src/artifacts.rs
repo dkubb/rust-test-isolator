@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf, StripPrefixError};
 
 /// Failure resolving Cargo target directories or validating cached local Cargo artifacts.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 #[expect(
     clippy::module_name_repetitions,
     reason = "ArtifactsError is the public module error type"

@@ -81,7 +81,6 @@ impl VisitMut for EscapeKeywords {
 
 /// Structured failure parsing ordinary Rust or Verus source text.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ParseError {
     /// Escaped ordinary Rust tokens could not be converted back into a `verus_syn::File`.
     #[error("ordinary Rust conversion failed")]

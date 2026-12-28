@@ -43,7 +43,6 @@ impl Display for RecoveryOutcome {
 
 /// Failure capturing a checkout, running Git operations, watching filesystem writes, or supervising a campaign.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum CheckoutError {
     /// Previous mutation backup file still exists on disk and needs manual recovery.
     #[error(

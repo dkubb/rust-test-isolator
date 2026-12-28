@@ -524,7 +524,6 @@ pub fn check(root: &Path, cargo: &Path, output: &Path, item: &Challenge) -> Resu
 
 /// A mutation that must be reassessed because its policy was added, updated or removed.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct PolicyCase {
     /// Exact substitution from the working inventory.
     pub candidate: super::mutation::Candidate,
