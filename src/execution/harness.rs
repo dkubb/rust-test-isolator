@@ -550,27 +550,50 @@ pub(crate) fn result_body<'output>(text: &'output str, expected: &str) -> Option
     summary.starts_with(expected).then_some(body)
 }
 
+/// Per-test outcome token emitted by libtest's pretty output.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the execution facade"
+)]
+pub(crate) enum LibtestStatus {
+    /// Test failed (`FAILED`).
+    #[verin(wire = "FAILED")]
+    Failed,
+    /// Test passed (`ok`).
+    #[verin(wire = "ok")]
+    Ok,
+}
+
+impl LibtestStatus {
+    /// Footer section heading emitted by libtest for this outcome.
+    const fn heading(self) -> &'static str {
+        match self {
+            Self::Failed => "failures:",
+            Self::Ok => "successes:",
+        }
+    }
+}
+
 /// Read the concluding list of names, or the result rows when there is no list.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "re-exported to sibling modules by the execution facade"
 )]
-pub(crate) fn has_result(body: &str, name: &str, status: &str) -> bool {
+pub(crate) fn has_result(body: &str, name: &str, status: LibtestStatus) -> bool {
     let footer = body
         .trim_end()
         .rsplit_once("\n\n")
         .map_or(body, |(_, tail)| tail);
     let mut lines = footer.lines();
     if let Some(heading @ ("successes:" | "failures:")) = lines.next() {
-        let expected = if status == "ok" {
-            "successes:"
-        } else {
-            "failures:"
-        };
-        return heading == expected && lines.any(|line| line.strip_prefix("    ") == Some(name));
+        return heading == status.heading()
+            && lines.any(|line| line.strip_prefix("    ") == Some(name));
     }
-    let normal = format!("test {name} ... {status}");
-    let should_panic = format!("test {name} - should panic ... {status}");
+    let token = status.as_str();
+    let normal = format!("test {name} ... {token}");
+    let should_panic = format!("test {name} - should panic ... {token}");
     body.lines()
         .take_while(|line| !matches!(*line, "successes:" | "failures:"))
         .any(|line| line == normal || line == should_panic)
@@ -602,7 +625,11 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), Execu
                 names.len()
             ),
         )
-        .is_some_and(|body| names.iter().all(|name| has_result(body, name, "ok"))))
+        .is_some_and(|body| {
+            names
+                .iter()
+                .all(|name| has_result(body, name, LibtestStatus::Ok))
+        }))
     {
         return Err(ExecutionError::BaselineTestsFailed {
             stdout: text.into_owned(),
@@ -713,16 +740,20 @@ fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite
         let text = String::from_utf8_lossy(&output.stdout);
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
-        let exact = |status: &str, summary: &str| {
+        let exact = |status: LibtestStatus, summary: &str| {
             result_body(&text, summary).is_some_and(|body| has_result(body, name, status))
         };
-        if output.status.success() && exact("ok", "test result: ok. 1 passed; 0 failed; 0 ignored;")
+        if output.status.success()
+            && exact(
+                LibtestStatus::Ok,
+                "test result: ok. 1 passed; 0 failed; 0 ignored;",
+            )
         {
             continue;
         }
         if output.status.code() == Some(FAILED_TEST)
             && exact(
-                "FAILED",
+                LibtestStatus::Failed,
                 "test result: FAILED. 0 passed; 1 failed; 0 ignored;",
             )
         {
@@ -1822,6 +1853,25 @@ mod tests {
             super::super::test_support::external_blackbox_scenario();
         }
     }
+    mod has_result {
+        //! Libtest result matching accepts only closed `LibtestStatus` outcomes.
+        use super::super::{LibtestStatus, has_result};
+
+        #[test]
+        fn matches_footer_headings_and_inline_rows_for_closed_statuses() {
+            let ok_footer = "running 1 test\ntest a::ok ... ok\n\nsuccesses:\n    a::ok\n";
+            assert!(has_result(ok_footer, "a::ok", LibtestStatus::Ok));
+            assert!(!has_result(ok_footer, "a::ok", LibtestStatus::Failed));
+
+            let fail_footer = "running 1 test\ntest a::bad ... FAILED\n\nfailures:\n    a::bad\n";
+            assert!(has_result(fail_footer, "a::bad", LibtestStatus::Failed));
+            assert!(!has_result(fail_footer, "a::bad", LibtestStatus::Ok));
+
+            let inline_panic = "running 1 test\ntest a::panic - should panic ... ok\n";
+            assert!(has_result(inline_panic, "a::panic", LibtestStatus::Ok));
+            assert!(!has_result(inline_panic, "a::panic", LibtestStatus::Failed));
+        }
+    }
     mod package_id {
         //! Resolve a single non-empty package identity via Cargo.
         #[test]
@@ -1839,6 +1889,24 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::super::test_support::cases(3))]
             #[test] fn owner_names(owner in "[a-z][a-z0-9_]{0,8}"){super::super::test_support::scenario(&owner);}
+        }
+    }
+    mod has_result {
+        //! Libtest result matching holds across arbitrary valid test paths.
+        use super::super::{LibtestStatus, has_result};
+
+        proptest::proptest! {
+            #![proptest_config(super::super::super::test_support::cases(16))]
+            #[test]
+            fn matches_closed_statuses_for_arbitrary_test_names(name in "[a-z][a-z0-9_]{0,8}::[a-z][a-z0-9_]{0,8}") {
+                let ok_footer = format!("running 1 test\ntest {name} ... ok\n\nsuccesses:\n    {name}\n");
+                proptest::prop_assert!(has_result(&ok_footer, &name, LibtestStatus::Ok));
+                proptest::prop_assert!(!has_result(&ok_footer, &name, LibtestStatus::Failed));
+
+                let fail_footer = format!("running 1 test\ntest {name} ... FAILED\n\nfailures:\n    {name}\n");
+                proptest::prop_assert!(has_result(&fail_footer, &name, LibtestStatus::Failed));
+                proptest::prop_assert!(!has_result(&fail_footer, &name, LibtestStatus::Ok));
+            }
         }
     }
     mod package_id {
