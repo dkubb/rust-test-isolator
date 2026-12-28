@@ -82,6 +82,7 @@ mod baseline {
     }
 }
 mod check {
+    use super::super::EquivalentError;
     use super::super::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
     use serde_json::json;
@@ -124,8 +125,11 @@ mod check {
         ] {
             fs::write(&path, content)?;
             ensure(
-                trial.check().is_err(),
-                "expected rejection for mismatched applied source",
+                matches!(
+                    trial.check(),
+                    Err(EquivalentError::AppliedSourceDiffers { id }) if id.as_inner() == "M1"
+                ),
+                "expected AppliedSourceDiffers for M1",
             )?;
         }
         fs::write(path, "prefix aXc suffix")?;
@@ -240,8 +244,11 @@ mod check {
             "equivalent=[]\n",
         )?;
         ensure(
-            trial.check().is_err(),
-            "expected rejection when claim disappears",
+            matches!(
+                trial.check(),
+                Err(EquivalentError::ClaimDisappeared { id }) if id.as_inner() == "M1"
+            ),
+            "expected ClaimDisappeared for M1",
         )?;
         Ok(())
     }
@@ -376,15 +383,21 @@ mod changed_at {
         fs::write(root.join("src/lib.rs"), "prefix abc suffix")?;
         let malformed_checkout = Checkout::capture(root, &root.join("target"), &[])?;
         ensure(
-            changed_at(&malformed_checkout, None, Some(&malformed_hash), live).is_err(),
-            "malformed source blob must fail",
+            matches!(
+                changed_at(&malformed_checkout, None, Some(&malformed_hash), live),
+                Err(super::super::EquivalentError::Toml(_))
+            ),
+            "malformed source blob must fail TOML validation",
         )?;
         let stale_hash = stale_source_blob(&document, 0)?;
         fs::write(root.join(".rti-equivalents.toml"), &stale_hash)?;
         let stale_checkout = Checkout::capture(root, &root.join("target"), &[])?;
         ensure(
-            changed_at(&stale_checkout, None, Some(&stale_hash), live).is_err(),
-            "stale source blob must fail",
+            matches!(
+                changed_at(&stale_checkout, None, Some(&stale_hash), live),
+                Err(super::super::EquivalentError::StaleSourceBlob { id }) if id.as_inner() == "M1"
+            ),
+            "stale source blob must return StaleSourceBlob for M1",
         )?;
         let mut invalid = trial.candidate().clone();
         invalid.original = "xyz".to_owned();
@@ -394,6 +407,95 @@ mod changed_at {
         ensure(
             changed_at(&forged_checkout, None, Some(&forged), from_ref(&invalid)).is_err(),
             "forged candidate must fail",
+        )?;
+        Ok(())
+    }
+}
+
+mod equivalent_error {
+    use super::super::test_support::{TestResult, Trial, ensure};
+    use super::super::{EquivalentError, LintSegmentError};
+    use crate::format_error_chain;
+    use crate::mutation::MutantId;
+    use core::error::Error as _;
+    use std::{fs, io};
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "literal fixture mutant ID is valid")]
+    fn formats_variants_and_transparent_sources() {
+        let id = MutantId::try_new(String::from("M1")).expect("valid fixture mutant ID");
+        let err = EquivalentError::AppliedSourceDiffers { id };
+        assert_eq!(
+            err.to_string(),
+            "applied source differs from the reviewed mutation M1"
+        );
+        let io_err = EquivalentError::from(io::Error::new(io::ErrorKind::NotFound, "missing file"));
+        assert_eq!(format_error_chain(&io_err), "missing file");
+    }
+
+    #[test]
+    fn preserves_lint_segment_validation_sources_on_baseline() -> TestResult {
+        let trial = Trial::new()?;
+        let config_path = trial.root().join(".rti-equivalents.toml");
+        let original = fs::read_to_string(&config_path)?;
+
+        let empty_lint = original.replace("clippy::bool_comparison", "clippy::");
+        fs::write(&config_path, empty_lint)?;
+        let Err(empty_err) = trial.baseline() else {
+            return Err("empty clippy lint segment must fail".into());
+        };
+        ensure(
+            matches!(
+                &empty_err,
+                EquivalentError::InvalidPolicyLintName {
+                    source: LintSegmentError::Empty,
+                }
+            ),
+            format!("unexpected error for empty lint: {empty_err:?}"),
+        )?;
+        ensure(empty_err.source().is_some(), "missing source on empty lint")?;
+        let empty_chain = format_error_chain(&empty_err);
+        ensure(
+            empty_chain == "invalid policy lint name: string must not be empty",
+            format!("unexpected chain: {empty_chain}"),
+        )?;
+        ensure(
+            empty_chain.matches("string must not be empty").count() == 1,
+            format!("duplicated cause: {empty_chain}"),
+        )?;
+
+        let invalid_lint = original.replace("clippy::bool_comparison", "clippy::bad-name");
+        fs::write(&config_path, invalid_lint)?;
+        let Err(invalid_err) = trial.baseline() else {
+            return Err("invalid clippy lint character must fail".into());
+        };
+        ensure(
+            matches!(
+                &invalid_err,
+                EquivalentError::InvalidPolicyLintName {
+                    source: LintSegmentError::InvalidChar {
+                        byte_offset: 3,
+                        ch: '-',
+                    },
+                }
+            ),
+            format!("unexpected error for invalid char: {invalid_err:?}"),
+        )?;
+        ensure(
+            invalid_err.source().is_some(),
+            "missing source on invalid char",
+        )?;
+        let invalid_chain = format_error_chain(&invalid_err);
+        ensure(
+            invalid_chain == "invalid policy lint name: invalid character '-' at byte offset 3",
+            format!("unexpected chain: {invalid_chain}"),
+        )?;
+        ensure(
+            invalid_chain
+                .matches("invalid character '-' at byte offset 3")
+                .count()
+                == 1,
+            format!("duplicated cause: {invalid_chain}"),
         )?;
         Ok(())
     }

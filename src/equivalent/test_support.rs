@@ -1,6 +1,6 @@
 //! Drive public policy checks against controlled Cargo JSON in a real temporary checkout.
 
-use super::{baseline, check};
+use super::{EquivalentError, baseline, check};
 use crate::mutation::{Candidate, Challenge};
 use core::error::Error;
 use serde_json::{Value, json};
@@ -158,14 +158,13 @@ impl Trial {
         fs::write(self.root().join("code"), exit.to_string())?;
         Ok(())
     }
-    pub(super) fn baseline(&self) -> TestResult {
+    pub(super) fn baseline(&self) -> Result<(), EquivalentError> {
         baseline(
             self.root(),
             &self.command,
             &self.root().join("evidence"),
             &self.challenge,
-        )?;
-        Ok(())
+        )
     }
     pub(super) fn prepare(&self) -> TestResult {
         self.reply(&[self.artifact()], 0, true)?;
@@ -242,13 +241,13 @@ impl Trial {
         fs::write(self.root().join("src/lib.rs"), "prefix ac suffix")?;
         Ok(())
     }
-    pub(super) fn check(&self) -> TestResult<Option<Value>> {
-        Ok(check(
+    pub(super) fn check(&self) -> Result<Option<Value>, EquivalentError> {
+        check(
             self.root(),
             &self.command,
             &self.root().join("evidence"),
             &self.challenge,
-        )?)
+        )
     }
     pub(super) fn receipt(&self) -> TestResult<Value> {
         Ok(serde_json::from_slice(&fs::read(

@@ -415,14 +415,16 @@ mod changed_at {
             fs::write(&config, &malformed)?;
             let checkout = Checkout::capture(root, &root.join("target"), &[])?;
             ensure(
-                changed_at(
-                    &checkout,
-                    None,
-                    Some(&malformed),
-                    from_ref(trial.candidate()),
-                )
-                .is_err(),
-                "malformed source blob must fail",
+                matches!(
+                    changed_at(
+                        &checkout,
+                        None,
+                        Some(&malformed),
+                        from_ref(trial.candidate()),
+                    ),
+                    Err(super::super::EquivalentError::Toml(_))
+                ),
+                "malformed source blob must fail TOML validation",
             )?;
         }
         for offset in [0, 1] {
@@ -430,8 +432,12 @@ mod changed_at {
             fs::write(&config, &stale)?;
             let checkout = Checkout::capture(root, &root.join("target"), &[])?;
             ensure(
-                changed_at(&checkout, None, Some(&stale), from_ref(trial.candidate())).is_err(),
-                "stale source blob must fail",
+                matches!(
+                    changed_at(&checkout, None, Some(&stale), from_ref(trial.candidate())),
+                    Err(super::super::EquivalentError::StaleSourceBlob { id })
+                        if id == trial.candidate().id
+                ),
+                "stale source blob must return StaleSourceBlob",
             )?;
         }
         Ok(())
