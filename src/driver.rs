@@ -21,37 +21,351 @@
 )]
 extern crate alloc;
 
-use crate::Journal;
-use crate::checkout::{Change, Checkout, CheckoutFailure, Comparison, git_command};
-use crate::contains_edit;
-use crate::coverage::{self, TargetItem};
+use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
+use crate::coverage::{self, CoverageError, TargetItem};
 use crate::discovery::DiscoveryError;
+use crate::equivalent::EquivalentError;
 use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
-use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
+use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCampaign};
+use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    TargetKind, WorkspaceError, all_production_targets_at,
+    SourcePath, TargetKind, WorkspaceError, all_production_targets_at,
     graph::{
         ExternalTestTargets, external_test_targets, is_non_workspace_manifest,
         non_production_rust_reason, normalize_relative, testable_target_sources,
         workspace_member_packages, workspace_relative,
     },
 };
+use crate::{Journal, contains_edit, format_error_chain};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
-use anyhow::{Context as _, Result, ensure};
+use alloc::string::FromUtf8Error;
+use core::fmt;
 use core::num::NonZeroUsize;
-use core::str;
+use core::str::{self, Utf8Error};
 use serde_json::{Value, json};
-
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::Command;
 
-/// Convert errors from source and qualification adapters at the orchestration boundary.
-fn adapter<T>(result: Result<T, String>) -> Result<T> {
-    result.map_err(anyhow::Error::msg)
+/// One typed failure attributing mutation results to selected candidates.
+#[derive(Debug)]
+enum AttributionFailure {
+    /// Runner emitted multiple observations for the same selected mutant ID.
+    Duplicate(MutantId),
+    /// Selected mutants had no observation after a clean completion.
+    Missing(Vec<MutantId>),
+    /// Reviewed equivalence policy was contradicted by a test kill.
+    PolicyContradictedByTest(MutantId),
+    /// Reviewed equivalence policy did not emit its named lint.
+    PolicyLintMissing(Vec<MutantId>),
+    /// Reviewed equivalence policy could not be verified because proof or structure rejected the mutant.
+    PolicyRejectedBeforeTests(MutantId),
+    /// Runner emitted an observation for an unselected mutant ID.
+    Unexpected(MutantId),
+}
+
+impl fmt::Display for AttributionFailure {
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow fields cleanly without ref patterns"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Duplicate(id) => write!(f, "duplicate mutation result {id}"),
+            Self::Missing(ids) => {
+                let joined = ids
+                    .iter()
+                    .map(|id| id.as_inner().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "missing mutation results for [{joined}]")
+            }
+            Self::PolicyContradictedByTest(id) => {
+                write!(
+                    f,
+                    "new equivalence policy for {id} is contradicted by a test failure"
+                )
+            }
+            Self::PolicyLintMissing(ids) => {
+                let joined = ids
+                    .iter()
+                    .map(|id| id.as_inner().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "new equivalence policy for {joined} did not produce its named lint"
+                )
+            }
+            Self::PolicyRejectedBeforeTests(id) => {
+                write!(
+                    f,
+                    "new equivalence policy for {id} cannot be verified because the mutant was rejected before tests"
+                )
+            }
+            Self::Unexpected(id) => write!(f, "unexpected mutation result {id}"),
+        }
+    }
+}
+
+/// Render ordered typed attribution failures as a single semicolon-separated diagnostic.
+fn fmt_attribution_failures(failures: &[AttributionFailure]) -> String {
+    failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Failure orchestrating scope resolution, foundation checks, coverage, or mutation campaigns.
+#[derive(Debug, thiserror::Error)]
+enum DriverError {
+    /// Two selected production functions claimed ownership of the same mutant candidate.
+    #[error("ambiguous function ownership for {id}")]
+    AmbiguousFunctionOwnership {
+        /// Contested mutant identifier.
+        id: MutantId,
+    },
+    /// More than one Cargo target matched a policy mutation's package and file.
+    #[error("ambiguous Cargo targets for policy mutation {id}")]
+    AmbiguousPolicyTargets {
+        /// Policy mutant identifier.
+        id: MutantId,
+    },
+    /// Changed Rust source file belonged to more than one build target.
+    #[error(
+        "{} belongs to {count} build targets; target identity is ambiguous",
+        path.display()
+    )]
+    AmbiguousTargetIdentity {
+        /// Number of build targets owning the file.
+        count: usize,
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Candidate span or substitution validation failed.
+    #[error(transparent)]
+    Candidate(#[from] CandidateError),
+    /// `cargo metadata` exited with a non-zero status.
+    #[error("cargo metadata failed: {stderr}")]
+    CargoMetadataFailed {
+        /// Captured standard error output.
+        stderr: String,
+    },
+    /// Checkout capture, Git comparison, or subprocess supervision failed.
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    /// Checkout attestation detected a superseding edit or terminal checkout failure.
+    #[error(transparent)]
+    CheckoutFailure(#[from] CheckoutFailure),
+    /// Caller supplied a preflight or checkout-root discovery error.
+    #[error("{0}")]
+    CheckoutRoot(String),
+    /// Coverage measurement or aggregate test execution failed.
+    #[error(transparent)]
+    Coverage(#[from] CoverageError),
+    /// Mutation inventory discovery failed.
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    /// Foundation verification returned an empty list of checks.
+    #[error("empty foundation receipt")]
+    EmptyFoundationReceipt,
+    /// Equivalence-policy replay failed.
+    #[error(transparent)]
+    Equivalent(#[from] EquivalentError),
+    /// Mutation campaign execution failed.
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
+    /// `--function` file path ended in an empty, `.`, or `..` segment.
+    #[error("expected a workspace-relative source file: {requested}")]
+    ExpectedWorkspaceRelativeFile {
+        /// Caller-supplied path argument.
+        requested: String,
+    },
+    /// Declaration classification or project qualification failed.
+    #[error(transparent)]
+    Foundation(#[from] FoundationError),
+    /// UTF-8 decoding failed for an owned byte buffer.
+    #[error(transparent)]
+    FromUtf8(#[from] FromUtf8Error),
+    /// `git ls-files` failed while resolving proptest regression seed paths.
+    #[error("could not list working Rust sources")]
+    GitListSourcesFailed,
+    /// Two diff paths resolved conflicting function metadata for the same owner key.
+    #[error("inconsistent scope for {identity}")]
+    InconsistentScope {
+        /// Qualified function identity.
+        identity: String,
+    },
+    /// Internal report JSON `mutants` field was not an array.
+    #[error("invalid report mutant list")]
+    InvalidReportMutantList,
+    /// Internal report JSON `scope` field was not an array.
+    #[error("invalid scope")]
+    InvalidScope,
+    /// Changed file bytes were not valid UTF-8.
+    #[error("{} contains invalid UTF-8", path.display())]
+    InvalidUtf8 {
+        /// Workspace-relative file path.
+        path: PathBuf,
+        /// Underlying UTF-8 decoding error.
+        #[source]
+        source: Utf8Error,
+    },
+    /// Filesystem or process I/O failure.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// JSON serialization or deserialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Changed `Cargo.toml` path had no parent directory.
+    #[error("manifest has no directory")]
+    ManifestHasNoDirectory,
+    /// Workspace member `manifest_path` had no parent directory.
+    #[error("manifest has no parent")]
+    ManifestHasNoParent,
+    /// Cargo metadata lacked its `target_directory` string.
+    #[error("missing Cargo target directory")]
+    MissingCargoTargetDirectory,
+    /// Workspace member metadata lacked its `manifest_path` string.
+    #[error("missing package manifest")]
+    MissingPackageManifest,
+    /// Package owning a Verus function was absent from Cargo metadata.
+    #[error("missing Verus owner package")]
+    MissingVerusOwnerPackage,
+    /// Working checkout omitted a file referenced by a selected owner.
+    #[error("{} missing in working source", path.display())]
+    MissingWorkingSource {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Scope source map omitted the decoded text for a selected owner file.
+    #[error("missing working source for {}", path.display())]
+    MissingWorkingSourceForOwner {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Explicitly requested `--function` file was absent from the captured working tree.
+    #[error("{} is missing from the captured working tree", path.display())]
+    MissingWorkingTreeFile {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Mutation candidate's original fragment disagreed with the captured file bytes.
+    #[error("mutation {id} disagrees with captured bytes {start}..{end} of {file}")]
+    MutationBytesMismatch {
+        /// Exclusive end byte offset.
+        end: usize,
+        /// Workspace-relative source path.
+        file: SourcePath,
+        /// Mutant identifier.
+        id: MutantId,
+        /// Inclusive start byte offset.
+        start: usize,
+    },
+    /// Diff selection yielded neither production functions, declarations, nor skipped files.
+    #[error("no selected functions or declarations")]
+    NoSelectedWork,
+    /// Parent nominal-evidence qualification failed.
+    #[error(transparent)]
+    Nominal(#[from] NominalError),
+    /// Comparing nominal bindings between committed and working files failed.
+    #[error("failed to compare nominal bindings in {}", path.display())]
+    NominalComparisonFailed {
+        /// Workspace-relative file path.
+        path: PathBuf,
+        /// Underlying selection error.
+        #[source]
+        source: SelectionError,
+    },
+    /// Policy mutation campaign disagreed with whether the owning function is Verus-verified.
+    #[error("policy mutation {id} uses campaign {actual} for a {expected} function")]
+    PolicyCampaignMismatch {
+        /// Campaign reported on the candidate.
+        actual: MutationCampaign,
+        /// Campaign required by the owning function.
+        expected: MutationCampaign,
+        /// Mutant identifier.
+        id: MutantId,
+    },
+    /// `.rti-equivalents.toml` changed while mutation verification was disabled.
+    #[error("equivalence policy .rti-equivalents.toml changed; rerun with --mutate")]
+    PolicyChangedWithoutMutate,
+    /// Source file named by a policy mutation was absent from the captured checkout.
+    #[error("policy source missing from the captured checkout")]
+    PolicySourceMissing,
+    /// Source file named by a policy mutation belonged to no matching Cargo target.
+    #[error("policy mutation source has no Cargo target")]
+    PolicySourceNoTarget,
+    /// Result attribution failed due to missing, duplicate, unexpected, or unconfirmed observations.
+    #[error("{}", fmt_attribution_failures(failures))]
+    ResultAttributionFailed {
+        /// Ordered typed attribution failures.
+        failures: Vec<AttributionFailure>,
+        /// Optional underlying campaign execution error.
+        #[source]
+        source: Option<Box<ExecutionError>>,
+    },
+    /// Committed selection's nominal type names differed from the current working tree.
+    #[error("selected nominal type names differ in the working tree at {}", path.display())]
+    SelectedNominalNamesDiffer {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Committed Rust file was deleted in the current working tree.
+    #[error("selected Rust file is absent from the working tree at {}", path.display())]
+    SelectedRustFileAbsent {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Deleted committed Rust file was recreated in the current working tree.
+    #[error("selected Rust file was restored in the working tree at {}", path.display())]
+    SelectedRustFileRestored {
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Function or test-module selection failed.
+    #[error(transparent)]
+    Selection(#[from] SelectionError),
+    /// Relative path stripping failed.
+    #[error(transparent)]
+    StripPrefix(#[from] StripPrefixError),
+    /// Cargo metadata targets changed while capturing the working tree.
+    #[error("superseded: Cargo targets changed while capturing working source")]
+    SupersededCargoTargetsChanged,
+    /// Explicitly requested `--function` file did not belong to exactly one Cargo build target.
+    #[error("{} belongs to {count} build targets; expected one", path.display())]
+    TargetCountMismatch {
+        /// Number of build targets owning the file.
+        count: usize,
+        /// Workspace-relative file path.
+        path: PathBuf,
+    },
+    /// Testable target source path had no parent directory.
+    #[error("target source has no parent")]
+    TargetSourceHasNoParent,
+    /// Testable target source path lay outside its owning package directory.
+    #[error("target source lies outside its package")]
+    TargetSourceOutsidePackage,
+    /// UTF-8 decoding failed for a borrowed byte slice.
+    #[error(transparent)]
+    Utf8(#[from] Utf8Error),
+    /// Attach higher-level report or completion context to an underlying driver error.
+    #[error("{context}")]
+    WithContext {
+        /// Outer diagnostic context.
+        context: String,
+        /// Underlying failure.
+        #[source]
+        source: Box<Self>,
+    },
+    /// Workspace or Cargo target graph resolution failed.
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
 }
 
 /// Evaluate one serial campaign against a captured checkout.
@@ -170,7 +484,8 @@ pub fn verify_with_options(
             report["scope_request"] = json!({"kind":"function","file":file,"function":identity});
         }
     }
-    if let Err(error) = adapter(root)
+    if let Err(error) = root
+        .map_err(DriverError::CheckoutRoot)
         .and_then(|path| foreground(&path.canonicalize()?, request, options, tools, &mut report))
     {
         report["mutants"] = json!([]);
@@ -179,7 +494,10 @@ pub fn verify_with_options(
             let _removed_tests = fields.remove("tests");
         }
         let diagnostic = if let Some(cause) = report["error"].as_str() {
-            error.context(cause.to_owned())
+            DriverError::WithContext {
+                context: cause.to_owned(),
+                source: Box::new(error),
+            }
         } else {
             error
         };
@@ -190,7 +508,7 @@ pub fn verify_with_options(
 }
 
 /// Keep a changed checkout distinguishable from an uncompleted tool invocation.
-fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
+fn record_error(report: &mut Value, error: &DriverError, superseded: bool) {
     if superseded {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
@@ -206,7 +524,7 @@ fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
     } else {
         "incomplete"
     });
-    report["error"] = json!(format!("{error:#}"));
+    report["error"] = json!(format_error_chain(error));
 }
 
 /// Read Cargo's configured targets before admitting a run.
@@ -216,51 +534,50 @@ fn record_error(report: &mut Value, error: &anyhow::Error, superseded: bool) {
 )]
 fn metadata(
     root: &Path,
-    run: impl FnOnce(&mut Command) -> Result<std::process::Output>,
-) -> Result<Value> {
+    run: impl FnOnce(&mut Command) -> Result<std::process::Output, DriverError>,
+) -> Result<Value, DriverError> {
     let result = run(Command::new("cargo")
         .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
         .current_dir(root))?;
-    ensure!(
-        result.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    if !result.status.success() {
+        return Err(DriverError::CargoMetadataFailed {
+            stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
+        });
+    }
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
 /// Resolve the build directory from the same Cargo metadata used for source capture.
-fn cargo_target(project: &Value) -> Result<&Path> {
+fn cargo_target(project: &Value) -> Result<&Path, DriverError> {
     project["target_directory"]
         .as_str()
         .map(Path::new)
-        .context("missing Cargo target directory")
+        .ok_or(DriverError::MissingCargoTargetDirectory)
 }
 
 /// Map tracked and newly created Rust sources to their exact Proptest seed locations.
-fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
+fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>, DriverError> {
     let mut sources = BTreeSet::new();
     for package in workspace_member_packages(project)? {
         let manifest = Path::new(
             package["manifest_path"]
                 .as_str()
-                .context("missing package manifest")?,
+                .ok_or(DriverError::MissingPackageManifest)?,
         );
         let raw_manifest = workspace_relative(root, root, manifest)?;
         let normalized_manifest = normalize_relative(raw_manifest, true, manifest)?;
         let directory = normalized_manifest
             .parent()
-            .context("manifest has no parent")?
+            .ok_or(DriverError::ManifestHasNoParent)?
             .to_owned();
         sources.insert((directory.clone(), directory.join("src")));
         for relative_entry in testable_target_sources(root, root, package)? {
-            ensure!(
-                relative_entry.starts_with(&directory),
-                "target source lies outside its package"
-            );
+            if !relative_entry.starts_with(&directory) {
+                return Err(DriverError::TargetSourceOutsidePackage);
+            }
             let source = relative_entry
                 .parent()
-                .context("target source has no parent")?;
+                .ok_or(DriverError::TargetSourceHasNoParent)?;
             sources.insert((directory.clone(), source.to_owned()));
         }
     }
@@ -285,10 +602,9 @@ fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
             }
         }))
         .output()?;
-    ensure!(
-        listed.status.success(),
-        "could not list working Rust sources"
-    );
+    if !listed.status.success() {
+        return Err(DriverError::GitListSourcesFailed);
+    }
     let paths = str::from_utf8(&listed.stdout)?;
     let rust_sources: BTreeSet<_> = paths
         .split_terminator('\0')
@@ -302,7 +618,7 @@ fn regression_paths(root: &Path, project: &Value) -> Result<Vec<PathBuf>> {
 fn project_regression_paths(
     sources: BTreeSet<(PathBuf, PathBuf)>,
     rust_sources: &BTreeSet<&Path>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<PathBuf>, DriverError> {
     let mut seeds = BTreeSet::new();
     for (package, source) in sources {
         let conventional = source == package.join("src");
@@ -348,7 +664,7 @@ fn foreground(
     options: Options,
     tools: &Verification,
     report: &mut Value,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let project = metadata(root, |command| Ok(command.output()?))?;
     let target = cargo_target(&project)?;
     let seeds = regression_paths(root, &project)?;
@@ -356,7 +672,7 @@ fn foreground(
         if matches!(failure, CheckoutFailure::Superseded(_)) {
             report["status"] = json!("superseded");
         }
-        anyhow::Error::from(failure)
+        DriverError::from(failure)
     })?;
     report["working_tree"] = json!(checkout.tree());
     let runs = root.join("target/rti");
@@ -373,10 +689,9 @@ fn foreground(
     let observed = metadata(root, |command| Ok(checkout.run(command, &[])?));
     let targets_changed = observed.as_ref().is_ok_and(|value| value != &project);
     let result = observed.and_then(|_| {
-        ensure!(
-            !targets_changed,
-            "superseded: Cargo targets changed while capturing working source"
-        );
+        if targets_changed {
+            return Err(DriverError::SupersededCargoTargetsChanged);
+        }
         checkout.check()?;
         assess(
             &checkout, &project, request, options, &dir, &journal, tools, report,
@@ -384,7 +699,7 @@ fn foreground(
     });
     let attested = checkout.finish_attested();
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
-    let completed = attested.map_err(anyhow::Error::from);
+    let completed = attested.map_err(DriverError::from);
     if completed.is_err() {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
@@ -393,7 +708,10 @@ fn foreground(
         }
     }
     let outcome = match (result, completed) {
-        (Err(work), Err(finish)) => Err(work.context(finish)),
+        (Err(work), Err(finish)) => Err(DriverError::WithContext {
+            context: format_error_chain(&finish),
+            source: Box::new(work),
+        }),
         (work, finish) => finish.and(work),
     };
     if let Err(error) = outcome {
@@ -415,19 +733,25 @@ struct Owner {
 }
 
 /// Decode one side of a requested change without silently replacing bytes.
-fn source<'source>(path: &Path, bytes: Option<&'source [u8]>) -> Result<Option<&'source str>> {
+fn source<'source>(
+    path: &Path,
+    bytes: Option<&'source [u8]>,
+) -> Result<Option<&'source str>, DriverError> {
     bytes
         .map(str::from_utf8)
         .transpose()
-        .with_context(|| format!("{} contains invalid UTF-8", path.display()))
+        .map_err(|source| DriverError::InvalidUtf8 {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 /// Check whether a workspace member package enables Verus verification in Cargo metadata.
-fn package_verifies(project: &Value, package_name: &str) -> Result<bool> {
+fn package_verifies(project: &Value, package_name: &str) -> Result<bool, DriverError> {
     let package = workspace_member_packages(project)?
         .into_iter()
         .find(|package| package["name"].as_str() == Some(package_name))
-        .context("missing Verus owner package")?;
+        .ok_or(DriverError::MissingVerusOwnerPackage)?;
     Ok(foundation::verifier_enabled(package)?)
 }
 
@@ -437,7 +761,7 @@ fn verifies_functions(
     target: &Target,
     path: &Path,
     functions: &[Function],
-) -> Result<bool> {
+) -> Result<bool, DriverError> {
     if !functions
         .iter()
         .any(|function| function.verus && function.file == path)
@@ -475,36 +799,35 @@ struct Scope {
 }
 
 /// Decode the selected Rust source and confirm its nominal bindings against the working file.
-fn checked_rust_source(change: &Change) -> Result<Option<&str>> {
+fn checked_rust_source(change: &Change) -> Result<Option<&str>, DriverError> {
     let selected = source(&change.path, change.after.as_deref())?;
     if change.after == change.working {
         return Ok(selected);
     }
-    let original = selected.with_context(|| {
-        format!(
-            "selected Rust file was restored in the working tree at {}",
-            change.path.display()
-        )
+    let original = selected.ok_or_else(|| DriverError::SelectedRustFileRestored {
+        path: change.path.clone(),
     })?;
-    let working = source(&change.path, change.working.as_deref())?.with_context(|| {
-        format!(
-            "selected Rust file is absent from the working tree at {}",
-            change.path.display()
-        )
+    let working = source(&change.path, change.working.as_deref())?.ok_or_else(|| {
+        DriverError::SelectedRustFileAbsent {
+            path: change.path.clone(),
+        }
     })?;
-    ensure!(
-        selection::same_nominal_names(original, working).with_context(|| format!(
-            "failed to compare nominal bindings in {}",
-            change.path.display()
-        ))?,
-        "selected nominal type names differ in the working tree at {}",
-        change.path.display()
-    );
+    let same = selection::same_nominal_names(original, working).map_err(|source| {
+        DriverError::NominalComparisonFailed {
+            path: change.path.clone(),
+            source,
+        }
+    })?;
+    if !same {
+        return Err(DriverError::SelectedNominalNamesDiffer {
+            path: change.path.clone(),
+        });
+    }
     Ok(selected)
 }
 
 /// Resolve every production function (public and private) across all workspace library and binary targets.
-fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
+fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope, DriverError> {
     let root = checkout.root();
     let targets = all_production_targets_at(root, project, &|path| {
         checkout
@@ -524,9 +847,11 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope> {
             continue;
         }
         if let Entry::Vacant(entry) = sources.entry(relative.clone()) {
-            let bytes = checkout
-                .working_file(&relative)?
-                .with_context(|| format!("{} missing in working source", relative.display()))?;
+            let bytes = checkout.working_file(&relative)?.ok_or_else(|| {
+                DriverError::MissingWorkingSource {
+                    path: relative.clone(),
+                }
+            })?;
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
         for function in functions {
@@ -547,11 +872,12 @@ fn named_scope(
     project: &Value,
     requested: &str,
     identity: &str,
-) -> Result<Scope> {
-    ensure!(
-        !matches!(requested.rsplit('/').next(), Some("" | "." | "..")),
-        "expected a workspace-relative source file: {requested}"
-    );
+) -> Result<Scope, DriverError> {
+    if matches!(requested.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err(DriverError::ExpectedWorkspaceRelativeFile {
+            requested: requested.to_owned(),
+        });
+    }
     let requested_file = Path::new(requested);
     let normalized = requested_file
         .strip_prefix(".")
@@ -559,24 +885,24 @@ fn named_scope(
         .components()
         .collect::<PathBuf>();
     let file = normalized.as_path();
-    let source = checkout.working_file(file)?.with_context(|| {
-        format!(
-            "{} is missing from the captured working tree",
-            file.display()
-        )
-    })?;
+    let source =
+        checkout
+            .working_file(file)?
+            .ok_or_else(|| DriverError::MissingWorkingTreeFile {
+                path: file.to_path_buf(),
+            })?;
     let targets = selection::source_targets_at(checkout.root(), file, project, &|path| {
         checkout
             .working_file(path)
             .map_err(WorkspaceError::source_read)
     })?;
-    let [target]: [Target; 1] = targets.try_into().map_err(|found: Vec<Target>| {
-        anyhow::anyhow!(
-            "{} belongs to {} build targets; expected one",
-            file.display(),
-            found.len()
-        )
-    })?;
+    let [target]: [Target; 1] =
+        targets
+            .try_into()
+            .map_err(|found: Vec<Target>| DriverError::TargetCountMismatch {
+                count: found.len(),
+                path: file.to_path_buf(),
+            })?;
     let function = selection::named_function(checkout.root(), file, &target, identity, &|path| {
         checkout
             .working_file(path)
@@ -597,7 +923,7 @@ fn classify_non_rust_change(
     after: Option<&[u8]>,
     declarations: &mut Vec<PathBuf>,
     skipped: &mut Vec<SkippedFile>,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let strict_config = matches!(
         path.to_str(),
         Some("clippy.toml" | "Cargo.lock" | "rust-toolchain.toml")
@@ -631,7 +957,7 @@ fn resolve_rust_target(
     comparison: &Comparison<'_>,
     project: &Value,
     skipped: &mut Vec<SkippedFile>,
-) -> Result<Option<Target>> {
+) -> Result<Option<Target>, DriverError> {
     let targets = match selection::source_targets_at(root, path, project, &|file| {
         comparison
             .working(file)
@@ -654,21 +980,18 @@ fn resolve_rust_target(
         }
         Err(target_error) => return Err(target_error.into()),
     };
-    ensure!(
-        targets.len() == 1,
-        "{} belongs to {} build targets; target identity is ambiguous",
-        path.display(),
-        targets.len()
-    );
-    let target = targets
-        .into_iter()
-        .next()
-        .context("source has no Cargo target")?;
+    let count = targets.len();
+    let Ok([target]) = <[Target; 1]>::try_from(targets) else {
+        return Err(DriverError::AmbiguousTargetIdentity {
+            count,
+            path: path.to_path_buf(),
+        });
+    };
     Ok(Some(target))
 }
 
 /// Resolve each executable, then qualify any remaining syntax in the diff.
-fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Scope> {
+fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Scope, DriverError> {
     let changes = comparison.changes();
     let mut by_identity = BTreeMap::new();
     let mut declarations = Vec::new();
@@ -748,9 +1071,12 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
     for owner in &owners {
         let file = owner.function.file.as_path();
         if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
-            let bytes = comparison
-                .working(file)?
-                .with_context(|| format!("{} missing in working source", file.display()))?;
+            let bytes =
+                comparison
+                    .working(file)?
+                    .ok_or_else(|| DriverError::MissingWorkingSource {
+                        path: file.to_path_buf(),
+                    })?;
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
     }
@@ -785,7 +1111,7 @@ fn qualify_declarations(
     unresolved: Vec<PendingDeclaration<'_>>,
     sources: &BTreeMap<PathBuf, String>,
     declarations: &mut Vec<PathBuf>,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let selected: Vec<_> = sources
         .iter()
         .map(|(path, text)| (path.as_path(), text.as_str()))
@@ -846,7 +1172,7 @@ fn qualify_manifests(
     project: &Value,
     owners: &[Owner],
     declarations: &mut Vec<PathBuf>,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     for change in changes.iter().filter(|change| {
         change
             .path
@@ -856,7 +1182,10 @@ fn qualify_manifests(
         if is_non_workspace_manifest(root, &change.path, project)? {
             continue;
         }
-        let parent = change.path.parent().context("manifest has no directory")?;
+        let parent = change
+            .path
+            .parent()
+            .ok_or(DriverError::ManifestHasNoDirectory)?;
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let expected_manifest = normalize_relative(&change.path, true, &change.path)?;
         let package = workspace_member_packages(project)?
@@ -897,7 +1226,7 @@ fn add_owner(
     owners: &mut BTreeMap<OwnerKey, Owner>,
     target: &Target,
     function: Function,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let identity = (
         target.package.clone(),
         target.kind,
@@ -907,11 +1236,11 @@ fn add_owner(
     );
     match owners.entry(identity) {
         Entry::Occupied(entry) => {
-            ensure!(
-                entry.get().function == function,
-                "inconsistent scope for {}",
-                function.identity
-            );
+            if entry.get().function != function {
+                return Err(DriverError::InconsistentScope {
+                    identity: function.identity,
+                });
+            }
         }
         Entry::Vacant(entry) => {
             entry.insert(Owner {
@@ -931,7 +1260,7 @@ impl Owner {
         verus_verified: bool,
         external: &ExternalTestTargets,
         collisions: Option<&selection::TargetExternalCollisions>,
-    ) -> Result<Challenge> {
+    ) -> Result<Challenge, DriverError> {
         let is_lib = self.target.kind != TargetKind::Bin;
         let mut external_unit_prefixes = Vec::new();
         let mut external_property_prefixes = Vec::new();
@@ -1011,7 +1340,7 @@ fn challenges(
     candidates: &[Candidate],
     changes: &[Change],
     shorthand_table: &selection::ExternalShorthandTable,
-) -> Result<MutationPlan> {
+) -> Result<MutationPlan, DriverError> {
     let working_files: BTreeMap<_, _> = changes
         .iter()
         .map(|change| (change.path.as_path(), change.working.as_deref()))
@@ -1026,20 +1355,20 @@ fn challenges(
         .iter()
         .map(|candidate| {
             let span = candidate.validate()?;
-            if let Some(working) = working_files.get(candidate.file.as_path()) {
-                ensure!(
-                    working.and_then(|bytes| bytes.get(candidate.start..candidate.end))
-                        == Some(candidate.original.as_bytes()),
-                    "mutation {} disagrees with captured bytes {}..{} of {}",
-                    candidate.id,
-                    candidate.start,
-                    candidate.end,
-                    candidate.file
-                );
+            if let Some(working) = working_files.get(candidate.file.as_path())
+                && working.and_then(|bytes| bytes.get(candidate.start..candidate.end))
+                    != Some(candidate.original.as_bytes())
+            {
+                return Err(DriverError::MutationBytesMismatch {
+                    end: candidate.end,
+                    file: candidate.file.clone(),
+                    id: candidate.id.clone(),
+                    start: candidate.start,
+                });
             }
             Ok((candidate, span))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, DriverError>>()?;
     let mut plan = BTreeMap::new();
     let mut zero_mutants = Vec::new();
     for owner in &scope.owners {
@@ -1075,11 +1404,11 @@ fn challenges(
                 function: function.identity.clone(),
                 requires_lint: false,
             };
-            ensure!(
-                plan.insert(candidate.id.clone(), item).is_none(),
-                "ambiguous function ownership for {}",
-                candidate.id
-            );
+            if plan.insert(candidate.id.clone(), item).is_some() {
+                return Err(DriverError::AmbiguousFunctionOwnership {
+                    id: candidate.id.clone(),
+                });
+            }
             found = true;
         }
         if !found {
@@ -1094,7 +1423,11 @@ fn challenges(
 }
 
 /// Resolve a mutation explicitly selected by a change to the equivalence policy.
-fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> Result<Owner> {
+fn policy_owner(
+    checkout: &Checkout,
+    project: &Value,
+    candidate: &Candidate,
+) -> Result<Owner, DriverError> {
     let root = checkout.root();
     let read = |path: &Path| checkout.working_file(path);
     let targets = selection::source_targets_at(root, candidate.file.as_path(), project, &|path| {
@@ -1105,16 +1438,13 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
     let mut matching = targets
         .into_iter()
         .filter(|target| target.package == candidate.package);
-    let target = matching
-        .next()
-        .context("policy mutation source has no Cargo target")?;
-    ensure!(
-        matching.next().is_none(),
-        "ambiguous Cargo targets for policy mutation {}",
-        candidate.id
-    );
-    let bytes = read(candidate.file.as_path())?
-        .context("policy source missing from the captured checkout")?;
+    let target = matching.next().ok_or(DriverError::PolicySourceNoTarget)?;
+    if matching.next().is_some() {
+        return Err(DriverError::AmbiguousPolicyTargets {
+            id: candidate.id.clone(),
+        });
+    }
+    let bytes = read(candidate.file.as_path())?.ok_or(DriverError::PolicySourceMissing)?;
     let working = str::from_utf8(&bytes)?;
     let function = selection::resolve_edit_at(
         root,
@@ -1129,12 +1459,13 @@ fn policy_owner(checkout: &Checkout, project: &Value, candidate: &Candidate) -> 
     } else {
         MutationCampaign::Rust
     };
-    ensure!(
-        candidate.campaign == campaign,
-        "policy mutation {} uses campaign {} for a {campaign} function",
-        candidate.id,
-        candidate.campaign
-    );
+    if candidate.campaign != campaign {
+        return Err(DriverError::PolicyCampaignMismatch {
+            actual: candidate.campaign,
+            expected: campaign,
+            id: candidate.id.clone(),
+        });
+    }
     Ok(Owner { target, function })
 }
 
@@ -1152,7 +1483,7 @@ fn include_policy(
     plan: &mut BTreeMap<MutantId, Planned>,
     scope: &mut Value,
     journal: &Journal,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     use crate::equivalent;
 
     let claims: Vec<equivalent::PolicyCase> = equivalent::changed_at(
@@ -1183,7 +1514,7 @@ fn include_policy(
                     external_test_targets(project, &owner.target.package)?
                 };
                 let description = owner.describe();
-                let functions = scope.as_array_mut().context("invalid scope")?;
+                let functions = scope.as_array_mut().ok_or(DriverError::InvalidScope)?;
                 if !functions.contains(&description) {
                     functions.push(description);
                 }
@@ -1315,41 +1646,41 @@ fn results(
     pending: BTreeMap<MutantId, Planned>,
     observations: Vec<Observation>,
     sources: &BTreeMap<PathBuf, String>,
-    completion: Result<()>,
+    completion: Result<(), ExecutionError>,
     report: &mut Value,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     use crate::CheckEvidence;
 
     let mut attribution: BTreeMap<_, _> = pending
         .into_iter()
         .map(|(id, item)| (id, (item, Observations::Missing)))
         .collect();
-    let mut errors = Vec::new();
+    let mut failures = Vec::new();
     for observation in &observations {
         let id = &observation.id;
         if let Some(slot) = attribution.get_mut(id) {
             slot.1 = slot.1.observe();
         } else {
-            errors.push(format!("unexpected mutation result {id}"));
+            failures.push(AttributionFailure::Unexpected(id.clone()));
         }
     }
     let mut missing = Vec::new();
     attribution.retain(|id, slot| {
         match slot.1 {
-            Observations::Multiple => errors.push(format!("duplicate mutation result {id}")),
+            Observations::Multiple => failures.push(AttributionFailure::Duplicate(id.clone())),
             Observations::Missing if completion.is_ok() => missing.push(id.clone()),
             Observations::Missing | Observations::One => {}
         }
         slot.1.unique()
     });
     if !missing.is_empty() {
-        errors.push(format!("missing mutation results for {missing:?}"));
+        failures.push(AttributionFailure::Missing(missing));
     }
     let mut closed = true;
     let mut unconfirmed_claims = Vec::new();
     let rows = report["mutants"]
         .as_array_mut()
-        .context("invalid report mutant list")?;
+        .ok_or(DriverError::InvalidReportMutantList)?;
     for observation in observations {
         let id = &observation.id;
         let Some((item, _)) = attribution.remove(id) else {
@@ -1361,14 +1692,10 @@ fn results(
                 CheckEvidence::EquivalentByLint => {}
                 CheckEvidence::Suites(UnitOutcome::Killed, _)
                 | CheckEvidence::Suites(_, PropertyOutcome::Killed) => {
-                    errors.push(format!(
-                        "new equivalence policy for {id} is contradicted by a test failure"
-                    ));
+                    failures.push(AttributionFailure::PolicyContradictedByTest(id.clone()));
                 }
                 CheckEvidence::Proof | CheckEvidence::Structure => {
-                    errors.push(format!(
-                        "new equivalence policy for {id} cannot be verified because the mutant was rejected before tests"
-                    ));
+                    failures.push(AttributionFailure::PolicyRejectedBeforeTests(id.clone()));
                 }
                 CheckEvidence::Open | CheckEvidence::Suites(..) => {
                     unconfirmed_claims.push(observation.id.clone());
@@ -1379,21 +1706,13 @@ fn results(
         rows.push(format_mutant_row(&item, &observation, sources));
     }
     if !unconfirmed_claims.is_empty() {
-        let unconfirmed: Vec<&str> = unconfirmed_claims
-            .iter()
-            .map(|id| id.as_inner().as_str())
-            .collect();
-        errors.push(format!(
-            "new equivalence policy for {} did not produce its named lint",
-            unconfirmed.join(", ")
-        ));
+        failures.push(AttributionFailure::PolicyLintMissing(unconfirmed_claims));
     }
-    if !errors.is_empty() {
-        let reason = errors.join("; ");
-        if let Err(cause) = completion {
-            return Err(cause.context(reason));
-        }
-        anyhow::bail!(reason);
+    if !failures.is_empty() {
+        return Err(DriverError::ResultAttributionFailed {
+            failures,
+            source: completion.err().map(Box::new),
+        });
     }
     completion?;
     report["status"] = json!(if closed { "passed" } else { "survived" });
@@ -1407,7 +1726,7 @@ fn nominal_check(
     declarations: &[PathBuf],
     journal: &Journal,
     project: &Value,
-) -> Result<Option<String>> {
+) -> Result<Option<String>, DriverError> {
     use crate::nominal;
     use alloc::collections::BTreeSet;
 
@@ -1446,16 +1765,15 @@ fn nominal_check(
 fn build_target_items<'scope>(
     scope: &'scope Scope,
     external_by_package: &'scope BTreeMap<&'scope str, ExternalTestTargets>,
-) -> Result<Vec<TargetItem<'scope>>> {
+) -> Result<Vec<TargetItem<'scope>>, DriverError> {
     scope
         .owners
         .iter()
         .map(|owner| {
-            let source = scope.sources.get(&owner.function.file).with_context(|| {
-                format!(
-                    "missing working source for {}",
-                    owner.function.file.display()
-                )
+            let source = scope.sources.get(&owner.function.file).ok_or_else(|| {
+                DriverError::MissingWorkingSourceForOwner {
+                    path: owner.function.file.clone(),
+                }
             })?;
             let external = (owner.target.kind != TargetKind::Bin)
                 .then(|| external_by_package.get(owner.target.package.as_str()))
@@ -1476,14 +1794,14 @@ fn build_target_items<'scope>(
                 unit_prefixes: owner.function.unit_prefixes.as_slice(),
             })
         })
-        .collect::<Result<Vec<_>>>()
+        .collect::<Result<Vec<_>, DriverError>>()
 }
 
 /// Collect active external `[[test]]` targets for every non-binary package represented in `scope`.
 fn package_external_tests<'scope>(
     project: &Value,
     scope: &'scope Scope,
-) -> Result<BTreeMap<&'scope str, ExternalTestTargets>> {
+) -> Result<BTreeMap<&'scope str, ExternalTestTargets>, DriverError> {
     let mut external_by_package: BTreeMap<&'scope str, ExternalTestTargets> = BTreeMap::new();
     for owner in &scope.owners {
         if owner.target.kind != TargetKind::Bin {
@@ -1503,7 +1821,7 @@ fn target_collisions_for_keys(
     project: &Value,
     target_keys: &BTreeSet<(String, TargetKind, String)>,
     selected_files: &BTreeSet<PathBuf>,
-) -> Result<selection::ExternalShorthandTable> {
+) -> Result<selection::ExternalShorthandTable, DriverError> {
     if target_keys.is_empty() {
         return Ok(selection::ExternalShorthandTable::new());
     }
@@ -1536,7 +1854,7 @@ fn external_shorthand_collisions(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
-) -> Result<selection::ExternalShorthandTable> {
+) -> Result<selection::ExternalShorthandTable, DriverError> {
     let target_keys: BTreeSet<(String, TargetKind, String)> = scope
         .owners
         .iter()
@@ -1563,7 +1881,7 @@ fn run_coverage(
     scope: &Scope,
     options: Options,
     journal: &Journal,
-) -> Result<coverage::Summary> {
+) -> Result<coverage::Summary, DriverError> {
     let external_by_package = package_external_tests(project, scope)?;
     let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let items = build_target_items(scope, &external_by_package)?;
@@ -1586,7 +1904,7 @@ fn run_tests_only(
     scope: &Scope,
     options: Options,
     journal: &Journal,
-) -> Result<coverage::TestSummary> {
+) -> Result<coverage::TestSummary, DriverError> {
     let external_by_package = package_external_tests(project, scope)?;
     let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let items = build_target_items(scope, &external_by_package)?;
@@ -1617,7 +1935,7 @@ fn run_mutations(
     journal: &Journal,
     tools: &Verification,
     report: &mut Value,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let inventory = (tools.inventory)(checkout)?;
     let mut shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let MutationPlan {
@@ -1667,13 +1985,7 @@ fn run_mutations(
         &selected,
         &mut observations,
     );
-    results(
-        plan,
-        observations,
-        &sources,
-        completion.map_err(Into::into),
-        report,
-    )
+    results(plan, observations, &sources, completion, report)
 }
 
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
@@ -1694,7 +2006,7 @@ fn assess(
     journal: &Journal,
     tools: &Verification,
     report: &mut Value,
-) -> Result<()> {
+) -> Result<(), DriverError> {
     let root = checkout.root();
     let comparison;
     let (scope, changes, parent) = match request {
@@ -1733,7 +2045,9 @@ fn assess(
     journal.record("scope_selected", None, &selected_scope)?;
     if !scope.declarations.is_empty() {
         let mut checks = (tools.foundation)(checkout, project)?;
-        ensure!(!checks.is_empty(), "empty foundation receipt");
+        if checks.is_empty() {
+            return Err(DriverError::EmptyFoundationReceipt);
+        }
         checks.extend(nominal);
         report["foundation_checks"] = json!(checks);
         journal.record("foundation_passed", None, &report["foundation_checks"])?;
@@ -1743,13 +2057,12 @@ fn assess(
         .iter()
         .find(|change| change.path == Path::new(".rti-equivalents.toml"));
     if policy_change.is_some() && !options.mutate {
-        anyhow::bail!("equivalence policy .rti-equivalents.toml changed; rerun with --mutate");
+        return Err(DriverError::PolicyChangedWithoutMutate);
     }
     if scope.owners.is_empty() && policy_change.is_none() {
-        ensure!(
-            !scope.declarations.is_empty() || !scope.skipped.is_empty(),
-            "no selected functions or declarations"
-        );
+        if scope.declarations.is_empty() && scope.skipped.is_empty() {
+            return Err(DriverError::NoSelectedWork);
+        }
         report["status"] = json!("passed");
         return Ok(());
     }
@@ -1887,14 +2200,14 @@ mod tests {
         }
     }
     mod run {
-        use super::super::{git_command, project_regression_paths, regression_paths, test_support};
+        use super::super::test_support::{self, TestResult, ensure_ok};
+        use super::super::{git_command, project_regression_paths, regression_paths};
         use core::iter::once;
         use serde_json::json;
         use std::{
             fs,
             path::{Path, PathBuf},
         };
-        use test_support::{TestResult, ensure_ok};
 
         #[test]
         fn ignores_default_seed_outside_the_checkout_root() -> TestResult {
@@ -1904,7 +2217,7 @@ mod tests {
                 .collect();
             ensure_ok(
                 project_regression_paths(sources, &inputs)?.is_empty(),
-                "expected no regression paths outside checkout root",
+                "expected empty regression seeds",
             )
         }
 
@@ -2088,6 +2401,46 @@ mod tests {
         fn verifies_selected_source_and_reports_independent_outcomes() -> TestResult {
             test_support::campaign("parse", 0, false)?;
             test_support::campaign("encode", u8::MAX, true)
+        }
+    }
+    mod driver_error {
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "controlled invalid UTF-8 bytes and fixture mutant ID must succeed"
+        )]
+        fn displays_context_and_source_chain_without_duplication() {
+            use super::super::{AttributionFailure, DriverError};
+            use crate::execution::ExecutionError;
+            use crate::mutation::MutantId;
+            use core::error::Error as _;
+            use core::str;
+            use std::io;
+            use std::path::PathBuf;
+
+            let bytes = [u8::MAX];
+            let source = str::from_utf8(&bytes).expect_err("invalid utf8 byte must fail");
+            let err = DriverError::InvalidUtf8 {
+                path: PathBuf::from("README.md"),
+                source,
+            };
+            assert_eq!(err.to_string(), "README.md contains invalid UTF-8");
+            assert!(err.source().is_some());
+            let chain = crate::format_error_chain(&err);
+            assert!(chain.starts_with("README.md contains invalid UTF-8: "));
+            assert_eq!(chain.matches("contains invalid UTF-8").count(), 1);
+
+            let id = MutantId::try_new(String::from("M1")).expect("valid fixture mutant ID");
+            let wrapped = DriverError::ResultAttributionFailed {
+                failures: vec![AttributionFailure::Missing(vec![id])],
+                source: Some(Box::new(ExecutionError::Io(io::Error::other(
+                    "interrupted",
+                )))),
+            };
+            assert_eq!(
+                crate::format_error_chain(&wrapped),
+                "missing mutation results for [M1]: interrupted"
+            );
         }
     }
 }
