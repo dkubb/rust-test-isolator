@@ -52,7 +52,7 @@ fn main() -> cli::Invocation {
         |request, options| {
             let root = if options.mutate {
                 discovery::preflight()
-                    .map_err(|err| format!("{err:#}"))
+                    .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
                     .and_then(|_| {
                         checkout::root().map_err(|err| format!("{:#}", anyhow::Error::from(err)))
                     })
