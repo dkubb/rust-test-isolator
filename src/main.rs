@@ -15,8 +15,8 @@ use rust_test_isolator::{checkout, discovery, driver, execution, format_error_ch
 use std::{env, ffi::OsString, io, process::ExitCode};
 
 use {
-    anyhow as _, ctrlc as _, notify as _, proc_macro2 as _, quote as _, rustix as _, serde as _,
-    syn as _, tempfile as _, toml as _, verin as _, verus_syn as _, vstd as _,
+    ctrlc as _, notify as _, proc_macro2 as _, quote as _, rustix as _, serde as _, syn as _,
+    tempfile as _, toml as _, verin as _, verus_syn as _, vstd as _,
 };
 
 /// Select the invoking process's role, then preserve its status for the shell.
