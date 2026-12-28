@@ -1,6 +1,30 @@
 //! Canonical dot-free workspace-relative UTF-8 source paths.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Failure converting a filesystem [`Path`] into a canonical [`SourcePath`].
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "converting a filesystem Path can only fail UTF-8 decoding or SourcePath validation"
+)]
+pub enum PathError {
+    /// Path violated canonical dot-free workspace-relative path rules.
+    #[error("invalid workspace path {}", path.display())]
+    Invalid {
+        /// Original filesystem path rejected by validation.
+        path: PathBuf,
+        /// Underlying [`SourcePathError`] explaining the violation.
+        #[source]
+        source: SourcePathError,
+    },
+    /// Path contained non-UTF-8 bytes.
+    #[error("non-UTF8 workspace path {}", path.display())]
+    NonUtf8 {
+        /// Original non-UTF-8 filesystem path.
+        path: PathBuf,
+    },
+}
 
 /// Canonical dot-free workspace-relative UTF-8 source path (`Component::Normal` segments only).
 #[verin::domain(normal_relative_path)]
@@ -18,13 +42,19 @@ impl SourcePath {
     /// Validate a filesystem [`Path`] as a canonical UTF-8 workspace-relative path.
     ///
     /// # Errors
-    /// Returns an error if `path` is non-UTF-8 or violates canonical dot-free relative-path rules.
+    /// Returns [`PathError::NonUtf8`] if `path` is non-UTF-8 or [`PathError::Invalid`] if it
+    /// violates canonical dot-free relative-path rules.
     #[inline]
-    pub fn try_from_path(path: &Path) -> Result<Self, String> {
+    pub fn try_from_path(path: &Path) -> Result<Self, PathError> {
         let Some(text) = path.to_str() else {
-            return Err(format!("non-UTF8 workspace path {}", path.display()));
+            return Err(PathError::NonUtf8 {
+                path: path.to_path_buf(),
+            });
         };
-        Self::try_new(text.to_owned()).map_err(|err| format!("{err}: {}", path.display()))
+        Self::try_new(text.to_owned()).map_err(|source| PathError::Invalid {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 }
 
@@ -70,11 +100,11 @@ mod tests {
                 clippy::expect_used,
                 reason = "test assertions require valid fixture paths"
             )]
-            use super::super::super::{SourcePath, SourcePathError};
+            use super::super::super::{PathError, SourcePath, SourcePathError};
             use serde_json::{from_value, json};
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt as _;
-            use std::path::Path;
+            use std::path::{Path, PathBuf};
 
             #[test]
             fn admits_only_canonical_dot_free_utf8_relative_paths() {
@@ -110,14 +140,32 @@ mod tests {
                         Err(expected),
                         "{invalid}"
                     );
-                    let _err =
-                        SourcePath::try_from_path(Path::new(invalid)).expect_err("invalid path");
+                    assert_eq!(
+                        SourcePath::try_from_path(Path::new(invalid)),
+                        Err(PathError::Invalid {
+                            path: PathBuf::from(invalid),
+                            source: expected,
+                        }),
+                        "{invalid}"
+                    );
                     let _json_err =
                         from_value::<SourcePath>(json!(invalid)).expect_err("invalid JSON path");
                 }
+                let invalid_err =
+                    SourcePath::try_from_path(Path::new("../outside")).expect_err("parent path");
+                assert_eq!(invalid_err.to_string(), "invalid workspace path ../outside");
+                let invalid_chain = format!("{:#}", anyhow::Error::from(invalid_err));
+                let cause_text = SourcePathError::ParentSegment.to_string();
+                assert_eq!(invalid_chain.matches(&cause_text).count(), 1);
                 let non_utf8 = Path::new(OsStr::from_bytes(&[b'a', 0xff, b'b']));
                 let err = SourcePath::try_from_path(non_utf8).expect_err("non-utf8 path");
-                assert!(err.contains("non-UTF8 workspace path"));
+                assert_eq!(
+                    err,
+                    PathError::NonUtf8 {
+                        path: non_utf8.to_path_buf(),
+                    }
+                );
+                assert!(err.to_string().contains("non-UTF8 workspace path"));
             }
         }
 
@@ -170,12 +218,12 @@ mod proptests {
                 clippy::expect_used,
                 reason = "generated normal segments must construct a valid SourcePath"
             )]
-            use super::super::super::{SourcePath, SourcePathError};
+            use super::super::super::{PathError, SourcePath, SourcePathError};
             use proptest::collection::vec;
             use proptest::prelude::*;
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt as _;
-            use std::path::{Component, Path};
+            use std::path::{Component, Path, PathBuf};
 
             proptest! {
                 #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
@@ -198,14 +246,43 @@ mod proptests {
                         SourcePath::try_new(dot_prefix.clone()),
                         Err(SourcePathError::CurrentSegment)
                     );
-                    prop_assert!(SourcePath::try_from_path(Path::new(&dot_prefix)).is_err());
-                    prop_assert!(SourcePath::try_from_path(Path::new(&dot_suffix)).is_err());
-                    prop_assert!(SourcePath::try_from_path(Path::new(&parent_prefix)).is_err());
-                    prop_assert!(SourcePath::try_from_path(Path::new(&abs_prefix)).is_err());
+                    prop_assert_eq!(
+                        SourcePath::try_from_path(Path::new(&dot_prefix)),
+                        Err(PathError::Invalid {
+                            path: PathBuf::from(&dot_prefix),
+                            source: SourcePathError::CurrentSegment,
+                        })
+                    );
+                    prop_assert_eq!(
+                        SourcePath::try_from_path(Path::new(&dot_suffix)),
+                        Err(PathError::Invalid {
+                            path: PathBuf::from(&dot_suffix),
+                            source: SourcePathError::CurrentSegment,
+                        })
+                    );
+                    prop_assert_eq!(
+                        SourcePath::try_from_path(Path::new(&parent_prefix)),
+                        Err(PathError::Invalid {
+                            path: PathBuf::from(&parent_prefix),
+                            source: SourcePathError::ParentSegment,
+                        })
+                    );
+                    prop_assert_eq!(
+                        SourcePath::try_from_path(Path::new(&abs_prefix)),
+                        Err(PathError::Invalid {
+                            path: PathBuf::from(&abs_prefix),
+                            source: SourcePathError::AbsoluteRoot,
+                        })
+                    );
                     let mut bad_bytes = joined.into_bytes();
                     bad_bytes.push(0xff);
                     let non_utf8 = Path::new(OsStr::from_bytes(&bad_bytes));
-                    prop_assert!(SourcePath::try_from_path(non_utf8).is_err());
+                    prop_assert_eq!(
+                        SourcePath::try_from_path(non_utf8),
+                        Err(PathError::NonUtf8 {
+                            path: non_utf8.to_path_buf(),
+                        })
+                    );
                 }
             }
         }
