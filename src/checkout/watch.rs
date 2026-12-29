@@ -565,7 +565,7 @@ mod test_support {
     use std::{thread, time::Duration};
 
     /// Supply explicit event kinds to the native watcher's queue.
-    fn stream(fixture: &Fixture) -> (Watch, mpsc::Sender<notify::Result<Event>>) {
+    pub(super) fn stream(fixture: &Fixture) -> (Watch, mpsc::Sender<notify::Result<Event>>) {
         let state = fixture.paths.root.join("target");
         fs::create_dir_all(&state).expect("target created");
         let (send, events) = mpsc::channel();
@@ -1861,6 +1861,31 @@ mod tests {
                 );
             }
         }
+
+        /// Recovering failure provenance preserves the first latched cause.
+        mod failure {
+            use super::super::super::CheckoutFailure;
+            use crate::checkout::test_support::Fixture;
+
+            #[test]
+            fn returns_incomplete_when_unlatched_and_preserves_first_latched_cause() {
+                let fixture = Fixture::create();
+                let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                assert_eq!(
+                    watch.failure(String::from("fresh detail")),
+                    CheckoutFailure::Incomplete(String::from("fresh detail"))
+                );
+                let _superseded = watch.superseded(String::from("first cause"));
+                assert_eq!(
+                    watch.failure(String::from("later detail")),
+                    CheckoutFailure::Superseded(String::from("first cause"))
+                );
+                assert_eq!(
+                    watch.failure(String::from("third detail")),
+                    CheckoutFailure::Superseded(String::from("first cause"))
+                );
+            }
+        }
     }
 }
 
@@ -2228,6 +2253,38 @@ mod proptests {
                     prop_assert_eq!(
                         watch.failure(String::from("ignored")),
                         CheckoutFailure::Incomplete(first)
+                    );
+                }
+            }
+        }
+
+        /// Failure provenance returns fallback before latching and preserves the first witness after.
+        mod failure {
+            use super::super::super::CheckoutFailure;
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn preserves_first_latched_cause_across_subsequent_fallbacks(
+                    first in "[a-z0-9 _:-]{1,24}",
+                    second in "[a-z0-9 _:-]{1,24}",
+                ) {
+                    let fixture = Fixture::create();
+                    let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                    prop_assert_eq!(
+                        watch.failure(first.clone()),
+                        CheckoutFailure::Incomplete(first.clone())
+                    );
+                    let _superseded = watch.superseded(first.clone());
+                    prop_assert_eq!(
+                        watch.failure(second.clone()),
+                        CheckoutFailure::Superseded(first.clone())
+                    );
+                    prop_assert_eq!(
+                        watch.failure(format!("{second}_again")),
+                        CheckoutFailure::Superseded(first)
                     );
                 }
             }
