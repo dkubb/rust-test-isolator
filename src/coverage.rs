@@ -2351,7 +2351,7 @@ verin::verus! {
             clippy::option_if_let_else,
             reason = "Verus proof block requires an explicit match arm on Result"
         )]
-        pub(crate) fn from_clamped(start: usize, end: usize) -> (result: Self)
+        fn from_clamped(start: usize, end: usize) -> (result: Self)
             ensures
                 vstd::prelude::SpecOrd::spec_le(1usize, result.spec_start()),
                 vstd::prelude::SpecOrd::spec_le(result.spec_start(), result.spec_end()),
