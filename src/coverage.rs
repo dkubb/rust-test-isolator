@@ -26,7 +26,8 @@ use crate::execution::{
     parse_optional_package_id, result_body,
 };
 use crate::selection::{
-    ExternalShorthandTable, FunctionIdentity, TargetExternalCollisions, TestName,
+    ClientPrefixes, ExternalShorthand, ExternalShorthandTable, FunctionIdentity, OwnerSuites,
+    TargetExternalCollisions, TestName, TestPrefix,
 };
 use crate::workspace::{
     ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetKind, TargetName,
@@ -37,6 +38,7 @@ use alloc::string::FromUtf8Error;
 use core::fmt;
 use core::iter::repeat_with;
 use core::num::NonZeroUsize;
+use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
@@ -451,8 +453,6 @@ const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
     reason = "shared with the sibling driver module"
 )]
 pub(crate) struct TargetItem<'item> {
-    /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
-    pub external_prefixes: &'item [String],
     /// Optional external `[[test]]` unit and property targets declared by the package.
     pub external_targets: ExternalTestTargets,
     /// Workspace-relative source file.
@@ -461,20 +461,16 @@ pub(crate) struct TargetItem<'item> {
     pub identity: &'item FunctionIdentity,
     /// Owning Cargo package name.
     pub package: &'item PackageName,
-    /// Property test prefixes immediately above test leaf names.
-    pub property_prefixes: &'item [String],
-    /// Whether this function is public (must stand alone) or private (covered via >= 1 public client).
-    pub public: bool,
     /// Exact UTF-8 source text of `file`.
     pub source: &'item str,
     /// Byte span of the function declaration inside `source`.
     pub span: FunctionSpan,
+    /// Attributable public or private client test suites.
+    pub suites: &'item OwnerSuites,
     /// Cargo target kind.
     pub target_kind: TargetKind,
     /// Cargo target name.
     pub target_name: &'item TargetName,
-    /// Unit test prefixes immediately above test leaf names.
-    pub unit_prefixes: &'item [String],
 }
 
 /// Summary of isolated coverage across all selected functions.
@@ -3127,12 +3123,8 @@ struct ClientKey {
     target: TargetKey,
     /// Canonical absolute source file path.
     file: PathBuf,
-    /// Canonical unit test prefix.
-    unit_prefix: String,
-    /// Canonical property test prefix.
-    property_prefix: String,
-    /// Optional external shorthand prefix.
-    external_shorthand: String,
+    /// Client unit, property, and external shorthand prefixes.
+    prefixes: ClientPrefixes,
 }
 
 /// Return accepted external binary prefixes for one owner: always its canonical prefix, plus
@@ -3142,33 +3134,34 @@ struct ClientKey {
     reason = "shared with the driver when constructing mutation challenges"
 )]
 pub(crate) fn allowed_external_prefixes(
-    canonical: &str,
-    shorthand: &str,
+    canonical: &TestPrefix,
+    shorthand: &ExternalShorthand,
     collisions: Option<&TargetExternalCollisions>,
     suite: SuiteClass,
-) -> Result<Vec<String>, CoverageError> {
+) -> Result<Vec<TestPrefix>, CoverageError> {
     if let Some(entry) = collisions {
         if entry.ambiguous_canonicals.contains(canonical) {
             return Err(CoverageError::AmbiguousTestPrefix {
-                canonical: canonical.to_owned(),
+                canonical: canonical.as_inner().clone(),
             });
         }
+        let canonical_str = canonical.as_inner().as_str();
         for module in entry.completeness.failed_modules() {
             let tail = if module.is_empty() {
-                Some(canonical)
+                Some(canonical_str)
             } else {
-                canonical.strip_prefix(&format!("{}::", module.join("::")))
+                canonical_str.strip_prefix(&format!("{}::", module.join("::")))
             };
             let collides = tail
                 .is_some_and(|rest| rest.starts_with("tests::") || rest.starts_with("proptests::"));
             if collides {
                 return Err(CoverageError::UnverifiablePrefixUniqueness {
-                    canonical: canonical.to_owned(),
+                    canonical: canonical.as_inner().clone(),
                 });
             }
         }
     }
-    let mut prefixes = vec![canonical.to_owned()];
+    let mut prefixes = vec![canonical.clone()];
     let blocked = collisions.is_some_and(|entry| {
         entry.completeness.is_incomplete()
             || match suite {
@@ -3176,8 +3169,8 @@ pub(crate) fn allowed_external_prefixes(
                 SuiteClass::Property => entry.property.contains(shorthand),
             }
     });
-    if !shorthand.is_empty() && shorthand != "::" && shorthand != canonical && !blocked {
-        prefixes.push(shorthand.to_owned());
+    if shorthand.as_test_prefix() != canonical && !blocked {
+        prefixes.push(shorthand.as_test_prefix().clone());
     }
     Ok(prefixes)
 }
@@ -3186,14 +3179,14 @@ pub(crate) fn allowed_external_prefixes(
 fn resolve_suite_binary<'bin>(
     production: &'bin InstrumentedBinary,
     external: Option<&'bin InstrumentedBinary>,
-    canonical_prefix: &str,
-    external_shorthand: &str,
+    canonical_prefix: &TestPrefix,
+    external_shorthand: &ExternalShorthand,
     collisions: Option<&TargetExternalCollisions>,
     suite: SuiteClass,
 ) -> Result<(&'bin InstrumentedBinary, Vec<TestName>), CoverageError> {
     let prefixes =
         allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, suite)?;
-    let inline_tests = indexed_tests(production, &[canonical_prefix.to_owned()]);
+    let inline_tests = indexed_tests(production, slice::from_ref(canonical_prefix));
     if !inline_tests.is_empty() {
         return Ok((production, inline_tests));
     }
@@ -3221,23 +3214,21 @@ fn measure_client(
     id: usize,
     abs_file: &Path,
     spans: &[LineSpan],
-    unit_prefix: &str,
-    prop_prefix: &str,
-    external_shorthand: &str,
+    prefixes: &ClientPrefixes,
 ) -> Result<ClientMetrics, CoverageError> {
     let (unit_binary, unit_tests) = resolve_suite_binary(
         binary,
         external_unit,
-        unit_prefix,
-        external_shorthand,
+        prefixes.unit(),
+        prefixes.external_shorthand(),
         collisions,
         SuiteClass::Unit,
     )?;
     let (prop_binary, prop_tests) = resolve_suite_binary(
         binary,
         external_property,
-        prop_prefix,
-        external_shorthand,
+        prefixes.property(),
+        prefixes.external_shorthand(),
         collisions,
         SuiteClass::Property,
     )?;
@@ -3367,56 +3358,40 @@ fn collect_client_jobs(
     root: &Path,
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
+    fail_fast: bool,
 ) -> Vec<ClientJob> {
+    let public_limit = if fail_fast {
+        items
+            .iter()
+            .position(|item| matches!(item.suites, OwnerSuites::Public(None)))
+    } else {
+        None
+    };
+    let active_items = public_limit.map_or(items, |stop| items.get(..stop).unwrap_or_default());
     let mut seen = BTreeSet::new();
     let mut jobs: Vec<ClientJob> = Vec::new();
-    for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
+    for (item, &slot) in active_items.iter().zip(span_index.item_slots.iter()) {
+        if public_limit.is_some() && !item.suites.is_public() {
+            continue;
+        }
         let abs_file = root.join(item.file);
-        if item.public {
+        let public_slot = item.suites.is_public().then_some(slot);
+        for prefixes in item.suites.clients() {
             let key = ClientKey {
                 target: TargetKey::new(
                     item.package.clone(),
                     item.target_kind,
                     item.target_name.clone(),
                 ),
-                file: abs_file,
-                unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
-                property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
-                external_shorthand: item.external_prefixes.first().cloned().unwrap_or_default(),
+                file: abs_file.clone(),
+                prefixes: prefixes.clone(),
             };
             if seen.insert(key.clone()) {
                 jobs.push(ClientJob {
                     external_targets: item.external_targets,
                     key,
-                    public_slot: Some(slot),
+                    public_slot,
                 });
-            }
-        } else {
-            for (idx, (unit_prefix, prop_prefix)) in item
-                .unit_prefixes
-                .iter()
-                .zip(item.property_prefixes.iter())
-                .enumerate()
-            {
-                let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
-                let key = ClientKey {
-                    target: TargetKey::new(
-                        item.package.clone(),
-                        item.target_kind,
-                        item.target_name.clone(),
-                    ),
-                    file: abs_file.clone(),
-                    unit_prefix: unit_prefix.clone(),
-                    property_prefix: prop_prefix.clone(),
-                    external_shorthand: ext_shorthand,
-                };
-                if seen.insert(key.clone()) {
-                    jobs.push(ClientJob {
-                        external_targets: item.external_targets,
-                        key,
-                        public_slot: None,
-                    });
-                }
             }
         }
     }
@@ -3439,7 +3414,7 @@ fn populate_client_cache(
     max_workers: Option<NonZeroUsize>,
     fail_fast: bool,
 ) -> Result<BTreeMap<ClientKey, ClientMetrics>, CoverageError> {
-    let jobs = collect_client_jobs(root, span_index, items);
+    let jobs = collect_client_jobs(root, span_index, items, fail_fast);
     let workers = max_workers
         .map_or_else(
             || thread::available_parallelism().map_or(1, NonZeroUsize::get),
@@ -3499,9 +3474,7 @@ fn populate_client_cache(
                                 index,
                                 &key.file,
                                 spans,
-                                &key.unit_prefix,
-                                &key.property_prefix,
-                                &key.external_shorthand,
+                                &key.prefixes,
                             )?;
                             if fail_fast
                                 && let Some(slot) = job.public_slot
@@ -3560,14 +3533,33 @@ fn suite_json(tests: &[TestName], metrics: Option<Metrics>) -> (bool, Value) {
 fn measure_public_item(
     root: &Path,
     item: &TargetItem<'_>,
+    prefixes: Option<&ClientPrefixes>,
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
 ) -> Result<(bool, Value), CoverageError> {
     let lines = span_lines(item.source, item.span);
+    let Some(client_prefixes) = prefixes else {
+        let (_, unit_json) = suite_json(&[], None);
+        let (_, prop_json) = suite_json(&[], None);
+        let row = json!({
+            "file": item.file,
+            "function": item.identity,
+            "visibility": "public",
+            "package": item.package,
+            "target": item.target_name,
+            "span_lines": [*lines.start(), *lines.end()],
+            "passed": false,
+            "combined_passed": false,
+            "unit": unit_json,
+            "property": prop_json,
+            "combined": json!({
+                "covered": false,
+                "reason": "no matching unit or property tests found",
+            }),
+        });
+        return Ok((false, row));
+    };
     let abs_file = root.join(item.file);
-    let unit_prefix = item.unit_prefixes.first().map_or("", String::as_str);
-    let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
-    let ext_shorthand = item.external_prefixes.first().map_or("", String::as_str);
     let key = ClientKey {
         target: TargetKey::new(
             item.package.clone(),
@@ -3575,9 +3567,7 @@ fn measure_public_item(
             item.target_name.clone(),
         ),
         file: abs_file,
-        unit_prefix: unit_prefix.to_owned(),
-        property_prefix: prop_prefix.to_owned(),
-        external_shorthand: ext_shorthand.to_owned(),
+        prefixes: client_prefixes.clone(),
     };
     let client = cache
         .get(&key)
@@ -3642,6 +3632,7 @@ fn measure_public_item(
 fn measure_private_item(
     root: &Path,
     item: &TargetItem<'_>,
+    clients: &[ClientPrefixes],
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
 ) -> Result<(bool, Value), CoverageError> {
@@ -3652,13 +3643,7 @@ fn measure_private_item(
     let mut property_clients = Vec::new();
     let mut combined_clients = Vec::new();
 
-    for (idx, (unit_prefix, prop_prefix)) in item
-        .unit_prefixes
-        .iter()
-        .zip(item.property_prefixes.iter())
-        .enumerate()
-    {
-        let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
+    for prefixes in clients {
         let key = ClientKey {
             target: TargetKey::new(
                 item.package.clone(),
@@ -3666,9 +3651,7 @@ fn measure_private_item(
                 item.target_name.clone(),
             ),
             file: abs_file.clone(),
-            unit_prefix: unit_prefix.clone(),
-            property_prefix: prop_prefix.clone(),
-            external_shorthand: ext_shorthand,
+            prefixes: prefixes.clone(),
         };
         let client = cache
             .get(&key)
@@ -3693,16 +3676,16 @@ fn measure_private_item(
             .and_then(|rows| rows.get(slot))
             .is_some_and(|measured| measured.is_complete());
         if unit_ok {
-            unit_clients.push(unit_prefix.clone());
+            unit_clients.push(prefixes.unit());
         }
         if prop_ok {
-            property_clients.push(prop_prefix.clone());
+            property_clients.push(prefixes.property());
         }
         if unit_ok && prop_ok {
-            covering_clients.push(unit_prefix.clone());
+            covering_clients.push(prefixes.unit());
         }
         if combined_ok {
-            combined_clients.push(unit_prefix.clone());
+            combined_clients.push(prefixes.unit());
         }
     }
 
@@ -3769,24 +3752,28 @@ pub(crate) fn run(
     let mut all_passed = true;
 
     for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
-        if !item.public {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow public ClientPrefixes directly from &OwnerSuites"
+        )]
+        let OwnerSuites::Public(prefixes) = item.suites else {
             continue;
-        }
-        let key = ClientKey {
-            target: TargetKey::new(
-                item.package.clone(),
-                item.target_kind,
-                item.target_name.clone(),
-            ),
-            file: root.join(item.file),
-            unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
-            property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
-            external_shorthand: item.external_prefixes.first().cloned().unwrap_or_default(),
         };
-        if fail_fast && !cache.contains_key(&key) {
-            continue;
+        if fail_fast && let Some(client_prefixes) = prefixes.as_ref() {
+            let key = ClientKey {
+                target: TargetKey::new(
+                    item.package.clone(),
+                    item.target_kind,
+                    item.target_name.clone(),
+                ),
+                file: root.join(item.file),
+                prefixes: client_prefixes.clone(),
+            };
+            if !cache.contains_key(&key) {
+                continue;
+            }
         }
-        let (passed, row) = measure_public_item(root, item, slot, &cache)?;
+        let (passed, row) = measure_public_item(root, item, prefixes.as_ref(), slot, &cache)?;
         all_passed &= passed;
         journal.record("coverage_measured", None, &row)?;
         rows.push(row);
@@ -3796,8 +3783,12 @@ pub(crate) fn run(
     }
 
     for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
-        if !item.public {
-            let (passed, row) = measure_private_item(root, item, slot, &cache)?;
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow private client prefixes directly from &OwnerSuites"
+        )]
+        if let OwnerSuites::Private(clients) = item.suites {
+            let (passed, row) = measure_private_item(root, item, clients, slot, &cache)?;
             all_passed &= passed;
             journal.record("coverage_measured", None, &row)?;
             rows.push(row);
@@ -3811,11 +3802,10 @@ pub(crate) fn run(
 }
 
 /// Look up exact test names matching any prefix using the binary's pre-built prefix index.
-fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<TestName> {
+fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[TestPrefix]) -> Vec<TestName> {
     let mut found = Vec::new();
     for prefix in prefixes {
-        let key = prefix.trim_end_matches("::");
-        if let Some(entries) = binary.by_prefix.get(key) {
+        if let Some(entries) = binary.by_prefix.get(prefix.without_trailing_colons()) {
             found.extend(entries.iter().cloned());
         }
     }
@@ -3830,8 +3820,8 @@ fn resolve_suite_entries<'item>(
     binaries: &BTreeMap<BinaryKey<'item>, InstrumentedBinary>,
     prod_key: BinaryKey<'item>,
     external_key: Option<BinaryKey<'item>>,
-    canonical_prefix: &str,
-    external_shorthand: &str,
+    canonical_prefix: &TestPrefix,
+    external_shorthand: &ExternalShorthand,
     collisions: Option<&TargetExternalCollisions>,
     suite: SuiteClass,
 ) -> Result<Vec<SuiteGroup<'item>>, CoverageError> {
@@ -3843,7 +3833,7 @@ fn resolve_suite_entries<'item>(
         .ok_or(CoverageError::MissingBuiltBinary {
             role: BinaryRole::ProductionTest,
         })?;
-    let inline = indexed_tests(prod, &[canonical_prefix.to_owned()]);
+    let inline = indexed_tests(prod, slice::from_ref(canonical_prefix));
     if !inline.is_empty() {
         resolved.push((prod_key, inline));
     }
@@ -3882,12 +3872,8 @@ struct OwnerResolutionKey<'item> {
     ext_unit: Option<BinaryKey<'item>>,
     /// Optional external property integration test binary key.
     ext_prop: Option<BinaryKey<'item>>,
-    /// Canonical unit test prefix.
-    unit_prefix: &'item str,
-    /// Canonical property test prefix.
-    property_prefix: &'item str,
-    /// Optional external shorthand prefix.
-    external_shorthand: &'item str,
+    /// Client unit, property, and external shorthand prefixes.
+    prefixes: &'item ClientPrefixes,
 }
 
 /// Merge any per-target shorthand and canonical-prefix collisions among selected public `items`.
@@ -3896,66 +3882,72 @@ fn item_external_collisions(
     base: &ExternalShorthandTable,
 ) -> ExternalShorthandTable {
     type TargetOwnerEntries<'item> =
-        BTreeMap<TargetKey, Vec<(&'item FunctionIdentity, &'item str, &'item str, &'item str)>>;
+        BTreeMap<TargetKey, Vec<(&'item FunctionIdentity, &'item ClientPrefixes)>>;
 
     let mut merged: ExternalShorthandTable = base.clone();
     let mut by_target: TargetOwnerEntries<'_> = BTreeMap::new();
     for item in items {
-        if !item.public {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow public ClientPrefixes directly from &OwnerSuites"
+        )]
+        let OwnerSuites::Public(Some(prefixes)) = item.suites else {
             continue;
-        }
+        };
         let target_key = TargetKey::new(
             item.package.clone(),
             item.target_kind,
             item.target_name.clone(),
         );
-        let list = by_target.entry(target_key).or_default();
-        for (idx, (unit, prop)) in item
-            .unit_prefixes
-            .iter()
-            .zip(item.property_prefixes.iter())
-            .enumerate()
-        {
-            let shorthand = item.external_prefixes.get(idx).map_or("", String::as_str);
-            list.push((item.identity, unit.as_str(), prop.as_str(), shorthand));
-        }
+        by_target
+            .entry(target_key)
+            .or_default()
+            .push((item.identity, prefixes));
     }
     for (target_key, owners) in by_target {
-        let mut unit_shorthands: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
-        let mut prop_shorthands: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
-        let mut all_canonicals: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
-        let mut unit_canonicals: BTreeSet<&str> = BTreeSet::new();
-        let mut prop_canonicals: BTreeSet<&str> = BTreeSet::new();
-        for (identity, unit, prop, shorthand) in owners {
-            unit_canonicals.insert(unit);
-            prop_canonicals.insert(prop);
-            all_canonicals.entry(unit).or_default().insert(identity);
-            all_canonicals.entry(prop).or_default().insert(identity);
-            if !shorthand.is_empty() && shorthand != "::" {
-                unit_shorthands
-                    .entry(shorthand)
-                    .or_default()
-                    .insert(identity);
-                prop_shorthands
-                    .entry(shorthand)
-                    .or_default()
-                    .insert(identity);
-            }
+        let mut unit_shorthands: BTreeMap<&ExternalShorthand, BTreeSet<&FunctionIdentity>> =
+            BTreeMap::new();
+        let mut prop_shorthands: BTreeMap<&ExternalShorthand, BTreeSet<&FunctionIdentity>> =
+            BTreeMap::new();
+        let mut all_canonicals: BTreeMap<&TestPrefix, BTreeSet<&FunctionIdentity>> =
+            BTreeMap::new();
+        let mut unit_canonicals: BTreeSet<&TestPrefix> = BTreeSet::new();
+        let mut prop_canonicals: BTreeSet<&TestPrefix> = BTreeSet::new();
+        for (identity, prefixes) in owners {
+            unit_canonicals.insert(prefixes.unit());
+            prop_canonicals.insert(prefixes.property());
+            all_canonicals
+                .entry(prefixes.unit())
+                .or_default()
+                .insert(identity);
+            all_canonicals
+                .entry(prefixes.property())
+                .or_default()
+                .insert(identity);
+            let shorthand = prefixes.external_shorthand();
+            unit_shorthands
+                .entry(shorthand)
+                .or_default()
+                .insert(identity);
+            prop_shorthands
+                .entry(shorthand)
+                .or_default()
+                .insert(identity);
         }
         let entry = merged.entry(target_key).or_default();
         for (canon, ids) in &all_canonicals {
             if ids.len() > 1 {
-                entry.ambiguous_canonicals.insert((*canon).to_owned());
+                entry.ambiguous_canonicals.insert((*canon).clone());
             }
         }
         for (shorthand, ids) in unit_shorthands {
-            if ids.len() > 1 || unit_canonicals.contains(shorthand) {
-                entry.unit.insert(shorthand.to_owned());
+            if ids.len() > 1 || unit_canonicals.contains(shorthand.as_test_prefix()) {
+                entry.unit.insert(shorthand.clone());
             }
         }
         for (shorthand, ids) in prop_shorthands {
-            if ids.len() > 1 || prop_canonicals.contains(shorthand) {
-                entry.property.insert(shorthand.to_owned());
+            if ids.len() > 1 || prop_canonicals.contains(shorthand.as_test_prefix()) {
+                entry.property.insert(shorthand.clone());
             }
         }
     }
@@ -3993,7 +3985,8 @@ fn plan_aggregate_tests<'item>(
     };
     let mut resolved_owners: BTreeMap<OwnerResolutionKey<'item>, (bool, bool)> = BTreeMap::new();
     for item in items {
-        if item.public && (item.unit_prefixes.is_empty() || item.property_prefixes.is_empty()) {
+        let is_public = item.suites.is_public();
+        if is_public && item.suites.clients().is_empty() {
             plan.missing.push(format!(
                 "missing unit and property test owners for {}",
                 item.identity
@@ -4019,20 +4012,12 @@ fn plan_aggregate_tests<'item>(
         );
         let target_collisions = effective_table.get(&target_key);
         let mut any_complete_client = false;
-        for (idx, (unit_prefix, prop_prefix)) in item
-            .unit_prefixes
-            .iter()
-            .zip(item.property_prefixes.iter())
-            .enumerate()
-        {
-            let ext_shorthand = item.external_prefixes.get(idx).map_or("", String::as_str);
+        for prefixes in item.suites.clients() {
             let cache_key = OwnerResolutionKey {
                 prod_key,
                 ext_unit,
                 ext_prop,
-                unit_prefix: unit_prefix.as_str(),
-                property_prefix: prop_prefix.as_str(),
-                external_shorthand: ext_shorthand,
+                prefixes,
             };
             let (has_unit, has_prop) = if let Some(&cached) = resolved_owners.get(&cache_key) {
                 cached
@@ -4041,8 +4026,8 @@ fn plan_aggregate_tests<'item>(
                     binaries,
                     prod_key,
                     ext_unit,
-                    unit_prefix,
-                    ext_shorthand,
+                    prefixes.unit(),
+                    prefixes.external_shorthand(),
                     target_collisions,
                     SuiteClass::Unit,
                 )?;
@@ -4050,8 +4035,8 @@ fn plan_aggregate_tests<'item>(
                     binaries,
                     prod_key,
                     ext_prop,
-                    prop_prefix,
-                    ext_shorthand,
+                    prefixes.property(),
+                    prefixes.external_shorthand(),
                     target_collisions,
                     SuiteClass::Property,
                 )?;
@@ -4064,7 +4049,7 @@ fn plan_aggregate_tests<'item>(
             };
             if has_unit && has_prop {
                 any_complete_client = true;
-            } else if item.public {
+            } else if is_public {
                 if !has_unit {
                     plan.missing
                         .push(format!("missing unit tests for {}", item.identity));
@@ -4077,7 +4062,7 @@ fn plan_aggregate_tests<'item>(
                 // Private helpers only need at least one public owner in the module with both suites.
             }
         }
-        if !item.public && !any_complete_client {
+        if !is_public && !any_complete_client {
             plan.missing.push(format!(
                 "missing unit and property tests for public owners of {}",
                 item.identity
@@ -4514,12 +4499,13 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let uncovered_start = source.find("pub fn uncovered").unwrap();
         let uncovered_end = source.find("\n\n#[cfg(test)]").unwrap();
 
-        let unit_prefixes = vec!["tests::covered::".to_owned()];
-        let prop_prefixes = vec!["proptests::covered::".to_owned()];
-        let ext_covered = vec!["covered::".to_owned()];
-        let missing_unit = vec!["tests::uncovered::".to_owned()];
-        let missing_prop = vec!["proptests::uncovered::".to_owned()];
-        let ext_uncovered = vec!["uncovered::".to_owned()];
+        let covered_client =
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["covered"]).expect("client");
+        let uncovered_client =
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["uncovered"]).expect("client");
+        let covered_suites = super::OwnerSuites::Public(Some(covered_client.clone()));
+        let uncovered_suites = super::OwnerSuites::Public(Some(uncovered_client));
+        let helper_suites = super::OwnerSuites::Private(vec![covered_client]);
 
         let pkg = super::PackageName::try_new("cov_fixture".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("cov_fixture".to_owned()).expect("tgt");
@@ -4528,46 +4514,37 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
         let items = vec![
             TargetItem {
-                external_prefixes: &ext_covered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: &id_covered,
                 package: &pkg,
-                property_prefixes: &prop_prefixes,
-                public: true,
                 source: &source,
                 span: FunctionSpan::new(covered_start, covered_end).unwrap(),
+                suites: &covered_suites,
                 target_kind: TargetKind::Lib,
                 target_name: &tgt,
-                unit_prefixes: &unit_prefixes,
             },
             TargetItem {
-                external_prefixes: &ext_uncovered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: &id_uncovered,
                 package: &pkg,
-                property_prefixes: &missing_prop,
-                public: true,
                 source: &source,
                 span: FunctionSpan::new(uncovered_start, uncovered_end).unwrap(),
+                suites: &uncovered_suites,
                 target_kind: TargetKind::Lib,
                 target_name: &tgt,
-                unit_prefixes: &missing_unit,
             },
             TargetItem {
-                external_prefixes: &ext_covered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: &id_helper,
                 package: &pkg,
-                property_prefixes: &prop_prefixes,
-                public: false,
                 source: &source,
                 span: FunctionSpan::new(helper_start, helper_end).unwrap(),
+                suites: &helper_suites,
                 target_kind: TargetKind::Lib,
                 target_name: &tgt,
-                unit_prefixes: &unit_prefixes,
             },
         ];
 
@@ -4595,6 +4572,142 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         assert_eq!(summary.rows[1]["passed"], false);
         assert_eq!(summary.rows[2]["function"], "helper");
         assert_eq!(summary.rows[2]["passed"], true);
+    }
+
+    /// Verify that `coverage::run(..., fail_fast = true)` stops scheduling clients at the first
+    /// `OwnerSuites::Public(None)` without executing a later poisoned client test.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture sets up a real Git + Cargo crate with a poisoned post-shim client"
+    )]
+    pub(super) fn check_fail_fast_stops_before_poisoned_client(include_branch_value: i32) {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"cov_ff_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            root.join("Cargo.lock"),
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"cov_ff_fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("Cargo.lock");
+        let source = format!(
+            "fn helper(x: i32) -> i32 {{\n    if x > 0 {{ x }} else {{ 0 }}\n}}\n\n\
+pub fn covered(x: i32) -> i32 {{\n    helper(x)\n}}\n\n\
+pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
+pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
+#[cfg(test)]\nmod tests {{\n    mod covered {{\n        #[test]\n        fn covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(0), 0);\n        }}\n    }}\n\n    mod poisoned {{\n        #[test]\n        fn must_not_run_under_fail_fast() {{\n            panic!(\"later client after Public(None) must not run under fail_fast\");\n        }}\n    }}\n}}\n\n\
+#[cfg(test)]\nmod proptests {{\n    mod covered {{\n        #[test]\n        fn prop_covers_both() {{\n            assert_eq!(crate::covered({include_branch_value}), {include_branch_value});\n            assert_eq!(crate::covered(-1), 0);\n        }}\n    }}\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &source).expect("src/lib.rs");
+
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            let status = git_command(root).args(args).status().expect("git init");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
+        let helper_start = source.find("fn helper").unwrap();
+        let helper_end = source.find("\n\npub fn covered").unwrap();
+        let covered_start = source.find("pub fn covered").unwrap();
+        let covered_end = source.find("\n\npub fn uncovered").unwrap();
+        let uncovered_start = source.find("pub fn uncovered").unwrap();
+        let uncovered_end = source.find("\n\npub fn poisoned").unwrap();
+        let poisoned_start = source.find("pub fn poisoned").unwrap();
+        let poisoned_end = source.find("\n\n#[cfg(test)]").unwrap();
+
+        let covered_client =
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["covered"]).expect("client");
+        let poisoned_client =
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["poisoned"]).expect("client");
+        let covered_suites = super::OwnerSuites::Public(Some(covered_client.clone()));
+        let helper_suites = super::OwnerSuites::Private(vec![covered_client]);
+        let shim_suites = super::OwnerSuites::Public(None);
+        let poisoned_suites = super::OwnerSuites::Public(Some(poisoned_client));
+
+        let pkg = super::PackageName::try_new("cov_ff_fixture".to_owned()).expect("pkg");
+        let tgt = super::TargetName::try_new("cov_ff_fixture".to_owned()).expect("tgt");
+        let id_covered = super::FunctionIdentity::try_new("covered".to_owned()).expect("id");
+        let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
+        let id_uncovered = super::FunctionIdentity::try_new("uncovered".to_owned()).expect("id");
+        let id_poisoned = super::FunctionIdentity::try_new("poisoned".to_owned()).expect("id");
+
+        let fail_fast_items = vec![
+            TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: Path::new("src/lib.rs"),
+                identity: &id_covered,
+                package: &pkg,
+                source: &source,
+                span: FunctionSpan::new(covered_start, covered_end).unwrap(),
+                suites: &covered_suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            },
+            TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: Path::new("src/lib.rs"),
+                identity: &id_helper,
+                package: &pkg,
+                source: &source,
+                span: FunctionSpan::new(helper_start, helper_end).unwrap(),
+                suites: &helper_suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            },
+            TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: Path::new("src/lib.rs"),
+                identity: &id_uncovered,
+                package: &pkg,
+                source: &source,
+                span: FunctionSpan::new(uncovered_start, uncovered_end).unwrap(),
+                suites: &shim_suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            },
+            TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: Path::new("src/lib.rs"),
+                identity: &id_poisoned,
+                package: &pkg,
+                source: &source,
+                span: FunctionSpan::new(poisoned_start, poisoned_end).unwrap(),
+                suites: &poisoned_suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            },
+        ];
+        let ff_dir = root.join("target/rti/run-fail-fast");
+        fs::create_dir_all(&ff_dir).expect("fail-fast run dir");
+        let ff_journal = Journal::create(&ff_dir, &"0".repeat(40)).expect("fail-fast journal");
+        let empty = super::ExternalShorthandTable::new();
+        let ff_summary = run(
+            &checkout,
+            &root.join("target"),
+            None,
+            &fail_fast_items,
+            &empty,
+            Some(super::NonZeroUsize::MIN),
+            true,
+            &ff_journal,
+        )
+        .expect("fail-fast coverage run must stop before poisoned client");
+        assert!(!ff_summary.all_passed);
+        assert_eq!(ff_summary.rows.len(), 2);
+        assert_eq!(ff_summary.rows[0]["function"], "covered");
+        assert_eq!(ff_summary.rows[0]["passed"], true);
+        assert_eq!(ff_summary.rows[1]["function"], "uncovered");
+        assert_eq!(ff_summary.rows[1]["passed"], false);
     }
 
     /// Build a library crate with zero `#[cfg(test)]` in `src/` and standalone external
@@ -4644,9 +4757,9 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         }
 
         let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
-        let unit_prefixes = vec!["ops::tests::clamp_pos::".to_owned()];
-        let prop_prefixes = vec!["ops::proptests::clamp_pos::".to_owned()];
-        let ext_prefixes = vec!["ops::clamp_pos::".to_owned()];
+        let suites = super::OwnerSuites::Public(Some(
+            super::ClientPrefixes::from_contract(&["ops"], &["clamp_pos"]).expect("client"),
+        ));
         let mut external_targets = ExternalTestTargets::default();
         external_targets.insert(ExternalTestTarget::Unit);
         external_targets.insert(ExternalTestTarget::Property);
@@ -4654,18 +4767,15 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let tgt = super::TargetName::try_new("ext_cov".to_owned()).expect("tgt");
         let id = super::FunctionIdentity::try_new("ops::clamp_pos".to_owned()).expect("id");
         let items = vec![TargetItem {
-            external_prefixes: &ext_prefixes,
             external_targets,
             file: Path::new("src/ops.rs"),
             identity: &id,
             package: &pkg,
-            property_prefixes: &prop_prefixes,
-            public: true,
             source: ops_source,
             span: FunctionSpan::new(0, ops_source.len()).unwrap(),
+            suites: &suites,
             target_kind: TargetKind::Lib,
             target_name: &tgt,
-            unit_prefixes: &unit_prefixes,
         }];
 
         let run_dir = root.join("target/rti/run-ext");
@@ -4754,23 +4864,19 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let checkout = Checkout::capture(root, &root.join("target"), &[]).expect("checkout");
         let empty = super::ExternalShorthandTable::new();
-        let no_ext: Vec<String> = Vec::new();
         let span = FunctionSpan::new(0, lib_source.len()).unwrap();
         let pkg = super::PackageName::try_new("agg_cov".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("agg_cov".to_owned()).expect("tgt");
-        let make = |identity, public, unit_prefixes, property_prefixes| TargetItem {
-            external_prefixes: &no_ext,
+        let make = |identity, suites| TargetItem {
             external_targets: ExternalTestTargets::default(),
             file: Path::new("src/lib.rs"),
             identity,
             package: &pkg,
-            property_prefixes,
-            public,
             source: &lib_source,
             span,
+            suites,
             target_kind: TargetKind::Lib,
             target_name: &tgt,
-            unit_prefixes,
         };
 
         let run_case = |label: &str, items: &[TargetItem<'_>], fail_fast| {
@@ -4810,15 +4916,15 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let id_missing = super::FunctionIdentity::try_new("missing_prop".to_owned()).expect("id");
         let id_broken = super::FunctionIdentity::try_new("broken".to_owned()).expect("id");
 
-        let (check_u, check_p) = (
-            vec!["tests::check::".to_owned()],
-            vec!["proptests::check::".to_owned()],
-        );
+        let check_client =
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["check"]).expect("client");
+        let check_public = super::OwnerSuites::Public(Some(check_client.clone()));
+        let check_private = super::OwnerSuites::Private(vec![check_client]);
         let passing = run_case(
             "run-agg-pass",
             &[
-                make(&id_check, true, &check_u, &check_p),
-                make(&id_helper, false, &check_u, &check_p),
+                make(&id_check, &check_public),
+                make(&id_helper, &check_private),
             ],
             false,
         );
@@ -4826,27 +4932,22 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         assert_eq!(passing.report["unit_tests"].as_u64(), Some(1));
         assert_eq!(passing.report["property_tests"].as_u64(), Some(1));
 
-        let (missing_u, missing_p) = (
-            vec!["tests::missing_prop::".to_owned()],
-            vec!["proptests::missing_prop::".to_owned()],
-        );
+        let missing_suites = super::OwnerSuites::Public(Some(
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["missing_prop"])
+                .expect("client"),
+        ));
         let missing = run_case(
             "run-agg-missing",
-            &[make(&id_missing, true, &missing_u, &missing_p)],
+            &[make(&id_missing, &missing_suites)],
             false,
         );
         assert!(!missing.passed, "{missing:?}");
         assert_eq!(missing.report["missing"].as_array().map(Vec::len), Some(1));
 
-        let (broken_u, broken_p) = (
-            vec!["tests::broken::".to_owned()],
-            vec!["proptests::broken::".to_owned()],
-        );
-        let broken = run_case(
-            "run-agg-broken",
-            &[make(&id_broken, true, &broken_u, &broken_p)],
-            true,
-        );
+        let broken_suites = super::OwnerSuites::Public(Some(
+            super::ClientPrefixes::from_contract::<&str, _>(&[], &["broken"]).expect("client"),
+        ));
+        let broken = run_case("run-agg-broken", &[make(&id_broken, &broken_suites)], true);
         assert!(!broken.passed, "{broken:?}");
         assert_eq!(broken.report["failures"].as_array().map(Vec::len), Some(1));
     }
@@ -4976,58 +5077,92 @@ mod tests {
     mod allowed_external_prefixes {
         use super::super::{CoverageError, allowed_external_prefixes};
         use crate::SuiteClass;
-        use crate::selection::{InventoryCompleteness, TargetExternalCollisions};
+        use crate::selection::{
+            ExternalShorthand, InventoryCompleteness, TargetExternalCollisions, TestPrefix,
+        };
 
         #[test]
         #[expect(clippy::expect_used, reason = "valid test collision table")]
         fn isolates_unit_property_and_ambiguous_collisions() {
+            let prefix = |raw: &str| TestPrefix::try_new(raw.to_owned()).expect("valid prefix");
+            let shorthand =
+                |segs: &[&str]| ExternalShorthand::from_segments(segs).expect("valid shorthand");
+
+            let unit_canon = prefix("m::tests::f::");
+            let prop_canon = prefix("m::proptests::f::");
+            let short_mf = shorthand(&["m", "f"]);
+
             let mut collisions = TargetExternalCollisions::default();
-            collisions.unit.insert(String::from("m::f::"));
+            collisions.unit.insert(short_mf.clone());
             let unit_prefixes = allowed_external_prefixes(
-                "m::tests::f::",
-                "m::f::",
+                &unit_canon,
+                &short_mf,
                 Some(&collisions),
                 SuiteClass::Unit,
             )
             .expect("unit prefixes");
             let prop_prefixes = allowed_external_prefixes(
-                "m::proptests::f::",
-                "m::f::",
+                &prop_canon,
+                &short_mf,
                 Some(&collisions),
                 SuiteClass::Property,
             )
             .expect("property prefixes");
-            assert_eq!(unit_prefixes, vec![String::from("m::tests::f::")]);
+            assert_eq!(unit_prefixes, vec![unit_canon.clone()]);
             assert_eq!(
                 prop_prefixes,
-                vec![String::from("m::proptests::f::"), String::from("m::f::")]
+                vec![prop_canon.clone(), short_mf.as_test_prefix().clone()]
             );
             assert_eq!(
-                allowed_external_prefixes("m::tests::f::", "m::f::", None, SuiteClass::Unit)
+                allowed_external_prefixes(&unit_canon, &short_mf, None, SuiteClass::Unit)
                     .expect("no collision table admits shorthand"),
-                vec![String::from("m::tests::f::"), String::from("m::f::")]
+                vec![unit_canon.clone(), short_mf.as_test_prefix().clone()]
+            );
+
+            // Equal shorthand and canonical do not duplicate the canonical entry.
+            let same_shorthand = shorthand(&["m", "tests", "f"]);
+            assert_eq!(
+                allowed_external_prefixes(&unit_canon, &same_shorthand, None, SuiteClass::Unit)
+                    .expect("identical shorthand deduplicated"),
+                vec![unit_canon.clone()]
             );
 
             // Ambiguous canonical prefix fails closed immediately.
             let mut ambiguous = TargetExternalCollisions::default();
-            ambiguous
-                .ambiguous_canonicals
-                .insert(String::from("m::tests::f::"));
+            ambiguous.ambiguous_canonicals.insert(unit_canon.clone());
             assert!(matches!(
                 allowed_external_prefixes(
-                    "m::tests::f::",
-                    "m::f::",
+                    &unit_canon,
+                    &short_mf,
                     Some(&ambiguous),
                     SuiteClass::Unit,
                 ),
                 Err(CoverageError::AmbiguousTestPrefix { canonical })
                     if canonical == "m::tests::f::"
             ));
+
+            // Property-only collision blocks property shorthand while keeping canonical.
+            let mut prop_collisions = TargetExternalCollisions::default();
+            prop_collisions.property.insert(short_mf.clone());
+            assert_eq!(
+                allowed_external_prefixes(
+                    &prop_canon,
+                    &short_mf,
+                    Some(&prop_collisions),
+                    SuiteClass::Property,
+                )
+                .expect("property shorthand blocked"),
+                vec![prop_canon]
+            );
         }
 
         #[test]
         #[expect(clippy::expect_used, reason = "valid test collision table")]
         fn enforces_constructive_inventory_completeness() {
+            let prefix = |raw: &str| TestPrefix::try_new(raw.to_owned()).expect("valid prefix");
+            let shorthand =
+                |segs: &[&str]| ExternalShorthand::from_segments(segs).expect("valid shorthand");
+
             // IncompleteAll disables external shorthands while permitting canonical prefixes.
             let incomplete_all = TargetExternalCollisions {
                 completeness: InventoryCompleteness::IncompleteAll,
@@ -5035,13 +5170,13 @@ mod tests {
             };
             assert_eq!(
                 allowed_external_prefixes(
-                    "m::tests::f::",
-                    "m::f::",
+                    &prefix("m::tests::f::"),
+                    &shorthand(&["m", "f"]),
                     Some(&incomplete_all),
                     SuiteClass::Unit,
                 )
                 .expect("canonical survives IncompleteAll"),
-                vec![String::from("m::tests::f::")]
+                vec![prefix("m::tests::f::")]
             );
 
             // Failed crate-root module (`[]`) rejects root `tests::` and `proptests::` prefixes,
@@ -5052,8 +5187,8 @@ mod tests {
             };
             assert!(matches!(
                 allowed_external_prefixes(
-                    "tests::f::",
-                    "f::",
+                    &prefix("tests::f::"),
+                    &shorthand(&["f"]),
                     Some(&root_failed),
                     SuiteClass::Unit,
                 ),
@@ -5062,8 +5197,8 @@ mod tests {
             ));
             assert!(matches!(
                 allowed_external_prefixes(
-                    "proptests::f::",
-                    "f::",
+                    &prefix("proptests::f::"),
+                    &shorthand(&["f"]),
                     Some(&root_failed),
                     SuiteClass::Property,
                 ),
@@ -5072,13 +5207,13 @@ mod tests {
             ));
             assert_eq!(
                 allowed_external_prefixes(
-                    "other::tests::f::",
-                    "other::f::",
+                    &prefix("other::tests::f::"),
+                    &shorthand(&["other", "f"]),
                     Some(&root_failed),
                     SuiteClass::Unit,
                 )
                 .expect("non-root canonical allowed"),
-                vec![String::from("other::tests::f::")]
+                vec![prefix("other::tests::f::")]
             );
 
             // Failed submodule (`["ops"]`) rejects both `ops::tests::` and `ops::proptests::`.
@@ -5088,8 +5223,8 @@ mod tests {
             };
             assert!(matches!(
                 allowed_external_prefixes(
-                    "ops::proptests::f::",
-                    "ops::f::",
+                    &prefix("ops::proptests::f::"),
+                    &shorthand(&["ops", "f"]),
                     Some(&mod_failed),
                     SuiteClass::Property,
                 ),
@@ -5203,7 +5338,10 @@ mod tests {
             clippy::expect_used,
             reason = "fixed synthetic export JSON fixtures verify proc-macro span-collapse detection"
         )]
-        use super::super::test_support::{check_end_to_end, check_external_blackbox_targets};
+        use super::super::test_support::{
+            check_end_to_end, check_external_blackbox_targets,
+            check_fail_fast_stops_before_poisoned_client,
+        };
         use super::super::{
             LineSpan, Metrics, TargetItem, check_proc_macro_span_collapse,
             collect_collapsed_macro_symbols, symbol_matches_identity,
@@ -5219,8 +5357,70 @@ mod tests {
         }
 
         #[test]
+        fn fail_fast_stops_before_later_client_after_public_none() {
+            check_fail_fast_stops_before_poisoned_client(7);
+        }
+
+        #[test]
         fn measures_external_blackbox_unit_and_property_test_targets() {
             check_external_blackbox_targets();
+        }
+
+        #[test]
+        fn stops_scheduling_later_clients_at_public_none_under_fail_fast() {
+            use super::super::{
+                ClientPrefixes, FunctionIdentity, OwnerSuites, PackageName, TargetName,
+                collect_client_jobs, index_file_spans,
+            };
+
+            let root = Path::new("/repo");
+            let pkg = PackageName::try_new(String::from("demo")).expect("pkg");
+            let tgt = TargetName::try_new(String::from("demo")).expect("tgt");
+            let source = "pub fn first() {}\nfn helper() {}\npub fn shim() {}\npub fn later() {}\n";
+            let span = FunctionSpan::new(0, 17).expect("span");
+
+            let first_client =
+                ClientPrefixes::from_contract::<&str, _>(&[], &["first"]).expect("first");
+            let later_client =
+                ClientPrefixes::from_contract::<&str, _>(&[], &["later"]).expect("later");
+            let first_suites = OwnerSuites::Public(Some(first_client.clone()));
+            let helper_suites = OwnerSuites::Private(vec![later_client.clone()]);
+            let shim_suites = OwnerSuites::Public(None);
+            let later_suites = OwnerSuites::Public(Some(later_client));
+
+            let id_first = FunctionIdentity::try_new(String::from("first")).expect("id");
+            let id_helper = FunctionIdentity::try_new(String::from("helper")).expect("id");
+            let id_shim = FunctionIdentity::try_new(String::from("shim")).expect("id");
+            let id_later = FunctionIdentity::try_new(String::from("later")).expect("id");
+
+            let make = |identity, suites| TargetItem {
+                external_targets: ExternalTestTargets::default(),
+                file: Path::new("src/lib.rs"),
+                identity,
+                package: &pkg,
+                source,
+                span,
+                suites,
+                target_kind: TargetKind::Lib,
+                target_name: &tgt,
+            };
+            let items = [
+                make(&id_first, &first_suites),
+                make(&id_helper, &helper_suites),
+                make(&id_shim, &shim_suites),
+                make(&id_later, &later_suites),
+            ];
+            let spans = index_file_spans(root, &items);
+
+            let fast_jobs = collect_client_jobs(root, &spans, &items, true);
+            assert_eq!(fast_jobs.len(), 1);
+            assert_eq!(
+                fast_jobs.first().map(|job| &job.key.prefixes),
+                Some(&first_client)
+            );
+
+            let full_jobs = collect_client_jobs(root, &spans, &items, false);
+            assert_eq!(full_jobs.len(), 2);
         }
 
         #[test]
@@ -5287,24 +5487,21 @@ mod tests {
             ));
             assert!(!symbol_matches_identity("_RNvNtCs1_4demo5tests1f2ok", "f"));
 
-            let empty_prefixes: Vec<String> = Vec::new();
+            let empty_suites = super::super::OwnerSuites::Public(None);
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
                 .expect("id");
             let item = TargetItem {
-                external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: &id,
                 package: &pkg,
-                property_prefixes: &empty_prefixes,
-                public: true,
                 source: "pub fn is_sha1(&self) -> bool { true }",
                 span: FunctionSpan::new(0, 38).expect("valid span"),
+                suites: &empty_suites,
                 target_kind: TargetKind::Lib,
                 target_name: &tgt,
-                unit_prefixes: &empty_prefixes,
             };
             let missed_empty = Metrics::unobserved();
             let target_lines = LineSpan::try_new(229, 236).expect("229..=236");
@@ -5351,24 +5548,21 @@ mod tests {
             });
             let zero_collapsed = collect_collapsed_macro_symbols(&line_zero_export, path);
             assert_eq!(zero_collapsed.len(), 1);
-            let empty_prefixes: Vec<String> = Vec::new();
+            let empty_suites = super::super::OwnerSuites::Public(None);
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
                 .expect("id");
             let item = TargetItem {
-                external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: &id,
                 package: &pkg,
-                property_prefixes: &empty_prefixes,
-                public: true,
                 source: "pub fn is_sha1(&self) -> bool { true }",
                 span: FunctionSpan::new(0, 38).expect("valid span"),
+                suites: &empty_suites,
                 target_kind: TargetKind::Lib,
                 target_name: &tgt,
-                unit_prefixes: &empty_prefixes,
             };
             let target_lines = LineSpan::try_new(229, 236).expect("229..=236");
             let zero_err = check_proc_macro_span_collapse(
@@ -6402,7 +6596,9 @@ mod proptests {
         )]
         use super::super::{CoverageError, allowed_external_prefixes};
         use crate::SuiteClass;
-        use crate::selection::{InventoryCompleteness, TargetExternalCollisions};
+        use crate::selection::{
+            ExternalShorthand, InventoryCompleteness, TargetExternalCollisions, TestPrefix,
+        };
         use proptest::prelude::*;
         use proptest::test_runner::Config;
 
@@ -6418,8 +6614,12 @@ mod proptests {
                     SuiteClass::Unit => "tests",
                     SuiteClass::Property => "proptests",
                 };
-                let canonical = format!("{module}::{suite_mod}::{owner}::");
-                let shorthand = format!("{module}::{owner}::");
+                let canonical =
+                    TestPrefix::from_segments(&[module.as_str(), suite_mod, owner.as_str()])
+                        .expect("valid canonical");
+                let shorthand =
+                    ExternalShorthand::from_segments(&[module.as_str(), owner.as_str()])
+                        .expect("valid shorthand");
                 let collisions = TargetExternalCollisions::default();
                 let out = allowed_external_prefixes(
                     &canonical,
@@ -6428,11 +6628,36 @@ mod proptests {
                     suite,
                 )
                 .expect("complete inventory");
-                prop_assert_eq!(out, vec![canonical.clone(), shorthand.clone()]);
+                prop_assert_eq!(
+                    out,
+                    vec![canonical.clone(), shorthand.as_test_prefix().clone()]
+                );
                 let without_table =
                     allowed_external_prefixes(&canonical, &shorthand, None, suite)
                         .expect("no table");
-                prop_assert_eq!(without_table, vec![canonical.clone(), shorthand.clone()]);
+                prop_assert_eq!(
+                    without_table,
+                    vec![canonical.clone(), shorthand.as_test_prefix().clone()]
+                );
+
+                let same_shorthand =
+                    ExternalShorthand::from_segments(&[module.as_str(), suite_mod, owner.as_str()])
+                        .expect("same shorthand");
+                let dedup = allowed_external_prefixes(&canonical, &same_shorthand, None, suite)
+                    .expect("deduplicated shorthand");
+                prop_assert_eq!(dedup, vec![canonical.clone()]);
+
+                let mut blocked_collisions = TargetExternalCollisions::default();
+                blocked_collisions.unit.insert(shorthand.clone());
+                blocked_collisions.property.insert(shorthand.clone());
+                let blocked_out = allowed_external_prefixes(
+                    &canonical,
+                    &shorthand,
+                    Some(&blocked_collisions),
+                    suite,
+                )
+                .expect("blocked shorthand leaves canonical");
+                prop_assert_eq!(blocked_out, vec![canonical.clone()]);
 
                 let mut ambiguous = TargetExternalCollisions::default();
                 ambiguous.ambiguous_canonicals.insert(canonical.clone());
@@ -6446,7 +6671,7 @@ mod proptests {
                 let is_ambiguous = matches!(
                     amb_err,
                     CoverageError::AmbiguousTestPrefix { canonical: seen }
-                        if seen == canonical
+                        if seen == *canonical.as_inner()
                 );
                 prop_assert!(is_ambiguous);
             }
@@ -6461,8 +6686,12 @@ mod proptests {
                     SuiteClass::Unit => "tests",
                     SuiteClass::Property => "proptests",
                 };
-                let canonical = format!("{module}::{suite_mod}::{owner}::");
-                let shorthand = format!("{module}::{owner}::");
+                let canonical =
+                    TestPrefix::from_segments(&[module.as_str(), suite_mod, owner.as_str()])
+                        .expect("valid canonical");
+                let shorthand =
+                    ExternalShorthand::from_segments(&[module.as_str(), owner.as_str()])
+                        .expect("valid shorthand");
                 let collisions = TargetExternalCollisions {
                     completeness: InventoryCompleteness::IncompleteAll,
                     ..TargetExternalCollisions::default()
@@ -6492,8 +6721,12 @@ mod proptests {
                     completeness: InventoryCompleteness::from_modules(vec![vec![failed.clone()]]),
                     ..TargetExternalCollisions::default()
                 };
-                let failed_canonical = format!("{failed}::{suite_mod}::{owner}::");
-                let failed_shorthand = format!("{failed}::{owner}::");
+                let failed_canonical =
+                    TestPrefix::from_segments(&[failed.as_str(), suite_mod, owner.as_str()])
+                        .expect("failed canonical");
+                let failed_shorthand =
+                    ExternalShorthand::from_segments(&[failed.as_str(), owner.as_str()])
+                        .expect("failed shorthand");
                 let err = allowed_external_prefixes(
                     &failed_canonical,
                     &failed_shorthand,
@@ -6504,12 +6737,16 @@ mod proptests {
                 let unverifiable = matches!(
                     err,
                     CoverageError::UnverifiablePrefixUniqueness { canonical }
-                        if canonical == failed_canonical
+                        if canonical == *failed_canonical.as_inner()
                 );
                 prop_assert!(unverifiable);
 
-                let other_canonical = format!("{other}::{suite_mod}::{owner}::");
-                let other_shorthand = format!("{other}::{owner}::");
+                let other_canonical =
+                    TestPrefix::from_segments(&[other.as_str(), suite_mod, owner.as_str()])
+                        .expect("other canonical");
+                let other_shorthand =
+                    ExternalShorthand::from_segments(&[other.as_str(), owner.as_str()])
+                        .expect("other shorthand");
                 let out = allowed_external_prefixes(
                     &other_canonical,
                     &other_shorthand,
@@ -6518,6 +6755,28 @@ mod proptests {
                 )
                 .expect("disjoint module canonical allowed");
                 prop_assert_eq!(out, vec![other_canonical]);
+
+                let root_collisions = TargetExternalCollisions {
+                    completeness: InventoryCompleteness::from_modules(vec![Vec::new()]),
+                    ..TargetExternalCollisions::default()
+                };
+                let root_canonical = TestPrefix::from_segments(&[suite_mod, owner.as_str()])
+                    .expect("root canonical");
+                let root_shorthand =
+                    ExternalShorthand::from_segments(&[owner.as_str()]).expect("root shorthand");
+                let root_err = allowed_external_prefixes(
+                    &root_canonical,
+                    &root_shorthand,
+                    Some(&root_collisions),
+                    suite,
+                )
+                .expect_err("failed crate root must be unverifiable");
+                let root_unverifiable = matches!(
+                    root_err,
+                    CoverageError::UnverifiablePrefixUniqueness { canonical }
+                        if canonical == *root_canonical.as_inner()
+                );
+                prop_assert!(root_unverifiable);
             }
         }
     }
@@ -6618,15 +6877,93 @@ mod proptests {
     }
 
     mod run {
-        use super::super::test_support::check_end_to_end;
+        use super::super::test_support::{
+            check_end_to_end, check_fail_fast_stops_before_poisoned_client,
+        };
+        use super::super::{
+            ClientPrefixes, FunctionIdentity, OwnerSuites, PackageName, TargetItem, TargetName,
+            collect_client_jobs, index_file_spans,
+        };
+        use crate::FunctionSpan;
+        use crate::workspace::{ExternalTestTargets, TargetKind};
         use proptest::prelude::*;
         use proptest::test_runner::Config;
+        use std::path::Path;
 
         proptest! {
             #![proptest_config(Config::with_cases(1))]
             #[test]
             fn verifies_generated_branch_witness(value in 1i32..100i32) {
                 check_end_to_end(value);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(1))]
+            #[test]
+            fn fail_fast_stops_before_later_client_after_public_none(value in 1i32..100i32) {
+                check_fail_fast_stops_before_poisoned_client(value);
+            }
+        }
+
+        proptest! {
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "generated ASCII identifiers always satisfy domain constructors"
+            )]
+            fn stops_scheduling_later_clients_at_public_none_under_fail_fast(
+                first in "fn_a_[a-z]{1,4}",
+                later in "fn_b_[a-z]{1,4}",
+            ) {
+                let root = Path::new("/repo");
+                let pkg = PackageName::try_new(String::from("demo")).expect("pkg");
+                let tgt = TargetName::try_new(String::from("demo")).expect("tgt");
+                let source = "pub fn a() {}\nfn b() {}\npub fn c() {}\npub fn d() {}\n";
+                let span = FunctionSpan::new(0, 13).expect("span");
+
+                let first_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &[first.as_str()]).expect("first");
+                let later_client =
+                    ClientPrefixes::from_contract::<&str, _>(&[], &[later.as_str()]).expect("later");
+                let first_suites = OwnerSuites::Public(Some(first_client.clone()));
+                let helper_suites = OwnerSuites::Private(vec![later_client.clone()]);
+                let shim_suites = OwnerSuites::Public(None);
+                let later_suites = OwnerSuites::Public(Some(later_client));
+
+                let id_first = FunctionIdentity::try_new(first).expect("first id");
+                let id_helper = FunctionIdentity::try_new(String::from("helper")).expect("helper");
+                let id_shim = FunctionIdentity::try_new(String::from("shim")).expect("shim");
+                let id_later = FunctionIdentity::try_new(later).expect("later id");
+
+                let make = |identity, suites| TargetItem {
+                    external_targets: ExternalTestTargets::default(),
+                    file: Path::new("src/lib.rs"),
+                    identity,
+                    package: &pkg,
+                    source,
+                    span,
+                    suites,
+                    target_kind: TargetKind::Lib,
+                    target_name: &tgt,
+                };
+                let items = [
+                    make(&id_first, &first_suites),
+                    make(&id_helper, &helper_suites),
+                    make(&id_shim, &shim_suites),
+                    make(&id_later, &later_suites),
+                ];
+                let spans = index_file_spans(root, &items);
+
+                let fast_jobs = collect_client_jobs(root, &spans, &items, true);
+                prop_assert_eq!(fast_jobs.len(), 1);
+                prop_assert_eq!(
+                    fast_jobs.first().map(|job| &job.key.prefixes),
+                    Some(&first_client)
+                );
+
+                let full_jobs = collect_client_jobs(root, &spans, &items, false);
+                prop_assert_eq!(full_jobs.len(), 2);
             }
         }
     }

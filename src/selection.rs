@@ -369,37 +369,31 @@ impl SelectionError {
 /// An executable declaration anchored in the working source under test.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Function {
-    /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
-    pub external_prefixes: Vec<String>,
     /// Workspace-relative source file.
     pub file: PathBuf,
     /// Source-level qualified name, including any impl owner.
     pub identity: FunctionIdentity,
     /// Local function or method identifier reported by mutation discovery.
     pub name: String,
-    /// Prefixes immediately above the selected property test names.
-    pub property_prefixes: Vec<String>,
-    /// Whether this function is public (owns direct test modules) or private (covered via public clients).
-    pub public: bool,
     /// Half-open UTF-8 byte range in the working source.
     pub span: FunctionSpan,
-    /// Prefixes immediately above the selected unit test names.
-    pub unit_prefixes: Vec<String>,
+    /// Attributable public or private client test suites for this owner.
+    pub suites: OwnerSuites,
     /// Whether the declaration came from a Verus macro.
     pub verus: bool,
 }
 
-/// Per-target external shorthand and canonical-prefix collision table for one `(package, target_kind, target_name)`.
+/// Per-target external shorthand and canonical-prefix collision table for one [`TargetKey`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TargetExternalCollisions {
     /// Canonical test prefixes shared by multiple distinct public owners across unit or property suites.
-    pub ambiguous_canonicals: BTreeSet<String>,
+    pub ambiguous_canonicals: BTreeSet<TestPrefix>,
     /// Constructive completeness of this target's unselected source-file inventory.
     pub completeness: InventoryCompleteness,
     /// Shorthands disallowed in the external `property` target (shared by multiple owners or matching another owner's canonical prefix).
-    pub property: BTreeSet<String>,
+    pub property: BTreeSet<ExternalShorthand>,
     /// Shorthands disallowed in the external `unit` target (shared by multiple owners or matching another owner's canonical prefix).
-    pub unit: BTreeSet<String>,
+    pub unit: BTreeSet<ExternalShorthand>,
 }
 
 /// Per-target external shorthand collisions keyed by [`TargetKey`].
@@ -622,15 +616,20 @@ pub(crate) fn introduced_nominals(
 
 /// Compute colliding canonical prefixes and shorthands for one target's indexed public owners.
 fn build_target_collisions(
-    owners: Vec<(FunctionIdentity, String, String, String)>,
+    owners: Vec<(FunctionIdentity, ClientPrefixes)>,
     incomplete_mods: Vec<Vec<String>>,
 ) -> TargetExternalCollisions {
-    let mut unit_shorthands: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
-    let mut prop_shorthands: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
-    let mut all_canonicals: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
-    let mut unit_canonicals: BTreeSet<String> = BTreeSet::new();
-    let mut prop_canonicals: BTreeSet<String> = BTreeSet::new();
-    for (identity, unit_canon, prop_canon, shorthand) in owners {
+    let mut unit_shorthands: BTreeMap<ExternalShorthand, BTreeSet<FunctionIdentity>> =
+        BTreeMap::new();
+    let mut prop_shorthands: BTreeMap<ExternalShorthand, BTreeSet<FunctionIdentity>> =
+        BTreeMap::new();
+    let mut all_canonicals: BTreeMap<TestPrefix, BTreeSet<FunctionIdentity>> = BTreeMap::new();
+    let mut unit_canonicals: BTreeSet<TestPrefix> = BTreeSet::new();
+    let mut prop_canonicals: BTreeSet<TestPrefix> = BTreeSet::new();
+    for (identity, prefixes) in owners {
+        let unit_canon = prefixes.unit().clone();
+        let prop_canon = prefixes.property().clone();
+        let shorthand = prefixes.external_shorthand().clone();
         unit_canonicals.insert(unit_canon.clone());
         prop_canonicals.insert(prop_canon.clone());
         all_canonicals
@@ -660,12 +659,12 @@ fn build_target_collisions(
         }
     }
     for (shorthand, ids) in unit_shorthands {
-        if ids.len() > 1 || unit_canonicals.contains(&shorthand) {
+        if ids.len() > 1 || unit_canonicals.contains(shorthand.as_test_prefix()) {
             collisions.unit.insert(shorthand);
         }
     }
     for (shorthand, ids) in prop_shorthands {
-        if ids.len() > 1 || prop_canonicals.contains(&shorthand) {
+        if ids.len() > 1 || prop_canonicals.contains(shorthand.as_test_prefix()) {
             collisions.property.insert(shorthand);
         }
     }
@@ -683,7 +682,7 @@ pub(crate) fn external_shorthand_table(
     selected_files: &BTreeSet<PathBuf>,
     working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
 ) -> Result<ExternalShorthandTable, SelectionError> {
-    type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(FunctionIdentity, String, String, String)>>;
+    type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(FunctionIdentity, ClientPrefixes)>>;
 
     let mut by_target: TargetOwnerEntries = BTreeMap::new();
     let mut incomplete_targets: BTreeMap<TargetKey, Vec<Vec<String>>> = BTreeMap::new();
@@ -714,27 +713,12 @@ pub(crate) fn external_shorthand_table(
             if !definition.public || definition.proc_macro {
                 continue;
             }
-            let shorthand = definition.external_shorthand();
-            if shorthand != "::" {
-                let unit = definition.prefix("tests").map_err(|source| {
-                    SelectionError::InvalidTestPrefix {
-                        identity: identity.as_inner().clone(),
-                        source,
-                    }
+            let prefixes = ClientPrefixes::from_contract(&definition.module, &definition.contract)
+                .map_err(|source| SelectionError::InvalidTestPrefix {
+                    identity: identity.as_inner().clone(),
+                    source,
                 })?;
-                let property = definition.prefix("proptests").map_err(|source| {
-                    SelectionError::InvalidTestPrefix {
-                        identity: identity.as_inner().clone(),
-                        source,
-                    }
-                })?;
-                entry.push((
-                    identity.clone(),
-                    unit.into_inner(),
-                    property.into_inner(),
-                    shorthand,
-                ));
-            }
+            entry.push((identity.clone(), prefixes));
         }
     }
     let mut table: ExternalShorthandTable = BTreeMap::new();
@@ -1145,9 +1129,7 @@ fn resolve_with(
             identity: identity.as_inner().to_owned(),
         });
     }
-    let mut unit_prefixes = Vec::new();
-    let mut property_prefixes = Vec::new();
-    let mut external_prefixes = Vec::new();
+    let mut clients = Vec::new();
     if let Some(module_publics) = owners.public_by_module.get(function.module.as_slice()) {
         for &(id, owner) in module_publics {
             if function.public && id != identity {
@@ -1158,36 +1140,29 @@ fn resolve_with(
                     identity: id.as_inner().to_owned(),
                 });
             }
-            let unit =
-                owner
-                    .prefix("tests")
-                    .map_err(|source| SelectionError::InvalidTestPrefix {
+            clients.push(
+                ClientPrefixes::from_contract(&owner.module, &owner.contract).map_err(
+                    |source| SelectionError::InvalidTestPrefix {
                         identity: id.as_inner().clone(),
                         source,
-                    })?;
-            let property =
-                owner
-                    .prefix("proptests")
-                    .map_err(|source| SelectionError::InvalidTestPrefix {
-                        identity: id.as_inner().clone(),
-                        source,
-                    })?;
-            unit_prefixes.push(unit.into_inner());
-            property_prefixes.push(property.into_inner());
-            external_prefixes.push(owner.external_shorthand());
+                    },
+                )?,
+            );
         }
     }
+    let suites = if function.public {
+        OwnerSuites::Public(clients.into_iter().next())
+    } else {
+        OwnerSuites::Private(clients)
+    };
     // A private function can still be killed by proof; no direct suites may
     // be invented for it. The caller must reject an empty suite on a survivor.
     Ok(Function {
-        external_prefixes,
         file: path.to_owned(),
         identity: identity.clone(),
         name: function.name.clone(),
         span: function.span,
-        public: function.public,
-        unit_prefixes,
-        property_prefixes,
+        suites,
         verus: function.verus,
     })
 }
@@ -1703,6 +1678,14 @@ mod test_support {
         }
     }
 
+    /// Extract raw prefix strings from a list of validated test prefixes.
+    fn prefix_strings(prefixes: Vec<super::TestPrefix>) -> Vec<String> {
+        prefixes
+            .into_iter()
+            .map(super::TestPrefix::into_inner)
+            .collect()
+    }
+
     /// Resolve a production identity from a snapshot that differs from the live editor.
     pub(super) fn named(name: &str) {
         use super::named_function;
@@ -1738,8 +1721,14 @@ mod test_support {
         for identity in [name, "helper"] {
             let selected = lookup(identity).expect("captured function");
             assert_eq!(selected.identity.as_inner(), &identity);
-            assert_eq!(selected.unit_prefixes, [format!("tests::{name}::")]);
-            assert_eq!(selected.property_prefixes, [format!("proptests::{name}::")]);
+            assert_eq!(
+                prefix_strings(selected.suites.unit_prefixes()),
+                [format!("tests::{name}::")]
+            );
+            assert_eq!(
+                prefix_strings(selected.suites.property_prefixes()),
+                [format!("proptests::{name}::")]
+            );
             assert!(
                 source
                     .get(selected.span.range())
@@ -1784,7 +1773,7 @@ mod test_support {
             .expect("qualified method in child");
         assert_eq!(selected.identity.as_inner(), &identity);
         assert_eq!(
-            selected.unit_prefixes,
+            prefix_strings(selected.suites.unit_prefixes()),
             [format!("parser::tests::parser::{name}::")]
         );
         fs::remove_file(root.join(child)).expect("remove live child to test snapshot-only lookup");
@@ -2367,7 +2356,11 @@ mod test_support {
                     .functions
                     .first()
                     .expect("one private helper")
-                    .unit_prefixes,
+                    .suites
+                    .unit_prefixes()
+                    .into_iter()
+                    .map(super::TestPrefix::into_inner)
+                    .collect::<Vec<_>>(),
                 [format!("tests::foo::{first}::")]
             );
         }
@@ -2444,9 +2437,12 @@ mod test_support {
         assert_eq!(result.functions.len(), 1);
         let function = result.functions.first().expect("one function");
         assert_eq!(function.identity.as_inner(), &format!("inner::{first}"));
-        assert_eq!(function.unit_prefixes, [format!("inner::tests::{first}::")]);
         assert_eq!(
-            function.property_prefixes,
+            prefix_strings(function.suites.unit_prefixes()),
+            [format!("inner::tests::{first}::")]
+        );
+        assert_eq!(
+            prefix_strings(function.suites.property_prefixes()),
             [format!("inner::proptests::{first}::")]
         );
         assert_eq!(
@@ -2460,14 +2456,14 @@ mod test_support {
         let helper = private_scope.functions.first().expect("selected helper");
         assert_eq!(helper.identity.as_inner(), "inner::helper");
         assert_eq!(
-            helper.unit_prefixes,
+            prefix_strings(helper.suites.unit_prefixes()),
             [
                 format!("inner::tests::{first}::"),
                 format!("inner::tests::{second}::")
             ]
         );
         assert_eq!(
-            helper.property_prefixes,
+            prefix_strings(helper.suites.property_prefixes()),
             [
                 format!("inner::proptests::{first}::"),
                 format!("inner::proptests::{second}::")
