@@ -114,14 +114,18 @@ impl Watch {
             .map(|dir| paths.root.join(dir))
             .collect();
         let marker_dir = markers.path().to_path_buf();
-        let mut watcher = notify::recommended_watcher(move |received: notify::Result<Event>| {
-            if received.as_ref().is_ok_and(|event| {
-                Self::skip_target_data(event, &target, &nested_targets, &marker_dir)
-            }) {
-                return;
-            }
-            drop(tx.send(received));
-        })?;
+        let mut watcher = RecommendedWatcher::new(
+            move |received: notify::Result<Event>| {
+                if received.as_ref().is_ok_and(|event| {
+                    Self::skip_target_data(event, &target, &nested_targets, &marker_dir)
+                }) {
+                    return;
+                }
+                drop(tx.send(received));
+            },
+            // inotify follows symlinks by default and fails on loops; Git records links, not targets.
+            notify::Config::default().with_follow_symlinks(false),
+        )?;
         let root_identity =
             Self::directory_identity(&paths.root).ok_or(CheckoutError::WatchRootInvalid)?;
         let marker_metadata = fs::symlink_metadata(markers.path())?;
@@ -1482,10 +1486,67 @@ mod tests {
         }
         /// Evidence for `start`.
         mod start {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture setup and watch checks must fail the test immediately"
+            )]
+            use super::super::super::{Watch, fs, git};
+            use crate::checkout::test_support::Fixture;
+            use std::os::unix::fs::symlink;
+
             /// Exercise the fixed boundary values.
             #[test]
             fn enforces_its_contract() {
                 super::super::super::test_support::startup("file with spaces");
+            }
+
+            #[test]
+            fn ignores_nested_self_loop_symlink() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn check() {}\n");
+                let nested = fixture.paths.root.join("nested");
+                fs::create_dir_all(&nested).expect("nested directory");
+                symlink("self_loop", nested.join("self_loop")).expect("nested symlink loop");
+
+                let state = fixture.paths.root.join("target");
+                fs::create_dir_all(&state).expect("target");
+                let watch = Watch::start(&fixture.paths, &state)
+                    .expect("watch ignores nested symlink loop");
+                let tree = git::capture(&fixture.paths, |path, metadata| {
+                    watch.capture_file(path, metadata);
+                })
+                .expect("capture source with symlink loop");
+                watch.bind_tree(&tree).expect("bind captured tree");
+                watch.boundary(None).expect("watch boundary");
+            }
+
+            #[test]
+            fn ignores_writes_behind_external_directory_symlink() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn check() {}\n");
+                let outside = tempfile::tempdir().expect("external target directory");
+                let external_dir = outside.path().canonicalize().expect("canonical external");
+                symlink(&external_dir, fixture.paths.root.join("external_link"))
+                    .expect("external directory symlink");
+
+                let state = fixture.paths.root.join("target");
+                fs::create_dir_all(&state).expect("target");
+                let watch = Watch::start(&fixture.paths, &state)
+                    .expect("watch ignores external directory symlink");
+                let tree = git::capture(&fixture.paths, |path, metadata| {
+                    watch.capture_file(path, metadata);
+                })
+                .expect("capture source with external symlink");
+                watch.bind_tree(&tree).expect("bind captured tree");
+
+                fs::write(external_dir.join("external.txt"), b"updated outside")
+                    .expect("write inside external symlink target");
+                watch
+                    .boundary(None)
+                    .expect("external symlink target write must not supersede watch");
+                watch
+                    .check(None)
+                    .expect("watch stays healthy after external symlink target write");
             }
         }
         /// Evidence for `capture_file`.
@@ -1753,10 +1814,55 @@ mod proptests {
         }
         /// Evidence for `start`.
         mod start {
-            use crate::checkout::test_support::cases;
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture setup and watch checks must fail the property test immediately"
+            )]
+            use super::super::super::{Watch, fs, git};
+            use crate::checkout::test_support::{Fixture, cases};
+            use std::os::unix::fs::symlink;
+
             proptest::proptest! {
-            #![proptest_config(cases(2))]
-            #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::startup(&name); }
+                #![proptest_config(cases(2))]
+                #[test]
+                fn preserves_its_contract(name in "[a-k]{1,9}") {
+                    super::super::super::test_support::startup(&name);
+                }
+
+                #[test]
+                fn ignores_generated_symlink_loops_and_external_targets(
+                    subdir in "[a-k]{1,6}",
+                    link in "[a-k]{1,6}",
+                ) {
+                    let fixture = Fixture::create();
+                    fixture.write("src/lib.rs", b"pub fn check() {}\n");
+                    let nested = fixture.paths.root.join(&subdir);
+                    fs::create_dir_all(&nested).expect("nested directory");
+                    symlink(&link, nested.join(&link)).expect("nested symlink loop");
+
+                    let outside = tempfile::tempdir().expect("external target directory");
+                    let external_dir = outside.path().canonicalize().expect("canonical external");
+                    symlink(&external_dir, fixture.paths.root.join(format!("ext_{link}")))
+                        .expect("external directory symlink");
+
+                    let state = fixture.paths.root.join("target");
+                    fs::create_dir_all(&state).expect("target");
+                    let watch = Watch::start(&fixture.paths, &state)
+                        .expect("watch ignores generated symlinks");
+                    let tree = git::capture(&fixture.paths, |path, metadata| {
+                        watch.capture_file(path, metadata);
+                    })
+                    .expect("capture source with generated symlinks");
+                    watch.bind_tree(&tree).expect("bind captured tree");
+                    fs::write(external_dir.join(format!("{subdir}.txt")), b"outside write")
+                        .expect("write inside external symlink target");
+                    watch
+                        .boundary(None)
+                        .expect("external symlink target write must not supersede watch");
+                    watch
+                        .check(None)
+                        .expect("watch stays healthy after external write");
+                }
             }
         }
         /// Evidence for `capture_file`.
