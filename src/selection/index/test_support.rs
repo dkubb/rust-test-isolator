@@ -8,6 +8,7 @@
 )]
 use super::Index;
 use crate::selection::SelectionError;
+use crate::workspace::SourcePath;
 
 /// Extract the validated unit-test prefix string for one indexed function identity.
 fn unit_prefix_of(index: &Index, identity: &str) -> String {
@@ -142,12 +143,16 @@ pub(super) fn index_contract(scope: &str, owner: &str, snake: &str, value: u16) 
 
 /// Resolve a parsed source tree exactly as a linked owner.
 pub(super) fn source_graph(name: &str) {
-    use std::path::Path;
     let before = format!("#![warn(dead_code)]\npub fn {name}() {{}}");
     let after = before.replace("warn", "deny");
-    let changed =
-        super::super::changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after)
-            .expect("changed crate attributes");
+    let changed = super::super::changed_functions(
+        &SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"),
+        &[],
+        &before,
+        &after,
+        &after,
+    )
+    .expect("changed crate attributes");
     let owners: Vec<_> = changed
         .functions
         .iter()
@@ -177,7 +182,6 @@ pub(super) fn source_graph(name: &str) {
 /// Recognize named test modules separately from ordinary source.
 pub(super) fn module_roles(name: &str) {
     use crate::selection::changed_functions;
-    use std::path::Path;
     let code = format!(
         "pub fn {name}(){{}} #[cfg(test)] fn private_fixture(){{}} #[cfg(test)] mod fixtures{{pub fn make(){{}}}} #[core::prelude::v1::test] fn sample(){{}} #[r#test] fn raw_sample(){{}} #[cfg(test)] impl Fixture {{fn support_method(){{}}}} #[cfg(test)] verus!{{fn support_macro(){{}}}}"
     );
@@ -185,8 +189,14 @@ pub(super) fn module_roles(name: &str) {
         let before =
             format!("pub mod {suite} {{pub fn {name}(x:bool)->bool{{x}}}} pub fn unrelated(){{}}");
         let after = before.replace("{x}", "{!x}");
-        let changes = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after)
-            .expect("select production code in a module named like a test suite");
+        let changes = changed_functions(
+            &SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"),
+            &[],
+            &before,
+            &after,
+            &after,
+        )
+        .expect("select production code in a module named like a test suite");
         assert_eq!(changes.functions.len(), 1);
         let function = changes.functions.first().expect("edited function");
         assert_eq!(function.identity.as_inner(), &format!("{suite}::{name}"));
@@ -225,12 +235,17 @@ pub(super) fn module_roles(name: &str) {
 /// Ordinary Rust bindings named tracked retain their original byte positions.
 pub(super) fn keyword_source(name: &str) {
     use crate::selection::changed_functions;
-    use std::path::Path;
     macro_paths(name);
     let plain = "mod open {pub fn first(){}} pub fn edited(){let input=0;}";
     let fallback = plain.replace("let input", "let tracked");
-    let change = changed_functions(Path::new("src/lib.rs"), &[], plain, &fallback, &fallback)
-        .expect("same declaration identities");
+    let change = changed_functions(
+        &SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"),
+        &[],
+        plain,
+        &fallback,
+        &fallback,
+    )
+    .expect("same declaration identities");
     assert!(!change.declarations_changed);
     assert_eq!(change.functions.len(), 1);
     assert_eq!(
@@ -240,7 +255,7 @@ pub(super) fn keyword_source(name: &str) {
     let private = "fn r#match()->u8{1} #[cfg(test)] mod tests {mod r#match {}} pub fn exposed(){}";
     let edited = private.replace("{1}", "{2}");
     assert!(matches!(
-        changed_functions(Path::new("src/lib.rs"), &[], private, &edited, &edited)
+        changed_functions(&SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"), &[], private, &edited, &edited)
             .expect_err("direct private owner"),
         SelectionError::PrivateDirectTestModule { identity }
             if identity == "match"
@@ -283,8 +298,7 @@ fn fixture_modules() {
 /// Moving a callee changes its observed location. Whitespace after its name preserves that value.
 pub(super) fn call_locations(name: &str, padding: &str) {
     use crate::selection::{Function, changed_functions};
-    use std::path::Path;
-    let file = Path::new("src/lib.rs");
+    let file = SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path");
     for (original, moved) in [
         (format!("{name}()"), format!("{padding}{name}()")),
         (format!("obj.{name}()"), format!("obj.{padding}{name}()")),
@@ -295,7 +309,7 @@ pub(super) fn call_locations(name: &str, padding: &str) {
     ] {
         let before = format!("pub fn read() {{ {original} }}");
         let after = format!("pub fn read() {{ {moved} }}");
-        let changed = changed_functions(file, &[], &before, &after, &after).expect("call source");
+        let changed = changed_functions(&file, &[], &before, &after, &after).expect("call source");
         assert_eq!(changed.functions.len(), 1);
         assert_eq!(
             changed
@@ -307,7 +321,7 @@ pub(super) fn call_locations(name: &str, padding: &str) {
             "read"
         );
         let unchanged = before.replace(&format!("{name}()"), &format!("{name}{padding}()"));
-        let stable = changed_functions(file, &[], &before, &unchanged, &unchanged)
+        let stable = changed_functions(&file, &[], &before, &unchanged, &unchanged)
             .expect("fixed call position");
         let empty: [Function; 0] = [];
         assert_eq!(stable.functions, empty);
@@ -316,16 +330,17 @@ pub(super) fn call_locations(name: &str, padding: &str) {
     for expression in [format!("{name} + 0"), name.to_owned(), format!("{name}[0]")] {
         let before = format!("pub fn read() {{ {expression} }}");
         let after = before.replace(&expression, &format!("{padding}{expression}"));
-        let changed = changed_functions(file, &[], &before, &after, &after).expect("implicit call");
+        let changed =
+            changed_functions(&file, &[], &before, &after, &after).expect("implicit call");
         assert_eq!(changed.functions.len(), 1);
     }
     let before = format!("pub fn read(_: [u8; {name}()]) {{}}");
     let after = before.replace(&format!("{name}()"), &format!("{padding}{name}()"));
-    let changed = changed_functions(file, &[], &before, &after, &after).expect("const call");
+    let changed = changed_functions(&file, &[], &before, &after, &after).expect("const call");
     assert_eq!(changed.functions.len(), 1);
     let literal = "pub fn read()->u8{14}";
     let moved = format!("{padding}{literal}");
-    let stable = changed_functions(file, &[], literal, &moved, &moved).expect("literal result");
+    let stable = changed_functions(&file, &[], literal, &moved, &moved).expect("literal result");
     let empty: [Function; 0] = [];
     assert_eq!(stable.functions, empty);
 
@@ -345,7 +360,7 @@ pub(super) fn call_locations(name: &str, padding: &str) {
          /// Updated test module doc.\n\
          #[cfg(test)] mod tests {{ mod untouched {{ #[test] fn legacy() {{}} }} }}\n"
     );
-    let scoped = changed_functions(file, &[], &before_shifted, &after_shifted, &after_shifted)
+    let scoped = changed_functions(&file, &[], &before_shifted, &after_shifted, &after_shifted)
         .expect("untouched private helper with legacy test module is not falsely selected");
     assert_eq!(scoped.functions.len(), 1);
     assert_eq!(
@@ -362,7 +377,6 @@ pub(super) fn call_locations(name: &str, padding: &str) {
 /// Changing macro locations or enclosing attributes changes the selection fingerprint.
 fn context_sensitive_source() {
     use crate::selection::{Function, changed_functions};
-    use std::path::Path;
     for tag in ["line", "column", "project::here"] {
         let source = format!("pub fn place()->u32{{ {tag}!() }}");
         let first = Index::parse(&[], &source).expect("source");
@@ -388,8 +402,14 @@ fn context_sensitive_source() {
         "pub fn test()->&'static str{\"here!()\"}",
     ] {
         let moved = format!("\n{ordinary}");
-        let result = changed_functions(Path::new("src/lib.rs"), &[], ordinary, &moved, &moved)
-            .expect("moving ordinary expressions preserves their meaning");
+        let result = changed_functions(
+            &SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"),
+            &[],
+            ordinary,
+            &moved,
+            &moved,
+        )
+        .expect("moving ordinary expressions preserves their meaning");
         let no_owners: [Function; 0] = [];
         assert_eq!(result.functions, no_owners);
     }
@@ -439,7 +459,8 @@ fn context_sensitive_source() {
 fn trait_and_proof_owners(owner: &str) {
     use crate::{foundation::classify_rust, selection::changed_functions};
     use std::path::Path;
-    let path = Path::new("src/lib.rs");
+    let source_path = SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path");
+    let path = source_path.as_path();
     let before = format!("pub struct {owner}; pub fn anchor() -> u8 {{ 1 }}");
     for (implementation, accepted) in [
         (format!("impl External for {owner} {{}}"), false),
@@ -477,7 +498,7 @@ fn trait_and_proof_owners(owner: &str) {
         ),
     ] {
         let after = format!("{} {implementation}", before.replace("{ 1 }", "{ 2 }"));
-        let result = changed_functions(path, &[], &before, &after, &after);
+        let result = changed_functions(&source_path, &[], &before, &after, &after);
         let eligible = result.is_ok_and(|selection| {
             !selection.declarations_changed
                 || classify_rust(
@@ -621,7 +642,6 @@ fn reference_impl_owners(owner: &str) {
 /// and fail-closed unbound Verus wrappers.
 fn impl_owners_and_wrappers(owner: &str) {
     use crate::selection::changed_functions;
-    use std::path::Path;
 
     reference_impl_owners(owner);
     let specialized_source = format!(
@@ -665,7 +685,7 @@ fn impl_owners_and_wrappers(owner: &str) {
     );
     let edited = specialized_source.replace("{ 1 }", "{ 2 }");
     let resolved = changed_functions(
-        Path::new("src/lib.rs"),
+        &SourcePath::try_new(String::from("src/lib.rs")).expect("valid source path"),
         &[],
         &specialized_source,
         &edited,

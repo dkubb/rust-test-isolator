@@ -32,7 +32,7 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, FunctionIdentity, SelectionError, SuiteKey, Target};
 use crate::workspace::{
-    ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, WorkspaceError,
+    ExternalTestTargets, PackageName, PathError, SourcePath, TargetKey, TargetKind, WorkspaceError,
     all_production_targets_at,
     graph::{
         external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
@@ -176,10 +176,10 @@ enum DriverError {
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
     /// Two `--function` selectors resolved to the same target, file, and function identity.
-    #[error("duplicate --function selection {identity} in {}", file.display())]
+    #[error("duplicate --function selection {identity} in {file}")]
     DuplicateFunctionSelection {
         /// Workspace-relative source file.
-        file: PathBuf,
+        file: SourcePath,
         /// Resolved qualified function identity.
         identity: FunctionIdentity,
     },
@@ -250,16 +250,16 @@ enum DriverError {
     #[error("missing Verus owner package")]
     MissingVerusOwnerPackage,
     /// Working checkout omitted a file referenced by a selected owner.
-    #[error("{} missing in working source", path.display())]
+    #[error("{path} missing in working source")]
     MissingWorkingSource {
         /// Workspace-relative file path.
-        path: PathBuf,
+        path: SourcePath,
     },
     /// Scope source map omitted the decoded text for a selected owner file.
-    #[error("missing working source for {}", path.display())]
+    #[error("missing working source for {path}")]
     MissingWorkingSourceForOwner {
         /// Workspace-relative file path.
-        path: PathBuf,
+        path: SourcePath,
     },
     /// Explicitly requested `--function` file was absent from the captured working tree.
     #[error("{} is missing from the captured working tree", path.display())]
@@ -294,6 +294,9 @@ enum DriverError {
         #[source]
         source: SelectionError,
     },
+    /// Workspace source path violated canonical UTF-8 normal-relative rules.
+    #[error(transparent)]
+    Path(#[from] PathError),
     /// Policy mutation campaign disagreed with whether the owning function is Verus-verified.
     #[error("policy mutation {id} uses campaign {actual} for a {expected} function")]
     PolicyCampaignMismatch {
@@ -906,7 +909,7 @@ fn verifies_functions(
 ) -> Result<bool, DriverError> {
     if !functions
         .iter()
-        .any(|function| function.verus && function.file == path)
+        .any(|function| function.verus && function.file.as_path() == path)
     {
         return Ok(false);
     }
@@ -937,7 +940,7 @@ struct Scope {
     /// Changed non-production files skipped cleanly during diff scoping.
     skipped: Vec<SkippedFile>,
     /// Working bytes, decoded once per owner file and shared by both validation stages.
-    sources: BTreeMap<PathBuf, String>,
+    sources: BTreeMap<SourcePath, String>,
 }
 
 /// Decode the selected Rust source and confirm its nominal bindings against the working file.
@@ -979,17 +982,18 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope, Dr
     let mut by_identity = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for target in targets {
-        let relative = target.source().file().strip_prefix(root)?.to_owned();
-        let functions = selection::all_functions_in_source(root, &relative, &target, &|path| {
-            checkout
-                .working_file(path)
-                .map_err(SelectionError::source_read)
-        })?;
+        let relative = SourcePath::try_from_path(target.source().file().strip_prefix(root)?)?;
+        let functions =
+            selection::all_functions_in_source(root, relative.as_path(), &target, &|path| {
+                checkout
+                    .working_file(path)
+                    .map_err(SelectionError::source_read)
+            })?;
         if functions.is_empty() {
             continue;
         }
         if let Entry::Vacant(entry) = sources.entry(relative.clone()) {
-            let bytes = checkout.working_file(&relative)?.ok_or_else(|| {
+            let bytes = checkout.working_file(relative.as_path())?.ok_or_else(|| {
                 DriverError::MissingWorkingSource {
                     path: relative.clone(),
                 }
@@ -1015,7 +1019,7 @@ fn named_scope(
     selectors: &FunctionSelectors<'_>,
 ) -> Result<Scope, DriverError> {
     let mut by_identity: BTreeMap<OwnerKey, Owner> = BTreeMap::new();
-    let mut sources: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut sources: BTreeMap<SourcePath, String> = BTreeMap::new();
     let mut targets_by_file: BTreeMap<PathBuf, Target> = BTreeMap::new();
     for selector in selectors.iter() {
         let requested = selector.file();
@@ -1030,6 +1034,7 @@ fn named_scope(
             .unwrap_or(requested_file)
             .components()
             .collect::<PathBuf>();
+        let mut pending_source = None;
         let target = match targets_by_file.entry(normalized.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -1051,7 +1056,7 @@ fn named_scope(
                         path: file.to_path_buf(),
                     }
                 })?;
-                let _inserted = sources.insert(normalized.clone(), String::from_utf8(bytes)?);
+                pending_source = Some(String::from_utf8(bytes)?);
                 entry.insert(target)
             }
         };
@@ -1066,6 +1071,9 @@ fn named_scope(
                     .map_err(SelectionError::source_read)
             },
         )?;
+        if let Some(text) = pending_source {
+            let _inserted = sources.insert(function.file.clone(), text);
+        }
         let key = OwnerKey {
             target: target.key(),
             file: function.file.clone(),
@@ -1286,7 +1294,7 @@ struct PendingDeclaration<'source> {
 /// Qualify changed declarations bottom-up so new multi-hop module routers reach selected owners.
 fn qualify_declarations(
     unresolved: Vec<PendingDeclaration<'_>>,
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &BTreeMap<SourcePath, String>,
     declarations: &mut Vec<PathBuf>,
 ) -> Result<(), DriverError> {
     let selected: Vec<_> = sources
@@ -1295,7 +1303,7 @@ fn qualify_declarations(
         .collect();
     let unresolved_paths: Vec<PathBuf> =
         unresolved.iter().map(|entry| entry.path.clone()).collect();
-    let mut routed: Vec<&Path> = sources.keys().map(PathBuf::as_path).collect();
+    let mut routed: Vec<&Path> = sources.keys().map(SourcePath::as_path).collect();
     let passes = unresolved.len();
     let mut pending = unresolved;
     let mut last_errors = Vec::new();
@@ -1383,7 +1391,7 @@ fn qualify_manifests(
         let in_package: Vec<_> = owners
             .iter()
             .filter(|owner| Some(owner.target.package.as_inner().as_str()) == package)
-            .filter_map(|owner| owner.function.file.strip_prefix(parent).ok())
+            .filter_map(|owner| owner.function.file.as_path().strip_prefix(parent).ok())
             .collect();
         foundation::classify_manifest(
             source(&change.path, change.before.as_deref())?,
@@ -1396,18 +1404,41 @@ fn qualify_manifests(
 }
 
 /// One Cargo target and source-level identity from the working checkout.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
-    reason = "preserve (target, file, identity) Ord order for deterministic JSON scope reports"
+    reason = "preserve (target, file, identity) field order for deterministic JSON scope reports"
 )]
 struct OwnerKey {
     /// Owning Cargo target identity `(package, kind, name)`.
     target: TargetKey,
     /// Workspace-relative source file.
-    file: PathBuf,
+    file: SourcePath,
     /// Source-level qualified function identity.
     identity: FunctionIdentity,
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "standard Ord default methods delegate directly to cmp"
+)]
+impl Ord for OwnerKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.target
+            .cmp(&other.target)
+            .then_with(|| self.file.as_path().cmp(other.file.as_path()))
+            .then_with(|| self.identity.cmp(&other.identity))
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "standard PartialOrd default methods delegate directly to partial_cmp"
+)]
+impl PartialOrd for OwnerKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Bind test-only and production edits to the same working declaration.
@@ -1566,15 +1597,11 @@ fn challenges(
         } else {
             MutationCampaign::Rust
         };
-        let expected = (&owner.target.package, function.file.as_path(), campaign);
+        let expected = (&owner.target.package, &function.file, campaign);
         let mut found = false;
         let collisions = shorthand_table.get(&owner.target.key());
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
-            (
-                &candidate.package,
-                candidate.file.as_path(),
-                candidate.campaign,
-            ) == expected
+            (&candidate.package, &candidate.file, candidate.campaign) == expected
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
@@ -1627,7 +1654,7 @@ fn policy_owner(
     let edit_span = EditSpan::new(candidate.start, candidate.end).ok_or_else(|| {
         SelectionError::InvalidEditSpan {
             end: candidate.end,
-            path: candidate.file.as_path().to_path_buf(),
+            path: candidate.file.clone(),
             start: candidate.start,
         }
     })?;
@@ -1792,7 +1819,7 @@ fn byte_offset_location(source: &str, offset: usize) -> Option<(usize, usize)> {
 fn format_mutant_row(
     item: &Planned,
     observation: &Observation,
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &BTreeMap<SourcePath, String>,
 ) -> Value {
     let (outcome, suites) = observation.evidence.report_labels();
     let candidate = &item.challenge.candidate;
@@ -1808,7 +1835,7 @@ fn format_mutant_row(
         "detail": observation.detail,
     });
     if let Some((line, column)) = sources
-        .get(candidate.file.as_path())
+        .get(&candidate.file)
         .and_then(|text| byte_offset_location(text, candidate.start))
     {
         row["line"] = json!(line);
@@ -1825,7 +1852,7 @@ fn format_mutant_row(
 fn results(
     pending: BTreeMap<MutantId, Planned>,
     observations: Vec<Observation>,
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &BTreeMap<SourcePath, String>,
     completion: Result<(), ExecutionError>,
     report: &mut Value,
 ) -> Result<(), DriverError> {
@@ -1996,7 +2023,7 @@ fn target_collisions_for_keys(
     checkout: &Checkout,
     project: &Value,
     target_keys: &BTreeSet<TargetKey>,
-    selected_files: &BTreeSet<PathBuf>,
+    selected_files: &BTreeSet<SourcePath>,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
     if target_keys.is_empty() {
         return Ok(selection::ExternalShorthandTable::new());
@@ -2034,7 +2061,7 @@ fn external_shorthand_collisions(
         .iter()
         .map(|owner| owner.target.key())
         .collect();
-    let selected_files: BTreeSet<PathBuf> = scope
+    let selected_files: BTreeSet<SourcePath> = scope
         .owners
         .iter()
         .map(|owner| owner.function.file.clone())
@@ -2138,9 +2165,9 @@ fn run_mutations(
     let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
     let mut sources = scope.sources.clone();
     for item in &selected {
-        let file = item.candidate.file.as_path();
-        if let Entry::Vacant(entry) = sources.entry(file.to_owned())
-            && let Some(bytes) = checkout.working_file(file)?
+        let file = &item.candidate.file;
+        if let Entry::Vacant(entry) = sources.entry(file.clone())
+            && let Some(bytes) = checkout.working_file(file.as_path())?
             && let Ok(text) = String::from_utf8(bytes)
         {
             let _inserted = entry.insert(text);
@@ -2284,14 +2311,13 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
 fn load_owner_sources(
     owners: &[Owner],
     working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, CheckoutError>,
-) -> Result<BTreeMap<PathBuf, String>, DriverError> {
+) -> Result<BTreeMap<SourcePath, String>, DriverError> {
     let mut sources = BTreeMap::new();
     for owner in owners {
-        let file = owner.function.file.as_path();
-        if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
-            let bytes = working(file)?.ok_or_else(|| DriverError::MissingWorkingSource {
-                path: file.to_path_buf(),
-            })?;
+        let file = &owner.function.file;
+        if let Entry::Vacant(entry) = sources.entry(file.clone()) {
+            let bytes = working(file.as_path())?
+                .ok_or_else(|| DriverError::MissingWorkingSource { path: file.clone() })?;
             let _source = entry.insert(String::from_utf8(bytes)?);
         }
     }
@@ -2863,8 +2889,7 @@ mod tests {
         fn orders_bin_targets_ahead_of_lib_targets_regardless_of_file_path() {
             use super::super::OwnerKey;
             use crate::selection::FunctionIdentity;
-            use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
-            use std::path::PathBuf;
+            use crate::workspace::{PackageName, SourcePath, TargetKey, TargetKind, TargetName};
 
             let pkg = PackageName::try_new(String::from("demo")).expect("pkg");
             let bin_key = OwnerKey {
@@ -2873,7 +2898,7 @@ mod tests {
                     TargetKind::Bin,
                     TargetName::try_new(String::from("demo")).expect("bin"),
                 ),
-                file: PathBuf::from("src/main.rs"),
+                file: SourcePath::try_new(String::from("src/main.rs")).expect("main"),
                 identity: FunctionIdentity::try_new(String::from("run")).expect("id"),
             };
             let lib_key = OwnerKey {
@@ -2882,7 +2907,7 @@ mod tests {
                     TargetKind::Lib,
                     TargetName::try_new(String::from("demo")).expect("lib"),
                 ),
-                file: PathBuf::from("src/lib.rs"),
+                file: SourcePath::try_new(String::from("src/lib.rs")).expect("lib"),
                 identity: FunctionIdentity::try_new(String::from("alpha")).expect("id"),
             };
             assert!(bin_key < lib_key);
@@ -3523,6 +3548,7 @@ mod tests {
         fn rejects_conflicting_duplicate_function_in_add_owner() -> TestResult {
             use super::super::{BTreeMap, DriverError, add_owner};
             use crate::selection::{changed_functions, source_targets_at};
+            use crate::workspace::SourcePath;
 
             let before = "pub fn alpha() -> u8 { 1 }\n";
             let after_a = "pub fn alpha() -> u8 { 2 }\n";
@@ -3539,13 +3565,12 @@ mod tests {
             let Some(target) = targets.first() else {
                 return Err("expected single target".into());
             };
-            let first_sel =
-                changed_functions(Path::new("src/lib.rs"), &[], before, after_a, after_a)?;
+            let lib_path = SourcePath::try_new(String::from("src/lib.rs"))?;
+            let first_sel = changed_functions(&lib_path, &[], before, after_a, after_a)?;
             let Some(first) = first_sel.functions.into_iter().next() else {
                 return Err("expected selected owner".into());
             };
-            let second_sel =
-                changed_functions(Path::new("src/lib.rs"), &[], before, after_b, after_b)?;
+            let second_sel = changed_functions(&lib_path, &[], before, after_b, after_b)?;
             let Some(conflicting) = second_sel.functions.into_iter().next() else {
                 return Err("expected conflicting owner".into());
             };
@@ -3628,7 +3653,7 @@ mod tests {
             );
 
             ensure_ok(
-                matches!(&result, Err(DriverError::MissingWorkingSource { path }) if path.as_os_str() == "src/lib.rs"),
+                matches!(&result, Err(DriverError::MissingWorkingSource { path }) if path.as_inner() == "src/lib.rs"),
                 format!("expected MissingWorkingSource, got {}", result.is_ok()),
             )
         }
@@ -3672,6 +3697,7 @@ mod tests {
         #[test]
         fn loads_working_owner_source_when_root_is_non_canonical() -> TestResult {
             use super::super::{Checkout, scope};
+            use crate::workspace::SourcePath;
 
             let after = "pub fn alpha() -> u8 { 2 }\n";
             let (_temp, root) = arrange_git_repo(
@@ -3686,12 +3712,9 @@ mod tests {
 
             let scoped = scope(&non_canonical, &comparison, &project)?;
 
+            let lib_path = SourcePath::try_new(String::from("src/lib.rs"))?;
             ensure_ok(
-                scoped
-                    .sources
-                    .get(Path::new("src/lib.rs"))
-                    .map(String::as_str)
-                    == Some(after),
+                scoped.sources.get(&lib_path).map(String::as_str) == Some(after),
                 format!("expected working source bytes, got {:?}", scoped.sources),
             )
         }
@@ -4989,6 +5012,100 @@ mod tests {
             }
         }
     }
+
+    mod owner_key {
+        mod ord {
+            mod cmp {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "fixed valid identifiers construct OwnerKey fixtures"
+                )]
+                use super::super::super::super::OwnerKey;
+                use crate::selection::FunctionIdentity;
+                use crate::workspace::{
+                    PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+                };
+                use core::cmp::Ordering;
+
+                fn owner_key(pkg: &str, file: &str, identity: &str) -> OwnerKey {
+                    OwnerKey {
+                        target: TargetKey::new(
+                            PackageName::try_new(pkg.to_owned()).expect("package"),
+                            TargetKind::Lib,
+                            TargetName::try_new(pkg.to_owned()).expect("target"),
+                        ),
+                        file: SourcePath::try_new(file.to_owned()).expect("source path"),
+                        identity: FunctionIdentity::try_new(identity.to_owned())
+                            .expect("function identity"),
+                    }
+                }
+
+                #[test]
+                fn orders_by_target_key_before_file_and_identity() {
+                    let first = owner_key("alpha", "src/z.rs", "z_fn");
+                    let second = owner_key("beta", "src/a.rs", "a_fn");
+
+                    assert_eq!(first.cmp(&second), Ordering::Less);
+                }
+
+                #[test]
+                fn orders_file_component_wise_when_identity_reverses() {
+                    let nested = owner_key("sample", "src/foo/bar.rs", "z_fn");
+                    let sibling = owner_key("sample", "src/foo.rs", "a_fn");
+
+                    assert_eq!(nested.cmp(&sibling), Ordering::Less);
+                }
+
+                #[test]
+                fn breaks_equal_target_and_file_ties_by_identity() {
+                    let first = owner_key("sample", "src/lib.rs", "a_fn");
+                    let second = owner_key("sample", "src/lib.rs", "z_fn");
+
+                    assert_eq!(first.cmp(&second), Ordering::Less);
+                }
+            }
+        }
+
+        mod partial_ord {
+            mod partial_cmp {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "fixed valid identifiers construct OwnerKey fixtures"
+                )]
+                use super::super::super::super::OwnerKey;
+                use crate::selection::FunctionIdentity;
+                use crate::workspace::{
+                    PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+                };
+                use core::cmp::Ordering;
+
+                #[test]
+                fn agrees_with_total_ord_for_nested_and_sibling_paths() {
+                    let target = TargetKey::new(
+                        PackageName::try_new(String::from("sample")).expect("package"),
+                        TargetKind::Lib,
+                        TargetName::try_new(String::from("sample")).expect("target"),
+                    );
+                    let nested = OwnerKey {
+                        target: target.clone(),
+                        file: SourcePath::try_new(String::from("src/foo/bar.rs"))
+                            .expect("nested path"),
+                        identity: FunctionIdentity::try_new(String::from("z_fn"))
+                            .expect("nested identity"),
+                    };
+                    let sibling = OwnerKey {
+                        target,
+                        file: SourcePath::try_new(String::from("src/foo.rs"))
+                            .expect("sibling path"),
+                        identity: FunctionIdentity::try_new(String::from("a_fn"))
+                            .expect("sibling identity"),
+                    };
+
+                    assert_eq!(nested.partial_cmp(&sibling), Some(Ordering::Less));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5917,6 +6034,7 @@ mod proptests {
                 };
                 use super::super::{BTreeMap, DriverError, add_owner};
                 use crate::selection::{changed_functions, source_targets_at};
+                use crate::workspace::SourcePath;
                 use std::path::Path;
 
                 let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
@@ -5936,14 +6054,16 @@ mod proptests {
                 let Some(target) = targets.first() else {
                     return Err(TestCaseError::fail("expected single target"));
                 };
+                let lib_path = SourcePath::try_new(String::from("src/lib.rs"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let first_sel =
-                    changed_functions(Path::new("src/lib.rs"), &[], &before, &after_a, &after_a)
+                    changed_functions(&lib_path, &[], &before, &after_a, &after_a)
                         .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let Some(first) = first_sel.functions.into_iter().next() else {
                     return Err(TestCaseError::fail("expected selected owner"));
                 };
                 let second_sel =
-                    changed_functions(Path::new("src/lib.rs"), &[], &before, &after_b, &after_b)
+                    changed_functions(&lib_path, &[], &before, &after_b, &after_b)
                         .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let Some(conflicting) = second_sel.functions.into_iter().next() else {
                     return Err(TestCaseError::fail("expected conflicting owner"));
@@ -6050,7 +6170,7 @@ mod proptests {
 
                 let matched = matches!(
                     &result,
-                    Err(DriverError::MissingWorkingSource { path }) if path.as_os_str() == "src/lib.rs"
+                    Err(DriverError::MissingWorkingSource { path }) if path.as_inner() == "src/lib.rs"
                 );
                 prop_assert!(matched, "expected MissingWorkingSource");
             }
@@ -6106,7 +6226,7 @@ mod proptests {
                     DEFAULT_MANIFEST, arrange_git_repo, default_project,
                 };
                 use super::super::{Checkout, scope};
-                use std::path::Path;
+                use crate::workspace::SourcePath;
 
                 let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
@@ -6126,8 +6246,10 @@ mod proptests {
                 let scoped = scope(&non_canonical, &comparison, &default_project(&root))
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
 
+                let lib_path = SourcePath::try_new(String::from("src/lib.rs"))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 prop_assert_eq!(
-                    scoped.sources.get(Path::new("src/lib.rs")).map(String::as_str),
+                    scoped.sources.get(&lib_path).map(String::as_str),
                     Some(after.as_str())
                 );
             }
@@ -7305,6 +7427,149 @@ mod proptests {
                                 )
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    mod owner_key {
+        mod ord {
+            mod cmp {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "generated identifiers satisfy PackageName, TargetName, SourcePath, and FunctionIdentity bounds"
+                )]
+                use super::super::super::super::OwnerKey;
+                use crate::selection::FunctionIdentity;
+                use crate::workspace::{
+                    PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+                };
+                use core::cmp::Ordering;
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/driver.txt"))), ..ProptestConfig::default() })]
+                    #[test]
+                    fn orders_by_target_then_component_path_then_identity(
+                        pkg_a in "a_[a-z]{1,4}",
+                        pkg_b in "b_[a-z]{1,4}",
+                        stem in "[a-z]{1,5}",
+                        child in "[a-z]{1,5}",
+                        id_low in "a_[a-z]{1,5}",
+                        id_high in "z_[a-z]{1,5}",
+                    ) {
+                        let target_a = TargetKey::new(
+                            PackageName::try_new(pkg_a.clone()).expect("pkg_a"),
+                            TargetKind::Lib,
+                            TargetName::try_new(pkg_a).expect("tgt_a"),
+                        );
+                        let target_b = TargetKey::new(
+                            PackageName::try_new(pkg_b.clone()).expect("pkg_b"),
+                            TargetKind::Lib,
+                            TargetName::try_new(pkg_b).expect("tgt_b"),
+                        );
+                        let nested_path = SourcePath::try_new(format!("src/{stem}/{child}.rs"))
+                            .expect("nested path");
+                        let sibling_path =
+                            SourcePath::try_new(format!("src/{stem}.rs")).expect("sibling path");
+                        let low_id = FunctionIdentity::try_new(id_low).expect("low id");
+                        let high_id = FunctionIdentity::try_new(id_high).expect("high id");
+
+                        let target_first = OwnerKey {
+                            target: target_a.clone(),
+                            file: sibling_path.clone(),
+                            identity: high_id.clone(),
+                        };
+                        let target_second = OwnerKey {
+                            target: target_b,
+                            file: nested_path.clone(),
+                            identity: low_id.clone(),
+                        };
+                        prop_assert_eq!(target_first.cmp(&target_second), Ordering::Less);
+
+                        let nested = OwnerKey {
+                            target: target_a.clone(),
+                            file: nested_path,
+                            identity: high_id.clone(),
+                        };
+                        let sibling = OwnerKey {
+                            target: target_a.clone(),
+                            file: sibling_path.clone(),
+                            identity: low_id.clone(),
+                        };
+                        prop_assert_eq!(nested.cmp(&sibling), Ordering::Less);
+
+                        let tie_low = OwnerKey {
+                            target: target_a.clone(),
+                            file: sibling_path.clone(),
+                            identity: low_id,
+                        };
+                        let tie_high = OwnerKey {
+                            target: target_a,
+                            file: sibling_path,
+                            identity: high_id,
+                        };
+                        prop_assert_eq!(tie_low.cmp(&tie_high), Ordering::Less);
+                    }
+                }
+            }
+        }
+
+        mod partial_ord {
+            mod partial_cmp {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "generated identifiers satisfy PackageName, TargetName, SourcePath, and FunctionIdentity bounds"
+                )]
+                use super::super::super::super::OwnerKey;
+                use crate::selection::FunctionIdentity;
+                use crate::workspace::{
+                    PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+                };
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/driver.txt"))), ..ProptestConfig::default() })]
+                    #[test]
+                    fn always_matches_some_total_cmp(
+                        pkg_a in "[a-z]{2,5}",
+                        pkg_b in "[a-z]{2,5}",
+                        path_a in prop_oneof![
+                            Just(String::from("src/foo/bar.rs")),
+                            Just(String::from("src/foo.rs")),
+                            Just(String::from("src/lib.rs")),
+                        ],
+                        path_b in prop_oneof![
+                            Just(String::from("src/foo/bar.rs")),
+                            Just(String::from("src/foo.rs")),
+                            Just(String::from("src/lib.rs")),
+                        ],
+                        id_a in "[a-z]{2,5}",
+                        id_b in "[a-z]{2,5}",
+                    ) {
+                        let left = OwnerKey {
+                            target: TargetKey::new(
+                                PackageName::try_new(pkg_a.clone()).expect("pkg_a"),
+                                TargetKind::Lib,
+                                TargetName::try_new(pkg_a).expect("tgt_a"),
+                            ),
+                            file: SourcePath::try_new(path_a).expect("path_a"),
+                            identity: FunctionIdentity::try_new(id_a).expect("id_a"),
+                        };
+                        let right = OwnerKey {
+                            target: TargetKey::new(
+                                PackageName::try_new(pkg_b.clone()).expect("pkg_b"),
+                                TargetKind::Lib,
+                                TargetName::try_new(pkg_b).expect("tgt_b"),
+                            ),
+                            file: SourcePath::try_new(path_b).expect("path_b"),
+                            identity: FunctionIdentity::try_new(id_b).expect("id_b"),
+                        };
+
+                        prop_assert_eq!(left.partial_cmp(&right), Some(left.cmp(&right)));
                     }
                 }
             }
