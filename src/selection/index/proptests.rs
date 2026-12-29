@@ -210,3 +210,43 @@ mod suite_key {
         }
     }
 }
+
+mod excluded {
+    use super::super::excluded;
+    use crate::{parser::parse_file, selection::test_support::cases};
+    use proptest::prop_assert;
+    use verus_syn::Item;
+
+    proptest::proptest! {
+        #![proptest_config(cases())]
+
+        #[test]
+        fn keeps_active_generated_modules(name in "active_[a-z]{1,6}") {
+            let source = format!("mod {name} {{}}");
+            let is_excluded = parse_file(&source)
+                .ok()
+                .and_then(|parsed| parsed.items.into_iter().next())
+                .is_some_and(|item| matches!(item, Item::Mod(module) if excluded(&module.attrs)));
+            prop_assert!(!is_excluded);
+        }
+
+        #[test]
+        fn excludes_generated_test_feature_and_host_gated_modules(
+            name in "gated_[a-z]{1,6}",
+            feature in "feat_[a-z]{1,6}",
+        ) {
+            let sources = [
+                format!("#[cfg(test)] mod {name} {{}}"),
+                format!("#[cfg(not(feature = \"{feature}\"))] mod {name} {{}}"),
+                format!("#[cfg(target_os = \"none\")] mod {name} {{}}"),
+            ];
+            for source in sources {
+                let is_excluded = parse_file(&source)
+                    .ok()
+                    .and_then(|parsed| parsed.items.into_iter().next())
+                    .is_some_and(|item| matches!(item, Item::Mod(module) if excluded(&module.attrs)));
+                prop_assert!(is_excluded, "expected {source} to be excluded");
+            }
+        }
+    }
+}

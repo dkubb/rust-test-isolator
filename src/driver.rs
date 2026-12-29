@@ -30,7 +30,7 @@ use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCampaign};
 use crate::nominal::NominalError;
-use crate::selection::{self, Function, FunctionIdentity, SelectionError, Target};
+use crate::selection::{self, Function, FunctionIdentity, SelectionError, SuiteKey, Target};
 use crate::workspace::{
     ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, WorkspaceError,
     all_production_targets_at,
@@ -1056,14 +1056,14 @@ fn scope_with(
         )?;
         if result.declarations_changed || result.functions.is_empty() {
             let verified = verifies_functions(project, &target, path, &result.functions)?;
-            let (old, new) = if result.functions.is_empty() {
-                (before.map(str::to_owned), after.map(str::to_owned))
-            } else {
-                (
-                    before.map(|_| result.declarations_before),
-                    after.map(|_| result.declarations_after),
-                )
-            };
+            // Strip only specifically admitted deleted orphan suites when zero
+            // production owners are selected; preserve production item order,
+            // excluded modules, surviving suites, and location-sensitive macros.
+            // Raw baseline and postimage remain paired whenever stripping is
+            // inapplicable or declined so foundation qualification fails closed.
+            // Both inline modules and external test files share the same exact
+            // suite-key matching so surviving sibling edits still fail closed.
+            let (old, new) = declaration_inputs(before, after, &result, &target);
             unresolved.push(PendingDeclaration {
                 verified,
                 path,
@@ -2131,6 +2131,266 @@ fn tag_declarations(
         .collect()
 }
 
+/// Report whether a token stream invokes `line!` or `column!`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "only group and line/column macro tokens affect source-position sensitivity"
+)]
+fn contains_line_or_column_macro(stream: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::{Spacing, TokenTree};
+    use verus_syn::ext::IdentExt as _;
+
+    let mut tokens = stream.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Group(group) => {
+                if contains_line_or_column_macro(group.stream()) {
+                    return true;
+                }
+            }
+            TokenTree::Ident(ident)
+                if matches!(ident.unraw().to_string().as_str(), "line" | "column")
+                    && tokens
+                        .next_if(|next| {
+                            matches!(
+                                next,
+                                TokenTree::Punct(mark)
+                                    if mark.as_char() == '!' && mark.spacing() == Spacing::Alone
+                            )
+                        })
+                        .is_some()
+                    && matches!(tokens.peek(), Some(TokenTree::Group(_))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collect active inline `#[cfg(test)]` suite container keys (with empty owner) present in `items`.
+#[expect(
+    clippy::pattern_type_mismatch,
+    clippy::wildcard_enum_match_arm,
+    reason = "inspect active module and Verus wrapper items while ignoring excluded modules"
+)]
+fn collect_test_containers(
+    items: &[verus_syn::Item],
+    module: &[String],
+    out: &mut BTreeSet<SuiteKey>,
+) {
+    use crate::foundation::is_verus_wrapper;
+    use crate::workspace::graph::is_test_module;
+    use verus_syn::Item;
+    use verus_syn::ext::IdentExt as _;
+
+    for item in items {
+        match item {
+            Item::Mod(mod_item) if is_test_module(mod_item) => {
+                if mod_item.content.is_some() {
+                    let _inserted = out.insert(SuiteKey::new(
+                        module.to_vec(),
+                        mod_item.ident.unraw().to_string(),
+                        Vec::new(),
+                    ));
+                }
+            }
+            Item::Mod(mod_item) if !selection::is_excluded_item(&mod_item.attrs) => {
+                if let Some((_, contents)) = &mod_item.content {
+                    let mut nested = module.to_vec();
+                    nested.push(mod_item.ident.unraw().to_string());
+                    collect_test_containers(contents, &nested, out);
+                }
+            }
+            Item::Macro(mac) if is_verus_wrapper(mac) => {
+                if let Ok(inner) = verus_syn::parse2::<verus_syn::File>(mac.mac.tokens.clone()) {
+                    collect_test_containers(&inner.items, module, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strip only specifically admitted deleted orphan submodules from one test container's items.
+fn strip_suite_children(
+    items: Vec<verus_syn::Item>,
+    module: &[String],
+    class: &str,
+    owner: &[String],
+    deleted: &BTreeSet<SuiteKey>,
+) -> (Vec<verus_syn::Item>, bool) {
+    use core::mem;
+    use verus_syn::Item;
+    use verus_syn::ext::IdentExt as _;
+
+    let mut kept = Vec::with_capacity(items.len());
+    let mut removed_any = false;
+    for item in items {
+        if let Item::Mod(mut sub) = item {
+            if let Some(&mut (_, ref mut contents)) = sub.content.as_mut() {
+                let mut child_owner = owner.to_vec();
+                child_owner.push(sub.ident.unraw().to_string());
+                if deleted.contains(&SuiteKey::new(
+                    module.to_vec(),
+                    class.to_owned(),
+                    child_owner.clone(),
+                )) {
+                    removed_any = true;
+                    continue;
+                }
+                let (kept_sub, sub_removed) =
+                    strip_suite_children(mem::take(contents), module, class, &child_owner, deleted);
+                if sub_removed && kept_sub.is_empty() {
+                    removed_any = true;
+                    continue;
+                }
+                *contents = kept_sub;
+            }
+            kept.push(Item::Mod(sub));
+        } else {
+            kept.push(item);
+        }
+    }
+    (kept, removed_any)
+}
+
+/// Strip only admitted deleted orphan suites from active production items, preserving order and excluded modules.
+#[expect(
+    clippy::pattern_type_mismatch,
+    clippy::wildcard_enum_match_arm,
+    reason = "mutate active AST items in place while leaving excluded modules and non-Verus macros untouched"
+)]
+fn strip_production_items(
+    items: Vec<verus_syn::Item>,
+    module: &[String],
+    deleted: &BTreeSet<SuiteKey>,
+    retained_containers: &BTreeSet<SuiteKey>,
+) -> Vec<verus_syn::Item> {
+    use crate::foundation::is_verus_wrapper;
+    use crate::workspace::graph::is_test_module;
+    use core::mem;
+    use quote::ToTokens as _;
+    use verus_syn::Item;
+    use verus_syn::ext::IdentExt as _;
+
+    let mut kept = Vec::with_capacity(items.len());
+    for mut item in items {
+        match &mut item {
+            Item::Mod(mod_item) if is_test_module(mod_item) => {
+                let class = mod_item.ident.unraw().to_string();
+                if let Some((_, contents)) = &mut mod_item.content {
+                    let container = SuiteKey::new(module.to_vec(), class.clone(), Vec::new());
+                    if deleted.contains(&container) {
+                        continue;
+                    }
+                    let (kept_sub, _) =
+                        strip_suite_children(mem::take(contents), module, &class, &[], deleted);
+                    if kept_sub.is_empty() && !retained_containers.contains(&container) {
+                        continue;
+                    }
+                    *contents = kept_sub;
+                }
+            }
+            Item::Mod(mod_item) if !selection::is_excluded_item(&mod_item.attrs) => {
+                if let Some((_, contents)) = &mut mod_item.content {
+                    let mut nested = module.to_vec();
+                    nested.push(mod_item.ident.unraw().to_string());
+                    *contents = strip_production_items(
+                        mem::take(contents),
+                        &nested,
+                        deleted,
+                        retained_containers,
+                    );
+                }
+            }
+            Item::Macro(mac) if is_verus_wrapper(mac) => {
+                if let Ok(mut inner) = verus_syn::parse2::<verus_syn::File>(mac.mac.tokens.clone())
+                {
+                    inner.items =
+                        strip_production_items(inner.items, module, deleted, retained_containers);
+                    mac.mac.tokens = inner.to_token_stream();
+                }
+            }
+            _ => {}
+        }
+        kept.push(item);
+    }
+    kept
+}
+
+/// Strip specifically admitted deleted orphan suites from `before`, declining if `line!`/`column!` appear.
+fn strip_admitted_orphans(
+    before: &str,
+    after: &str,
+    target: &Target,
+    deleted: &BTreeSet<SuiteKey>,
+) -> Option<String> {
+    use crate::parser::parse_file;
+    use quote::ToTokens as _;
+
+    let mut before_file = parse_file(before).ok()?;
+    let after_file = parse_file(after).ok()?;
+    let source_module = target.source().module();
+    if let Some(owner) = target.owner() {
+        let mut module = owner.module().to_vec();
+        let mut segments = source_module.iter().skip(module.len());
+        let class = segments.find(|segment| {
+            if matches!(segment.as_str(), "tests" | "proptests") {
+                true
+            } else {
+                module.push((*segment).clone());
+                false
+            }
+        })?;
+        let owner_prefix: Vec<String> = segments.cloned().collect();
+        let (kept, _) =
+            strip_suite_children(before_file.items, &module, class, &owner_prefix, deleted);
+        before_file.items = kept;
+    } else {
+        let mut retained_containers = BTreeSet::new();
+        collect_test_containers(&after_file.items, source_module, &mut retained_containers);
+        before_file.items = strip_production_items(
+            before_file.items,
+            source_module,
+            deleted,
+            &retained_containers,
+        );
+    }
+    let tokens = before_file.to_token_stream();
+    if contains_line_or_column_macro(tokens.clone()) {
+        return None;
+    }
+    Some(before_file.shebang.as_ref().map_or_else(
+        || tokens.to_string(),
+        |shebang| format!("{shebang}\n{tokens}"),
+    ))
+}
+
+/// Select the declaration comparison pair for a changed Rust source file.
+fn declaration_inputs(
+    before: Option<&str>,
+    after: Option<&str>,
+    result: &selection::Selection,
+    target: &Target,
+) -> (Option<String>, Option<String>) {
+    if !result.functions.is_empty() {
+        (
+            before.map(|_| result.declarations_before.clone()),
+            after.map(|_| result.declarations_after.clone()),
+        )
+    } else if !result.deleted_orphaned_suites.is_empty()
+        && let Some(stripped) = before.zip(after).and_then(|(old, new)| {
+            strip_admitted_orphans(old, new, target, &result.deleted_orphaned_suites)
+        })
+    {
+        (Some(stripped), after.map(str::to_owned))
+    } else {
+        (before.map(str::to_owned), after.map(str::to_owned))
+    }
+}
+
 #[cfg(test)]
 mod test_support;
 
@@ -3125,6 +3385,1133 @@ mod tests {
                     path: PathBuf::from("src/tests.rs"),
                 }),
                 format!("unexpected tagged declarations: {:?}", scoped.declarations),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_inline_orphan_while_owner_suites_remain() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { let line = 1; line }\npub fn column() -> u8 { 1 }\n#[cfg(test)] mod proptests { mod alpha { #[test] fn prop() {} } }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } mod orphan { struct Fixture; #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { let line = 1; line }\npub fn column() -> u8 { 1 }\n#[cfg(test)] mod proptests { mod alpha { #[test] fn prop() {} } }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed"
+                    && report["scope"] == json!([])
+                    && report["foundation_checks"] == json!(["cargo check"]),
+                format!("expected passed foundation-only report, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_entire_inline_orphaned_test_module() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { struct Fixture; #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed"
+                    && report["scope"] == json!([])
+                    && report["foundation_checks"] == json!(["cargo check"]),
+                format!("expected passed foundation-only report, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_sole_inline_orphan_leaving_empty_test_container() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed"
+                    && report["scope"] == json!([])
+                    && report["foundation_checks"] == json!(["cargo check"]),
+                format!("expected passed report leaving empty mod tests, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_nested_inline_orphan_container() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } mod orphan { mod child { #[test] fn stale() {} } } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed" && report["scope"] == json!([]),
+                format!("expected passed report on nested orphan delete, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_root_direct_orphan_test_module_without_public_owners() -> TestResult {
+            use super::super::run;
+
+            let before =
+                b"fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn stale() {} }\n";
+            let after = b"fn helper() -> u8 { 1 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed" && report["scope"] == json!([]),
+                format!("expected passed report on root direct orphan delete, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_inline_orphan_across_shebang_nested_and_verus_modules() -> TestResult {
+            use super::super::run;
+
+            let before = b"#!/usr/bin/env rust\nmod ext;\nmod inner { pub fn beta() -> u8 { 1 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } mod orphan { #[test] fn stale() {} } } }\n::vstd::prelude::verus! { pub fn verified() -> u8 { 2 } #[cfg(test)] mod tests { mod verified { #[test] fn ok() {} } mod orphan { #[test] fn stale() {} } } }\n";
+            let after = b"#!/usr/bin/env rust\nmod ext;\nmod inner { pub fn beta() -> u8 { 1 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } } }\n::vstd::prelude::verus! { pub fn verified() -> u8 { 2 } #[cfg(test)] mod tests { mod verified { #[test] fn ok() {} } } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[
+                    ("src/lib.rs", before),
+                    ("src/ext.rs", b"pub fn ext_fn() {}\n"),
+                ],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed" && report["scope"] == json!([]),
+                format!("expected passed report across nested/verus modules, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_orphan_with_fixture_struct_from_external_test_file() -> TestResult {
+            use super::super::run;
+
+            let lib = b"pub mod inner;\n";
+            let inner = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before_tests = b"mod alpha { #[test] fn ok() {} }\nmod orphan { struct Fixture; #[test] fn stale() {} }\n";
+            let after_tests = b"mod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[
+                    ("src/lib.rs", lib),
+                    ("src/inner.rs", inner),
+                    ("src/inner/tests.rs", before_tests),
+                ],
+                &[("src/inner/tests.rs", after_tests)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed"
+                    && report["scope"] == json!([])
+                    && report["foundation_checks"] == json!(["cargo check"]),
+                format!("expected passed external orphan delete report, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn allows_deleting_sole_orphan_from_external_test_file_leaving_empty_file() -> TestResult {
+            use super::super::run;
+
+            let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before_tests = b"mod orphan { struct Fixture; #[test] fn stale() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before_tests)],
+                &[("src/tests.rs", b"")],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "passed"
+                    && report["scope"] == json!([])
+                    && report["foundation_checks"] == json!(["cargo check"]),
+                format!("expected passed report emptying external tests.rs, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_emptying_direct_orphan_in_external_test_file_without_public_owners() -> TestResult
+        {
+            use super::super::run;
+
+            let lib = b"fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before_tests = b"#[test] fn stale() {}\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before_tests)],
+                &[("src/tests.rs", b"")],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("has no public owner")),
+                format!("expected retained direct external orphan rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_deleting_orphan_above_line_macro_const() -> TestResult {
+            use super::super::run;
+
+            let before = b"#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\npub const LIMIT: u32 = line!();\npub fn alpha() -> u32 { LIMIT }\n";
+            let after = b"pub const LIMIT: u32 = line!();\npub fn alpha() -> u32 { LIMIT }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod tests")
+                    }),
+                format!("expected line!() guard rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_deleting_orphan_with_column_macro_const() -> TestResult {
+            use super::super::run;
+
+            let before = b"#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\npub const COL: u32 = { column!() };\npub fn alpha() -> u32 { COL }\n";
+            let after = b"pub const COL: u32 = { column!() };\npub fn alpha() -> u32 { COL }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod tests")
+                    }),
+                format!("expected column!() guard rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_reordering_const_past_function_alongside_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub const LIMIT: u32 = 1;\npub fn alpha() -> u32 { LIMIT }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u32 { LIMIT }\npub const LIMIT: u32 = 1;\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration")
+                            && msg.contains("reordered declarations")
+                    }),
+                format!("expected production item reorder rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_reordering_surviving_inline_suites_alongside_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn a() {} } mod beta { #[test] fn b() {} } mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod beta { #[test] fn b() {} } mod alpha { #[test] fn a() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod tests")
+                    }),
+                format!("expected surviving inline suite reorder rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_reordering_surviving_external_suites_alongside_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let lib =
+                b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests;\n";
+            let before_tests = b"mod alpha { #[test] fn a() {} }\nmod beta { #[test] fn b() {} }\nmod orphan { #[test] fn stale() {} }\n";
+            let after_tests = b"mod beta { #[test] fn b() {} }\nmod alpha { #[test] fn a() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before_tests)],
+                &[("src/tests.rs", after_tests)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration")
+                            && msg.contains("reordered declarations")
+                    }),
+                format!("expected surviving external suite reorder rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_editing_cfg_test_excluded_module_alongside_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod plat { #[cfg(test)] mod tests { mod orphan { #[test] fn real() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod plat { #[cfg(test)] mod tests {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod plat")
+                    }),
+                format!("expected cfg(test) excluded module rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_editing_inactive_feature_excluded_module_alongside_orphan_deletion() -> TestResult
+        {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(not(feature = \"extra\"))] mod off { #[cfg(test)] mod tests { mod orphan { #[test] fn keep() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(not(feature = \"extra\"))] mod off { #[cfg(test)] mod tests {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod off")
+                    }),
+                format!("expected inactive-feature excluded module rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_deleting_orphan_inside_non_verus_macro_alongside_orphan_deletion() -> TestResult
+        {
+            use super::super::run;
+
+            let before = b"macro_rules! opaque_macro { ($($tt:tt)*) => {}; }\npub fn alpha() -> u8 { 1 }\nopaque_macro! { #[cfg(test)] mod tests { mod orphan { #[test] fn hidden() {} } } }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"macro_rules! opaque_macro { ($($tt:tt)*) => {}; }\npub fn alpha() -> u8 { 1 }\nopaque_macro! {}\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration")
+                            && msg.contains("opaque_macro")
+                    }),
+                format!("expected non-Verus macro edit rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        fn collects_only_active_inline_test_containers() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, collect_test_containers};
+            use crate::parser::parse_file;
+
+            let file = parse_file(
+                "#[cfg(test)] mod tests {}\n#[cfg(test)] mod proptests;\nmod ext;\nmod inner { #[cfg(test)] mod proptests {} }\n#[cfg(target_os = \"none\")] mod excluded { #[cfg(test)] mod tests {} }\n::vstd::prelude::verus! { #[cfg(test)] mod proptests {} }\n::vstd::prelude::verus! { ! }\nopaque_macro! { mod bogus { #[cfg(test)] mod tests {} } }\n",
+            )?;
+            let mut containers = BTreeSet::new();
+
+            collect_test_containers(&file.items, &[], &mut containers);
+
+            let expected = BTreeSet::from([
+                SuiteKey::new(Vec::new(), "tests".to_owned(), Vec::new()),
+                SuiteKey::new(vec!["inner".to_owned()], "proptests".to_owned(), Vec::new()),
+                SuiteKey::new(Vec::new(), "proptests".to_owned(), Vec::new()),
+            ]);
+            ensure_ok(
+                containers == expected,
+                format!("expected active inline containers {expected:?}, got {containers:?}"),
+            )
+        }
+
+        #[test]
+        fn preserves_excluded_shadow_module_during_strip_production_items() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, strip_production_items};
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file(
+                "mod off { #[cfg(test)] mod tests { mod orphan { #[test] fn active() {} } } }\n#[cfg(target_os = \"none\")] mod off { #[cfg(test)] mod tests { mod orphan { #[test] fn excluded() {} } } }\n",
+            )?;
+            let deleted = BTreeSet::from([SuiteKey::new(
+                vec!["off".to_owned()],
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+            let retained = BTreeSet::new();
+
+            let stripped = strip_production_items(file.items, &[], &deleted, &retained);
+
+            let rendered = stripped
+                .iter()
+                .map(|item| item.to_token_stream().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            ensure_ok(
+                !rendered.contains("active") && rendered.contains("excluded"),
+                format!(
+                    "expected active orphan stripped and excluded shadow preserved, got {rendered}"
+                ),
+            )
+        }
+
+        #[test]
+        fn detects_grouped_column_macro_in_contains_line_or_column_macro() -> TestResult {
+            use super::super::contains_line_or_column_macro;
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file("pub const COL: u32 = { column!() };\n")?;
+
+            let detected = contains_line_or_column_macro(file.to_token_stream());
+
+            ensure_ok(
+                detected,
+                "expected grouped column!() macro to be detected".to_owned(),
+            )
+        }
+
+        #[test]
+        fn detects_raw_line_macro_in_contains_line_or_column_macro() -> TestResult {
+            use super::super::contains_line_or_column_macro;
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file("pub const LINE: u32 = core::r#line!();\n")?;
+
+            let detected = contains_line_or_column_macro(file.to_token_stream());
+
+            ensure_ok(
+                detected,
+                "expected raw core::r#line!() macro to be detected".to_owned(),
+            )
+        }
+
+        #[test]
+        fn detects_raw_column_macro_in_contains_line_or_column_macro() -> TestResult {
+            use super::super::contains_line_or_column_macro;
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file("pub const COL: u32 = core::r#column!();\n")?;
+
+            let detected = contains_line_or_column_macro(file.to_token_stream());
+
+            ensure_ok(
+                detected,
+                "expected raw core::r#column!() macro to be detected".to_owned(),
+            )
+        }
+
+        #[test]
+        fn admits_line_and_column_comparisons_and_non_group_bang_in_contains_line_or_column_macro()
+        -> TestResult {
+            use super::super::contains_line_or_column_macro;
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file(
+                "pub fn check(line: u32, column: u32) -> bool { let _ = (line = (1)); opaque_macro!(line ! 0); line != 0 && column != 0 }\n",
+            )?;
+
+            let detected = contains_line_or_column_macro(file.to_token_stream());
+
+            ensure_ok(
+                !detected,
+                "expected line/column comparisons and non-group bang to be admitted".to_owned(),
+            )
+        }
+
+        #[test]
+        fn drops_unretained_emptied_container_in_strip_production_items() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, strip_production_items};
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file(
+                "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n",
+            )?;
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+            let retained = BTreeSet::new();
+
+            let stripped = strip_production_items(file.items, &[], &deleted, &retained);
+
+            let rendered = stripped
+                .iter()
+                .map(|item| item.to_token_stream().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            ensure_ok(
+                rendered.contains("fn alpha") && !rendered.contains("mod tests"),
+                format!("expected unretained emptied test container dropped, got {rendered}"),
+            )
+        }
+
+        #[test]
+        fn keeps_retained_emptied_container_in_strip_production_items() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, strip_production_items};
+            use crate::parser::parse_file;
+            use quote::ToTokens as _;
+
+            let file = parse_file(
+                "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n",
+            )?;
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+            let retained =
+                BTreeSet::from([SuiteKey::new(Vec::new(), "tests".to_owned(), Vec::new())]);
+
+            let stripped = strip_production_items(file.items, &[], &deleted, &retained);
+
+            let rendered = stripped
+                .iter()
+                .map(|item| item.to_token_stream().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            ensure_ok(
+                rendered.contains("mod tests") && !rendered.contains("orphan"),
+                format!("expected retained emptied test container preserved, got {rendered}"),
+            )
+        }
+
+        #[test]
+        fn strips_admitted_orphan_in_declaration_inputs_when_deleted_set_non_empty() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, declaration_inputs};
+            use crate::selection::{Selection, source_targets_at};
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before.as_bytes())],
+                &[("src/lib.rs", after.as_bytes())],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                Ok(fs::read(root.join(path)).ok())
+            })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single target".into());
+            };
+            let result = Selection {
+                functions: Vec::new(),
+                all_functions_selected: false,
+                declarations_changed: false,
+                declarations_before: String::new(),
+                declarations_after: String::new(),
+                deleted_orphaned_suites: BTreeSet::from([SuiteKey::new(
+                    Vec::new(),
+                    "tests".to_owned(),
+                    vec!["orphan".to_owned()],
+                )]),
+            };
+
+            let (old, new) = declaration_inputs(Some(before), Some(after), &result, target);
+
+            ensure_ok(
+                old.as_deref()
+                    .is_some_and(|stripped| !stripped.contains("orphan"))
+                    && new.as_deref() == Some(after),
+                format!("expected stripped before without orphan, got ({old:?}, {new:?})"),
+            )
+        }
+
+        #[test]
+        fn strips_external_orphan_under_production_tests_module() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let before_tests =
+                "mod alpha { #[test] fn ok() {} }\nmod orphan { #[test] fn stale() {} }\n";
+            let after_tests = "mod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[
+                    ("src/lib.rs", b"pub mod tests;\n"),
+                    (
+                        "src/tests.rs",
+                        b"pub mod sub { pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n}\n",
+                    ),
+                    ("src/tests/sub/tests.rs", before_tests.as_bytes()),
+                ],
+                &[("src/tests/sub/tests.rs", after_tests.as_bytes())],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(
+                &root,
+                Path::new("src/tests/sub/tests.rs"),
+                &project,
+                &|path| Ok(fs::read(root.join(path)).ok()),
+            )?;
+            let Some(target) = targets.first() else {
+                return Err("expected external test target under production tests module".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                vec!["tests".to_owned(), "sub".to_owned()],
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+
+            let stripped = strip_admitted_orphans(before_tests, after_tests, target, &deleted);
+
+            ensure_ok(
+                stripped
+                    .as_deref()
+                    .is_some_and(|out| out.contains("mod alpha") && !out.contains("orphan")),
+                format!("expected orphan stripped under production tests module, got {stripped:?}"),
+            )
+        }
+
+        #[test]
+        fn strips_direct_external_orphan_under_production_tests_module() -> TestResult {
+            use super::super::{BTreeSet, SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let before_tests =
+                "mod alpha { #[test] fn ok() {} }\nmod orphan { #[test] fn stale() {} }\n";
+            let after_tests = "mod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[
+                    ("src/lib.rs", b"pub mod tests;\n"),
+                    (
+                        "src/tests.rs",
+                        b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n",
+                    ),
+                    ("src/tests/tests.rs", before_tests.as_bytes()),
+                ],
+                &[("src/tests/tests.rs", after_tests.as_bytes())],
+            )?;
+            let project = default_project(&root);
+            let targets =
+                source_targets_at(&root, Path::new("src/tests/tests.rs"), &project, &|path| {
+                    Ok(fs::read(root.join(path)).ok())
+                })?;
+            let Some(target) = targets.first() else {
+                return Err("expected direct external test target under tests module".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                vec!["tests".to_owned()],
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+
+            let stripped = strip_admitted_orphans(before_tests, after_tests, target, &deleted);
+
+            ensure_ok(
+                stripped
+                    .as_deref()
+                    .is_some_and(|out| out.contains("mod alpha") && !out.contains("orphan")),
+                format!("expected direct orphan stripped under tests module, got {stripped:?}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_emptying_retained_orphan_container_with_child_suite_inline() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { mod child { #[test] fn nested() {} } } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("tests::orphan")),
+                format!("expected retained inline orphan container rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_emptying_retained_orphan_container_with_child_suite_external() -> TestResult {
+            use super::super::run;
+
+            let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before_tests =
+                b"mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } }\n";
+            let after_tests = b"mod orphan { mod child { #[test] fn nested() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before_tests)],
+                &[("src/tests.rs", after_tests)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("tests::orphan")),
+                format!("expected retained external orphan container rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_reordering_inline_test_modules_without_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn a() {} } mod beta { #[test] fn b() {} } }\n";
+            let after = b"pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod beta { #[test] fn b() {} } mod alpha { #[test] fn a() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration") && msg.contains("mod tests")
+                    }),
+                format!("expected non-orphan reorder rejection, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_adding_new_orphan_test_module() -> TestResult {
+            use super::super::run;
+
+            let before = b"pub fn alpha() -> u8 { 1 }\n";
+            let after =
+                b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn bad() {} } }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains("has no public owner")),
+                format!("expected orphan owner error, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn rejects_unsupported_declaration_edit_alongside_orphan_deletion() -> TestResult {
+            use super::super::run;
+
+            let before = b"const LIMIT: u8 = 1;\npub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = b"const LIMIT: u8 = 2;\npub fn alpha() -> u8 { 1 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before)],
+                &[("src/lib.rs", after)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["error"].as_str().is_some_and(|msg| {
+                        msg.contains("unsupported changed declaration")
+                            && msg.contains("const LIMIT")
+                            && !msg.contains("mod tests")
+                    }),
+                format!("expected unsupported declaration error, got {report}"),
+            )
+        }
+
+        #[test]
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "test assertions inspect named keys on the JSON report object"
+        )]
+        fn selects_owner_when_adding_direct_item_to_external_test_file_alongside_orphan_deletion()
+        -> TestResult {
+            use super::super::run;
+
+            let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before_tests =
+                b"mod alpha { #[test] fn ok() {} }\nmod orphan { #[test] fn stale() {} }\n";
+            let after_tests = b"const EXTRA: u8 = 1;\nmod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before_tests)],
+                &[("src/tests.rs", after_tests)],
+            )?;
+            let tools = foundation_only_tools();
+
+            let report = run(None, Ok(root), &tools);
+
+            ensure_ok(
+                report["status"] == "incomplete"
+                    && report["scope"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() == 1 && rows[0]["function"] == "alpha"),
+                format!("expected external direct item to select alpha, got {report}"),
+            )
+        }
+
+        #[test]
+        fn returns_none_from_strip_admitted_orphans_on_unparseable_before() -> TestResult {
+            use super::super::alloc::collections::BTreeSet;
+            use super::super::{SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                Ok(fs::read(root.join(path)).ok())
+            })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single target".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+
+            let stripped =
+                strip_admitted_orphans("pub fn broken( {", "pub fn alpha() {}", target, &deleted);
+
+            ensure_ok(
+                stripped.is_none(),
+                format!("expected None, got {stripped:?}"),
+            )
+        }
+
+        #[test]
+        fn returns_none_from_strip_admitted_orphans_on_unparseable_after() -> TestResult {
+            use super::super::alloc::collections::BTreeSet;
+            use super::super::{SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                Ok(fs::read(root.join(path)).ok())
+            })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single target".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+
+            let stripped =
+                strip_admitted_orphans("pub fn alpha() {}", "pub fn broken( {", target, &deleted);
+
+            ensure_ok(
+                stripped.is_none(),
+                format!("expected None, got {stripped:?}"),
+            )
+        }
+
+        #[test]
+        fn returns_none_from_strip_admitted_orphans_on_external_test_support_target() -> TestResult
+        {
+            use super::super::alloc::collections::BTreeSet;
+            use super::super::{SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[
+                    (
+                        "src/lib.rs",
+                        b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod test_support;\n",
+                    ),
+                    ("src/test_support.rs", b"pub fn helper() {}\n"),
+                ],
+                &[],
+            )?;
+            let project = default_project(&root);
+            let targets =
+                source_targets_at(&root, Path::new("src/test_support.rs"), &project, &|path| {
+                    Ok(fs::read(root.join(path)).ok())
+                })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single test_support target".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            )]);
+
+            let stripped = strip_admitted_orphans(
+                "pub fn helper() {}",
+                "pub fn helper() {}",
+                target,
+                &deleted,
+            );
+
+            ensure_ok(
+                stripped.is_none(),
+                format!("expected None, got {stripped:?}"),
+            )
+        }
+
+        #[test]
+        fn preserves_malformed_verus_out_of_line_suite_and_partial_nested_parent_during_strip()
+        -> TestResult {
+            use super::super::alloc::collections::BTreeSet;
+            use super::super::{SuiteKey, strip_admitted_orphans};
+            use crate::selection::source_targets_at;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                Ok(fs::read(root.join(path)).ok())
+            })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single target".into());
+            };
+            let deleted = BTreeSet::from([SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["parent".to_owned(), "orphan".to_owned()],
+            )]);
+            let before = concat!(
+                "#[cfg(test)] mod proptests;\n",
+                "::vstd::prelude::verus! { fn broken() => }\n",
+                "#[cfg(test)] mod tests { mod ext; mod parent { mod keep {} mod orphan { #[test] fn stale() {} } } }\n",
+            );
+            let after = concat!(
+                "#[cfg(test)] mod proptests;\n",
+                "::vstd::prelude::verus! { fn broken() => }\n",
+                "#[cfg(test)] mod tests { mod ext; mod parent { mod keep {} } }\n",
+            );
+
+            let stripped = strip_admitted_orphans(before, after, target, &deleted);
+
+            ensure_ok(
+                stripped.as_deref().is_some_and(|out| {
+                    out.contains("broken")
+                        && out.contains("mod ext")
+                        && out.contains("mod keep")
+                        && !out.contains("orphan")
+                }),
+                format!("unexpected stripped output: {stripped:?}"),
             )
         }
     }
@@ -4172,6 +5559,1011 @@ mod proptests {
                 };
                 prop_assert!(scoped.declarations.contains(&lib_decl));
                 prop_assert!(scoped.declarations.contains(&tests_decl));
+            }
+
+            #[test]
+            fn allows_deleting_generated_inline_orphan_while_owner_suite_remains(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+                use crate::declaration::QualifiedDeclaration;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ let line = 1; line }}\npub fn column() -> u8 {{ 1 }}\n#[cfg(test)] mod proptests {{ mod {owner} {{ #[test] fn prop() {{}} }} }}\n#[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} mod {orphan} {{ struct Fixture; #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ let line = 1; line }}\npub fn column() -> u8 {{ 1 }}\n#[cfg(test)] mod proptests {{ mod {owner} {{ #[test] fn prop() {{}} }} }}\n#[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+                prop_assert_eq!(
+                    scoped.declarations,
+                    vec![QualifiedDeclaration {
+                        external_test: false,
+                        path: PathBuf::from("src/lib.rs"),
+                    }]
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_entire_inline_orphaned_test_module(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+                use crate::declaration::QualifiedDeclaration;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ struct Fixture; #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+                prop_assert_eq!(
+                    scoped.declarations,
+                    vec![QualifiedDeclaration {
+                        external_test: false,
+                        path: PathBuf::from("src/lib.rs"),
+                    }]
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_sole_inline_orphan_leaving_empty_container(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+                use crate::declaration::QualifiedDeclaration;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{}}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+                prop_assert_eq!(
+                    scoped.declarations,
+                    vec![QualifiedDeclaration {
+                        external_test: false,
+                        path: PathBuf::from("src/lib.rs"),
+                    }]
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_nested_inline_orphan_container(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                child in "child_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} mod {orphan} {{ mod {child} {{ #[test] fn stale() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+            }
+
+            #[test]
+            fn allows_deleting_generated_root_direct_orphan_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+
+                let before = format!(
+                    "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ #[test] fn stale() {{}} }}\n"
+                );
+                let after = format!("fn {helper}() -> u8 {{ 1 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+            }
+
+            #[test]
+            fn allows_deleting_generated_orphan_across_shebang_nested_and_verus_modules(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+
+                let before = format!(
+                    "#!/usr/bin/env rust\nmod ext;\nmod inner {{ pub fn {owner}() -> u8 {{ 1 }} #[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} mod {orphan} {{ #[test] fn stale() {{}} }} }} }}\n::vstd::prelude::verus! {{ pub fn verified() -> u8 {{ 2 }} #[cfg(test)] mod tests {{ mod verified {{ #[test] fn ok() {{}} }} mod {orphan} {{ #[test] fn stale() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "#!/usr/bin/env rust\nmod ext;\nmod inner {{ pub fn {owner}() -> u8 {{ 1 }} #[cfg(test)] mod tests {{ mod {owner} {{ #[test] fn ok() {{}} }} }} }}\n::vstd::prelude::verus! {{ pub fn verified() -> u8 {{ 2 }} #[cfg(test)] mod tests {{ mod verified {{ #[test] fn ok() {{}} }} }} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", before.as_bytes()),
+                        ("src/ext.rs", b"pub fn ext_fn() {}\n"),
+                    ],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+            }
+
+            #[test]
+            fn allows_deleting_generated_orphan_with_fixture_from_external_test_file(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, Journal, nominal_check, scope};
+                use crate::declaration::QualifiedDeclaration;
+
+                let inner = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n");
+                let before_tests = format!(
+                    "mod {owner} {{ #[test] fn ok() {{}} }}\nmod {orphan} {{ struct Fixture; #[test] fn stale() {{}} }}\n"
+                );
+                let after_tests = format!("mod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", b"pub mod inner;\n"),
+                        ("src/inner.rs", inner.as_bytes()),
+                        ("src/inner/tests.rs", before_tests.as_bytes()),
+                    ],
+                    &[("src/inner/tests.rs", after_tests.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let project = default_project(&root);
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+
+                let scoped = scope(&root, &comparison, &project)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let nominal = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &scoped.declarations,
+                    &journal,
+                    &project,
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(scoped.owners.is_empty());
+                prop_assert_eq!(
+                    scoped.declarations,
+                    vec![QualifiedDeclaration {
+                        external_test: true,
+                        path: PathBuf::from("src/inner/tests.rs"),
+                    }]
+                );
+                prop_assert!(nominal.is_none());
+            }
+
+            #[test]
+            fn rejects_generated_emptying_direct_orphan_in_external_test_file(
+                helper in "helper_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let lib = format!("fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", lib.as_bytes()),
+                        ("src/tests.rs", b"#[test] fn stale() {}\n"),
+                    ],
+                    &[("src/tests.rs", b"")],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Selection(error))
+                        if error.to_string().contains("has no public owner")
+                );
+                prop_assert!(rejected, "expected retained external orphan rejection");
+            }
+
+            #[test]
+            fn rejects_generated_orphan_deletion_above_line_macro_const(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\npub const LIMIT: u32 = line!();\npub fn {owner}() -> u32 {{ LIMIT }}\n"
+                );
+                let after = format!("pub const LIMIT: u32 = line!();\npub fn {owner}() -> u32 {{ LIMIT }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod tests")
+                );
+                prop_assert!(rejected, "expected line!() guard rejection");
+            }
+
+            #[test]
+            fn rejects_generated_orphan_deletion_with_column_macro_const(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\npub const COL: u32 = {{ column!() }};\npub fn {owner}() -> u32 {{ COL }}\n"
+                );
+                let after = format!("pub const COL: u32 = {{ column!() }};\npub fn {owner}() -> u32 {{ COL }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod tests")
+                );
+                prop_assert!(rejected, "expected column!() guard rejection");
+            }
+
+            #[test]
+            fn rejects_generated_const_reorder_alongside_orphan_deletion(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "pub const LIMIT: u32 = 1;\npub fn {owner}() -> u32 {{ LIMIT }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after =
+                    format!("pub fn {owner}() -> u32 {{ LIMIT }}\npub const LIMIT: u32 = 1;\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("reordered declarations")
+                );
+                prop_assert!(rejected, "expected reorder rejection");
+            }
+
+            #[test]
+            fn rejects_generated_surviving_inline_suite_reorder_alongside_orphan_deletion(
+                first in "first_[a-z]{1,6}",
+                second in "second_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "pub fn {first}() -> u8 {{ 1 }}\npub fn {second}() -> u8 {{ 2 }}\n#[cfg(test)] mod tests {{ mod {first} {{ #[test] fn a() {{}} }} mod {second} {{ #[test] fn b() {{}} }} mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {first}() -> u8 {{ 1 }}\npub fn {second}() -> u8 {{ 2 }}\n#[cfg(test)] mod tests {{ mod {second} {{ #[test] fn b() {{}} }} mod {first} {{ #[test] fn a() {{}} }} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod tests")
+                );
+                prop_assert!(rejected, "expected surviving inline suite reorder rejection");
+            }
+
+            #[test]
+            fn rejects_generated_surviving_external_suite_reorder_alongside_orphan_deletion(
+                first in "first_[a-z]{1,6}",
+                second in "second_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let lib = format!(
+                    "pub fn {first}() -> u8 {{ 1 }}\npub fn {second}() -> u8 {{ 2 }}\n#[cfg(test)] mod tests;\n"
+                );
+                let before_tests = format!(
+                    "mod {first} {{ #[test] fn a() {{}} }}\nmod {second} {{ #[test] fn b() {{}} }}\nmod {orphan} {{ #[test] fn stale() {{}} }}\n"
+                );
+                let after_tests = format!(
+                    "mod {second} {{ #[test] fn b() {{}} }}\nmod {first} {{ #[test] fn a() {{}} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", lib.as_bytes()),
+                        ("src/tests.rs", before_tests.as_bytes()),
+                    ],
+                    &[("src/tests.rs", after_tests.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("reordered declarations")
+                );
+                prop_assert!(rejected, "expected surviving external suite reorder rejection");
+            }
+
+            #[test]
+            fn rejects_generated_cfg_test_excluded_module_edit_alongside_orphan_deletion(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod plat {{ #[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn real() {{}} }} }} }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod plat {{ #[cfg(test)] mod tests {{}} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod plat")
+                );
+                prop_assert!(rejected, "expected excluded cfg(test) module rejection");
+            }
+
+            #[test]
+            fn rejects_generated_inactive_feature_module_edit_alongside_orphan_deletion(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(not(feature = \"extra\"))] mod off {{ #[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn keep() {{}} }} }} }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(not(feature = \"extra\"))] mod off {{ #[cfg(test)] mod tests {{}} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod off")
+                );
+                prop_assert!(rejected, "expected inactive-feature module rejection");
+            }
+
+            #[test]
+            fn rejects_generated_non_verus_macro_edit_alongside_orphan_deletion(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "macro_rules! opaque_macro {{ ($($tt:tt)*) => {{}}; }}\npub fn {owner}() -> u8 {{ 1 }}\nopaque_macro! {{ #[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn hidden() {{}} }} }} }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "macro_rules! opaque_macro {{ ($($tt:tt)*) => {{}}; }}\npub fn {owner}() -> u8 {{ 1 }}\nopaque_macro! {{}}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("opaque_macro")
+                );
+                prop_assert!(rejected, "expected non-Verus macro edit rejection");
+            }
+
+            #[test]
+            fn rejects_generated_inline_test_module_reorder_without_orphan_deletion(
+                first in "first_[a-z]{1,6}",
+                second in "second_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let before = format!(
+                    "pub fn {first}() -> u8 {{ 1 }}\npub fn {second}() -> u8 {{ 2 }}\n#[cfg(test)] mod tests {{ mod {first} {{ #[test] fn a() {{}} }} mod {second} {{ #[test] fn b() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {first}() -> u8 {{ 1 }}\npub fn {second}() -> u8 {{ 2 }}\n#[cfg(test)] mod tests {{ mod {second} {{ #[test] fn b() {{}} }} mod {first} {{ #[test] fn a() {{}} }} }}\n"
+                );
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("mod tests")
+                );
+                prop_assert!(rejected, "expected non-orphan reorder rejection");
+            }
+
+            #[test]
+            fn rejects_generated_declaration_edit_alongside_orphan_deletion(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                value in 1..u8::MAX,
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope};
+
+                let next = value.wrapping_add(1);
+                let before = format!(
+                    "const LIMIT: u8 = {value};\npub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!("const LIMIT: u8 = {next};\npub fn {owner}() -> u8 {{ 1 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope(&root, &comparison, &default_project(&root));
+
+                let rejected = matches!(
+                    &result,
+                    Err(DriverError::Foundation(error))
+                        if error.to_string().contains("const LIMIT")
+                            && !error.to_string().contains("mod tests")
+                );
+                prop_assert!(rejected, "expected declaration rejection");
+            }
+
+            #[test]
+            fn selects_generated_owner_when_external_test_file_adds_direct_item(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+
+                let lib = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n");
+                let before_tests = format!(
+                    "mod {owner} {{ #[test] fn ok() {{}} }}\nmod {orphan} {{ #[test] fn stale() {{}} }}\n"
+                );
+                let after_tests =
+                    format!("const EXTRA: u8 = 1;\nmod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", lib.as_bytes()),
+                        ("src/tests.rs", before_tests.as_bytes()),
+                    ],
+                    &[("src/tests.rs", after_tests.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert_eq!(scoped.owners.len(), 1);
+                prop_assert!(
+                    scoped
+                        .owners
+                        .first()
+                        .is_some_and(|row| row.function.identity.as_inner().as_str() == owner)
+                );
+            }
+
+            #[test]
+            fn returns_none_from_generated_strip_on_unparseable_before(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::alloc::collections::BTreeSet;
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{SuiteKey, strip_admitted_orphans};
+                use crate::selection::source_targets_at;
+                use std::path::Path;
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let invalid = format!("pub fn {owner}( {{");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", valid.as_bytes())],
+                    &[],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let targets = source_targets_at(
+                    &root,
+                    Path::new("src/lib.rs"),
+                    &default_project(&root),
+                    &|path| Ok(fs::read(root.join(path)).ok()),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail("expected single target"));
+                };
+                let deleted = BTreeSet::from([SuiteKey::new(
+                    Vec::new(),
+                    "tests".to_owned(),
+                    vec!["orphan".to_owned()],
+                )]);
+
+                prop_assert!(strip_admitted_orphans(&invalid, &valid, target, &deleted).is_none());
+            }
+
+            #[test]
+            fn returns_none_from_generated_strip_on_unparseable_after(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::alloc::collections::BTreeSet;
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{SuiteKey, strip_admitted_orphans};
+                use crate::selection::source_targets_at;
+                use std::path::Path;
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let invalid = format!("pub fn {owner}( {{");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", valid.as_bytes())],
+                    &[],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let targets = source_targets_at(
+                    &root,
+                    Path::new("src/lib.rs"),
+                    &default_project(&root),
+                    &|path| Ok(fs::read(root.join(path)).ok()),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail("expected single target"));
+                };
+                let deleted = BTreeSet::from([SuiteKey::new(
+                    Vec::new(),
+                    "tests".to_owned(),
+                    vec!["orphan".to_owned()],
+                )]);
+
+                prop_assert!(strip_admitted_orphans(&valid, &invalid, target, &deleted).is_none());
+            }
+
+            #[test]
+            fn returns_none_from_generated_strip_on_external_test_support(
+                helper in "helper_[a-z]{1,6}",
+            ) {
+                use super::super::alloc::collections::BTreeSet;
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{SuiteKey, strip_admitted_orphans};
+                use crate::selection::source_targets_at;
+                use std::path::Path;
+
+                let support = format!("pub fn {helper}() {{}}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod test_support;\n"),
+                        ("src/test_support.rs", support.as_bytes()),
+                    ],
+                    &[],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let targets = source_targets_at(
+                    &root,
+                    Path::new("src/test_support.rs"),
+                    &default_project(&root),
+                    &|path| Ok(fs::read(root.join(path)).ok()),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail("expected single test_support target"));
+                };
+                let deleted = BTreeSet::from([SuiteKey::new(
+                    Vec::new(),
+                    "tests".to_owned(),
+                    vec!["orphan".to_owned()],
+                )]);
+
+                prop_assert!(strip_admitted_orphans(&support, &support, target, &deleted).is_none());
+            }
+
+            #[test]
+            fn preserves_generated_malformed_verus_and_partial_nested_parent_during_strip(
+                keep in "keep_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::alloc::collections::BTreeSet;
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{SuiteKey, strip_admitted_orphans};
+                use crate::selection::source_targets_at;
+                use std::path::Path;
+
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                    &[],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let targets = source_targets_at(
+                    &root,
+                    Path::new("src/lib.rs"),
+                    &default_project(&root),
+                    &|path| Ok(fs::read(root.join(path)).ok()),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail("expected single target"));
+                };
+                let deleted = BTreeSet::from([SuiteKey::new(
+                    Vec::new(),
+                    "tests".to_owned(),
+                    vec!["parent".to_owned(), orphan.clone()],
+                )]);
+                let before = format!(
+                    "#[cfg(test)] mod proptests;\n::vstd::prelude::verus! {{ fn broken() => }}\n#[cfg(test)] mod tests {{ mod ext; mod parent {{ mod {keep} {{}} mod {orphan} {{ #[test] fn stale() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "#[cfg(test)] mod proptests;\n::vstd::prelude::verus! {{ fn broken() => }}\n#[cfg(test)] mod tests {{ mod ext; mod parent {{ mod {keep} {{}} }} }}\n"
+                );
+
+                let stripped = strip_admitted_orphans(&before, &after, target, &deleted);
+
+                let preserved = stripped.as_deref().is_some_and(|out| {
+                    out.contains("broken")
+                        && out.contains("mod ext")
+                        && out.contains(&keep)
+                        && !out.contains(&orphan)
+                });
+                prop_assert!(preserved, "unexpected stripped output");
+            }
+
+            #[test]
+            fn detects_generated_raw_line_and_column_macros(
+                const_name in "POS_[A-Z]{1,6}",
+                macro_name in prop_oneof![Just("r#line"), Just("r#column")],
+            ) {
+                use super::super::contains_line_or_column_macro;
+                use crate::parser::parse_file;
+                use quote::ToTokens as _;
+
+                let source = format!("pub const {const_name}: u32 = core::{macro_name}!();\n");
+                let file =
+                    parse_file(&source).map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(contains_line_or_column_macro(file.to_token_stream()));
+            }
+
+            #[test]
+            fn admits_generated_line_and_column_inequality_comparisons(
+                value in u16::MIN..u16::MAX,
+            ) {
+                use super::super::contains_line_or_column_macro;
+                use crate::parser::parse_file;
+                use quote::ToTokens as _;
+
+                let source = format!(
+                    "pub fn check(line: u32, column: u32) -> bool {{ line != {value} && column != {value} }}\n"
+                );
+                let file =
+                    parse_file(&source).map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(!contains_line_or_column_macro(file.to_token_stream()));
+            }
+
+            #[test]
+            fn strips_generated_external_orphan_under_production_tests_module(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::alloc::collections::BTreeSet;
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{SuiteKey, strip_admitted_orphans};
+                use crate::selection::source_targets_at;
+                use std::path::Path;
+
+                let prod_tests = format!(
+                    "pub mod sub {{ pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n}}\n"
+                );
+                let before_tests = format!(
+                    "mod {owner} {{ #[test] fn ok() {{}} }}\nmod {orphan} {{ #[test] fn stale() {{}} }}\n"
+                );
+                let after_tests = format!("mod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", b"pub mod tests;\n"),
+                        ("src/tests.rs", prod_tests.as_bytes()),
+                        ("src/tests/sub/tests.rs", before_tests.as_bytes()),
+                    ],
+                    &[("src/tests/sub/tests.rs", after_tests.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let targets = source_targets_at(
+                    &root,
+                    Path::new("src/tests/sub/tests.rs"),
+                    &default_project(&root),
+                    &|path| Ok(fs::read(root.join(path)).ok()),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail(
+                        "expected external test target under production tests module",
+                    ));
+                };
+                let deleted = BTreeSet::from([SuiteKey::new(
+                    vec!["tests".to_owned(), "sub".to_owned()],
+                    "tests".to_owned(),
+                    vec![orphan.clone()],
+                )]);
+
+                let stripped = strip_admitted_orphans(&before_tests, &after_tests, target, &deleted);
+
+                let ok = stripped
+                    .as_deref()
+                    .is_some_and(|out| out.contains(&owner) && !out.contains(&orphan));
+                prop_assert!(ok, "expected orphan stripped under production tests module");
             }
         }
     }

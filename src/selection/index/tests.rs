@@ -215,3 +215,33 @@ mod suite_key {
         }
     }
 }
+
+mod excluded {
+    use super::super::excluded;
+    use crate::parser::parse_file;
+    use verus_syn::Item;
+
+    fn attrs_of(source: &str) -> Vec<verus_syn::Attribute> {
+        let Ok(file) = parse_file(source) else {
+            return Vec::new();
+        };
+        match file.items.into_iter().next() {
+            Some(Item::Mod(item)) => item.attrs,
+            Some(Item::Fn(item)) => item.attrs,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn classifies_test_feature_host_inactive_and_active_items() {
+        assert!(!excluded(&attrs_of("mod active {}")));
+        assert!(excluded(&attrs_of("#[cfg(test)] mod plat {}")));
+        assert!(excluded(&attrs_of("#[test] fn smoke() {}")));
+        assert!(excluded(&attrs_of(
+            "#[cfg(not(feature = \"extra\"))] mod off {}"
+        )));
+        assert!(excluded(&attrs_of(
+            "#[cfg(target_os = \"none\")] mod bare {}"
+        )));
+    }
+}
