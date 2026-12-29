@@ -165,6 +165,12 @@ pub enum ExecutionError {
         /// Whether the drift occurred on an external `[[test]]` target.
         external: bool,
     },
+    /// Libtest `--list` emitted a test name that is not a valid Rust identifier path.
+    #[error("malformed libtest name {name:?}")]
+    MalformedLibtestName {
+        /// Malformed test name emitted by libtest `--list`.
+        name: String,
+    },
     /// Cargo artifact `manifest_path` had no parent directory.
     #[error("manifest has no parent")]
     ManifestHasNoParent,

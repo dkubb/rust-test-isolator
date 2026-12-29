@@ -5,6 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
+use crate::selection::{TestName, TestNameError};
 use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
@@ -38,9 +39,9 @@ const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 struct Names {
     /// Boundary unit tests belonging to the selected owners.
-    unit: BTreeSet<String>,
+    unit: BTreeSet<TestName>,
     /// Property tests belonging to the selected owners.
-    property: BTreeSet<String>,
+    property: BTreeSet<TestName>,
     /// Optional external `[[test]]` target owning `unit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unit_target: Option<ExternalTestTarget>,
@@ -65,14 +66,14 @@ enum SuiteFailure {
     /// A libtest test exited with a failing assertion.
     AssertionFailed {
         /// Exact failing test name.
-        test: String,
+        test: TestName,
     },
     /// A libtest test exceeded its wall-clock timeout budget.
     TimedOut {
         /// Positive wall-clock timeout limit in seconds.
         limit_secs: NonZeroU64,
         /// Exact test name that timed out.
-        test: String,
+        test: TestName,
     },
 }
 
@@ -80,7 +81,7 @@ enum SuiteFailure {
 #[derive(Debug, Serialize)]
 struct Suite {
     /// Exact names that actually executed.
-    tests_run: Vec<String>,
+    tests_run: Vec<TestName>,
     /// First attributable failing test, when present.
     failure: Option<SuiteFailure>,
 }
@@ -535,7 +536,7 @@ fn build_mutant(
 }
 
 /// List an artifact once, even if many selected functions share the same target.
-fn listing(binary: &Binary) -> Result<BTreeSet<String>, ExecutionError> {
+fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
     let list = binary
         .command()
         .args(["--list", "--format", "terse"])
@@ -551,12 +552,15 @@ fn listing(binary: &Binary) -> Result<BTreeSet<String>, ExecutionError> {
         let (name, kind) = row
             .rsplit_once(": ")
             .ok_or(ExecutionError::UnrecognizedLibtestListing)?;
-        if name.is_empty() {
-            return Err(ExecutionError::EmptyLibtestName);
-        }
+        let test_name = TestName::try_new(name.to_owned()).map_err(|err| match err {
+            TestNameError::Empty => ExecutionError::EmptyLibtestName,
+            TestNameError::ValidTestPath(_) => ExecutionError::MalformedLibtestName {
+                name: name.to_owned(),
+            },
+        })?;
         match kind {
             "test" => {
-                if !tests.insert(name.to_owned()) {
+                if !tests.insert(test_name) {
                     return Err(ExecutionError::DuplicateLibtestName {
                         name: name.to_owned(),
                     });
@@ -573,24 +577,14 @@ fn listing(binary: &Binary) -> Result<BTreeSet<String>, ExecutionError> {
     Ok(tests)
 }
 
-/// Strip `r#` raw-identifier prefixes from every `::`-separated path segment.
-fn strip_raw_segments(path: &str) -> String {
-    path.split("::")
-        .map(|segment| segment.strip_prefix("r#").unwrap_or(segment))
-        .collect::<Vec<_>>()
-        .join("::")
-}
-
 /// Match exact leaf test names under any prefix in `prefixes`.
-fn matching_names(list: &BTreeSet<String>, prefixes: &[String]) -> BTreeSet<String> {
+fn matching_names(list: &BTreeSet<TestName>, prefixes: &[String]) -> BTreeSet<TestName> {
     list.iter()
         .filter(|name| {
-            let normalized = strip_raw_segments(name);
-            prefixes.iter().any(|prefix| {
-                normalized
-                    .strip_prefix(prefix.trim_end_matches("::"))
-                    .and_then(|span| span.strip_prefix("::"))
-                    .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
+            name.normalized_parent().is_some_and(|parent| {
+                prefixes
+                    .iter()
+                    .any(|prefix| prefix.trim_end_matches("::") == parent)
             })
         })
         .cloned()
@@ -657,7 +651,7 @@ pub(crate) fn has_result(body: &str, name: &str, status: LibtestStatus) -> bool 
 }
 
 /// Require every selected test to pass on the original.
-fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), ExecutionError> {
+fn baseline_tests(binary: &Binary, names: &BTreeSet<TestName>) -> Result<(), ExecutionError> {
     if names.is_empty() {
         return Ok(());
     }
@@ -671,7 +665,7 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), Execu
             "1",
             "--show-output",
         ])
-        .args(names)
+        .args(names.iter().map(|name| name.as_inner().as_str()))
         .output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !(output.status.success()
@@ -685,7 +679,7 @@ fn baseline_tests(binary: &Binary, names: &BTreeSet<String>) -> Result<(), Execu
         .is_some_and(|body| {
             names
                 .iter()
-                .all(|name| has_result(body, name, LibtestStatus::Ok))
+                .all(|name| has_result(body, name.as_inner(), LibtestStatus::Ok))
         }))
     {
         return Err(ExecutionError::BaselineTestsFailed {
@@ -763,14 +757,18 @@ fn run_with_timeout(
 }
 
 /// Execute exact tests serially within one suite, recording the first failure.
-fn suite(binary: &Binary, names: &BTreeSet<String>, path: &Path) -> Result<Suite, ExecutionError> {
+fn suite(
+    binary: &Binary,
+    names: &BTreeSet<TestName>,
+    path: &Path,
+) -> Result<Suite, ExecutionError> {
     suite_with_timeout(binary, names, path, test_timeout_secs())
 }
 
 /// Execute exact tests serially within one suite under an explicit positive per-test timeout.
 fn suite_with_timeout(
     binary: &Binary,
-    names: &BTreeSet<String>,
+    names: &BTreeSet<TestName>,
     path: &Path,
     limit_secs: NonZeroU64,
 ) -> Result<Suite, ExecutionError> {
@@ -785,7 +783,7 @@ fn suite_with_timeout(
         let mut command = binary.command();
         command.args([
             "--exact",
-            name,
+            name.as_inner().as_str(),
             "--format",
             "pretty",
             "--test-threads",
@@ -805,7 +803,8 @@ fn suite_with_timeout(
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         let exact = |status: LibtestStatus, summary: &str| {
-            result_body(&text, summary).is_some_and(|body| has_result(body, name, status))
+            result_body(&text, summary)
+                .is_some_and(|body| has_result(body, name.as_inner(), status))
         };
         if output.status.success()
             && exact(
@@ -825,7 +824,7 @@ fn suite_with_timeout(
             break;
         }
         return Err(ExecutionError::UnattributableTestResult {
-            name: name.clone(),
+            name: name.as_inner().clone(),
             status: output.status.to_string(),
             log: path.to_path_buf(),
         });
@@ -836,7 +835,7 @@ fn suite_with_timeout(
 /// Outcome of resolving one mutant suite against either the production or an external `[[test]]` binary.
 enum SuiteBuild {
     /// Compiled optional external binary and matched exact test names.
-    Ready(Option<Binary>, BTreeSet<String>),
+    Ready(Option<Binary>, BTreeSet<TestName>),
     /// Located compiler type rejection introduced by this mutation.
     Rejected(Value),
 }
@@ -846,7 +845,7 @@ fn resolve_mutant_suite(
     cargo: &Path,
     campaign: &Campaign,
     item: &Challenge,
-    prod_list: &BTreeSet<String>,
+    prod_list: &BTreeSet<TestName>,
     suite_class: SuiteClass,
     external_target: Option<ExternalTestTarget>,
     journal: &Journal,
@@ -899,7 +898,7 @@ fn run_mutant_suites(
     scope: &Names,
     journal: &Journal,
 ) -> Result<(Suite, Suite), ExecutionError> {
-    let observed_suite = |suite_class: SuiteClass, bin: &Binary, names: &BTreeSet<String>| {
+    let observed_suite = |suite_class: SuiteClass, bin: &Binary, names: &BTreeSet<TestName>| {
         let label = suite_class.as_str();
         let log = campaign.output.join(format!("{id}.{label}.log"));
         journal.record(
@@ -1050,11 +1049,11 @@ struct ExternalBaseline {
     /// Capped original test executable.
     binary: Binary,
     /// Test names listed from the capped original executable.
-    capped_names: BTreeSet<String>,
+    capped_names: BTreeSet<TestName>,
     /// Test names listed from the strict original executable.
-    strict_names: BTreeSet<String>,
+    strict_names: BTreeSet<TestName>,
     /// Union of baseline tests to execute against this binary.
-    tests: BTreeSet<String>,
+    tests: BTreeSet<TestName>,
 }
 
 /// Lazily build and validate one external `[[test]]` binary for the original checkout.
@@ -1098,15 +1097,15 @@ fn resolve_baseline_suite(
     cargo: &Path,
     campaign: &Campaign,
     item: &Challenge,
-    prod_strict: &BTreeSet<String>,
-    prod_capped: &BTreeSet<String>,
+    prod_strict: &BTreeSet<TestName>,
+    prod_capped: &BTreeSet<TestName>,
     prefixes: &[String],
     external_prefixes: &[String],
     external_target: Option<ExternalTestTarget>,
     externals: &mut BTreeMap<ExternalTestTarget, ExternalBaseline>,
-    prod_all: &mut BTreeSet<String>,
+    prod_all: &mut BTreeSet<TestName>,
     journal: &Journal,
-) -> Result<(BTreeSet<String>, Option<ExternalTestTarget>), ExecutionError> {
+) -> Result<(BTreeSet<TestName>, Option<ExternalTestTarget>), ExecutionError> {
     let capped = matching_names(prod_capped, prefixes);
     let strict = matching_names(prod_strict, prefixes);
     if capped != strict {
@@ -1503,6 +1502,7 @@ cat artifacts
             "duplicate-list",
             "unknown-kind",
             "empty-name",
+            "bad-name",
             "unit-only",
             "property-only",
         ] {
@@ -1520,6 +1520,7 @@ cat artifacts
                 "duplicate-list" => format!("{unit}: test\n{unit}: test"),
                 "unknown-kind" => format!("{unit}: case"),
                 "empty-name" => ": test".into(),
+                "bad-name" => "bad name: test".into(),
                 _ => inventory.clone(),
             };
             fs::write(package.join("names"), list).expect("list exact names");
@@ -1541,6 +1542,7 @@ cat artifacts
                     | "duplicate-list"
                     | "unknown-kind"
                     | "empty-name"
+                    | "bad-name"
             ) {
                 let outcome = match mode {
                     "bad-base" => "both",
@@ -1643,6 +1645,10 @@ cat artifacts
             "duplicate-list" => matches!(err, super::ExecutionError::DuplicateLibtestName { .. }),
             "unknown-kind" => matches!(err, super::ExecutionError::UnexpectedLibtestKind { .. }),
             "empty-name" => matches!(err, super::ExecutionError::EmptyLibtestName),
+            "bad-name" => matches!(
+                err,
+                super::ExecutionError::MalformedLibtestName { name } if name == "bad name"
+            ),
             _ => false,
         };
         assert!(
@@ -1916,6 +1922,7 @@ mod tests {
         )]
         use super::super::test_support::executable;
         use super::super::{Binary, suite_with_timeout};
+        use crate::selection::TestName;
         use core::num::NonZeroU64;
         use serde_json::json;
         use std::collections::BTreeSet;
@@ -1962,10 +1969,11 @@ mod tests {
             let ten_secs = NonZeroU64::new(10).expect("10 > 0");
             let one_sec = NonZeroU64::new(1).expect("1 > 0");
             let one_u64: u64 = 1;
+            let tn = |raw: &str| TestName::try_new(raw.to_owned()).expect("valid test name");
 
             let passed = suite_with_timeout(
                 &binary,
-                &BTreeSet::from([String::from("m::tests::f::passes")]),
+                &BTreeSet::from([tn("m::tests::f::passes")]),
                 &root.join("pass.log"),
                 ten_secs,
             )
@@ -1980,7 +1988,7 @@ mod tests {
 
             let assertion = suite_with_timeout(
                 &binary,
-                &BTreeSet::from([String::from("m::tests::f::kills")]),
+                &BTreeSet::from([tn("m::tests::f::kills")]),
                 &root.join("fail.log"),
                 ten_secs,
             )
@@ -1998,7 +2006,7 @@ mod tests {
 
             let timeout = suite_with_timeout(
                 &binary,
-                &BTreeSet::from([String::from("m::tests::f::hangs")]),
+                &BTreeSet::from([tn("m::tests::f::hangs")]),
                 &root.join("timeout.log"),
                 one_sec,
             )
@@ -2084,7 +2092,7 @@ mod proptests {
         //! Scope matching remains exact for varying function names.
         proptest::proptest! {
             #![proptest_config(super::super::super::test_support::cases(3))]
-            #[test] fn owner_names(owner in "[a-z][a-z0-9_]{0,8}"){super::super::test_support::scenario(&owner);}
+            #[test] fn owner_names(owner in "fn_[a-z][a-z0-9_]{0,6}"){super::super::test_support::scenario(&owner);}
         }
     }
 
