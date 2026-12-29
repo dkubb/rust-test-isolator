@@ -4897,6 +4897,43 @@ mod tests {
             );
         }
     }
+
+    mod is_known_verus_wrapper_path {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture macro paths are valid Rust paths"
+        )]
+        use super::super::is_known_verus_wrapper_path;
+
+        #[test]
+        fn accepts_all_recognized_verus_wrapper_spellings() {
+            for accepted in [
+                "verus",
+                "r#verus",
+                "vstd::prelude::verus",
+                "::vstd::prelude::verus",
+                "verin::verus",
+                "::verin::verus",
+            ] {
+                let path: verus_syn::Path = verus_syn::parse_str(accepted).expect("parse path");
+                assert!(is_known_verus_wrapper_path(&path), "{accepted}");
+            }
+        }
+
+        #[test]
+        fn rejects_unrecognized_macro_paths() {
+            for rejected in [
+                "verus_other",
+                "vstd::verus",
+                "crate::verus",
+                "super::verus",
+                "verin::prelude::verus",
+            ] {
+                let path: verus_syn::Path = verus_syn::parse_str(rejected).expect("parse path");
+                assert!(!is_known_verus_wrapper_path(&path), "{rejected}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5163,6 +5200,42 @@ mod proptests {
                             if inner.downcast_ref::<io::Error>().is_some()
                     ));
                 }
+            }
+        }
+    }
+
+    mod is_known_verus_wrapper_path {
+        #![expect(
+            clippy::expect_used,
+            reason = "prefixed lowercase segments never collide with Rust keywords"
+        )]
+        use crate::foundation::is_known_verus_wrapper_path;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(crate::foundation::test_support::property_config(24))]
+            #[test]
+            fn accepts_every_recognized_wrapper_and_rejects_prefixed_unrecognized_paths(
+                prefix in "m_[a-z]{1,8}",
+                leaf in "n_[a-z]{1,8}",
+            ) {
+                for known in [
+                    "verus",
+                    "r#verus",
+                    "vstd::prelude::verus",
+                    "::vstd::prelude::verus",
+                    "verin::verus",
+                    "::verin::verus",
+                ] {
+                    let valid_path: verus_syn::Path =
+                        verus_syn::parse_str(known).expect("known wrapper path");
+                    prop_assert!(is_known_verus_wrapper_path(&valid_path));
+                }
+
+                let unknown_qualified = format!("{prefix}::{leaf}");
+                let unknown_path: verus_syn::Path =
+                    verus_syn::parse_str(&unknown_qualified).expect("valid non-keyword path");
+                prop_assert!(!is_known_verus_wrapper_path(&unknown_path));
             }
         }
     }
