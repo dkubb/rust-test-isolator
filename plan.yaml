@@ -113,9 +113,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - OPS-CI
+  git_branch: dkubb/fix/selection-orphan-delete
+  evidence: 'Rebased and merged PR #84 (70d3982c..2687341a, 7 atomic commits) onto main after Round 5 convergence (Opus LGTM with 456 paired edits / 0 holes, Fresh Neon LGTM, Sol verified all Round 4 fixes with only pre-existing token-stream non-regressions); hosted CI run 52555709309 passed 4/4 (347 Verus verified, 100% 4-axis coverage and 50/50 target mutants killed).'
 - id: FIX-WATCHER-EXIT-RACE
   title: Fix missed checkout tampering just before subprocess exit
-  description: 'Fix the macOS FSEvents race where a child subprocess modifies a captured source file immediately before exiting and Checkout::run_with_timeout / campaign::run_with_timeout returns Ok(Exited) instead of CheckoutFailure::Superseded (reproduced 1/16 without artificial sleep during PR #85 Round 2/3 adversarial review). Ensure post-exit boundary attestation reliably detects last-moment source edits without relying on sleep workarounds, remove the temporary sleep 0.5 workarounds from the tampering tests in src/checkout.rs and src/checkout/campaign.rs, and verify all repo gates pass.'
+  description: 'Fix the macOS FSEvents race where a child subprocess modifies a captured source file immediately before exiting and Checkout::run_with_timeout / campaign::run_with_timeout returns Ok(Exited) instead of CheckoutFailure::Superseded (reproduced 1/16 without artificial sleep during PR #85 Round 2/3 adversarial review). Ensure post-exit boundary attestation reliably detects last-moment source edits without relying on sleep workarounds, remove the temporary sleep 2 workarounds from the tampering tests in src/checkout.rs and src/checkout/campaign.rs, and verify all repo gates pass.'
   status: pending
   assignee: https://github.com/dkubb
   depends_on:
