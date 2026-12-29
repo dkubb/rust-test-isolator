@@ -31,8 +31,8 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, TargetName,
-    WorkspaceError, all_production_targets_at,
+    ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, WorkspaceError,
+    all_production_targets_at,
     graph::{
         external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
         normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
@@ -1222,15 +1222,11 @@ fn qualify_manifests(
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
-    reason = "preserve (package, target_kind, target_name, file, identity) Ord order for scope reports"
+    reason = "preserve (target, file, identity) Ord order for deterministic JSON scope reports"
 )]
 struct OwnerKey {
-    /// Owning Cargo package name.
-    package: PackageName,
-    /// Owning Cargo target kind.
-    target_kind: TargetKind,
-    /// Owning Cargo target name.
-    target_name: TargetName,
+    /// Owning Cargo target identity `(package, kind, name)`.
+    target: TargetKey,
     /// Workspace-relative source file.
     file: PathBuf,
     /// Source-level qualified function identity.
@@ -1244,9 +1240,7 @@ fn add_owner(
     function: Function,
 ) -> Result<(), DriverError> {
     let identity = OwnerKey {
-        package: target.package.clone(),
-        target_kind: target.kind,
-        target_name: target.name.clone(),
+        target: target.key(),
         file: function.file.clone(),
         identity: function.identity.clone(),
     };
@@ -2198,6 +2192,38 @@ mod tests {
         fn enforces_bin_depfile_mixed_cache_and_scoped_external_guards()
         -> super::super::test_support::TestResult {
             super::super::test_support::round3_regression_guards()
+        }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "valid fixture keys must construct cleanly"
+        )]
+        fn orders_bin_targets_ahead_of_lib_targets_regardless_of_file_path() {
+            use super::super::OwnerKey;
+            use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+            use std::path::PathBuf;
+
+            let pkg = PackageName::try_new(String::from("demo")).expect("pkg");
+            let bin_key = OwnerKey {
+                target: TargetKey::new(
+                    pkg.clone(),
+                    TargetKind::Bin,
+                    TargetName::try_new(String::from("demo")).expect("bin"),
+                ),
+                file: PathBuf::from("src/main.rs"),
+                identity: String::from("run"),
+            };
+            let lib_key = OwnerKey {
+                target: TargetKey::new(
+                    pkg,
+                    TargetKind::Lib,
+                    TargetName::try_new(String::from("demo")).expect("lib"),
+                ),
+                file: PathBuf::from("src/lib.rs"),
+                identity: String::from("alpha"),
+            };
+            assert!(bin_key < lib_key);
         }
     }
 
