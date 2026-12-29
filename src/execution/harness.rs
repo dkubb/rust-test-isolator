@@ -2095,6 +2095,34 @@ mod tests {
             );
         }
     }
+
+    mod result_body {
+        //! Separate libtest's trailing summary line from preceding test output.
+        use super::super::result_body;
+
+        #[test]
+        fn returns_preceding_body_when_final_line_starts_with_expected_prefix() {
+            let output = "running 1 test\ntest a::b ... ok\n\ntest result: ok. 1 passed;\n\n";
+            assert_eq!(
+                result_body(output, "test result: ok."),
+                Some("running 1 test\ntest a::b ... ok\n")
+            );
+        }
+
+        #[test]
+        fn rejects_mismatched_single_line_or_junk_prefixed_summary_lines() {
+            let output = "running 1 test\ntest a::b ... ok\n\ntest result: ok. 1 passed;\n";
+            assert_eq!(result_body(output, "test result: FAILED."), None);
+            let junk_prefixed =
+                "running 1 test\ntest a::b ... ok\n\njunk test result: ok. 1 passed;\n";
+            assert_eq!(result_body(junk_prefixed, "test result: ok."), None);
+            assert_eq!(
+                result_body("test result: ok. 0 passed;", "test result: ok."),
+                None
+            );
+            assert_eq!(result_body("", "test result: ok."), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2186,6 +2214,36 @@ mod proptests {
                     parse_optional_package_id(&json!({ "package_id": "" })),
                     Err(ArtifactPackageIdError::Invalid(PackageIdError::Empty))
                 );
+            }
+        }
+    }
+
+    mod result_body {
+        //! Libtest summary splitting preserves arbitrary preceding bodies and rejects mismatches.
+        use super::super::result_body;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(super::super::super::test_support::cases(32))]
+            #[test]
+            fn returns_exact_body_only_when_final_line_starts_with_prefix(
+                body in "[a-z0-9 :._\n]{0,40}",
+                prefix in "[a-z]{1,8}:",
+                junk in "[a-z]{1,6} ",
+                rest in "[a-z0-9 .]{0,16}",
+                trailing in "[ \n]{0,4}",
+            ) {
+                let valid = format!("{body}\n{prefix}{rest}{trailing}");
+                prop_assert_eq!(result_body(&valid, &prefix), Some(body.as_str()));
+
+                let junk_prefixed = format!("{body}\n{junk}{prefix}{rest}{trailing}");
+                prop_assert_eq!(result_body(&junk_prefixed, &prefix), None);
+
+                let wrong = format!("not_{prefix}");
+                prop_assert_eq!(result_body(&valid, &wrong), None);
+
+                let single_line = format!("{prefix}{rest}");
+                prop_assert_eq!(result_body(&single_line, &prefix), None);
             }
         }
     }
