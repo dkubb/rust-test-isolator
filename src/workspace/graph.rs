@@ -14,7 +14,7 @@ use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
 use super::alloc::collections::BTreeSet;
-use super::{ExternalTestTargets, WorkspaceError};
+use super::{ExternalTestTarget, ExternalTestTargets, WorkspaceError};
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
 /// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
@@ -673,13 +673,8 @@ pub(crate) fn external_test_targets(
         if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
             continue;
         }
-        let name = field(target, "name")?;
-        if name == "unit" {
-            found.unit = Some(name.to_owned());
-        } else if name == "property" {
-            found.property = Some(name.to_owned());
-        } else {
-            // Other integration test targets are not RTI unit/property suites.
+        if let Ok(ext_target) = ExternalTestTarget::parse(field(target, "name")?) {
+            found.insert(ext_target);
         }
     }
     Ok(found)
