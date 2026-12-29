@@ -1908,37 +1908,6 @@ mod tests {
     //! Deterministic libtest protocol scenarios.
     mod check {
         //! The same applied mutant supplies both independent process verdicts.
-        #[test]
-        fn independent_results() {
-            super::super::test_support::scenario("positive");
-        }
-
-        #[test]
-        fn independent_results_from_external_test_targets() {
-            super::super::test_support::external_blackbox_scenario();
-        }
-    }
-    mod has_result {
-        //! Libtest result matching accepts only closed `LibtestStatus` outcomes.
-        use super::super::{LibtestStatus, has_result};
-
-        #[test]
-        fn matches_footer_headings_and_inline_rows_for_closed_statuses() {
-            let ok_footer = "running 1 test\ntest a::ok ... ok\n\nsuccesses:\n    a::ok\n";
-            assert!(has_result(ok_footer, "a::ok", LibtestStatus::Ok));
-            assert!(!has_result(ok_footer, "a::ok", LibtestStatus::Failed));
-
-            let fail_footer = "running 1 test\ntest a::bad ... FAILED\n\nfailures:\n    a::bad\n";
-            assert!(has_result(fail_footer, "a::bad", LibtestStatus::Failed));
-            assert!(!has_result(fail_footer, "a::bad", LibtestStatus::Ok));
-
-            let inline_panic = "running 1 test\ntest a::panic - should panic ... ok\n";
-            assert!(has_result(inline_panic, "a::panic", LibtestStatus::Ok));
-            assert!(!has_result(inline_panic, "a::panic", LibtestStatus::Failed));
-        }
-    }
-    mod suite_failure {
-        //! Suite records execute and serialize passed, assertion, and timeout outcomes distinctly.
         #![expect(
             clippy::expect_used,
             reason = "fixed positive timeout and temp fixture paths are deterministic"
@@ -1950,6 +1919,16 @@ mod tests {
         use std::ffi::OsString;
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
+
+        #[test]
+        fn independent_results() {
+            super::super::test_support::scenario("positive");
+        }
+
+        #[test]
+        fn independent_results_from_external_test_targets() {
+            super::super::test_support::external_blackbox_scenario();
+        }
 
         #[test]
         fn suite_execution_distinguishes_passed_assertion_and_timeout_receipts() {
@@ -2037,6 +2016,25 @@ mod tests {
                     },
                 }))
             );
+        }
+    }
+    mod has_result {
+        //! Libtest result matching accepts only closed `LibtestStatus` outcomes.
+        use super::super::{LibtestStatus, has_result};
+
+        #[test]
+        fn matches_footer_headings_and_inline_rows_for_closed_statuses() {
+            let ok_footer = "running 1 test\ntest a::ok ... ok\n\nsuccesses:\n    a::ok\n";
+            assert!(has_result(ok_footer, "a::ok", LibtestStatus::Ok));
+            assert!(!has_result(ok_footer, "a::ok", LibtestStatus::Failed));
+
+            let fail_footer = "running 1 test\ntest a::bad ... FAILED\n\nfailures:\n    a::bad\n";
+            assert!(has_result(fail_footer, "a::bad", LibtestStatus::Failed));
+            assert!(!has_result(fail_footer, "a::bad", LibtestStatus::Ok));
+
+            let inline_panic = "running 1 test\ntest a::panic - should panic ... ok\n";
+            assert!(has_result(inline_panic, "a::panic", LibtestStatus::Ok));
+            assert!(!has_result(inline_panic, "a::panic", LibtestStatus::Failed));
         }
     }
     mod package_id {
