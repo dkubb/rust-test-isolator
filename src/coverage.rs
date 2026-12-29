@@ -2377,7 +2377,7 @@ verin::verus! {
 
         /// Whether 1-based `line` lies inside `[start, end]`.
         #[must_use]
-        pub(crate) const fn contains_line(self, line: usize) -> (inside: bool)
+        const fn contains_line(self, line: usize) -> (inside: bool)
             ensures
                 inside == (vstd::prelude::SpecOrd::spec_le(self.spec_start(), line)
                     && vstd::prelude::SpecOrd::spec_le(line, self.spec_end())),
