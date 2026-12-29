@@ -358,6 +358,22 @@ mod tests {
     }
 
     mod workspace_error {
+        mod source_read {
+            use crate::workspace::WorkspaceError;
+            use std::io;
+
+            #[test]
+            fn wraps_snapshot_error_preserving_display_and_downcast() {
+                let err = WorkspaceError::source_read(io::Error::other("snapshot gone"));
+                assert_eq!(err.to_string(), "snapshot gone");
+                assert!(matches!(
+                    err,
+                    WorkspaceError::SourceRead(inner)
+                        if inner.downcast_ref::<io::Error>().is_some()
+                ));
+            }
+        }
+
         mod is_unclaimed_target {
             use crate::workspace::WorkspaceError;
             use std::path::PathBuf;
@@ -504,6 +520,27 @@ mod proptests {
                     prop_assert!(gated.is_unclaimed_target());
                     prop_assert!(disabled.is_unclaimed_target());
                     prop_assert!(!outside.is_unclaimed_target());
+                }
+            }
+        }
+
+        mod source_read {
+            use crate::workspace::WorkspaceError;
+            use crate::workspace::graph::test_support::cases;
+            use proptest::prelude::*;
+            use std::io;
+
+            proptest! {
+                #![proptest_config(cases())]
+                #[test]
+                fn preserves_arbitrary_error_messages(message in "[a-z0-9 _:-]{1,32}") {
+                    let err = WorkspaceError::source_read(io::Error::other(message.clone()));
+                    prop_assert_eq!(err.to_string(), message);
+                    prop_assert!(matches!(
+                        err,
+                        WorkspaceError::SourceRead(inner)
+                            if inner.downcast_ref::<io::Error>().is_some()
+                    ));
                 }
             }
         }
