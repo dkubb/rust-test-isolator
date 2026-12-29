@@ -1494,6 +1494,484 @@ mod tests {
             ));
         }
     }
+
+    mod validate_rustc_inputs_with_out_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "depfile validation fixture must initialize cleanly"
+        )]
+        use super::super::{CheckoutError, GitBlobId, git, validate_rustc_inputs_with_out_dirs};
+        use crate::checkout::test_support::Fixture;
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn returns_complete_verified_oid_map_for_sources_and_allowed_out_dir() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+            fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+            let gen_file = out_dir.join("gen.rs");
+            fs::write(&gen_file, b"").expect("write gen.rs");
+            let canon_out = out_dir.canonicalize().expect("canonical out_dir");
+            let canon_gen = gen_file.canonicalize().expect("canonical gen.rs");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            let lib_path = fixture.paths.root.join("src/lib.rs");
+            let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+            let esc_gen = gen_file.to_string_lossy().replace(' ', "\\ ");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {esc_lib} {esc_gen}\n{esc_lib}:\n{esc_gen}:\n",
+                    artifact.display(),
+                ),
+            )
+            .expect("write depfile");
+
+            let verified = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[canon_out],
+            )
+            .expect("validate with out_dir");
+            let expected = BTreeMap::from([
+                (
+                    String::from("src/lib.rs"),
+                    GitBlobId::try_new(String::from("ce013625030ba8dba906f756967f9e9ca394464a"))
+                        .expect("valid hello oid"),
+                ),
+                (
+                    canon_gen.to_string_lossy().into_owned(),
+                    GitBlobId::try_new(String::from("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"))
+                        .expect("valid empty oid"),
+                ),
+            ]);
+            assert_eq!(verified, expected);
+        }
+
+        #[test]
+        fn accepts_single_line_cargo_depfile_with_blank_lines_and_rejects_extra_nonblank_lines() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let artifact = fixture.paths.root.join("target/debug/demo");
+            let depfile = fixture.paths.root.join("target/debug/demo.d");
+            let lib_path = fixture.paths.root.join("src/lib.rs");
+            let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+            fs::create_dir_all(fixture.paths.root.join("target/debug")).expect("debug dir");
+            fs::write(&depfile, format!("{}: {esc_lib}\n\n\n", artifact.display()))
+                .expect("write single-line depfile");
+            let verified = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect("single-line cargo depfile");
+            assert_eq!(
+                verified,
+                BTreeMap::from([(
+                    String::from("src/lib.rs"),
+                    GitBlobId::try_new(String::from("ce013625030ba8dba906f756967f9e9ca394464a"))
+                        .expect("valid hello oid"),
+                )])
+            );
+
+            fs::write(
+                &depfile,
+                format!("{}: {esc_lib}\nextra\n", artifact.display()),
+            )
+            .expect("write unsupported multi-line depfile");
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("extra nonblank line without empty rule rejected");
+            assert!(matches!(
+                err,
+                CheckoutError::DepfileUnsupportedListing { artifact: seen } if seen == artifact
+            ));
+        }
+
+        #[test]
+        fn rejects_symlinked_inputs_in_out_dir_and_checkout() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+            fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+            let real_gen = out_dir.join("real.rs");
+            fs::write(&real_gen, b"").expect("write real.rs");
+            let link_gen = out_dir.join("link.rs");
+            symlink(&real_gen, &link_gen).expect("symlink in out_dir");
+            let canon_out = out_dir.canonicalize().expect("canonical out_dir");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+
+            let esc_link_gen = link_gen.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_link_gen}\n{esc_link_gen}:\n", artifact.display()),
+            )
+            .expect("write out_dir symlink depfile");
+            let out_err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[canon_out],
+            )
+            .expect_err("symlink inside out_dir rejected");
+            assert!(matches!(
+                out_err,
+                CheckoutError::GeneratedInputSymlink { path } if path == link_gen
+            ));
+
+            let src_link = fixture.paths.root.join("src/link.rs");
+            symlink("lib.rs", &src_link).expect("symlink in src");
+            let esc_src_link = src_link.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_src_link}\n{esc_src_link}:\n", artifact.display()),
+            )
+            .expect("write checkout symlink depfile");
+            let src_err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("symlink inside checkout rejected");
+            assert!(matches!(
+                src_err,
+                CheckoutError::TestInputSymlink { path } if path == src_link
+            ));
+        }
+
+        #[test]
+        fn rejects_generated_file_when_out_dir_is_not_allowed() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+            fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+            let gen_file = out_dir.join("gen.rs");
+            fs::write(&gen_file, b"").expect("write gen.rs");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            let lib_path = fixture.paths.root.join("src/lib.rs");
+            let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+            let esc_gen = gen_file.to_string_lossy().replace(' ', "\\ ");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {esc_lib} {esc_gen}\n{esc_lib}:\n{esc_gen}:\n",
+                    artifact.display(),
+                ),
+            )
+            .expect("write depfile");
+
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("disallowed out_dir file must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputAbsentOrChanged { path, tree: seen }
+                    if path == gen_file && seen == tree
+            ));
+        }
+
+        #[test]
+        fn rejects_unreadable_depfile() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/missing.d");
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("missing depfile must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::DepfileRead { path, source } if path == depfile && source.kind() == ErrorKind::NotFound
+            ));
+        }
+
+        #[test]
+        fn rejects_depfile_missing_rule_for_artifact() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+            fs::write(&depfile, "other.rlib: src/lib.rs\n").expect("write depfile");
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("missing rule must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::DepfileMissingRule { artifact: seen } if seen == artifact
+            ));
+        }
+
+        #[test]
+        fn rejects_depfile_with_duplicate_artifact_rule() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            let lib_path = fixture.paths.root.join("src/lib.rs");
+            let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {esc_lib}\n{}: {esc_lib}\n{esc_lib}:\n",
+                    artifact.display(),
+                    artifact.display(),
+                ),
+            )
+            .expect("write duplicate depfile");
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("duplicate rule must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::DepfileAmbiguousRule { artifact: seen } if seen == artifact
+            ));
+        }
+
+        #[test]
+        fn rejects_input_outside_checkout_when_not_in_allowed_out_dir() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let external_dir = tempfile::tempdir().expect("external dir");
+            let outside_file = external_dir.path().join("outside.rs");
+            fs::write(&outside_file, b"pub fn outside() {}\n").expect("write outside");
+            let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+            let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+            let esc_outside = outside_file.to_string_lossy().replace(' ', "\\ ");
+            fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps dir");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_outside}\n{esc_outside}:\n", artifact.display()),
+            )
+            .expect("write outside depfile");
+            let err = validate_rustc_inputs_with_out_dirs(
+                &fixture.paths.root,
+                &tree,
+                &depfile,
+                &artifact,
+                &[],
+            )
+            .expect_err("outside checkout input must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputOutsideCheckout { path, source } if path == outside_file && !source.to_string().is_empty()
+            ));
+        }
+
+        #[test]
+        fn rejects_non_utf8_artifact_empty_prereq_and_missing_prereq() {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::path::Path;
+
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let deps_dir = fixture.paths.root.join("target/debug/deps");
+            fs::create_dir_all(&deps_dir).expect("deps dir");
+            let artifact = deps_dir.join("demo.rlib");
+            let depfile = deps_dir.join("demo.d");
+
+            let bad_artifact = Path::new(OsStr::from_bytes(b"bad\xff.rlib"));
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    bad_artifact,
+                    &[],
+                )
+                .expect_err("non-utf8 output path fails"),
+                CheckoutError::NonUtf8TestArtifact
+            ));
+
+            fs::write(&depfile, format!("{}: \n", artifact.display())).expect("empty prereq dep");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("empty prereq list fails"),
+                CheckoutError::DepfileMissingRule { artifact: seen } if seen == artifact
+            ));
+
+            let missing_src = fixture.paths.root.join("src/missing.rs");
+            let esc_missing = missing_src.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_missing}\n{esc_missing}:\n", artifact.display()),
+            )
+            .expect("missing prereq dep");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("missing prereq fails"),
+                CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+            ));
+        }
+
+        #[test]
+        fn rejects_intermediate_symlink_dirs_in_out_dir_and_checkout() {
+            let fixture = Fixture::create();
+            fixture.write("src/real_sub/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let deps_dir = fixture.paths.root.join("target/debug/deps");
+            fs::create_dir_all(&deps_dir).expect("deps dir");
+            let artifact = deps_dir.join("demo.rlib");
+            let depfile = deps_dir.join("demo.d");
+
+            let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+            let out_real = out_dir.join("real_sub");
+            fs::create_dir_all(&out_real).expect("out real sub");
+            fs::write(out_real.join("gen.rs"), b"").expect("write gen");
+            let out_link = out_dir.join("sub_link");
+            symlink("real_sub", &out_link).expect("symlink subdir in out_dir");
+            let nested_gen = out_link.join("gen.rs");
+            let esc_nested_gen = nested_gen.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {esc_nested_gen}\n{esc_nested_gen}:\n",
+                    artifact.display()
+                ),
+            )
+            .expect("nested out_dir symlink dep");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[out_dir.canonicalize().expect("canon out_dir")],
+                )
+                .expect_err("intermediate out_dir symlink fails"),
+                CheckoutError::GeneratedInputSymlink { path } if path == out_link
+            ));
+
+            let src_link = fixture.paths.root.join("src/sub_link");
+            symlink("real_sub", &src_link).expect("symlink subdir in src");
+            let nested_src = src_link.join("lib.rs");
+            let esc_nested_src = nested_src.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!(
+                    "{}: {esc_nested_src}\n{esc_nested_src}:\n",
+                    artifact.display()
+                ),
+            )
+            .expect("nested checkout symlink dep");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("intermediate checkout symlink fails"),
+                CheckoutError::TestInputSymlink { path } if path == src_link
+            ));
+
+            let esc_out_dir = out_real.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_out_dir}\n{esc_out_dir}:\n", artifact.display()),
+            )
+            .expect("out_dir directory dep");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[out_dir.canonicalize().expect("canon out_dir")],
+                )
+                .expect_err("directory inside out_dir fails git hash-object"),
+                CheckoutError::GitCommandFailed { command, stderr }
+                    if !command.is_empty() && !stderr.is_empty()
+            ));
+
+            let real_lib = fixture.paths.root.join("src/real_sub/lib.rs");
+            let esc_real_lib = real_lib.to_string_lossy().replace(' ', "\\ ");
+            fs::write(
+                &depfile,
+                format!("{}: {esc_real_lib}\n{esc_real_lib}:\n", artifact.display()),
+            )
+            .expect("real lib dep");
+            let bad_tree =
+                super::super::GitTreeId::try_new("0".repeat(40)).expect("valid zero tree");
+            assert!(matches!(
+                validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &bad_tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("unknown tree fails regular_input_blob"),
+                CheckoutError::GitCommandFailed { command, stderr }
+                    if !command.is_empty() && !stderr.is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2203,6 +2681,565 @@ mod proptests {
                         if path == outside_link && !source.to_string().is_empty()
                 );
                 prop_assert!(rejected);
+            }
+        }
+    }
+
+    mod validate_rustc_inputs_with_out_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "depfile validation fixture must initialize cleanly"
+        )]
+        use super::super::{CheckoutError, GitBlobId, git, validate_rustc_inputs_with_out_dirs};
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::plain_git;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        proptest! {
+            #![proptest_config(cases(2))]
+            #[test]
+            fn verifies_complete_map_when_out_dir_is_allowed(
+                gen_name in "[a-z]{2,8}\\.rs",
+                gen_body in "[a-z0-9]{1,16}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+                fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+                let gen_file = out_dir.join(&gen_name);
+                fs::write(&gen_file, gen_body.as_bytes()).expect("write gen");
+                let canon_out = out_dir.canonicalize().expect("canonical out_dir");
+                let canon_gen = gen_file.canonicalize().expect("canonical gen");
+                let gen_hash_out = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["hash-object", "--"])
+                    .arg(&canon_gen)
+                    .output()
+                    .expect("plain git hash-object");
+                prop_assert!(gen_hash_out.status.success());
+                let gen_oid = GitBlobId::try_new(
+                    String::from_utf8(gen_hash_out.stdout)
+                        .expect("utf8")
+                        .trim()
+                        .to_owned(),
+                )
+                .expect("valid oid");
+
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let lib_path = fixture.paths.root.join("src/lib.rs");
+                let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+                let esc_gen = gen_file.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_lib} {esc_gen}\n{esc_lib}:\n{esc_gen}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("write depfile");
+
+                let verified = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[canon_out],
+                )
+                .expect("verified inputs");
+                let expected = BTreeMap::from([
+                    (
+                        String::from("src/lib.rs"),
+                        GitBlobId::try_new(String::from(
+                            "ce013625030ba8dba906f756967f9e9ca394464a",
+                        ))
+                        .expect("valid hello oid"),
+                    ),
+                    (canon_gen.to_string_lossy().into_owned(), gen_oid),
+                ]);
+                prop_assert_eq!(verified, expected);
+            }
+
+            #[test]
+            fn rejects_generated_file_when_out_dir_is_disallowed(
+                gen_name in "[a-z]{2,8}\\.rs",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+                fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+                let gen_file = out_dir.join(&gen_name);
+                fs::write(&gen_file, b"generated").expect("write gen");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let lib_path = fixture.paths.root.join("src/lib.rs");
+                let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+                let esc_gen = gen_file.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_lib} {esc_gen}\n{esc_lib}:\n{esc_gen}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("write depfile");
+
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("disallowed out_dir rejected");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputAbsentOrChanged { path, tree: seen }
+                        if path == gen_file && seen == tree
+                );
+                prop_assert!(rejected);
+            }
+
+            #[test]
+            fn accepts_single_line_cargo_depfile_with_blank_lines(
+                stem in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                let rel = format!("src/{stem}.rs");
+                fixture.write(&rel, b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let artifact = fixture.paths.root.join("target/debug/demo");
+                let depfile = fixture.paths.root.join("target/debug/demo.d");
+                let src_path = fixture.paths.root.join(&rel);
+                let esc_src = src_path.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug")).expect("debug");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_src}\n\n\n", artifact.display()),
+                )
+                .expect("write single dep");
+                let verified = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect("single-line depfile");
+                prop_assert_eq!(
+                    verified,
+                    BTreeMap::from([(
+                        rel,
+                        GitBlobId::try_new(String::from(
+                            "ce013625030ba8dba906f756967f9e9ca394464a",
+                        ))
+                        .expect("valid hello oid"),
+                    )])
+                );
+            }
+
+            #[test]
+            fn rejects_multi_line_depfile_without_empty_rules(
+                extra in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let artifact = fixture.paths.root.join("target/debug/demo");
+                let depfile = fixture.paths.root.join("target/debug/demo.d");
+                let lib_path = fixture.paths.root.join("src/lib.rs");
+                let esc_lib = lib_path.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug")).expect("debug");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_lib}\n{extra}\n", artifact.display()),
+                )
+                .expect("write bad multi-line dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("extra nonblank line rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::DepfileUnsupportedListing { artifact: seen } if seen == artifact
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_symlinked_input_inside_allowed_out_dir(
+                gen_name in "[a-z]{2,8}\\.rs",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+                fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+                let real_gen = out_dir.join(&gen_name);
+                fs::write(&real_gen, b"").expect("write gen");
+                let gen_link = out_dir.join(format!("link_{gen_name}"));
+                symlink(&real_gen, &gen_link).expect("symlink in out_dir");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let esc_gen_link = gen_link.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_gen_link}\n{esc_gen_link}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("write gen symlink dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[out_dir.canonicalize().expect("canon out_dir")],
+                )
+                .expect_err("generated symlink rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::GeneratedInputSymlink { path } if path == gen_link
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_symlinked_input_inside_checkout(
+                link_name in "[a-z]{2,8}\\.rs",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let src_link = fixture.paths.root.join(format!("src/link_{link_name}"));
+                symlink("lib.rs", &src_link).expect("symlink in checkout");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let esc_src_link = src_link.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_src_link}\n{esc_src_link}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("write checkout symlink dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("checkout symlink rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::TestInputSymlink { path } if path == src_link
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_unreadable_depfile(
+                stem in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let artifact = fixture.paths.root.join(format!("target/debug/deps/{stem}.rlib"));
+                let depfile = fixture.paths.root.join(format!("target/debug/deps/{stem}.d"));
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("missing depfile must fail");
+                let matched = matches!(
+                    err,
+                    CheckoutError::DepfileRead { path, source } if path == depfile && source.kind() == ErrorKind::NotFound
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_depfile_missing_rule(
+                other in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(&depfile, format!("{other}.rlib: src/lib.rs\n")).expect("write dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("missing rule rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::DepfileMissingRule { artifact: seen } if seen == artifact
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_depfile_with_duplicate_artifact_rule(
+                stem in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                let rel = format!("src/{stem}.rs");
+                fixture.write(&rel, b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let src_path = fixture.paths.root.join(&rel);
+                let esc_src = src_path.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_src}\n{}: {esc_src}\n{esc_src}:\n",
+                        artifact.display(),
+                        artifact.display(),
+                    ),
+                )
+                .expect("write duplicate dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("duplicate rule rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::DepfileAmbiguousRule { artifact: seen } if seen == artifact
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_input_outside_checkout(
+                stem in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let external_dir = tempfile::tempdir().expect("external dir");
+                let outside_file = external_dir.path().join(format!("{stem}.rs"));
+                fs::write(&outside_file, b"pub fn outside() {}\n").expect("write outside");
+                let artifact = fixture.paths.root.join("target/debug/deps/demo.rlib");
+                let depfile = fixture.paths.root.join("target/debug/deps/demo.d");
+                let esc_outside = outside_file.to_string_lossy().replace(' ', "\\ ");
+                fs::create_dir_all(fixture.paths.root.join("target/debug/deps")).expect("deps");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_outside}\n{esc_outside}:\n", artifact.display()),
+                )
+                .expect("write outside dep");
+                let err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("outside checkout rejected");
+                let matched = matches!(
+                    err,
+                    CheckoutError::TestInputOutsideCheckout { path, source } if path == outside_file && !source.to_string().is_empty()
+                );
+                prop_assert!(matched);
+            }
+
+            #[test]
+            fn rejects_non_utf8_artifact_empty_prereq_missing_prereq_and_intermediate_symlinks(
+                stem in "[a-z]{2,8}",
+            ) {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt as _;
+                use std::path::Path;
+
+                let fixture = Fixture::create();
+                fixture.write(&format!("src/real_{stem}/lib.rs"), b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let deps_dir = fixture.paths.root.join("target/debug/deps");
+                fs::create_dir_all(&deps_dir).expect("deps");
+                let artifact = deps_dir.join(format!("{stem}.rlib"));
+                let depfile = deps_dir.join(format!("{stem}.d"));
+
+                let mut bad_bytes = stem.as_bytes().to_vec();
+                bad_bytes.extend_from_slice(b"\xff.rlib");
+                let bad_artifact = Path::new(OsStr::from_bytes(&bad_bytes));
+                let non_utf8_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    bad_artifact,
+                    &[],
+                )
+                .expect_err("non-utf8 output path fails");
+                prop_assert!(matches!(non_utf8_err, CheckoutError::NonUtf8TestArtifact));
+
+                fs::write(&depfile, format!("{}: \n", artifact.display())).expect("empty dep");
+                let empty_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("empty prereq list fails");
+                let is_missing_rule = matches!(
+                    empty_err,
+                    CheckoutError::DepfileMissingRule { artifact: seen } if seen == artifact
+                );
+                prop_assert!(is_missing_rule);
+
+                let missing_src = fixture.paths.root.join(format!("src/missing_{stem}.rs"));
+                let esc_missing = missing_src.to_string_lossy().replace(' ', "\\ ");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_missing}\n{esc_missing}:\n", artifact.display()),
+                )
+                .expect("missing prereq dep");
+                let missing_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("missing prereq fails");
+                let is_not_found = matches!(
+                    missing_err,
+                    CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+                );
+                prop_assert!(is_not_found);
+
+                let out_dir = fixture.paths.root.join("target/debug/build/demo/out");
+                let out_real = out_dir.join(format!("real_{stem}"));
+                fs::create_dir_all(&out_real).expect("out real");
+                fs::write(out_real.join("gen.rs"), b"").expect("write gen");
+                let out_link = out_dir.join(format!("link_{stem}"));
+                symlink(format!("real_{stem}"), &out_link).expect("symlink subdir in out_dir");
+                let nested_gen = out_link.join("gen.rs");
+                let esc_nested_gen = nested_gen.to_string_lossy().replace(' ', "\\ ");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_nested_gen}\n{esc_nested_gen}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("nested out_dir symlink dep");
+                let gen_link_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[out_dir.canonicalize().expect("canon out_dir")],
+                )
+                .expect_err("intermediate out_dir symlink fails");
+                let is_gen_link = matches!(
+                    gen_link_err,
+                    CheckoutError::GeneratedInputSymlink { path } if path == out_link
+                );
+                prop_assert!(is_gen_link);
+
+                let src_link = fixture.paths.root.join(format!("src/link_{stem}"));
+                symlink(format!("real_{stem}"), &src_link).expect("symlink subdir in src");
+                let nested_src = src_link.join("lib.rs");
+                let esc_nested_src = nested_src.to_string_lossy().replace(' ', "\\ ");
+                fs::write(
+                    &depfile,
+                    format!(
+                        "{}: {esc_nested_src}\n{esc_nested_src}:\n",
+                        artifact.display(),
+                    ),
+                )
+                .expect("nested checkout symlink dep");
+                let src_link_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("intermediate checkout symlink fails");
+                let is_src_link = matches!(
+                    src_link_err,
+                    CheckoutError::TestInputSymlink { path } if path == src_link
+                );
+                prop_assert!(is_src_link);
+
+                let esc_out_real = out_real.to_string_lossy().replace(' ', "\\ ");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_out_real}\n{esc_out_real}:\n", artifact.display()),
+                )
+                .expect("out_dir directory dep");
+                let out_dir_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &tree,
+                    &depfile,
+                    &artifact,
+                    &[out_dir.canonicalize().expect("canon out_dir")],
+                )
+                .expect_err("directory inside out_dir fails git hash-object");
+                let is_out_hash_err = matches!(
+                    out_dir_err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if !command.is_empty() && !stderr.is_empty()
+                );
+                prop_assert!(is_out_hash_err);
+
+                let real_lib = fixture.paths.root.join(format!("src/real_{stem}/lib.rs"));
+                let esc_real_lib = real_lib.to_string_lossy().replace(' ', "\\ ");
+                fs::write(
+                    &depfile,
+                    format!("{}: {esc_real_lib}\n{esc_real_lib}:\n", artifact.display()),
+                )
+                .expect("real lib dep");
+                let bad_tree =
+                    super::super::GitTreeId::try_new("0".repeat(40)).expect("valid zero tree");
+                let tree_err = validate_rustc_inputs_with_out_dirs(
+                    &fixture.paths.root,
+                    &bad_tree,
+                    &depfile,
+                    &artifact,
+                    &[],
+                )
+                .expect_err("unknown tree fails regular_input_blob");
+                let is_tree_err = matches!(
+                    tree_err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if !command.is_empty() && !stderr.is_empty()
+                );
+                prop_assert!(is_tree_err);
             }
         }
     }
