@@ -5,7 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
-use crate::mutation::MutantId;
+use crate::mutation::{ExternalSuiteScope, MutantId};
 use crate::selection::{TestName, TestNameError, TestPrefix};
 use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
@@ -579,12 +579,15 @@ fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
 }
 
 /// Match exact leaf test names under any prefix in `prefixes`.
-fn matching_names(list: &BTreeSet<TestName>, prefixes: &[TestPrefix]) -> BTreeSet<TestName> {
+fn matching_names<'prefix>(
+    list: &BTreeSet<TestName>,
+    prefixes: impl IntoIterator<Item = &'prefix TestPrefix> + Copy,
+) -> BTreeSet<TestName> {
     list.iter()
         .filter(|name| {
             name.normalized_parent().is_some_and(|parent| {
                 prefixes
-                    .iter()
+                    .into_iter()
                     .any(|prefix| prefix.without_trailing_colons() == parent)
             })
         })
@@ -851,26 +854,26 @@ fn resolve_mutant_suite(
     external_target: Option<ExternalTestTarget>,
     journal: &Journal,
 ) -> Result<SuiteBuild, ExecutionError> {
-    let (prefixes, ext_prefixes) = match suite_class {
+    let (prefixes, expected_target, external_scope) = match suite_class {
         SuiteClass::Unit => (
             item.unit_prefixes.as_slice(),
-            if item.external_unit_prefixes.is_empty() {
-                item.unit_prefixes.as_slice()
-            } else {
-                item.external_unit_prefixes.as_slice()
-            },
+            ExternalTestTarget::Unit,
+            item.external_unit.as_ref(),
         ),
         SuiteClass::Property => (
             item.property_prefixes.as_slice(),
-            if item.external_property_prefixes.is_empty() {
-                item.property_prefixes.as_slice()
-            } else {
-                item.external_property_prefixes.as_slice()
-            },
+            ExternalTestTarget::Property,
+            item.external_property.as_ref(),
         ),
     };
     let Some(ext_target) = external_target else {
         return Ok(SuiteBuild::Ready(None, matching_names(prod_list, prefixes)));
+    };
+    let Some(scope) = external_scope.filter(|_| ext_target == expected_target) else {
+        return Err(ExecutionError::InvalidPersistedSuiteScope {
+            id: item.candidate.id.clone(),
+            suite: suite_class,
+        });
     };
     let built = build_mutant(
         &campaign.root,
@@ -884,10 +887,12 @@ fn resolve_mutant_suite(
         Build::Rejected(reason) => return Ok(SuiteBuild::Rejected(reason)),
     };
     let ext_list = listing(&ext_binary)?;
-    Ok(SuiteBuild::Ready(
-        Some(ext_binary),
-        matching_names(&ext_list, ext_prefixes),
-    ))
+    let matched = if scope.prefixes().is_empty() {
+        matching_names(&ext_list, prefixes)
+    } else {
+        matching_names(&ext_list, scope.prefixes())
+    };
+    Ok(SuiteBuild::Ready(Some(ext_binary), matched))
 }
 
 /// Run unit and property suites concurrently for one mutant and return both outcomes.
@@ -1100,9 +1105,9 @@ fn resolve_baseline_suite(
     item: &Challenge,
     prod_strict: &BTreeSet<TestName>,
     prod_capped: &BTreeSet<TestName>,
+    suite_class: SuiteClass,
     prefixes: &[TestPrefix],
-    external_prefixes: &[TestPrefix],
-    external_target: Option<ExternalTestTarget>,
+    external: Option<&ExternalSuiteScope>,
     externals: &mut BTreeMap<ExternalTestTarget, ExternalBaseline>,
     prod_all: &mut BTreeSet<TestName>,
     journal: &Journal,
@@ -1116,16 +1121,24 @@ fn resolve_baseline_suite(
         prod_all.extend(capped.iter().cloned());
         return Ok((capped, None));
     }
-    if let Some(ext_target) = external_target {
+    if let Some(ext_scope) = external {
+        let ext_target = match suite_class {
+            SuiteClass::Unit => ExternalTestTarget::Unit,
+            SuiteClass::Property => ExternalTestTarget::Property,
+        };
         let entry =
             ensure_external_baseline(externals, cargo, campaign, item, ext_target, journal)?;
-        let ext_slice = if external_prefixes.is_empty() {
-            prefixes
+        let (ext_capped, ext_strict) = if ext_scope.prefixes().is_empty() {
+            (
+                matching_names(&entry.capped_names, prefixes),
+                matching_names(&entry.strict_names, prefixes),
+            )
         } else {
-            external_prefixes
+            (
+                matching_names(&entry.capped_names, ext_scope.prefixes()),
+                matching_names(&entry.strict_names, ext_scope.prefixes()),
+            )
         };
-        let ext_capped = matching_names(&entry.capped_names, ext_slice);
-        let ext_strict = matching_names(&entry.strict_names, ext_slice);
         if ext_capped != ext_strict {
             return Err(ExecutionError::LintCapChangedInventory { external: true });
         }
@@ -1168,9 +1181,9 @@ fn baseline_target_group(
             item,
             &strict_names,
             &capped_names,
+            SuiteClass::Unit,
             &item.unit_prefixes,
-            &item.external_unit_prefixes,
-            item.external_unit_target,
+            item.external_unit.as_ref(),
             &mut externals,
             &mut all,
             journal,
@@ -1181,9 +1194,9 @@ fn baseline_target_group(
             item,
             &strict_names,
             &capped_names,
+            SuiteClass::Property,
             &item.property_prefixes,
-            &item.external_property_prefixes,
-            item.external_property_target,
+            item.external_property.as_ref(),
             &mut externals,
             &mut all,
             journal,
@@ -1251,11 +1264,13 @@ mod test_support {
     //! Isolate Cargo and libtest with executable adapters; keep the real journal and Git input tree.
     use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
     use crate::execution::{Candidate, Observation};
-    use crate::mutation::{MutantId, MutationCampaign};
+    use crate::mutation::{ExternalSuiteScope, MutantId, MutationCampaign};
     use crate::selection::TestPrefix;
     use crate::test_support::write_test_executable;
     use crate::workspace::{PackageName, TargetName};
     use crate::{EditSpan, SourceSubstitution};
+    use serde_json::Value;
+    use std::collections::BTreeSet;
     use std::process::Command;
     use std::sync::Arc;
 
@@ -1381,10 +1396,8 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 function: Some(owner.into()),
                 substitution: fixture_substitution(0, 1, "a", "b"),
             },
-            external_property_prefixes: Vec::new(),
-            external_property_target: None,
-            external_unit_prefixes: Vec::new(),
-            external_unit_target: None,
+            external_property: None,
+            external_unit: None,
             target_name: TargetName::try_new("chosen".to_owned()).expect("valid fixture target"),
             target_kind: super::TargetKind::Cdylib,
             unit_prefixes: vec![
@@ -1834,6 +1847,78 @@ cat artifacts
         ));
     }
 
+    /// Serialize a campaign to `campaign.json`, verify flat external wire fields, and decode it back.
+    fn round_trip_external_campaign(out: &Path, campaign: &Campaign) -> Campaign {
+        let path = out.join("campaign.json");
+        let bytes = serde_json::to_vec(campaign).expect("serialize campaign");
+        fs::write(&path, &bytes).expect("write campaign.json");
+        let wire: Value = serde_json::from_slice(&bytes).expect("parse campaign wire json");
+        let first = wire
+            .get("selected")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .expect("first wire challenge");
+        assert_eq!(first.get("external_unit_target"), Some(&json!("unit")));
+        assert_eq!(
+            first.get("external_property_target"),
+            Some(&json!("property"))
+        );
+        assert!(first.get("external_unit_prefixes").is_some());
+        assert!(first.get("external_property_prefixes").is_some());
+        assert!(first.get("external_unit").is_none());
+        assert!(first.get("external_property").is_none());
+        serde_json::from_slice(&fs::read(&path).expect("read campaign.json"))
+            .expect("deserialize campaign.json")
+    }
+
+    /// Confirm tampered persisted scope targets are rejected before compiling any external binary.
+    fn assert_corrupted_scope_rejected(
+        cargo: &Path,
+        campaign: &Campaign,
+        loaded: &Challenge,
+        journal: &Journal,
+    ) {
+        let scope_path = campaign.output.join("ext-1.scope.json");
+        let original_scope = fs::read(&scope_path).expect("read persisted scope");
+        let mut swapped: Value = serde_json::from_slice(&original_scope).expect("parse scope");
+        if let Some(obj) = swapped.as_object_mut() {
+            let _prev = obj.insert(String::from("unit_target"), json!("property"));
+        }
+        fs::write(
+            &scope_path,
+            serde_json::to_vec(&swapped).expect("encode swapped scope"),
+        )
+        .expect("write swapped scope");
+        let swapped_err = check(cargo, campaign, &[loaded], Some(loaded), journal)
+            .expect_err("swapped persisted unit_target must be rejected");
+        assert!(matches!(
+            swapped_err,
+            super::ExecutionError::InvalidPersistedSuiteScope {
+                id,
+                suite: super::SuiteClass::Unit,
+            } if id.as_inner() == "ext-1"
+        ));
+        fs::write(&scope_path, &original_scope).expect("restore persisted scope");
+
+        let mut without_external_unit = loaded.clone();
+        without_external_unit.external_unit = None;
+        let undeclared_err = check(
+            cargo,
+            campaign,
+            &[&without_external_unit],
+            Some(&without_external_unit),
+            journal,
+        )
+        .expect_err("persisted external target without declared challenge scope must fail");
+        assert!(matches!(
+            undeclared_err,
+            super::ExecutionError::InvalidPersistedSuiteScope {
+                id,
+                suite: super::SuiteClass::Unit,
+            } if id.as_inner() == "ext-1"
+        ));
+    }
+
     /// Exercise real Cargo builds and mutant execution against standalone external `tests/unit`
     /// and `tests/property` binaries when `src/` contains zero `#[cfg(test)]` modules.
     pub(super) fn external_blackbox_scenario() {
@@ -1886,16 +1971,14 @@ cat artifacts
                 function: Some("ops::is_pos".into()),
                 substitution: fixture_substitution(start, end, "x > 0", "true"),
             },
-            external_property_prefixes: vec![
+            external_property: Some(ExternalSuiteScope::new(BTreeSet::from([
                 TestPrefix::try_new(String::from("ops::proptests::is_pos::")).expect("prefix"),
                 TestPrefix::try_new(String::from("ops::is_pos::")).expect("prefix"),
-            ],
-            external_property_target: Some(super::ExternalTestTarget::Property),
-            external_unit_prefixes: vec![
+            ]))),
+            external_unit: Some(ExternalSuiteScope::new(BTreeSet::from([
                 TestPrefix::try_new(String::from("ops::tests::is_pos::")).expect("prefix"),
                 TestPrefix::try_new(String::from("ops::is_pos::")).expect("prefix"),
-            ],
-            external_unit_target: Some(super::ExternalTestTarget::Unit),
+            ]))),
             target_kind: super::TargetKind::Lib,
             target_name: TargetName::try_new("ext_mut".to_owned()).expect("valid fixture target"),
             unit_prefixes: vec![
@@ -1909,14 +1992,20 @@ cat artifacts
         let out = root.join("run-ext");
         fs::create_dir_all(&out).expect("run dir");
         let journal = Journal::create(&out, &tree).expect("journal");
-        let campaign = Campaign {
-            root: root.clone(),
-            tree,
-            output: out.clone(),
-            selected: vec![item.clone()],
-        };
+        let campaign = round_trip_external_campaign(
+            &out,
+            &Campaign {
+                root: root.clone(),
+                tree,
+                output: out.clone(),
+                selected: vec![item],
+            },
+        );
+        let loaded = campaign.selected.first().expect("loaded challenge");
         let cargo = Path::new("cargo");
-        check(cargo, &campaign, &[&item], None, &journal).expect("external baseline");
+        check(cargo, &campaign, &[loaded], None, &journal).expect("external baseline");
+
+        assert_corrupted_scope_rejected(cargo, &campaign, loaded, &journal);
 
         // Apply mutant (`x > 0` => `true`), which leaves `x` unused under `[lints.rust] unused = "deny"`,
         // and confirm both external suites still compile and kill the mutant independently.
@@ -1925,7 +2014,7 @@ cat artifacts
             "pub fn is_pos(x: i32) -> bool { true }\n",
         )
         .expect("mutated source");
-        check(cargo, &campaign, &[&item], Some(&item), &journal).expect("external mutant check");
+        check(cargo, &campaign, &[loaded], Some(loaded), &journal).expect("external mutant check");
         let recorded: Observation = serde_json::from_slice(
             &fs::read(out.join("ext-1.json")).expect("recorded observation"),
         )

@@ -138,6 +138,14 @@ pub enum ExecutionError {
     /// Cargo compiler-artifact record supplied a non-string `package_id` JSON value.
     #[error("cargo artifact returned a non-string package_id")]
     InvalidArtifactPackageId,
+    /// Persisted `{id}.scope.json` external suite target conflicted with the challenge's scope.
+    #[error("persisted {suite} suite scope for {id} conflicts with challenge target")]
+    InvalidPersistedSuiteScope {
+        /// Mutant identifier whose persisted scope was invalid.
+        id: MutantId,
+        /// Suite class whose external target conflicted with the challenge.
+        suite: SuiteClass,
+    },
     /// Mutation runner exited unexpectedly or emitted an invalid report schema version.
     #[error("invalid runner report or exit: {diagnostic}")]
     InvalidRunnerReport {

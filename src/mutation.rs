@@ -102,23 +102,60 @@ pub struct ExternalSuiteScope {
     prefixes: BTreeSet<TestPrefix>,
 }
 
+/// Failure decoding a wire [`Challenge`] record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ChallengeError {
+    /// External target field named the opposite suite class.
+    #[error("external {expected} target slot cannot hold {actual}")]
+    MismatchedExternalTarget {
+        /// External test target supplied on the wire.
+        actual: ExternalTestTarget,
+        /// External test target required by the slot.
+        expected: ExternalTestTarget,
+    },
+}
+
+/// Wire representation of [`Challenge`] preserving the flat JSON contract.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawChallenge {
+    /// The exact substitution selected for execution.
+    candidate: Candidate,
+    /// Resolved allowed prefixes for external property `[[test]]` matching.
+    #[serde(default)]
+    external_property_prefixes: Vec<TestPrefix>,
+    /// Optional external `[[test]]` target supplying black-box property tests.
+    #[serde(default)]
+    external_property_target: Option<ExternalTestTarget>,
+    /// Resolved allowed prefixes for external unit `[[test]]` matching.
+    #[serde(default)]
+    external_unit_prefixes: Vec<TestPrefix>,
+    /// Optional external `[[test]]` target supplying black-box unit tests.
+    #[serde(default)]
+    external_unit_target: Option<ExternalTestTarget>,
+    /// Fully qualified property test module prefixes.
+    property_prefixes: Vec<TestPrefix>,
+    /// Cargo target kind supplied by selection.
+    target_kind: TargetKind,
+    /// Compiled Cargo target owning the changed code.
+    target_name: TargetName,
+    /// Fully qualified unit test module prefixes.
+    unit_prefixes: Vec<TestPrefix>,
+    /// Whether the owning Cargo package enables Verus verification.
+    #[serde(default)]
+    verus_verified: bool,
+}
+
 /// A selected candidate and its independently attributable test scopes.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "RawChallenge", into = "RawChallenge")]
 pub struct Challenge {
     /// The exact substitution selected for execution.
     pub candidate: Candidate,
-    /// Resolved allowed prefixes for external property `[[test]]` matching.
-    #[serde(default)]
-    pub external_property_prefixes: Vec<TestPrefix>,
-    /// Optional external `[[test]]` target supplying black-box property tests.
-    #[serde(default)]
-    pub external_property_target: Option<ExternalTestTarget>,
-    /// Resolved allowed prefixes for external unit `[[test]]` matching.
-    #[serde(default)]
-    pub external_unit_prefixes: Vec<TestPrefix>,
-    /// Optional external `[[test]]` target supplying black-box unit tests.
-    #[serde(default)]
-    pub external_unit_target: Option<ExternalTestTarget>,
+    /// Active external `[[test]]` property suite scope when the package defines `tests/property`.
+    pub external_property: Option<ExternalSuiteScope>,
+    /// Active external `[[test]]` unit suite scope when the package defines `tests/unit`.
+    pub external_unit: Option<ExternalSuiteScope>,
     /// Fully qualified property test module prefixes.
     pub property_prefixes: Vec<TestPrefix>,
     /// Cargo target kind supplied by selection.
@@ -128,7 +165,6 @@ pub struct Challenge {
     /// Fully qualified unit test module prefixes.
     pub unit_prefixes: Vec<TestPrefix>,
     /// Whether the owning Cargo package enables Verus verification.
-    #[serde(default)]
     pub verus_verified: bool,
 }
 
@@ -180,6 +216,94 @@ impl From<Candidate> for RawCandidate {
             replacement: candidate.substitution.replacement().clone(),
             start: *span.start(),
         }
+    }
+}
+
+impl TryFrom<RawChallenge> for Challenge {
+    type Error = ChallengeError;
+
+    #[inline]
+    fn try_from(raw: RawChallenge) -> Result<Self, Self::Error> {
+        let external_unit = match decode_external_scope(
+            ExternalTestTarget::Unit,
+            raw.external_unit_target,
+            raw.external_unit_prefixes,
+        ) {
+            Ok(scope) => scope,
+            Err(error) => return Err(error),
+        };
+        let external_property = match decode_external_scope(
+            ExternalTestTarget::Property,
+            raw.external_property_target,
+            raw.external_property_prefixes,
+        ) {
+            Ok(scope) => scope,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            candidate: raw.candidate,
+            external_property,
+            external_unit,
+            property_prefixes: raw.property_prefixes,
+            target_kind: raw.target_kind,
+            target_name: raw.target_name,
+            unit_prefixes: raw.unit_prefixes,
+            verus_verified: raw.verus_verified,
+        })
+    }
+}
+
+impl From<Challenge> for RawChallenge {
+    fn from(challenge: Challenge) -> Self {
+        let (external_unit_target, external_unit_prefixes) = challenge.external_unit.map_or_else(
+            || (None, Vec::new()),
+            |scope| {
+                (
+                    Some(ExternalTestTarget::Unit),
+                    scope.prefixes().iter().cloned().collect(),
+                )
+            },
+        );
+        let (external_property_target, external_property_prefixes) =
+            challenge.external_property.map_or_else(
+                || (None, Vec::new()),
+                |scope| {
+                    (
+                        Some(ExternalTestTarget::Property),
+                        scope.prefixes().iter().cloned().collect(),
+                    )
+                },
+            );
+        Self {
+            candidate: challenge.candidate,
+            external_property_prefixes,
+            external_property_target,
+            external_unit_prefixes,
+            external_unit_target,
+            property_prefixes: challenge.property_prefixes,
+            target_kind: challenge.target_kind,
+            target_name: challenge.target_name,
+            unit_prefixes: challenge.unit_prefixes,
+            verus_verified: challenge.verus_verified,
+        }
+    }
+}
+
+/// Validate a flat wire external target and prefix list against its owning suite slot.
+///
+/// Legacy `campaign.json` payloads emitted non-empty `external_*_prefixes` even when the
+/// corresponding `external_*_target` was `null`; those inactive prefixes normalize to `None`.
+fn decode_external_scope(
+    expected: ExternalTestTarget,
+    target: Option<ExternalTestTarget>,
+    prefixes: Vec<TestPrefix>,
+) -> Result<Option<ExternalSuiteScope>, ChallengeError> {
+    match target {
+        Some(actual) if actual == expected => Ok(Some(ExternalSuiteScope::new(
+            prefixes.into_iter().collect(),
+        ))),
+        Some(actual) => Err(ChallengeError::MismatchedExternalTarget { actual, expected }),
+        None => Ok(None),
     }
 }
 
@@ -586,6 +710,248 @@ mod tests {
             }
         }
     }
+
+    mod challenge {
+        mod try_from {
+            mod raw_challenge {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "fixture challenge payloads must construct and decode cleanly"
+                )]
+                use super::super::super::super::alloc::collections::BTreeSet;
+                use super::super::super::super::test_support::raw_candidate_json;
+                use super::super::super::super::{
+                    Challenge, ChallengeError, ExternalSuiteScope, RawChallenge,
+                };
+                use crate::selection::TestPrefix;
+                use crate::workspace::ExternalTestTarget;
+                use serde_json::{Value, json};
+
+                fn legacy_flat_challenge(extra: &[(&str, Value)]) -> Value {
+                    let mut map = serde_json::Map::new();
+                    let _c = map.insert(
+                        String::from("candidate"),
+                        raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                    );
+                    let _p =
+                        map.insert(String::from("property_prefixes"), json!(["proptests::f::"]));
+                    let _k = map.insert(String::from("target_kind"), json!("lib"));
+                    let _n = map.insert(String::from("target_name"), json!("sample"));
+                    let _u = map.insert(String::from("unit_prefixes"), json!(["tests::f::"]));
+                    for entry in extra {
+                        let _prev = map.insert(entry.0.to_owned(), entry.1.clone());
+                    }
+                    Value::Object(map)
+                }
+
+                #[test]
+                fn decodes_legacy_flat_json_without_external_fields() {
+                    let raw: RawChallenge =
+                        serde_json::from_value(legacy_flat_challenge(&[])).expect("valid raw");
+
+                    let challenge = Challenge::try_from(raw).expect("valid challenge");
+
+                    assert_eq!(challenge.external_unit, None);
+                    assert_eq!(challenge.external_property, None);
+                    assert!(!challenge.verus_verified);
+                }
+
+                #[test]
+                fn decodes_and_deduplicates_flat_external_unit_and_property_scopes() {
+                    let raw: RawChallenge = serde_json::from_value(legacy_flat_challenge(&[
+                        ("external_unit_target", json!("unit")),
+                        (
+                            "external_unit_prefixes",
+                            json!(["ops::tests::f::", "ops::f::", "ops::f::"]),
+                        ),
+                        ("external_property_target", json!("property")),
+                        ("external_property_prefixes", json!(["ops::proptests::f::"])),
+                    ]))
+                    .expect("valid raw");
+
+                    let challenge = Challenge::try_from(raw).expect("valid challenge");
+
+                    let expected_unit = ExternalSuiteScope::new(BTreeSet::from([
+                        TestPrefix::try_new(String::from("ops::f::")).expect("prefix"),
+                        TestPrefix::try_new(String::from("ops::tests::f::")).expect("prefix"),
+                    ]));
+                    let expected_prop =
+                        ExternalSuiteScope::new(BTreeSet::from([TestPrefix::try_new(
+                            String::from("ops::proptests::f::"),
+                        )
+                        .expect("prefix")]));
+                    assert_eq!(challenge.external_unit, Some(expected_unit));
+                    assert_eq!(challenge.external_property, Some(expected_prop));
+                }
+
+                #[test]
+                fn rejects_property_target_in_unit_slot() {
+                    let unit_slot: RawChallenge =
+                        serde_json::from_value(legacy_flat_challenge(&[(
+                            "external_unit_target",
+                            json!("property"),
+                        )]))
+                        .expect("raw unit mismatch");
+
+                    let result = Challenge::try_from(unit_slot);
+
+                    assert_eq!(
+                        result,
+                        Err(ChallengeError::MismatchedExternalTarget {
+                            actual: ExternalTestTarget::Property,
+                            expected: ExternalTestTarget::Unit,
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_unit_target_in_property_slot() {
+                    let prop_slot: RawChallenge =
+                        serde_json::from_value(legacy_flat_challenge(&[(
+                            "external_property_target",
+                            json!("unit"),
+                        )]))
+                        .expect("raw property mismatch");
+
+                    let result = Challenge::try_from(prop_slot);
+
+                    assert_eq!(
+                        result,
+                        Err(ChallengeError::MismatchedExternalTarget {
+                            actual: ExternalTestTarget::Unit,
+                            expected: ExternalTestTarget::Property,
+                        })
+                    );
+                }
+
+                #[test]
+                fn normalizes_legacy_null_targets_with_inactive_prefixes_to_none() {
+                    let legacy: RawChallenge = serde_json::from_value(legacy_flat_challenge(&[
+                        ("external_unit_target", json!(null)),
+                        ("external_unit_prefixes", json!(["tests::f::", "f::"])),
+                        ("external_property_target", json!(null)),
+                        (
+                            "external_property_prefixes",
+                            json!(["proptests::f::", "f::"]),
+                        ),
+                    ]))
+                    .expect("legacy base-revision campaign.json challenge");
+
+                    let challenge = Challenge::try_from(legacy).expect("legacy challenge decodes");
+
+                    assert_eq!(challenge.external_unit, None);
+                    assert_eq!(challenge.external_property, None);
+                }
+
+                #[test]
+                fn rejects_unknown_wire_field() {
+                    let unknown = legacy_flat_challenge(&[("external_unit", json!(null))]);
+
+                    let unknown_err =
+                        serde_json::from_value::<Challenge>(unknown).expect_err("unknown field");
+
+                    assert!(
+                        unknown_err
+                            .to_string()
+                            .contains("unknown field `external_unit`"),
+                        "{unknown_err}"
+                    );
+                }
+
+                #[test]
+                fn rejects_invalid_external_prefix() {
+                    let bad_prefix = legacy_flat_challenge(&[
+                        ("external_unit_target", json!("unit")),
+                        ("external_unit_prefixes", json!(["missing_trailing_colons"])),
+                    ]);
+
+                    let prefix_err =
+                        serde_json::from_value::<Challenge>(bad_prefix).expect_err("bad prefix");
+
+                    assert!(
+                        prefix_err.to_string().contains("::"),
+                        "unexpected prefix error: {prefix_err}"
+                    );
+                }
+
+                #[test]
+                fn rejects_reserved_rust_segment_in_external_prefix() {
+                    let reserved = legacy_flat_challenge(&[
+                        ("external_unit_target", json!("unit")),
+                        ("external_unit_prefixes", json!(["self::"])),
+                    ]);
+
+                    let err = serde_json::from_value::<Challenge>(reserved)
+                        .expect_err("reserved segment prefix must fail");
+
+                    assert!(
+                        err.to_string().contains("invalid Rust test prefix segment"),
+                        "unexpected reserved-segment error: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    mod raw_challenge {
+        mod from {
+            mod challenge {
+                #![expect(
+                    clippy::expect_used,
+                    reason = "valid fixture challenges must encode cleanly"
+                )]
+                use super::super::super::super::test_support::raw_candidate_json;
+                use super::super::super::super::{Challenge, RawChallenge};
+                use serde_json::json;
+
+                #[test]
+                fn preserves_flat_wire_json_fields() {
+                    let wire = json!({
+                        "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                        "external_property_prefixes": ["ops::proptests::f::"],
+                        "external_property_target": "property",
+                        "external_unit_prefixes": ["ops::f::", "ops::tests::f::"],
+                        "external_unit_target": "unit",
+                        "property_prefixes": ["proptests::f::"],
+                        "target_kind": "lib",
+                        "target_name": "sample",
+                        "unit_prefixes": ["tests::f::"],
+                        "verus_verified": false,
+                    });
+                    let challenge: Challenge =
+                        serde_json::from_value(wire.clone()).expect("valid challenge");
+
+                    let encoded =
+                        serde_json::to_value(RawChallenge::from(challenge)).expect("encode");
+
+                    assert_eq!(encoded, wire);
+                }
+
+                #[test]
+                fn encodes_none_external_scopes_as_null_targets_and_empty_prefixes() {
+                    let wire = json!({
+                        "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                        "external_property_prefixes": [],
+                        "external_property_target": null,
+                        "external_unit_prefixes": [],
+                        "external_unit_target": null,
+                        "property_prefixes": ["proptests::f::"],
+                        "target_kind": "lib",
+                        "target_name": "sample",
+                        "unit_prefixes": ["tests::f::"],
+                        "verus_verified": false,
+                    });
+                    let challenge: Challenge =
+                        serde_json::from_value(wire.clone()).expect("valid legacy challenge");
+
+                    let encoded =
+                        serde_json::to_value(RawChallenge::from(challenge)).expect("encode");
+
+                    assert_eq!(encoded, wire);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -878,6 +1244,199 @@ mod proptests {
                         .collect();
                     let scope = ExternalSuiteScope::new(prefixes.clone());
                     prop_assert_eq!(scope.prefixes(), &prefixes);
+                }
+            }
+        }
+    }
+
+    mod challenge {
+        mod try_from {
+            mod raw_challenge {
+                use super::super::super::super::alloc::collections::BTreeSet;
+                use super::super::super::super::test_support::raw_candidate_json;
+                use super::super::super::super::{
+                    Challenge, ChallengeError, ExternalSuiteScope, RawChallenge,
+                };
+                use crate::selection::TestPrefix;
+                use crate::workspace::ExternalTestTarget;
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+                use serde_json::json;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                    #[test]
+                    fn enforces_target_slot_invariants_across_generated_prefixes(
+                        has_unit in any::<bool>(),
+                        has_prop in any::<bool>(),
+                        unit_segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..4),
+                        prop_segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..4),
+                    ) {
+                        let unit_prefixes: Vec<String> =
+                            unit_segs.iter().map(|seg| format!("{seg}::")).collect();
+                        let prop_prefixes: Vec<String> =
+                            prop_segs.iter().map(|seg| format!("{seg}::")).collect();
+                        let wire = json!({
+                            "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                            "external_property_prefixes": prop_prefixes,
+                            "external_property_target": has_prop.then_some("property"),
+                            "external_unit_prefixes": unit_prefixes,
+                            "external_unit_target": has_unit.then_some("unit"),
+                            "property_prefixes": ["proptests::f::"],
+                            "target_kind": "lib",
+                            "target_name": "sample",
+                            "unit_prefixes": ["tests::f::"],
+                            "verus_verified": false,
+                        });
+                        let Ok(raw) = serde_json::from_value::<RawChallenge>(wire) else {
+                            return Err(TestCaseError::fail("valid raw challenge fixture"));
+                        };
+                        let Ok(decoded) = Challenge::try_from(raw) else {
+                            return Err(TestCaseError::fail("valid challenge must decode"));
+                        };
+                        let expected_unit = has_unit.then(|| {
+                            ExternalSuiteScope::new(
+                                unit_prefixes
+                                    .iter()
+                                    .filter_map(|text| TestPrefix::try_new(text.clone()).ok())
+                                    .collect::<BTreeSet<_>>(),
+                            )
+                        });
+                        let expected_prop = has_prop.then(|| {
+                            ExternalSuiteScope::new(
+                                prop_prefixes
+                                    .iter()
+                                    .filter_map(|text| TestPrefix::try_new(text.clone()).ok())
+                                    .collect::<BTreeSet<_>>(),
+                            )
+                        });
+                        prop_assert_eq!(decoded.external_unit, expected_unit);
+                        prop_assert_eq!(decoded.external_property, expected_prop);
+                    }
+
+                    #[test]
+                    fn rejects_property_target_in_unit_slot_for_any_prefix_list(
+                        segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..3),
+                    ) {
+                        let prefixes: Vec<String> =
+                            segs.iter().map(|seg| format!("{seg}::")).collect();
+                        let wire = json!({
+                            "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                            "external_property_prefixes": [],
+                            "external_property_target": null,
+                            "external_unit_prefixes": prefixes,
+                            "external_unit_target": "property",
+                            "property_prefixes": ["proptests::f::"],
+                            "target_kind": "lib",
+                            "target_name": "sample",
+                            "unit_prefixes": ["tests::f::"],
+                            "verus_verified": false,
+                        });
+                        let Ok(raw) = serde_json::from_value::<RawChallenge>(wire) else {
+                            return Err(TestCaseError::fail("valid raw fixture"));
+                        };
+                        prop_assert_eq!(
+                            Challenge::try_from(raw),
+                            Err(ChallengeError::MismatchedExternalTarget {
+                                actual: ExternalTestTarget::Property,
+                                expected: ExternalTestTarget::Unit,
+                            })
+                        );
+                    }
+
+                    #[test]
+                    fn rejects_unit_target_in_property_slot_for_any_prefix_list(
+                        segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..3),
+                    ) {
+                        let prefixes: Vec<String> =
+                            segs.iter().map(|seg| format!("{seg}::")).collect();
+                        let wire = json!({
+                            "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                            "external_property_prefixes": prefixes,
+                            "external_property_target": "unit",
+                            "external_unit_prefixes": [],
+                            "external_unit_target": null,
+                            "property_prefixes": ["proptests::f::"],
+                            "target_kind": "lib",
+                            "target_name": "sample",
+                            "unit_prefixes": ["tests::f::"],
+                            "verus_verified": false,
+                        });
+                        let Ok(raw) = serde_json::from_value::<RawChallenge>(wire) else {
+                            return Err(TestCaseError::fail("valid raw fixture"));
+                        };
+                        prop_assert_eq!(
+                            Challenge::try_from(raw),
+                            Err(ChallengeError::MismatchedExternalTarget {
+                                actual: ExternalTestTarget::Unit,
+                                expected: ExternalTestTarget::Property,
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod raw_challenge {
+        mod from {
+            mod challenge {
+                use super::super::super::super::alloc::collections::BTreeSet;
+                use super::super::super::super::test_support::raw_candidate_json;
+                use super::super::super::super::{Challenge, RawChallenge};
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+                use serde_json::json;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                    #[test]
+                    fn round_trips_canonical_flat_wire_json(
+                        has_unit in any::<bool>(),
+                        has_prop in any::<bool>(),
+                        unit_segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..4),
+                        prop_segs in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..4),
+                    ) {
+                        let unit_sorted: Vec<String> = if has_unit {
+                            unit_segs
+                                .iter()
+                                .map(|seg| format!("{seg}::"))
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let prop_sorted: Vec<String> = if has_prop {
+                            prop_segs
+                                .iter()
+                                .map(|seg| format!("{seg}::"))
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let wire = json!({
+                            "candidate": raw_candidate_json("M-1", "rust", 0, 1, "0", "1"),
+                            "external_property_prefixes": prop_sorted,
+                            "external_property_target": has_prop.then_some("property"),
+                            "external_unit_prefixes": unit_sorted,
+                            "external_unit_target": has_unit.then_some("unit"),
+                            "property_prefixes": ["proptests::f::"],
+                            "target_kind": "lib",
+                            "target_name": "sample",
+                            "unit_prefixes": ["tests::f::"],
+                            "verus_verified": false,
+                        });
+                        let Ok(challenge) = serde_json::from_value::<Challenge>(wire.clone()) else {
+                            return Err(TestCaseError::fail("canonical flat wire must decode"));
+                        };
+                        let Ok(encoded) = serde_json::to_value(RawChallenge::from(challenge)) else {
+                            return Err(TestCaseError::fail("raw challenge must encode"));
+                        };
+                        prop_assert_eq!(encoded, wire);
+                    }
                 }
             }
         }
