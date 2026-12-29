@@ -1218,7 +1218,23 @@ fn qualify_manifests(
 }
 
 /// One Cargo target and source-level identity from the working checkout.
-type OwnerKey = (String, TargetKind, String, PathBuf, String);
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "preserve (package, target_kind, target_name, file, identity) Ord order for scope reports"
+)]
+struct OwnerKey {
+    /// Owning Cargo package name.
+    package: String,
+    /// Owning Cargo target kind.
+    target_kind: TargetKind,
+    /// Owning Cargo target name.
+    target_name: String,
+    /// Workspace-relative source file.
+    file: PathBuf,
+    /// Source-level qualified function identity.
+    identity: String,
+}
 
 /// Bind test-only and production edits to the same working declaration.
 fn add_owner(
@@ -1226,13 +1242,13 @@ fn add_owner(
     target: &Target,
     function: Function,
 ) -> Result<(), DriverError> {
-    let identity = (
-        target.package.clone(),
-        target.kind,
-        target.name.clone(),
-        function.file.clone(),
-        function.identity.clone(),
-    );
+    let identity = OwnerKey {
+        package: target.package.clone(),
+        target_kind: target.kind,
+        target_name: target.name.clone(),
+        file: function.file.clone(),
+        identity: function.identity.clone(),
+    };
     match owners.entry(identity) {
         Entry::Occupied(entry) => {
             if entry.get().function != function {
