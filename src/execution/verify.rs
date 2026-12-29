@@ -329,14 +329,14 @@ mod test_support {
         Campaign, Challenge, ExitCode, OsString, Path, TargetOutcome, forward, package_id, target,
     };
     use crate::execution::Candidate;
+    use crate::test_support::write_test_executable;
     use core::iter;
-    use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
+    use std::{fs, process::Command};
 
     /// Make a tiny executable implementing the adapter protocol under test.
     fn executable(path: &Path, script: &str) {
-        fs::write(path, format!("#!/bin/sh\n{script}\n")).expect("write fixture tool");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .expect("make fixture executable");
+        write_test_executable(path, &format!("#!/bin/sh\n{script}\n"))
+            .expect("write fixture executable");
     }
 
     /// Check translation of metadata and compilation arguments, and propagation of nonzero statuses.

@@ -389,6 +389,7 @@ fn verifier_child(root: &Path) {
 
 /// Check every selected verifier input against a fixture installation without invoking Z3.
 pub(super) fn verifier_identity(word: &str) {
+    use crate::test_support::write_test_executable;
     use std::{env, os::unix::fs::PermissionsExt as _};
     let control = "RTI_TEST_PARENT_VERIFIER";
     let ambient_out = "RTI_TEST_AMBIENT_OUT";
@@ -434,8 +435,7 @@ pub(super) fn verifier_identity(word: &str) {
         "libverus_builtin_macros.dylib",
     ] {
         let file = tools.join(name);
-        fs::write(&file, format!("{name} {word}")).expect("tool bytes");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("executable");
+        write_test_executable(&file, &format!("{name} {word}")).expect("tool bytes");
     }
     let path = env::var_os("PATH").expect("tool path");
     let search = env::join_paths(

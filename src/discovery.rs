@@ -427,17 +427,15 @@ mod tests {
             reason = "fixture executables must be created cleanly"
         )]
         use super::super::{DiscoveryError, preflight_runner};
+        use crate::test_support::write_test_executable;
         use std::ffi::OsStr;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
 
         #[test]
         fn validates_explicit_and_path_executables_with_actionable_errors() {
             let dir = tempfile::tempdir().expect("tempdir");
             let bin = dir.path().join("cargo-verus-mutants");
-            fs::write(&bin, "#!/bin/sh\n").expect("script");
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+            write_test_executable(&bin, "#!/bin/sh\n").expect("script");
             assert_eq!(
                 preflight_runner(Some(bin.as_os_str()), None).expect("explicit executable"),
                 bin
@@ -646,9 +644,8 @@ mod proptests {
             reason = "generated fixture executable names are valid path components"
         )]
         use super::super::{DiscoveryError, preflight_runner};
+        use crate::test_support::write_test_executable;
         use std::ffi::OsStr;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
 
         proptest::proptest! {
@@ -657,8 +654,7 @@ mod proptests {
             fn resolves_generated_executable_and_rejects_missing_names(name in "runner_[a-z]{1,8}") {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let bin = dir.path().join(&name);
-                fs::write(&bin, "#!/bin/sh\n").expect("script");
-                fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("chmod");
+                write_test_executable(&bin, "#!/bin/sh\n").expect("script");
                 proptest::prop_assert_eq!(
                     preflight_runner(Some(OsStr::new(&name)), Some(dir.path().as_os_str()))
                         .expect("found on PATH"),
