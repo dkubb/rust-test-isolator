@@ -2257,6 +2257,15 @@ fn build_test_binary(
     })
 }
 
+/// Compiled test binary cache key scoped by package name and target spec.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct BinaryKey<'item> {
+    /// Owning Cargo package name.
+    package: &'item str,
+    /// Production or external `[[test]]` target spec.
+    spec: BinarySpec<'item>,
+}
+
 /// Build every distinct production and external `[[test]]` binary required by `items`.
 fn build_target_binaries<'item>(
     checkout: &Checkout,
@@ -2264,14 +2273,13 @@ fn build_target_binaries<'item>(
     project: Option<&Value>,
     instrumentation: Option<&LlvmTools>,
     items: &[TargetItem<'item>],
-) -> Result<BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>, CoverageError> {
-    let mut binaries: BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary> =
-        BTreeMap::new();
+) -> Result<BTreeMap<BinaryKey<'item>, InstrumentedBinary>, CoverageError> {
+    let mut binaries: BTreeMap<BinaryKey<'item>, InstrumentedBinary> = BTreeMap::new();
     for item in items {
-        let prod_key = (
-            item.package,
-            BinarySpec::Production(item.target_kind, item.target_name),
-        );
+        let prod_key = BinaryKey {
+            package: item.package,
+            spec: BinarySpec::Production(item.target_kind, item.target_name),
+        };
         if let Entry::Vacant(entry) = binaries.entry(prod_key) {
             let built = build_test_binary(
                 checkout,
@@ -2279,7 +2287,7 @@ fn build_target_binaries<'item>(
                 project,
                 instrumentation,
                 item.package,
-                prod_key.1,
+                prod_key.spec,
             )?;
             entry.insert(built);
         }
@@ -2287,7 +2295,10 @@ fn build_target_binaries<'item>(
             .into_iter()
             .flatten()
         {
-            let ext_key = (item.package, BinarySpec::ExternalTest(ext_name));
+            let ext_key = BinaryKey {
+                package: item.package,
+                spec: BinarySpec::ExternalTest(ext_name),
+            };
             if let Entry::Vacant(entry) = binaries.entry(ext_key) {
                 let built = build_test_binary(
                     checkout,
@@ -2295,7 +2306,7 @@ fn build_target_binaries<'item>(
                     project,
                     instrumentation,
                     item.package,
-                    ext_key.1,
+                    ext_key.spec,
                 )?;
                 entry.insert(built);
             }
@@ -3422,7 +3433,7 @@ fn populate_client_cache(
     root: &Path,
     cov_work: &Path,
     tools: &LlvmTools,
-    binaries: &BTreeMap<(&str, BinarySpec<'_>), InstrumentedBinary>,
+    binaries: &BTreeMap<BinaryKey<'_>, InstrumentedBinary>,
     shorthand_table: &ExternalShorthandTable,
     span_index: &FileSpanIndex,
     items: &[TargetItem<'_>],
@@ -3454,21 +3465,27 @@ fn populate_client_cache(
                                 break;
                             };
                             let key = &job.key;
-                            let bin_key = (
-                                key.0.as_str(),
-                                BinarySpec::Production(key.1, key.2.as_str()),
-                            );
+                            let bin_key = BinaryKey {
+                                package: key.0.as_str(),
+                                spec: BinarySpec::Production(key.1, key.2.as_str()),
+                            };
                             let binary = binaries.get(&bin_key).ok_or(
                                 CoverageError::MissingBuiltBinary {
                                     role: BinaryRole::CoverageClient,
                                 },
                             )?;
                             let external_unit = job.external_unit.as_deref().and_then(|name| {
-                                binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                                binaries.get(&BinaryKey {
+                                    package: key.0.as_str(),
+                                    spec: BinarySpec::ExternalTest(name),
+                                })
                             });
                             let external_property =
                                 job.external_property.as_deref().and_then(|name| {
-                                    binaries.get(&(key.0.as_str(), BinarySpec::ExternalTest(name)))
+                                    binaries.get(&BinaryKey {
+                                        package: key.0.as_str(),
+                                        spec: BinarySpec::ExternalTest(name),
+                                    })
                                 });
                             let target_collisions =
                                 shorthand_table.get(&(key.0.clone(), key.1, key.2.clone()));
@@ -3804,13 +3821,13 @@ fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<String
 }
 
 /// Pair of a compiled test binary key and the exact test names to run in it.
-type SuiteGroup<'item> = ((&'item str, BinarySpec<'item>), Vec<String>);
+type SuiteGroup<'item> = (BinaryKey<'item>, Vec<String>);
 
 /// Resolve matching tests across both the production binary and any external `[[test]]` binary.
 fn resolve_suite_entries<'item>(
-    binaries: &BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>,
-    prod_key: (&'item str, BinarySpec<'item>),
-    external_key: Option<(&'item str, BinarySpec<'item>)>,
+    binaries: &BTreeMap<BinaryKey<'item>, InstrumentedBinary>,
+    prod_key: BinaryKey<'item>,
+    external_key: Option<BinaryKey<'item>>,
     canonical_prefix: &str,
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
@@ -3845,20 +3862,20 @@ fn resolve_suite_entries<'item>(
 /// Deduplicated exact test names per binary for an aggregate test-only pass.
 struct AggregateTestPlan<'item> {
     /// Exact test names to run against each compiled binary.
-    by_binary: BTreeMap<(&'item str, BinarySpec<'item>), BTreeSet<String>>,
+    by_binary: BTreeMap<BinaryKey<'item>, BTreeSet<String>>,
     /// Missing-suite diagnostics for functions lacking unit or property tests.
     missing: Vec<String>,
-    /// Exact property test identities mapped by `(package, target, test_name)`.
-    property_tests: BTreeSet<(&'item str, BinarySpec<'item>, String)>,
-    /// Exact unit test identities mapped by `(package, target, test_name)`.
-    unit_tests: BTreeSet<(&'item str, BinarySpec<'item>, String)>,
+    /// Exact property test identities mapped by `(binary, test_name)`.
+    property_tests: BTreeSet<(BinaryKey<'item>, String)>,
+    /// Exact unit test identities mapped by `(binary, test_name)`.
+    unit_tests: BTreeSet<(BinaryKey<'item>, String)>,
 }
 
 /// Cache key identifying one resolved public owner's unit and property suite pair.
 type OwnerResolutionKey<'item> = (
-    (&'item str, BinarySpec<'item>),
-    Option<(&'item str, BinarySpec<'item>)>,
-    Option<(&'item str, BinarySpec<'item>)>,
+    BinaryKey<'item>,
+    Option<BinaryKey<'item>>,
+    Option<BinaryKey<'item>>,
     &'item str,
     &'item str,
     &'item str,
@@ -3941,13 +3958,13 @@ fn item_external_collisions(
 /// Record one suite's resolved test groups into the aggregate plan's per-binary and per-suite sets.
 fn record_suite_groups<'item>(
     groups: Vec<SuiteGroup<'item>>,
-    suite_set: &mut BTreeSet<(&'item str, BinarySpec<'item>, String)>,
-    by_binary: &mut BTreeMap<(&'item str, BinarySpec<'item>), BTreeSet<String>>,
+    suite_set: &mut BTreeSet<(BinaryKey<'item>, String)>,
+    by_binary: &mut BTreeMap<BinaryKey<'item>, BTreeSet<String>>,
 ) -> bool {
     let any = !groups.is_empty();
     for (bin_key, tests) in groups {
         for test in tests {
-            suite_set.insert((bin_key.0, bin_key.1, test.clone()));
+            suite_set.insert((bin_key, test.clone()));
             by_binary.entry(bin_key).or_default().insert(test);
         }
     }
@@ -3956,7 +3973,7 @@ fn record_suite_groups<'item>(
 
 /// Resolve all selected functions' unit and property tests into one per-binary execution plan.
 fn plan_aggregate_tests<'item>(
-    binaries: &BTreeMap<(&'item str, BinarySpec<'item>), InstrumentedBinary>,
+    binaries: &BTreeMap<BinaryKey<'item>, InstrumentedBinary>,
     items: &[TargetItem<'item>],
     shorthand_table: &ExternalShorthandTable,
 ) -> Result<AggregateTestPlan<'item>, CoverageError> {
@@ -3976,16 +3993,18 @@ fn plan_aggregate_tests<'item>(
             ));
             continue;
         }
-        let prod_key = (
-            item.package,
-            BinarySpec::Production(item.target_kind, item.target_name),
-        );
-        let ext_unit = item
-            .external_unit_target
-            .map(|name| (item.package, BinarySpec::ExternalTest(name)));
-        let ext_prop = item
-            .external_property_target
-            .map(|name| (item.package, BinarySpec::ExternalTest(name)));
+        let prod_key = BinaryKey {
+            package: item.package,
+            spec: BinarySpec::Production(item.target_kind, item.target_name),
+        };
+        let ext_unit = item.external_unit_target.map(|name| BinaryKey {
+            package: item.package,
+            spec: BinarySpec::ExternalTest(name),
+        });
+        let ext_prop = item.external_property_target.map(|name| BinaryKey {
+            package: item.package,
+            spec: BinarySpec::ExternalTest(name),
+        });
         let target_collisions = effective_table.get(&(
             item.package.to_owned(),
             item.target_kind,
@@ -4237,7 +4256,7 @@ pub(crate) fn run_tests(
                 .ok_or(CoverageError::MissingBuiltBinary {
                     role: BinaryRole::CompiledTest,
                 })?;
-            let target_name = match key.1 {
+            let target_name = match key.spec {
                 BinarySpec::ExternalTest(name) | BinarySpec::Production(_, name) => name,
             };
             for batch in batch_test_names(tests)? {
@@ -4259,7 +4278,7 @@ pub(crate) fn run_tests(
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let completed = completed_tests_in_output(&stdout, &batch);
                         for &test in &completed {
-                            let test_key = (key.0, key.1, test.to_owned());
+                            let test_key = (key, test.to_owned());
                             if plan.unit_tests.contains(&test_key) {
                                 executed_unit = executed_unit.wrapping_add(1);
                             }
@@ -4289,7 +4308,7 @@ pub(crate) fn run_tests(
                             )
                         };
                         failures.push(json!({
-                            "package": key.0,
+                            "package": key.package,
                             "target": target_name,
                             "tests": batch.len(),
                             "incomplete_tests": incomplete,
@@ -4303,7 +4322,7 @@ pub(crate) fn run_tests(
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let completed = completed_tests_in_output(&stdout, &batch);
                         for &test in &completed {
-                            let test_key = (key.0, key.1, test.to_owned());
+                            let test_key = (key, test.to_owned());
                             if plan.unit_tests.contains(&test_key) {
                                 executed_unit = executed_unit.wrapping_add(1);
                             }
@@ -4313,7 +4332,7 @@ pub(crate) fn run_tests(
                         }
                         if !output.status.success() || !verify_libtest_output(&stdout, &batch) {
                             failures.push(json!({
-                                "package": key.0,
+                                "package": key.package,
                                 "target": target_name,
                                 "tests": batch.len(),
                                 "output": diagnostic(&output),
