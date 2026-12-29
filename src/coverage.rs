@@ -2316,27 +2316,6 @@ pub(crate) fn strip_raw_segments(path: &str) -> String {
         .join("::")
 }
 
-/// Select exact single-leaf test names matching any prefix.
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "exposed within the crate for unit and property verification"
-)]
-pub(crate) fn matching_tests(all: &BTreeSet<String>, prefixes: &[String]) -> Vec<String> {
-    all.iter()
-        .filter(|name| {
-            let normalized = strip_raw_segments(name);
-            prefixes.iter().any(|prefix| {
-                normalized
-                    .strip_prefix(prefix.trim_end_matches("::"))
-                    .and_then(|rest| rest.strip_prefix("::"))
-                    .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains("::"))
-            })
-        })
-        .cloned()
-        .collect()
-}
-
 /// Verified inclusive 1-based source line span (`1 <= start <= end`).
 #[verin::model]
 #[verin::check(
@@ -4944,28 +4923,6 @@ mod tests {
         }
     }
 
-    mod matching_tests {
-        use super::super::{BTreeSet, matching_tests};
-
-        #[test]
-        fn selects_direct_leaf_children_and_normalizes_raw_identifiers() {
-            let all: BTreeSet<String> = [
-                "m::tests::r#type::leaf_a",
-                "m::tests::r#type::nested::deep",
-                "m::tests::other::leaf_b",
-                "m::tests::type::",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-            let prefixes = vec!["m::tests::type::".to_owned()];
-            assert_eq!(
-                matching_tests(&all, &prefixes),
-                vec!["m::tests::r#type::leaf_a".to_owned()]
-            );
-        }
-    }
-
     mod allowed_external_prefixes {
         #[test]
         #[expect(clippy::expect_used, reason = "valid test collision table")]
@@ -6292,34 +6249,6 @@ mod proptests {
                 let stripped = strip_raw_segments(&input);
                 assert_eq!(stripped, expected);
                 assert_eq!(strip_raw_segments(&stripped), stripped);
-            }
-        }
-    }
-
-    mod matching_tests {
-        use super::super::{BTreeSet, matching_tests};
-        use proptest::prelude::*;
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(64))]
-            #[test]
-            fn selects_only_single_leaf_descendants(
-                module in "[a-z]{1,6}",
-                leaf in "[a-z]{1,6}",
-                other in "[a-z]{1,6}",
-                raw in any::<bool>(),
-            ) {
-                let seg = if raw { format!("r#{module}") } else { module.clone() };
-                let direct = format!("tests::{seg}::{leaf}");
-                let nested = format!("tests::{seg}::sub::{leaf}");
-                let sibling = format!("tests::other_{other}::{leaf}");
-                let empty_leaf = format!("tests::{seg}::");
-                let all: BTreeSet<String> = [direct.clone(), nested, sibling, empty_leaf]
-                    .into_iter()
-                    .collect();
-                let prefixes = vec![format!("tests::{module}::")];
-                assert_eq!(matching_tests(&all, &prefixes), vec![direct]);
             }
         }
     }
