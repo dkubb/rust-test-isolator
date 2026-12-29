@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  AST_GREP_VERSION: 0.51.4
+  AST_GREP_SHA256: d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail {0}
+
+jobs:
+  hygiene:
+    name: Hygiene & Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Cache ast-grep archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rti-ci/ast-grep-${{ env.AST_GREP_VERSION }}.zip
+          key: ast-grep-${{ env.AST_GREP_VERSION }}-${{ env.AST_GREP_SHA256 }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install ast-grep 0.51.4
+        run: |
+          cache_dir="${HOME}/.cache/rti-ci"
+          archive="${cache_dir}/ast-grep-${AST_GREP_VERSION}.zip"
+          bin_dir="${HOME}/.local/bin"
+          tmp="$(mktemp --directory)"
+          trap 'rm --force --recursive "${tmp}"' EXIT
+          mkdir --parents "${cache_dir}" "${bin_dir}"
+          if [[ ! -f ${archive} ]]; then
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused \
+              --fail --location --show-error --silent \
+              --output "${tmp}/ast-grep.zip" \
+              "https://github.com/ast-grep/ast-grep/releases/download/${AST_GREP_VERSION}/app-x86_64-unknown-linux-gnu.zip"
+            printf '%s  %s\n' "${AST_GREP_SHA256}" "${tmp}/ast-grep.zip" | sha256sum --check -
+            mv "${tmp}/ast-grep.zip" "${archive}"
+          fi
+          printf '%s  %s\n' "${AST_GREP_SHA256}" "${archive}" | sha256sum --check -
+          unzip -qo "${archive}" ast-grep -d "${tmp}/extract"
+          rm --force "${bin_dir}/ast-grep"
+          install --mode 0755 "${tmp}/extract/ast-grep" "${bin_dir}/ast-grep"
+          printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH:?}"
+          "${bin_dir}/ast-grep" --version
+
+      - name: Run ast-grep rule tests
+        run: ast-grep test --skip-snapshot-tests
+
+      - name: Scan sources with ast-grep
+        run: ast-grep scan
+
+      - name: Check formatting
+        run: cargo fmt --all --check
