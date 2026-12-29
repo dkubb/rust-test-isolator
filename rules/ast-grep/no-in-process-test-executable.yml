@@ -1,0 +1,59 @@
+id: no-in-process-test-executable
+language: rust
+severity: error
+message: Avoid `fs::write` followed by executable `set_permissions` on the same path; use `crate::test_support::write_test_executable` to prevent Linux `ETXTBSY`.
+note: |
+  stratum: L4 Verification and Test Hygiene
+  distinction: Rejects writing a file in-process and setting executable mode bits (any odd octal digit in the low 3 permission digits) on the same path expression, because concurrent test `fork()` calls on Linux can inherit the writable descriptor and trigger `ETXTBSY` (`os error 26`). Covers statements, `let` bindings, and block tail expressions; opaque macro bodies (such as `proptest!`), computed or variable modes, and differing path expressions (such as `p` vs `&p`) are not inspected by this rule.
+  revisit_when: Rust on Linux prevents forked child processes from inheriting writable descriptors before `execve`.
+ignores:
+  - "target/**"
+rule:
+  all:
+    - inside:
+        kind: block
+    - any:
+        - kind: expression_statement
+        - kind: let_declaration
+        - kind: call_expression
+        - kind: try_expression
+    - any:
+        - all:
+            - kind: call_expression
+            - pattern: $_SET_PERMS($PATH, $PERMS)
+            - has:
+                field: function
+                regex: "(^|::)set_permissions$"
+        - has:
+            kind: call_expression
+            stopBy: end
+            all:
+              - pattern: $_SET_PERMS($PATH, $PERMS)
+              - has:
+                  field: function
+                  regex: "(^|::)set_permissions$"
+    - follows:
+        stopBy: end
+        any:
+          - kind: expression_statement
+          - kind: let_declaration
+        has:
+          kind: call_expression
+          stopBy: end
+          all:
+            - pattern: $_WRITE($PATH, $$$)
+            - has:
+                field: function
+                regex: "(^|::)write$"
+constraints:
+  PERMS:
+    all:
+      - kind: call_expression
+      - has:
+          field: function
+          regex: "(^|::)from_mode$"
+      - has:
+          field: arguments
+          has:
+            kind: integer_literal
+            regex: "^0o[0-7_]*[1357](_*[0-7]){0,2}_*(u32)?$"
