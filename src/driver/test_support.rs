@@ -251,10 +251,10 @@ fn evaluate(
         detail: json!({"unit":"boundary","property":"generated"}),
     };
     let journal = Journal::open(output, checkout.tree())?;
-    journal.record("restored", Some(result.id.as_inner()), &Value::Null)?;
+    journal.record("restored", Some(&result.id), &Value::Null)?;
     journal.record(
         "mutant_verdict",
-        Some(result.id.as_inner()),
+        Some(&result.id),
         &serde_json::to_value(&result)?,
     )?;
     observations.push(result);
@@ -597,10 +597,10 @@ fn check_root_errors(name: &str, tools: &Verification) -> TestResult {
 
 /// Record the restore and oracle evidence, exactly as an honest evaluator would.
 fn attest(journal: &Journal, observation: &Observation) -> Result<(), ExecutionError> {
-    journal.record("restored", Some(observation.id.as_inner()), &Value::Null)?;
+    journal.record("restored", Some(&observation.id), &Value::Null)?;
     journal.record(
         "mutant_verdict",
-        Some(observation.id.as_inner()),
+        Some(&observation.id),
         &serde_json::to_value(observation)?,
     )?;
     Ok(())

@@ -345,7 +345,7 @@ pub enum CheckoutError {
     #[error("out-of-order {phase} for {id}")]
     OutOfOrderLifecycle {
         /// Mutant identifier reported by the callback.
-        id: String,
+        id: MutantId,
         /// Lifecycle phase name.
         phase: String,
     },
@@ -506,7 +506,7 @@ pub enum CheckoutError {
     #[error("unexpected {phase} for {id}")]
     UnexpectedLifecyclePhase {
         /// Mutant identifier reported by the callback.
-        id: String,
+        id: MutantId,
         /// Lifecycle phase name.
         phase: String,
     },
@@ -514,7 +514,7 @@ pub enum CheckoutError {
     #[error("unexpected or repeated mutant ID {id}")]
     UnexpectedMutantId {
         /// Mutant identifier reported by the callback.
-        id: String,
+        id: MutantId,
     },
     /// Regression seed path had an invalid extension or non-normal components.
     #[error("unexpected regression seed path {}", path.display())]
