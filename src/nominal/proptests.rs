@@ -83,3 +83,37 @@ mod qualify {
         }
     }
 }
+
+mod cargo_field {
+    mod fmt {
+        mod display {
+            mod fmt {
+                use crate::nominal::{CargoField, test_support::cases};
+                use proptest::prelude::*;
+
+                proptest! {
+                    #![proptest_config(cases())]
+                    #[test]
+                    fn matches_every_expected_field_label_with_generated_context(
+                        prefix in "[a-z ]{0,8}",
+                    ) {
+                        for (field, expected) in [
+                            (CargoField::Packages, "Cargo packages"),
+                            (CargoField::LocalDependencyPath, "local dependency path"),
+                            (CargoField::ParentTargets, "parent targets"),
+                            (CargoField::TargetDirectory, "Cargo target directory"),
+                            (CargoField::PackageName, "package name"),
+                            (CargoField::WorkspaceRoot, "Cargo workspace root"),
+                        ] {
+                            prop_assert_eq!(field.to_string(), expected);
+                            prop_assert_eq!(
+                                format!("{prefix}{field}"),
+                                format!("{prefix}{expected}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
