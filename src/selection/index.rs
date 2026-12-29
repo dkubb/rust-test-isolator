@@ -42,18 +42,14 @@ pub(super) struct Definition {
 }
 
 /// An existing test module and its production namespace.
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[expect(
-    clippy::field_scoped_visibility_modifiers,
-    reason = "only the parent selector consumes these fields"
-)]
-pub(super) struct SuiteKey {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SuiteKey {
     /// Unit or property module identifier.
     class: String,
     /// Path of the production module from the target root.
-    pub(super) module: Vec<String>,
+    module: Vec<String>,
     /// Nested path inside the test class.
-    pub(super) owner: Vec<String>,
+    owner: Vec<String>,
 }
 
 /// Parsed inventory for one revision of one source file.
@@ -106,12 +102,44 @@ impl Definition {
 }
 
 impl SuiteKey {
+    /// Return the unit or property test module identifier for this suite.
+    #[must_use]
+    #[inline]
+    pub const fn class(&self) -> &str {
+        self.class.as_str()
+    }
+
     /// Render a full module name for discovery diagnostics.
     pub(super) fn label(&self) -> String {
         let mut path = self.module.clone();
         path.push(self.class.clone());
         path.extend(self.owner.iter().cloned());
         path.join("::")
+    }
+
+    /// Return the production module path from the target root.
+    #[must_use]
+    #[inline]
+    pub fn module(&self) -> &[String] {
+        &self.module
+    }
+
+    /// Construct a test suite key from its production module path, suite class, and nested owner path.
+    #[must_use]
+    #[inline]
+    pub const fn new(module: Vec<String>, class: String, owner: Vec<String>) -> Self {
+        Self {
+            class,
+            module,
+            owner,
+        }
+    }
+
+    /// Return the nested owner path inside the test suite class.
+    #[must_use]
+    #[inline]
+    pub fn owner(&self) -> &[String] {
+        &self.owner
     }
 }
 

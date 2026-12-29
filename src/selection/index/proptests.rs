@@ -111,6 +111,28 @@ mod definition {
 }
 
 mod suite_key {
+    mod class {
+        use super::super::super::{Index, SuiteKey};
+        use crate::selection::test_support::cases;
+        use proptest::{prop_assert_eq, prop_oneof, strategy::Just};
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn exposes_generated_suite_class(
+                owner in "owner_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                let source = format!("#[cfg(test)] mod {suite} {{ mod {owner} {{}} }}\n");
+                let indexed = Index::parse(&[], &source).ok();
+                let classes: Vec<&str> = indexed
+                    .as_ref()
+                    .map_or_default(|index| index.suites.keys().map(SuiteKey::class).collect());
+                prop_assert_eq!(classes, vec![suite]);
+            }
+        }
+    }
+
     mod label {
         use crate::selection::test_support::cases;
         proptest::proptest! {
@@ -118,6 +140,72 @@ mod suite_key {
             #[test]
             fn labels_generated_module_paths(scope in "zone_[a-z]{1,8}") {
                 super::super::super::test_support::labels(&scope);
+            }
+        }
+    }
+
+    mod module {
+        use super::super::super::SuiteKey;
+        use crate::selection::test_support::cases;
+        use proptest::{prop_assert_eq, prop_oneof, strategy::Just};
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn returns_generated_module_segments(
+                module_seg in "mod_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                let key = SuiteKey::new(vec![module_seg.clone()], suite.to_owned(), vec![owner]);
+
+                prop_assert_eq!(key.module(), &[module_seg][..]);
+            }
+        }
+    }
+
+    mod new {
+        use super::super::super::SuiteKey;
+        use crate::selection::test_support::cases;
+        use proptest::{prop_assert_eq, prop_oneof, strategy::Just};
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn round_trips_generated_suite_key_components(
+                module_seg in "mod_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                let key = SuiteKey::new(
+                    vec![module_seg.clone()],
+                    suite.to_owned(),
+                    vec![owner.clone()],
+                );
+
+                prop_assert_eq!(key.module(), &[module_seg][..]);
+                prop_assert_eq!(key.class(), suite);
+                prop_assert_eq!(key.owner(), &[owner][..]);
+            }
+        }
+    }
+
+    mod owner {
+        use super::super::super::SuiteKey;
+        use crate::selection::test_support::cases;
+        use proptest::{prop_assert_eq, prop_oneof, strategy::Just};
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn returns_generated_owner_segments(
+                module_seg in "mod_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                let key = SuiteKey::new(vec![module_seg], suite.to_owned(), vec![owner.clone()]);
+
+                prop_assert_eq!(key.owner(), &[owner][..]);
             }
         }
     }

@@ -144,10 +144,74 @@ mod definition {
 }
 
 mod suite_key {
+    mod class {
+        use super::super::super::{Index, SuiteKey};
+
+        #[test]
+        fn exposes_the_test_suite_class_identifier() {
+            let indexed = Index::parse(
+                &[],
+                "#[cfg(test)] mod tests { mod alpha {} }\n#[cfg(test)] mod proptests { mod beta {} }\n",
+            )
+            .ok();
+            let classes: Vec<&str> = indexed
+                .as_ref()
+                .map_or_default(|index| index.suites.keys().map(SuiteKey::class).collect());
+            assert_eq!(classes, vec!["proptests", "tests"]);
+        }
+    }
+
     mod label {
         #[test]
         fn labels_empty_and_nested_test_modules() {
             super::super::super::test_support::labels("network");
+        }
+    }
+
+    mod module {
+        use super::super::super::SuiteKey;
+
+        #[test]
+        fn exposes_the_production_module_path_segments() {
+            let key = SuiteKey::new(
+                vec!["net".to_owned(), "http".to_owned()],
+                "tests".to_owned(),
+                vec!["alpha".to_owned()],
+            );
+
+            assert_eq!(key.module(), ["net", "http"]);
+        }
+    }
+
+    mod new {
+        use super::super::super::SuiteKey;
+
+        #[test]
+        fn stores_module_class_and_owner_segments() {
+            let key = SuiteKey::new(
+                vec!["inner".to_owned()],
+                "proptests".to_owned(),
+                vec!["beta".to_owned()],
+            );
+
+            assert_eq!(key.module(), ["inner"]);
+            assert_eq!(key.class(), "proptests");
+            assert_eq!(key.owner(), ["beta"]);
+        }
+    }
+
+    mod owner {
+        use super::super::super::SuiteKey;
+
+        #[test]
+        fn exposes_the_nested_owner_path_segments() {
+            let key = SuiteKey::new(
+                vec!["net".to_owned()],
+                "tests".to_owned(),
+                vec!["client".to_owned(), "send".to_owned()],
+            );
+
+            assert_eq!(key.owner(), ["client", "send"]);
         }
     }
 }
