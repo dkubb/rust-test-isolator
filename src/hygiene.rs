@@ -748,6 +748,30 @@ verus! {
                     );
                 }
             }
+
+            mod visit_item_macro {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+
+                #[test]
+                fn checks_unnamed_verus_item_macros_and_ignores_named_and_other_macros() {
+                    let source = concat!(
+                        "macro_rules! verus { () => {}; }\n",
+                        "verus! named {\n",
+                        "    mod named_a {}\n",
+                        "    mod named_b {}\n",
+                        "}\n",
+                        "other! {\n",
+                        "    mod ignored_a {}\n",
+                        "    mod ignored_b {}\n",
+                        "}\n",
+                        "verus! {\n",
+                        "    mod alpha {}\n",
+                        "    mod beta {}\n",
+                        "}\n",
+                    );
+                    assert_eq!(find_unseparated_sibling_mod_lines(source), vec![12]);
+                }
+            }
         }
     }
 }
@@ -893,6 +917,37 @@ mod proptests {
                         );
                         let good = format!(
                             "{prefix}mod ext;\nmod {first} {{}}\n\nmod {second} {{}}\n"
+                        );
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
+                    }
+                }
+            }
+
+            mod visit_item_macro {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+                use proptest::prelude::*;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const FIVE: usize = 5;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(24))]
+                    #[test]
+                    fn flags_unnamed_verus_item_macros_and_ignores_named_and_other_macros(
+                        lead in ZERO..FIVE,
+                        first in "mod_[a-z]{1,6}",
+                        second in "mod_[a-z]{1,6}",
+                        other in "other_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(lead);
+                        let bad = format!(
+                            "{prefix}macro_rules! verus {{ () => {{}}; }}\nverus! named {{\n    mod {first} {{}}\n    mod {second} {{}}\n}}\n{other}! {{\n    mod {first} {{}}\n    mod {second} {{}}\n}}\nverus! {{\n    mod {first} {{}}\n    mod {second} {{}}\n}}\n"
+                        );
+                        let expected = lead.checked_add(12).expect("bounded line");
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&bad), vec![expected]);
+                        let good = format!(
+                            "{prefix}verus! {{\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
                         );
                         prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
                     }
