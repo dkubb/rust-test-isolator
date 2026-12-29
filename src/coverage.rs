@@ -2387,7 +2387,7 @@ verin::verus! {
 
         /// Whether a verified LLVM region [`LineSpan`] fits inside `[start, end]`.
         #[must_use]
-        pub(crate) const fn contains_region(self, region: Self) -> (inside: bool)
+        const fn contains_region(self, region: Self) -> (inside: bool)
             ensures
                 inside == (vstd::prelude::SpecOrd::spec_le(self.spec_start(), region.spec_start())
                     && vstd::prelude::SpecOrd::spec_le(region.spec_end(), self.spec_end())),
