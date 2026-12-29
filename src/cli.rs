@@ -1232,6 +1232,33 @@ mod tests {
             }
         }
     }
+
+    mod repeated_flag {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::{CliError, RepeatedFlag};
+
+                    #[test]
+                    fn renders_exact_cli_flag_spelling_for_each_variant() {
+                        let expected = [
+                            (RepeatedFlag::FailFast, "--fail-fast"),
+                            (RepeatedFlag::Jobs, "--jobs"),
+                            (RepeatedFlag::Json, "--json"),
+                            (RepeatedFlag::Verbose, "--verbose"),
+                        ];
+                        for (flag, spelling) in expected {
+                            assert_eq!(flag.to_string(), spelling);
+                            assert_eq!(
+                                CliError::DuplicateFlag { flag }.to_string(),
+                                format!("duplicate {spelling}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1346,6 +1373,43 @@ mod proptests {
                             prop_assert_eq!(Invocation(Ok(ExitCode::from(status))).report(),ExitCode::from(status));
                         }
                     }
+            }
+        }
+    }
+
+    mod repeated_flag {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::{CliError, RepeatedFlag, test_support::cases};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #![proptest_config(cases())]
+                        #[test]
+                        fn matches_expected_flag_spelling_and_duplicate_error(
+                            context in "[a-z]{1,8}",
+                        ) {
+                            let expected_flags = [
+                                (RepeatedFlag::FailFast, "--fail-fast"),
+                                (RepeatedFlag::Jobs, "--jobs"),
+                                (RepeatedFlag::Json, "--json"),
+                                (RepeatedFlag::Verbose, "--verbose"),
+                            ];
+                            for (flag, expected) in expected_flags {
+                                prop_assert_eq!(flag.to_string(), expected);
+                                prop_assert_eq!(
+                                    format!("{context}:{flag}"),
+                                    format!("{context}:{expected}")
+                                );
+                                prop_assert_eq!(
+                                    CliError::DuplicateFlag { flag }.to_string(),
+                                    format!("duplicate {expected}")
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
