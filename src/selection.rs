@@ -40,8 +40,8 @@ use std::{
 
 use crate::ParseError;
 use crate::foundation::FoundationError;
+use crate::workspace::{PathError, SourcePath, TargetKey, WorkspaceError, regular_relative_path};
 pub use crate::workspace::{Target, source_targets, source_targets_at};
-use crate::workspace::{TargetKey, WorkspaceError, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
 pub use identity::{
     BadFunctionIdentity, BadPrefixPath, BadTestPath, ClientPrefixes, ExternalShorthand,
@@ -100,10 +100,10 @@ pub enum SelectionError {
         identity: String,
     },
     /// Policy byte range was contained by zero or multiple executable functions.
-    #[error("expected exactly one executable containing the policy edit in {}", path.display())]
+    #[error("expected exactly one executable containing the policy edit in {path}")]
     ExpectedOneEditOwner {
         /// Source file containing the edit.
-        path: PathBuf,
+        path: SourcePath,
     },
     /// External test module declaration matched zero or both `<name>.rs` and `<name>/mod.rs`.
     #[error("expected one source file for external test module {}", path.display())]
@@ -139,12 +139,12 @@ pub enum SelectionError {
         identity: String,
     },
     /// Policy edit byte span was empty, inverted, out of bounds, or on a non-production target.
-    #[error("invalid production edit span {start}..{end} for {}", path.display())]
+    #[error("invalid production edit span {start}..{end} for {path}")]
     InvalidEditSpan {
         /// Exclusive byte offset.
         end: usize,
         /// Source file path.
-        path: PathBuf,
+        path: SourcePath,
         /// Inclusive byte offset.
         start: usize,
     },
@@ -243,6 +243,9 @@ pub enum SelectionError {
         #[source]
         source: ParseError,
     },
+    /// Workspace source path violated canonical UTF-8 normal-relative rules.
+    #[error(transparent)]
+    Path(#[from] PathError),
     /// Private function had a directly named test module instead of going through a public owner.
     #[error("private function {identity} has a directly named test module")]
     PrivateDirectTestModule {
@@ -371,7 +374,7 @@ impl SelectionError {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Function {
     /// Workspace-relative source file.
-    pub file: PathBuf,
+    pub file: SourcePath,
     /// Source-level qualified name, including any impl owner.
     pub identity: FunctionIdentity,
     /// Local function or method identifier reported by mutation discovery.
@@ -539,7 +542,7 @@ vstd::prelude::verus! {
 /// Returns an error for ambiguous, deleted or unsupported function and test owners.
 #[inline]
 pub fn changed_functions(
-    path: &Path,
+    path: &SourcePath,
     module: &[String],
     before: &str,
     after: &str,
@@ -575,7 +578,8 @@ where
         .components()
         .any(|part| matches!(part, Component::ParentDir))
     {
-        regular_relative_path(root, path)?
+        let (canonical, normalized) = regular_relative_path(root, path)?;
+        (canonical, SourcePath::try_from_path(&normalized)?)
     } else {
         captured_relative_path(root, path)?
     };
@@ -585,11 +589,11 @@ where
         });
     }
     let owner = target.owner().unwrap_or_else(|| target.source());
-    let owner_path = owner.file().strip_prefix(&canonical)?;
-    let old = external::parse(owner, &canonical, &relative, before)?;
-    let new = external::parse(owner, &canonical, &relative, after)?;
-    let current = external::parse(owner, &canonical, &relative, working)?;
-    let mut selected = select(owner_path, old, new, &current)?;
+    let owner_path = SourcePath::try_from_path(owner.file().strip_prefix(&canonical)?)?;
+    let old = external::parse(owner, &canonical, relative.as_path(), before)?;
+    let new = external::parse(owner, &canonical, relative.as_path(), after)?;
+    let current = external::parse(owner, &canonical, relative.as_path(), working)?;
+    let mut selected = select(&owner_path, old, new, &current)?;
     if target.owner().is_some() {
         // Executable declarations belong to the production file's own comparison.
         selected.declarations_changed = false;
@@ -682,7 +686,7 @@ fn build_target_collisions(
 pub(crate) fn external_shorthand_table(
     root: &Path,
     targets: &[Target],
-    selected_files: &BTreeSet<PathBuf>,
+    selected_files: &BTreeSet<SourcePath>,
     working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
 ) -> Result<ExternalShorthandTable, SelectionError> {
     type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(FunctionIdentity, ClientPrefixes)>>;
@@ -696,9 +700,21 @@ pub(crate) fn external_shorthand_table(
         let Ok(relative) = target.source().file().strip_prefix(root) else {
             continue;
         };
-        let (canonical, rel) = captured_relative_path(root, relative)?;
         let key = target.key();
-        let index = match external::parse(target.source(), &canonical, &rel, working) {
+        let (canonical, rel) = match captured_relative_path(root, relative) {
+            Ok(pair) => pair,
+            Err(SelectionError::Path(_)) => {
+                // `selected_files` holds validated `SourcePath`s, so a path failing
+                // `SourcePath` validation cannot be selected; mark this target incomplete.
+                incomplete_targets
+                    .entry(key)
+                    .or_default()
+                    .push(target.module().to_vec());
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let index = match external::parse(target.source(), &canonical, rel.as_path(), working) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if selected_files.contains(&rel) {
@@ -754,7 +770,7 @@ pub(crate) fn all_functions_in_source(
             path: path.to_path_buf(),
         });
     }
-    let index = external::parse(target.source(), &canonical, &relative, working)?;
+    let index = external::parse(target.source(), &canonical, relative.as_path(), working)?;
     let owners = ModuleOwners::from_index(&index)?;
     index
         .functions
@@ -1033,7 +1049,7 @@ pub(crate) fn named_function(
             path: path.to_path_buf(),
         });
     }
-    let index = external::parse(target.source(), &canonical, &relative, working)?;
+    let index = external::parse(target.source(), &canonical, relative.as_path(), working)?;
     if let Ok(exact_key) = FunctionIdentity::try_new(identity.to_owned())
         && let Some(function) = index.functions.get(&exact_key)
     {
@@ -1147,26 +1163,27 @@ pub(crate) fn resolve_edit_at(
     {
         return Err(SelectionError::InvalidEditSpan {
             end: *edit_span.end(),
-            path: path.to_path_buf(),
+            path: relative,
             start: *edit_span.start(),
         });
     }
-    let index = external::parse(target.source(), &canonical, &relative, read)?;
+    let index = external::parse(target.source(), &canonical, relative.as_path(), read)?;
     let owners: Vec<_> = index
         .functions
         .iter()
         .filter(|(_, function)| contains_edit(function.span, edit_span))
         .collect();
     let [(name, owner)] = owners.as_slice() else {
-        return Err(SelectionError::ExpectedOneEditOwner {
-            path: path.to_path_buf(),
-        });
+        return Err(SelectionError::ExpectedOneEditOwner { path: relative });
     };
     resolve(&relative, name, owner, &index)
 }
 
 /// Resolve a snapshot root and workspace-relative source path without consulting live files.
-fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), SelectionError> {
+fn captured_relative_path(
+    root: &Path,
+    path: &Path,
+) -> Result<(PathBuf, SourcePath), SelectionError> {
     use crate::workspace::graph::{normalize_relative, workspace_relative};
     use std::{fs, io::ErrorKind};
     let canonical = match fs::canonicalize(root) {
@@ -1178,7 +1195,7 @@ fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)
     };
     let raw = workspace_relative(root, &canonical, path)?;
     let normalized = normalize_relative(raw, false, path)?;
-    Ok((canonical, normalized))
+    Ok((canonical, SourcePath::try_from_path(&normalized)?))
 }
 
 /// Select public owners of added, modified, or deleted test modules, returning genuinely deleted orphans.
@@ -1263,7 +1280,7 @@ fn select_changed_suites(
 
 /// Compare indexed revisions and project selected identities onto the working source.
 fn select(
-    path: &Path,
+    path: &SourcePath,
     old: Index,
     new: Index,
     current: &Index,
@@ -1335,7 +1352,7 @@ fn select(
 
 /// Resolve direct public contracts or widen a private helper to its module’s public contracts.
 fn resolve(
-    path: &Path,
+    path: &SourcePath,
     identity: &FunctionIdentity,
     function: &Definition,
     current: &Index,
@@ -1346,7 +1363,7 @@ fn resolve(
 
 /// Resolve one function using precomputed per-module owner and ambiguity tables.
 fn resolve_with(
-    path: &Path,
+    path: &SourcePath,
     identity: &FunctionIdentity,
     function: &Definition,
     current: &Index,
@@ -1391,7 +1408,7 @@ fn resolve_with(
     // A private function can still be killed by proof; no direct suites may
     // be invented for it. The caller must reject an empty suite on a survivor.
     Ok(Function {
-        file: path.to_owned(),
+        file: path.clone(),
         identity: identity.clone(),
         name: function.name.clone(),
         span: function.span,
@@ -1413,7 +1430,7 @@ mod tests {
             reason = "fixture target and source must resolve cleanly"
         )]
         use super::super::{all_functions_in_source, source_targets_at};
-        use crate::workspace::WorkspaceError;
+        use crate::workspace::{PathError, WorkspaceError};
         use serde_json::json;
         use std::path::Path;
 
@@ -1465,6 +1482,16 @@ mod tests {
             let bad_read = |_path: &Path| Ok(Some(b"fn broken( {".to_vec()));
             let _err4 = all_functions_in_source(root, file, prod, &bad_read)
                 .expect_err("invalid syntax must be rejected");
+            let backslash_err =
+                all_functions_in_source(root, Path::new("src\\lib.rs"), prod, &read)
+                    .expect_err("backslash path must fail SourcePath validation");
+            assert!(matches!(
+                backslash_err,
+                super::super::SelectionError::Path(PathError::Invalid {
+                    path,
+                    source: path_err,
+                }) if path == Path::new("src\\lib.rs") && !path_err.to_string().is_empty()
+            ));
         }
     }
 
@@ -1574,7 +1601,7 @@ mod tests {
                     end: usize::MAX,
                     path,
                     start,
-                } if start == src.len() && path == Path::new("src/lib.rs")
+                } if start == src.len() && path.as_path() == Path::new("src/lib.rs")
             ));
         }
     }
@@ -1590,12 +1617,17 @@ mod tests {
         #[expect(clippy::expect_used, reason = "both valid Rust revisions must parse")]
         fn keeps_untouched_owners_when_ordinary_rust_requires_parser_escapes() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "use crate::group::Item; pub fn a() -> u8 { let open = 1; open } pub fn b() -> u8 { 1 }";
             let after = before.replace("b() -> u8 { 1 }", "b() -> u8 { assert() }");
-            let selected = changed_functions(Path::new("src/lib.rs"), &[], before, &after, &after)
-                .expect("valid sources");
+            let selected = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                &after,
+                &after,
+            )
+            .expect("valid sources");
             assert!(!selected.declarations_changed);
             let mut names = selected
                 .functions
@@ -1611,18 +1643,13 @@ mod tests {
                 BadFunctionIdentity, BadPrefixPath, FunctionIdentityError, SelectionError,
                 TestPrefixError, changed_functions,
             };
-            use std::path::Path;
 
             let before = "pub fn f() -> u8 { 1 }";
             let after = "pub fn f() -> u8 { 2 }";
 
-            let id_err = changed_functions(
-                Path::new("src/lib.rs"),
-                &[String::from(" bad")],
-                before,
-                after,
-                after,
-            );
+            let lib_path = super::super::test_support::source_path("src/lib.rs");
+            let id_err =
+                changed_functions(&lib_path, &[String::from(" bad")], before, after, after);
             assert!(matches!(
                 id_err,
                 Err(SelectionError::InvalidFunctionIdentity {
@@ -1632,7 +1659,7 @@ mod tests {
             ));
 
             let prefix_err = changed_functions(
-                Path::new("src/lib.rs"),
+                &lib_path,
                 &[String::from("bad::path")],
                 before,
                 after,
@@ -1650,12 +1677,17 @@ mod tests {
         #[test]
         fn rejects_unparseable_before_revision() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let valid = "pub fn alpha() -> u8 { 1 }\n";
             let invalid = "pub fn alpha( {";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], invalid, valid, valid);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                invalid,
+                valid,
+                valid,
+            );
 
             assert!(
                 matches!(&result, Err(SelectionError::Parse(_))),
@@ -1666,12 +1698,17 @@ mod tests {
         #[test]
         fn rejects_unparseable_after_revision() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let valid = "pub fn alpha() -> u8 { 1 }\n";
             let invalid = "pub fn alpha( {";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], valid, invalid, valid);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                valid,
+                invalid,
+                valid,
+            );
 
             assert!(
                 matches!(&result, Err(SelectionError::Parse(_))),
@@ -1682,12 +1719,17 @@ mod tests {
         #[test]
         fn rejects_unparseable_working_revision() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let valid = "pub fn alpha() -> u8 { 1 }\n";
             let invalid = "pub fn alpha( {";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], valid, valid, invalid);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                valid,
+                valid,
+                invalid,
+            );
 
             assert!(
                 matches!(&result, Err(SelectionError::Parse(_))),
@@ -1698,13 +1740,18 @@ mod tests {
         #[test]
         fn widens_deleted_private_helper_only_to_public_owners_when_other_private_helpers_remain() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before =
                 "pub fn alpha() -> u8 { 1 }\nfn keep() -> u8 { 2 }\nfn gone() -> u8 { 3 }\n";
             let after = "pub fn alpha() -> u8 { 1 }\nfn keep() -> u8 { 2 }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1725,7 +1772,6 @@ mod tests {
         #[test]
         fn allows_deleting_orphaned_test_module_with_sibling_public_owner() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = concat!(
                 "pub fn alpha() -> u8 { 1 }\n",
@@ -1745,7 +1791,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1764,7 +1816,6 @@ mod tests {
         #[test]
         fn allows_deleting_orphaned_test_module_without_public_owners() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = "fn helper() -> u8 { 1 }\n";
@@ -1774,7 +1825,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1793,7 +1850,6 @@ mod tests {
         #[test]
         fn allows_deleting_sole_orphan_leaving_empty_test_container_with_public_owner() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn root_fn() -> u8 { 1 }\n#[cfg(test)] mod tests { mod root_fn { #[test] fn ok() {} } }\nmod inner { pub fn alpha() -> u8 { 2 } #[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } } }\n";
             let after = "pub fn root_fn() -> u8 { 1 }\n#[cfg(test)] mod tests { mod root_fn { #[test] fn ok() {} } }\nmod inner { pub fn alpha() -> u8 { 2 } #[cfg(test)] mod tests {} }\n";
@@ -1803,7 +1859,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1822,13 +1884,18 @@ mod tests {
         #[test]
         fn selects_public_owner_when_deleting_direct_root_test_container() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before =
                 "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn direct() {} }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1849,7 +1916,6 @@ mod tests {
         #[test]
         fn allows_deleting_sole_orphan_leaving_empty_test_container_without_public_owners() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
@@ -1859,7 +1925,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1878,13 +1950,18 @@ mod tests {
         #[test]
         fn selects_public_owner_when_emptying_direct_tests_in_root_container() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before =
                 "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn direct() {} }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1905,7 +1982,6 @@ mod tests {
         #[test]
         fn selects_public_owner_when_adding_direct_item_to_emptied_test_container() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { const X: u8 = 1; }\n";
@@ -1915,7 +1991,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1936,7 +2018,6 @@ mod tests {
         #[test]
         fn selects_public_owner_when_changing_header_of_emptied_test_container() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
             let after =
@@ -1947,7 +2028,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1968,12 +2055,17 @@ mod tests {
         #[test]
         fn rejects_empty_root_container_with_different_suite_class_after_orphan_deletion() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod proptests { mod orphan { #[test] fn stale() {} } }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -1987,12 +2079,17 @@ mod tests {
         #[test]
         fn rejects_emptying_retained_orphan_container_with_child_suite_and_sibling_owner() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { mod child { #[test] fn nested() {} } } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2007,12 +2104,17 @@ mod tests {
         #[test]
         fn rejects_emptying_retained_orphan_container_with_child_suite_without_public_owners() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } } }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { mod child { #[test] fn nested() {} } } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2027,12 +2129,17 @@ mod tests {
         #[test]
         fn rejects_adding_new_empty_test_container_without_public_owners() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2046,12 +2153,17 @@ mod tests {
         #[test]
         fn rejects_deleting_nested_orphan_leaving_empty_parent_orphan() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod parent { mod orphan { #[test] fn stale() {} } } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod parent {} }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2066,12 +2178,17 @@ mod tests {
         #[test]
         fn selects_public_owner_when_deleting_its_test_module() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2093,7 +2210,6 @@ mod tests {
         #[test]
         fn selects_narrowed_private_function_when_deleting_its_test_module() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
             let after = "fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n";
@@ -2103,7 +2219,13 @@ mod tests {
                 vec!["alpha".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2125,7 +2247,6 @@ mod tests {
         #[test]
         fn relocates_orphaned_test_module_to_public_owner() {
             use super::super::changed_functions;
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn ok() {} } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
@@ -2135,7 +2256,13 @@ mod tests {
                 vec!["orphan".to_owned()],
             );
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2157,12 +2284,17 @@ mod tests {
         #[test]
         fn rejects_adding_orphaned_test_module_with_sibling_public_owner() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn bad() {} } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2179,12 +2311,17 @@ mod tests {
         #[test]
         fn rejects_adding_orphaned_test_module_without_public_owners() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn bad() {} } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2199,12 +2336,17 @@ mod tests {
         #[test]
         fn rejects_modifying_retained_orphaned_test_module_with_sibling_public_owner() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn a() {} } }\n";
             let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn b() {} } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2221,12 +2363,17 @@ mod tests {
         #[test]
         fn rejects_modifying_retained_orphaned_test_module_without_public_owners() {
             use super::super::{SelectionError, changed_functions};
-            use std::path::Path;
 
             let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn a() {} } }\n";
             let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn b() {} } }\n";
 
-            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+            let result = changed_functions(
+                &super::super::test_support::source_path("src/lib.rs"),
+                &[],
+                before,
+                after,
+                after,
+            );
 
             assert!(
                 matches!(
@@ -2338,12 +2485,15 @@ mod tests {
         use super::super::alloc::collections::BTreeSet;
         use super::super::{
             ExternalShorthand, InventoryCompleteness, SelectionError, TestPrefix,
-            external_shorthand_table, source_targets_at,
+            external_shorthand_table, source_targets_at, test_support::source_path,
         };
-        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use crate::workspace::{
+            PackageName, TargetKey, TargetKind, TargetName, WorkspaceError,
+            all_production_targets_at,
+        };
         use serde_json::json;
         use std::fs;
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
 
         #[test]
         fn records_shorthand_and_canonical_collisions_within_same_module() {
@@ -2388,7 +2538,7 @@ mod tests {
                     .expect("a target"),
             );
 
-            let selected = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+            let selected = BTreeSet::from([source_path("src/lib.rs")]);
             let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
             let table =
                 external_shorthand_table(root, &targets, &selected, &read_sel).expect("table");
@@ -2535,7 +2685,7 @@ mod tests {
 
             fs::write(root.join("src/b.rs"), "pub fn broken(").expect("break b");
             let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
-            let selected_lib = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+            let selected_lib = BTreeSet::from([source_path("src/lib.rs")]);
             let incomplete_table =
                 external_shorthand_table(root, &targets, &selected_lib, &read_sel)
                     .expect("unselected parse error marks incomplete");
@@ -2602,10 +2752,83 @@ mod tests {
 
             fs::write(root.join("src/b.rs"), "pub fn broken(").expect("break b");
             let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
-            let selected_broken = BTreeSet::from([PathBuf::from("src/b.rs")]);
+            let selected_broken = BTreeSet::from([source_path("src/b.rs")]);
             let err = external_shorthand_table(root, &targets, &selected_broken, &read_sel)
                 .expect_err("selected parse error must fail");
             assert!(matches!(err, SelectionError::Parse(_)));
+        }
+
+        #[test]
+        fn marks_unselected_invalid_source_path_target_incomplete() {
+            let root = Path::new("/captured");
+            let bad_rel = Path::new(r"src/bad\name.rs");
+            let metadata = json!({
+                "workspace_members": ["p"],
+                "packages": [{
+                    "id": "p",
+                    "name": "p",
+                    "targets": [
+                        {"name": "p", "kind": ["lib"], "src_path": root.join("src/lib.rs")},
+                        {"name": "helper", "kind": ["bin"], "src_path": root.join(bad_rel)}
+                    ]
+                }]
+            });
+            let read_ws = |file: &Path| {
+                if file == Path::new("src/lib.rs") {
+                    Ok(Some(b"pub fn alpha() -> u8 { 1 }\n".to_vec()))
+                } else {
+                    Ok(Some(b"fn main() {}\n".to_vec()))
+                }
+            };
+            let targets = all_production_targets_at(root, &metadata, &|file| {
+                read_ws(file).map_err(WorkspaceError::source_read)
+            })
+            .expect("production targets");
+            let selected = BTreeSet::from([source_path("src/lib.rs")]);
+
+            let table = external_shorthand_table(root, &targets, &selected, &read_ws)
+                .expect("unselected invalid path must not abort");
+
+            let bad_target = targets
+                .iter()
+                .find(|target| target.name.as_inner() == "helper")
+                .expect("helper target");
+            let collisions = table
+                .get(&bad_target.key())
+                .expect("incomplete helper entry");
+            assert_eq!(
+                collisions.completeness,
+                InventoryCompleteness::from_modules(vec![Vec::new()])
+            );
+        }
+
+        #[test]
+        fn propagates_non_path_capture_errors() {
+            use std::os::unix::fs::symlink;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("loop_root");
+            let metadata = json!({
+                "workspace_members": ["p"],
+                "packages": [{
+                    "id": "p",
+                    "name": "p",
+                    "targets": [
+                        {"name": "p", "kind": ["lib"], "src_path": root.join("src/lib.rs")}
+                    ]
+                }]
+            });
+            let read_ws = |_file: &Path| Ok(Some(b"pub fn alpha() -> u8 { 1 }\n".to_vec()));
+            let targets = all_production_targets_at(&root, &metadata, &|file| {
+                read_ws(file).map_err(WorkspaceError::source_read)
+            })
+            .expect("production targets");
+            symlink(&root, &root).expect("create self-referencing symlink");
+
+            let err = external_shorthand_table(&root, &targets, &BTreeSet::new(), &read_ws)
+                .expect_err("non-path canonicalization error must propagate");
+
+            assert!(matches!(err, SelectionError::Io(_)));
         }
     }
 }
@@ -2758,7 +2981,6 @@ mod proptests {
         };
         use crate::selection::test_support::cases;
         use proptest::{prop_assert, prop_oneof, strategy::Just};
-        use std::path::Path;
         proptest::proptest! {
                 #![proptest_config(cases())]
             #[test]
@@ -2772,7 +2994,7 @@ mod proptests {
                 let padded_mod = format!(" {right}");
                 let expected_bad_id = format!("{padded_mod}::{left}");
                 let bad_id_rejected = matches!(
-                    changed_functions(Path::new("src/lib.rs"), &[padded_mod], &before, &after, &after),
+                    changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[padded_mod], &before, &after, &after),
                     Err(SelectionError::InvalidFunctionIdentity {
                         identity,
                         source: FunctionIdentityError::ValidFunctionIdentity(BadFunctionIdentity),
@@ -2783,7 +3005,7 @@ mod proptests {
                 let embedded_mod = format!("{right}::nested");
                 let expected_bad_prefix_id = format!("{embedded_mod}::{left}");
                 let bad_prefix_rejected = matches!(
-                    changed_functions(Path::new("src/lib.rs"), &[embedded_mod], &before, &after, &after),
+                    changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[embedded_mod], &before, &after, &after),
                     Err(SelectionError::InvalidTestPrefix {
                         identity,
                         source: TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment),
@@ -2800,13 +3022,12 @@ mod proptests {
             fn rejects_generated_unparseable_before_revision(owner in "owner_[a-z]{1,6}") {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let invalid = format!("pub fn {owner}( {{");
 
                 let result =
-                    changed_functions(Path::new("src/lib.rs"), &[], &invalid, &valid, &valid);
+                    changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &invalid, &valid, &valid);
 
                 prop_assert!(
                     matches!(&result, Err(SelectionError::Parse(_))),
@@ -2818,13 +3039,12 @@ mod proptests {
             fn rejects_generated_unparseable_after_revision(owner in "owner_[a-z]{1,6}") {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let invalid = format!("pub fn {owner}( {{");
 
                 let result =
-                    changed_functions(Path::new("src/lib.rs"), &[], &valid, &invalid, &valid);
+                    changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &valid, &invalid, &valid);
 
                 prop_assert!(
                     matches!(&result, Err(SelectionError::Parse(_))),
@@ -2836,13 +3056,12 @@ mod proptests {
             fn rejects_generated_unparseable_working_revision(owner in "owner_[a-z]{1,6}") {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let invalid = format!("pub fn {owner}( {{");
 
                 let result =
-                    changed_functions(Path::new("src/lib.rs"), &[], &valid, &valid, &invalid);
+                    changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &valid, &valid, &invalid);
 
                 prop_assert!(
                     matches!(&result, Err(SelectionError::Parse(_))),
@@ -2858,12 +3077,11 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let after = format!("pub fn {owner}() -> u8 {{ 1 }}\nfn {keep}() -> u8 {{ 2 }}\n");
                 let before = format!("{after}fn {gone}() -> u8 {{ 3 }}\n");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -2889,7 +3107,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let other_suite = if suite == "tests" { "proptests" } else { "tests" };
                 let shared = format!(
@@ -2903,7 +3120,7 @@ mod proptests {
                 );
                 let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -2927,7 +3144,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let after = format!("fn {helper}() -> u8 {{ 1 }}\n");
                 let before = format!(
@@ -2935,7 +3151,7 @@ mod proptests {
                 );
                 let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -2959,7 +3175,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let root_suite = format!(
                     "pub fn root_fn() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod root_fn {{ #[test] fn ok() {{}} }} }}\n"
@@ -2972,7 +3187,7 @@ mod proptests {
                 );
                 let expected = super::super::SuiteKey::new(vec!["inner".to_owned()], suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -2995,14 +3210,13 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ #[test] fn direct() {{}} }}\n"
                 );
                 let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3028,7 +3242,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
@@ -3036,7 +3249,7 @@ mod proptests {
                 let after = format!("fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{}}\n");
                 let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3059,14 +3272,13 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ #[test] fn direct() {{}} }}\n"
                 );
                 let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{}}\n");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3092,7 +3304,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
@@ -3102,7 +3313,7 @@ mod proptests {
                 );
                 let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3128,7 +3339,6 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
@@ -3138,7 +3348,7 @@ mod proptests {
                 );
                 let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3164,7 +3374,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let new_suite = if old_suite == "tests" {
                     "proptests"
@@ -3176,7 +3385,7 @@ mod proptests {
                 );
                 let after = format!("fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {new_suite} {{}}\n");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3196,7 +3405,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
@@ -3206,7 +3414,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3229,7 +3437,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!(
                     "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
@@ -3239,7 +3446,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3259,14 +3466,13 @@ mod proptests {
             ) {
                 use super::super::changed_functions;
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let after = format!("pub fn {owner}() -> u8 {{ 1 }}\npub fn {other}() -> u8 {{ 2 }}\n");
                 let before = format!(
                     "{after}#[cfg(test)] mod {suite} {{ mod {owner} {{ #[test] fn ok() {{}} }} }}\n"
                 );
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3293,7 +3499,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let after = format!(
@@ -3301,7 +3506,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3323,7 +3528,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let base = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let before = format!(
@@ -3334,7 +3538,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3356,7 +3560,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let before = format!("fn {helper}() -> u8 {{ 1 }}\n");
                 let after = format!(
@@ -3364,7 +3567,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3384,7 +3587,6 @@ mod proptests {
             ) {
                 use super::super::{SelectionError, changed_functions};
                 use proptest::prop_assert;
-                use std::path::Path;
 
                 let base = format!("fn {helper}() -> u8 {{ 1 }}\n");
                 let before = format!(
@@ -3395,7 +3597,7 @@ mod proptests {
                 );
                 let expected_label = format!("{suite}::{orphan}");
 
-                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+                let result = changed_functions(&super::super::test_support::source_path("src/lib.rs"), &[], &before, &after, &after);
 
                 prop_assert!(
                     matches!(
@@ -3469,9 +3671,13 @@ mod proptests {
         use super::super::alloc::collections::BTreeSet;
         use super::super::{
             ExternalShorthand, InventoryCompleteness, SelectionError, TestPrefix,
-            external_shorthand_table, source_targets_at, test_support::cases,
+            external_shorthand_table, source_targets_at,
+            test_support::{cases, source_path},
         };
-        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use crate::workspace::{
+            PackageName, TargetKey, TargetKind, TargetName, WorkspaceError,
+            all_production_targets_at,
+        };
         use proptest::prelude::*;
         use serde_json::json;
         use std::fs;
@@ -3575,7 +3781,7 @@ mod proptests {
                     .expect("foreign target"),
                 );
 
-                let selected = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+                let selected = BTreeSet::from([source_path("src/lib.rs")]);
                 let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
                 let clean = external_shorthand_table(root, &targets, &selected, &read_sel)
                     .expect("clean table");
@@ -3610,7 +3816,7 @@ mod proptests {
                 let incomplete = external_shorthand_table(root, &targets, &selected, &read_sel)
                     .expect("incomplete table");
                 let expected_completeness = InventoryCompleteness::IncompleteModules {
-                    first: vec![broken_mod],
+                    first: vec![broken_mod.clone()],
                     rest: Vec::new(),
                 };
                 let inc_entry = incomplete.get(&key).expect("target entry");
@@ -3633,11 +3839,88 @@ mod proptests {
                 prop_assert_eq!(&solo_entry.property, &BTreeSet::new());
                 prop_assert_eq!(&solo_entry.ambiguous_canonicals, &BTreeSet::new());
 
-                let selected_broken = BTreeSet::from([mod_rel]);
+                let selected_broken =
+                    BTreeSet::from([source_path(&format!("src/{broken_mod}.rs"))]);
                 let err = external_shorthand_table(root, &targets, &selected_broken, &read_sel)
                     .expect_err("selected parse failure propagates");
                 let is_parse = matches!(err, SelectionError::Parse(_));
                 prop_assert!(is_parse);
+            }
+
+            #[test]
+            fn marks_generated_unselected_invalid_source_paths_incomplete(
+                prefix in "[a-z]{1,5}",
+                suffix in "[a-z]{1,5}",
+            ) {
+                let root = Path::new("/captured");
+                let bad_rel = format!("src/{prefix}\\{suffix}.rs");
+                let metadata = json!({
+                    "workspace_members": ["p"],
+                    "packages": [{
+                        "id": "p",
+                        "name": "p",
+                        "targets": [
+                            {"name": "p", "kind": ["lib"], "src_path": root.join("src/lib.rs")},
+                            {"name": "helper", "kind": ["bin"], "src_path": root.join(&bad_rel)}
+                        ]
+                    }]
+                });
+                let read_ws = |file: &Path| {
+                    if file == Path::new("src/lib.rs") {
+                        Ok(Some(b"pub fn alpha() -> u8 { 1 }\n".to_vec()))
+                    } else {
+                        Ok(Some(b"fn main() {}\n".to_vec()))
+                    }
+                };
+                let targets = all_production_targets_at(root, &metadata, &|file| {
+                    read_ws(file).map_err(WorkspaceError::source_read)
+                })
+                .expect("production targets");
+                let selected = BTreeSet::from([source_path("src/lib.rs")]);
+
+                let table = external_shorthand_table(root, &targets, &selected, &read_ws)
+                    .expect("unselected invalid source path must not abort");
+
+                let bad_target = targets
+                    .iter()
+                    .find(|target| target.name.as_inner() == "helper")
+                    .expect("helper target");
+                let collisions = table
+                    .get(&bad_target.key())
+                    .expect("incomplete helper entry");
+                prop_assert_eq!(
+                    &collisions.completeness,
+                    &InventoryCompleteness::from_modules(vec![Vec::new()])
+                );
+            }
+
+            #[test]
+            fn propagates_generated_non_path_capture_errors(stem in "[a-z]{2,8}") {
+                use std::os::unix::fs::symlink;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join(format!("loop_{stem}"));
+                let metadata = json!({
+                    "workspace_members": ["p"],
+                    "packages": [{
+                        "id": "p",
+                        "name": "p",
+                        "targets": [
+                            {"name": "p", "kind": ["lib"], "src_path": root.join("src/lib.rs")}
+                        ]
+                    }]
+                });
+                let read_ws = |_file: &Path| Ok(Some(b"pub fn alpha() -> u8 { 1 }\n".to_vec()));
+                let targets = all_production_targets_at(&root, &metadata, &|file| {
+                    read_ws(file).map_err(WorkspaceError::source_read)
+                })
+                .expect("production targets");
+                symlink(&root, &root).expect("create self-referencing symlink");
+
+                let err = external_shorthand_table(&root, &targets, &BTreeSet::new(), &read_ws)
+                    .expect_err("non-path canonicalization error must propagate");
+
+                prop_assert!(matches!(err, SelectionError::Io(_)));
             }
         }
     }
@@ -3654,9 +3937,14 @@ mod test_support {
         reason = "these scenarios assert rejection or acceptance of input"
     )]
     use super::changed_functions;
-    use crate::workspace::WorkspaceError;
+    use crate::workspace::{SourcePath, WorkspaceError};
     use proptest::test_runner::{Config, FileFailurePersistence};
     use std::path::Path;
+
+    /// Construct a valid fixture [`SourcePath`] from a canonical workspace-relative literal.
+    pub(super) fn source_path(path: &str) -> SourcePath {
+        SourcePath::try_new(path.to_owned()).expect("valid fixture source path")
+    }
 
     /// Keep replay seeds under the checkout's declared regression output.
     pub(super) fn cases() -> Config {
@@ -3706,7 +3994,8 @@ mod test_support {
         assert_eq!(
             named_function(&root, Path::new("./lib.rs"), target, name, &read)
                 .expect("normalized relative path")
-                .file,
+                .file
+                .as_path(),
             file
         );
         for identity in [name, "helper"] {
@@ -4086,7 +4375,7 @@ mod test_support {
                 end: found_end,
                 path,
                 start: found_start,
-            } if path == test_file && found_start == offset && found_end == fixture_end
+            } if path.as_path() == test_file && found_start == offset && found_end == fixture_end
         ));
         assert!(resolve_edit(root, Path::new("../outside.rs"), prod, &source, edit_span).is_err());
         #[cfg(unix)]
@@ -4143,7 +4432,8 @@ mod test_support {
                 &read
             )
             .expect("normalized captured path")
-            .file,
+            .file
+            .as_path(),
             path
         );
         assert!(
@@ -4185,7 +4475,7 @@ mod test_support {
                     end: found_end,
                     path: found_path,
                     start: found_start,
-                } if found_path == file
+                } if found_path.as_path() == file
                     && found_start == expected_start
                     && found_end == expected_end
             ));
@@ -4266,7 +4556,7 @@ mod test_support {
         assert_eq!(scope.functions.len(), 1);
         let owner = scope.functions.first().expect("one selected owner");
         assert_eq!(owner.name, name);
-        assert_eq!(owner.file, file);
+        assert_eq!(owner.file.as_path(), file);
         assert!(
             working
                 .get(file)
@@ -4386,7 +4676,7 @@ mod test_support {
         let owner = selected.functions.first().expect("one verus owner");
         assert_eq!(owner.name, name);
         assert!(owner.verus);
-        assert_eq!(owner.file, file);
+        assert_eq!(owner.file.as_path(), file);
         assert!(
             after
                 .get(file)
@@ -4477,7 +4767,7 @@ mod test_support {
     /// Identify nested suite namespaces, attributes, and public prefix overlaps.
     fn nested_owners(first: &str) {
         let compare = |before: &str, after: &str, current: &str| {
-            changed_functions(Path::new("src/lib.rs"), &[], before, after, current)
+            changed_functions(&source_path("src/lib.rs"), &[], before, after, current)
         };
         let inner = format!("mod inner{{#![cfg(old)] pub fn {first}(){{}}}}");
         let new_inner = inner.replace("cfg(old)", "cfg(new)");
@@ -4546,7 +4836,7 @@ mod test_support {
     /// Exercise private helper renames, dead-helper deletions, and sole-function deletions.
     fn private_helper_lifecycle(baseline: &str, old: u16) {
         let compare = |before: &str, after: &str, current: &str| {
-            changed_functions(Path::new("src/input.rs"), &[], before, after, current)
+            changed_functions(&source_path("src/input.rs"), &[], before, after, current)
         };
         let renamed = baseline.replace("fn helper()", "fn helper_renamed()");
         let renamed_scope =
@@ -4585,7 +4875,7 @@ mod test_support {
         let changed = code(new, old, "A");
         let working = format!("// a fresh offset for 🍒\n{changed}");
         let compare = |before: &str, after: &str, current: &str| {
-            changed_functions(Path::new("src/input.rs"), &[], before, after, current)
+            changed_functions(&source_path("src/input.rs"), &[], before, after, current)
         };
         let result = compare(&baseline, &changed, &working).expect("public change is selectable");
         assert!(!result.declarations_changed);
@@ -4643,7 +4933,7 @@ mod test_support {
     /// Exercise private direct-test rejection, named test edits, orphan test modules, and test additions.
     fn check_suite_ownership(first: &str, second: &str, old: u16, new: u16) {
         let compare = |before: &str, after: &str, current: &str| {
-            changed_functions(Path::new("src/input.rs"), &[], before, after, current)
+            changed_functions(&source_path("src/input.rs"), &[], before, after, current)
         };
         for class in ["tests", "proptests"] {
             let private = format!(
