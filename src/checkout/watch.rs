@@ -1801,6 +1801,66 @@ mod tests {
                 ));
             }
         }
+
+        /// Latching results keeps `Ok` clean and preserves the first `Err` witness.
+        mod remember {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture error inputs must return Err from Watch::remember"
+            )]
+            use super::super::super::{CheckoutError, CheckoutFailure, Watch};
+            use crate::checkout::test_support::Fixture;
+            use std::cell::{OnceCell, RefCell};
+            use std::fs;
+            use std::io;
+            use std::sync::mpsc;
+
+            #[test]
+            fn passes_ok_without_latching_and_latches_first_error_preserving_variants() {
+                let fixture = Fixture::create();
+                let state = fixture.paths.root.join("target");
+                fs::create_dir_all(&state).expect("target dir");
+                let (_send, events) = mpsc::channel();
+                let watch = Watch {
+                    _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                    events,
+                    markers: tempfile::tempdir_in(state).expect("markers"),
+                    paths: fixture.paths.clone(),
+                    root_identity: Watch::directory_identity(&fixture.paths.root).expect("root"),
+                    files: RefCell::default(),
+                    source_tree: OnceCell::new(),
+                    confirmed_write: RefCell::default(),
+                    registered_after: None,
+                    failed: RefCell::default(),
+                };
+                assert!(matches!(watch.remember(Ok("ok")), Ok("ok")));
+                assert_eq!(
+                    watch.failure(String::from("still clean")),
+                    CheckoutFailure::Incomplete(String::from("still clean"))
+                );
+
+                let first_err = watch
+                    .remember::<()>(Err(CheckoutError::Io(io::Error::other("first failure"))))
+                    .expect_err("first error returns Err");
+                assert!(matches!(
+                    first_err,
+                    CheckoutError::Io(inner) if inner.to_string() == "first failure"
+                ));
+                assert_eq!(
+                    watch.failure(String::from("fallback")),
+                    CheckoutFailure::Incomplete(String::from("first failure"))
+                );
+
+                let second_err = watch
+                    .remember::<()>(Err(CheckoutError::Interrupted))
+                    .expect_err("second error returns Err");
+                assert!(matches!(second_err, CheckoutError::Interrupted));
+                assert_eq!(
+                    watch.failure(String::from("fallback")),
+                    CheckoutFailure::Incomplete(String::from("first failure"))
+                );
+            }
+        }
     }
 }
 
@@ -2106,6 +2166,69 @@ mod proptests {
                         CheckoutError::Failure(CheckoutFailure::Superseded(detail))
                             if detail == format!("superseded: unexpected {close_write:?} at {name}")
                     ));
+                }
+            }
+        }
+
+        /// Remembering results passes `Ok` values through and latches only the first `Err`.
+        mod remember {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture error inputs must return Err from Watch::remember"
+            )]
+            use super::super::super::{CheckoutError, CheckoutFailure, Watch};
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+            use std::cell::{OnceCell, RefCell};
+            use std::fs;
+            use std::io;
+            use std::sync::mpsc;
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn passes_ok_and_latches_only_the_first_error_preserving_details(
+                    value in any::<u32>(),
+                    first in "[a-z0-9 _:-]{1,24}",
+                    second in "[a-z0-9 _:-]{1,24}",
+                ) {
+                    let fixture = Fixture::create();
+                    let state = fixture.paths.root.join("target");
+                    fs::create_dir_all(&state).expect("target dir");
+                    let (_send, events) = mpsc::channel();
+                    let watch = Watch {
+                        _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                        events,
+                        markers: tempfile::tempdir_in(state).expect("markers"),
+                        paths: fixture.paths.clone(),
+                        root_identity: Watch::directory_identity(&fixture.paths.root).expect("root"),
+                        files: RefCell::default(),
+                        source_tree: OnceCell::new(),
+                        confirmed_write: RefCell::default(),
+                        registered_after: None,
+                        failed: RefCell::default(),
+                    };
+                    prop_assert_eq!(watch.remember(Ok(value)).ok(), Some(value));
+                    let first_err = watch
+                        .remember::<u32>(Err(CheckoutError::Io(io::Error::other(first.clone()))))
+                        .expect_err("first error");
+                    let first_ok = matches!(
+                        first_err,
+                        CheckoutError::Io(inner) if inner.to_string() == first
+                    );
+                    prop_assert!(first_ok);
+                    let second_err = watch
+                        .remember::<u32>(Err(CheckoutError::Io(io::Error::other(second.clone()))))
+                        .expect_err("second error");
+                    let second_ok = matches!(
+                        second_err,
+                        CheckoutError::Io(inner) if inner.to_string() == second
+                    );
+                    prop_assert!(second_ok);
+                    prop_assert_eq!(
+                        watch.failure(String::from("ignored")),
+                        CheckoutFailure::Incomplete(first)
+                    );
                 }
             }
         }
