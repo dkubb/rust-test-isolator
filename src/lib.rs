@@ -7,6 +7,7 @@
 pub mod artifacts;
 pub mod checkout;
 mod coverage;
+mod declaration;
 pub mod discovery;
 pub mod driver;
 pub mod equivalent;
