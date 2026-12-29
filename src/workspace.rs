@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub(crate) mod graph;
+mod identity;
 mod path;
 
 use crate::ParseError;
@@ -39,6 +40,7 @@ use std::{
 
 pub(crate) use graph::all_production_targets_at;
 pub use graph::{Target, TargetKind, source_targets_at};
+pub(crate) use identity::ExternalTestTargets;
 
 /// Failure resolving Cargo workspace targets or Rust module graphs.
 #[derive(Debug, thiserror::Error)]
