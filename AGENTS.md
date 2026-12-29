@@ -9,6 +9,27 @@
   [git-review](https://github.com/dkubb/skills/blob/main/skills/git-review/SKILL.md).
 - Use Conventional Commit syntax for pull request titles against `main`.
 
+## Tiered Verification Commands
+
+- **Fast dev loop:**
+  - `ast-grep scan src`
+  - `ast-grep test --skip-snapshot-tests`
+  - `cargo fmt --all --check`
+  - `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
+  - `cargo test --locked --workspace --all-targets`
+  - `cargo test --locked --workspace --doc`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items`
+  - `rti --fast` (scoped test-only inner loop for changed functions)
+- **PR / milestone gates:**
+  - `cargo-verus verify --lib`
+  - `rti` (diff-scoped isolated 4-axis coverage and mutation gate before
+    finalizing commits; use `rti --coverage` for coverage-only verification)
+- **Opt-in / scheduled deep checks:**
+  - `rti --coverage --all-functions` (full-workspace 4-axis coverage audit)
+  - `rti --all-functions` (full-workspace isolated coverage and mutation sweep;
+    never wire heavy full-workspace mutation sweeps into the fast dev loop or
+    `pre-push`)
+
 ## Non-Negotiable Repository Invariants
 
 - **No unsafe code:** Keep `unsafe_code = "forbid"` in workspace lints.
