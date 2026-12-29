@@ -580,8 +580,8 @@ pub(super) fn command(name: &str) {
         path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
         substitution: SourceSubstitution::try_new(
             EditSpan::try_new(0, 8).expect("valid span"),
-            b"original".to_vec(),
-            b"mutated".to_vec(),
+            String::from("original"),
+            String::from("mutated"),
         )
         .expect("valid fixture substitution"),
     };
@@ -640,8 +640,8 @@ fn foreign_write(name: &str) {
         path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
         substitution: SourceSubstitution::try_new(
             EditSpan::try_new(0, 8).expect("valid span"),
-            b"original".to_vec(),
-            b"mutated".to_vec(),
+            String::from("original"),
+            String::from("mutated"),
         )
         .expect("valid fixture substitution"),
     };

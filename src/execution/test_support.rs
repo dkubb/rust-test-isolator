@@ -87,8 +87,8 @@ pub(super) fn results(name: &str) {
                 ),
                 (&item.candidate.id, &item.candidate.file, 1, 2)
             );
-            assert_eq!(edit.substitution.original().as_slice(), b">");
-            assert_eq!(edit.substitution.replacement().as_slice(), b">=");
+            assert_eq!(edit.substitution.original().as_bytes(), b">");
+            assert_eq!(edit.substitution.replacement().as_bytes(), b">=");
             let ctx: Campaign =
                 serde_json::from_slice(&fs::read(folder.join("campaign.json")).expect("context"))
                     .expect("parse context");
