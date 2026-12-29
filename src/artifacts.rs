@@ -627,9 +627,15 @@ fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Artifacts
 /// Collect `cargo:rerun-if-changed` input paths declared by local build scripts in `records`.
 #[expect(
     clippy::question_mark_used,
-    clippy::single_call_fn,
     clippy::std_instead_of_alloc,
     reason = "propagate build-script rerun-if-changed path validation errors using std collections"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "propagate build-script rerun-if-changed path validation errors using std collections"
+    )
 )]
 pub(crate) fn build_script_rerun_inputs(
     root: &Path,
@@ -1247,6 +1253,191 @@ mod tests {
             ));
         }
     }
+
+    mod build_script_rerun_inputs {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture build-script output files must initialize cleanly"
+        )]
+        use super::super::{ArtifactsError, build_script_rerun_inputs};
+        use serde_json::json;
+        use std::fs;
+
+        #[test]
+        fn parses_single_and_double_colon_rerun_directives_and_expands_dirs() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let outside = dir.path().join("outside");
+            let target = root.join("target");
+            let build_dir = target.join("debug/build/demo-123");
+            let out_dir = build_dir.join("out");
+            let stdout_build = target.join("debug/build/demo-modern");
+            let stdout_out = stdout_build.join("out");
+            let foreign_out = outside.join("out");
+            let data_dir = root.join("assets");
+            fs::create_dir_all(&out_dir).expect("out dir");
+            fs::create_dir_all(&stdout_out).expect("stdout out dir");
+            fs::create_dir_all(stdout_build.join("run")).expect("run dir");
+            fs::create_dir_all(&foreign_out).expect("foreign out");
+            fs::create_dir_all(&data_dir).expect("data dir");
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+            fs::write(outside.join("Cargo.toml"), "[package]\nname = \"ext\"\n")
+                .expect("foreign manifest");
+            fs::write(root.join("build.rs"), "fn main() {}\n").expect("build.rs");
+            fs::write(root.join("modern.rs"), "fn m() {}\n").expect("modern.rs");
+            fs::write(root.join("stale.rs"), "fn s() {}\n").expect("stale.rs");
+            fs::write(data_dir.join("a.txt"), "alpha").expect("a.txt");
+            fs::write(
+                build_dir.join("output"),
+                "cargo:rerun-if-changed=build.rs\ncargo::rerun-if-changed=assets\ncargo:rerun-if-changed=\ncargo:rustc-env=FOO=bar\n",
+            )
+            .expect("build script output");
+            fs::write(
+                stdout_build.join("run/stdout"),
+                "cargo::rerun-if-changed=modern.rs\n",
+            )
+            .expect("modern run/stdout");
+            fs::write(
+                stdout_build.join("output"),
+                "cargo:rerun-if-changed=stale.rs\n",
+            )
+            .expect("shadowed legacy output");
+
+            let records = vec![
+                json!({ "reason": "build-finished", "success": true }),
+                json!({ "reason": "compiler-artifact", "manifest_path": root.join("Cargo.toml") }),
+                json!({ "reason": "compiler-artifact", "package_id": "missing-manifest-pkg" }),
+                json!({ "reason": "compiler-artifact", "package_id": "nonexistent-manifest-pkg", "manifest_path": root.join("missing/Cargo.toml") }),
+                json!({ "reason": "compiler-artifact", "package_id": "foreign-pkg", "manifest_path": outside.join("Cargo.toml") }),
+                json!({ "reason": "compiler-artifact", "package_id": "demo-pkg", "manifest_path": root.join("Cargo.toml") }),
+                json!({ "reason": "build-script-executed", "package_id": "demo-pkg", "out_dir": out_dir }),
+                json!({ "reason": "build-script-executed", "package_id": "demo-pkg", "out_dir": stdout_out }),
+                json!({ "reason": "build-script-executed", "package_id": "demo-pkg", "out_dir": foreign_out }),
+                json!({ "reason": "build-script-executed", "package_id": "foreign-pkg", "out_dir": out_dir }),
+                json!({ "reason": "build-script-executed", "out_dir": out_dir }),
+                json!({ "reason": "build-script-executed", "package_id": "demo-pkg" }),
+            ];
+
+            let inputs = build_script_rerun_inputs(&root, &target, &records).expect("rerun inputs");
+            let canon_root = root.canonicalize().expect("canonical root");
+            assert_eq!(
+                inputs,
+                vec![
+                    canon_root.join("build.rs"),
+                    canon_root.join("assets/a.txt"),
+                    canon_root.join("modern.rs"),
+                ]
+            );
+        }
+
+        #[test]
+        fn resolves_relative_rerun_directive_against_nested_member_manifest_dir() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let member_dir = root.join("crates/member");
+            let target = root.join("target");
+            let member_build = target.join("debug/build/member-456");
+            let member_out = member_build.join("out");
+            fs::create_dir_all(&member_dir).expect("member dir");
+            fs::create_dir_all(&member_out).expect("member out dir");
+            fs::write(
+                member_dir.join("Cargo.toml"),
+                "[package]\nname = \"member\"\n",
+            )
+            .expect("member manifest");
+            fs::write(member_dir.join("member.dat"), "member-data").expect("member.dat");
+            fs::write(
+                member_build.join("output"),
+                "cargo:rerun-if-changed=member.dat\n",
+            )
+            .expect("member output");
+
+            let records = vec![
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "member-pkg",
+                    "manifest_path": member_dir.join("Cargo.toml"),
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "member-pkg",
+                    "out_dir": member_out,
+                }),
+            ];
+            let inputs = build_script_rerun_inputs(&root, &target, &records).expect("member rerun");
+            let canon_root = root.canonicalize().expect("canonical root");
+            assert_eq!(inputs, vec![canon_root.join("crates/member/member.dat")]);
+        }
+
+        #[test]
+        fn rejects_missing_root_target_out_dir_and_output_files() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let target = root.join("target");
+            fs::create_dir_all(&target).expect("target");
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+
+            let missing_root = dir.path().join("missing_repo");
+            assert!(matches!(
+                build_script_rerun_inputs(&missing_root, &target, &[]).expect_err("missing root"),
+                ArtifactsError::CheckoutInvalid { path, source }
+                    if path == missing_root && !source.to_string().is_empty()
+            ));
+            let missing_target = root.join("missing_target");
+            assert!(matches!(
+                build_script_rerun_inputs(&root, &missing_target, &[]).expect_err("missing target"),
+                ArtifactsError::CargoTargetResolve { path, source }
+                    if path == missing_target && !source.to_string().is_empty()
+            ));
+            let absent_out = target.join("debug/build/demo-123/absent");
+            assert!(matches!(
+                build_script_rerun_inputs(
+                    &root,
+                    &target,
+                    &[
+                        json!({
+                            "reason": "compiler-artifact",
+                            "package_id": "demo-pkg",
+                            "manifest_path": root.join("Cargo.toml"),
+                        }),
+                        json!({
+                            "reason": "build-script-executed",
+                            "package_id": "demo-pkg",
+                            "out_dir": absent_out,
+                        }),
+                    ],
+                )
+                .expect_err("absent out_dir"),
+                ArtifactsError::BuildScriptOutDirResolve { path, source }
+                    if path == absent_out && !source.to_string().is_empty()
+            ));
+            let empty_build = target.join("debug/build/demo-empty");
+            let empty_out = empty_build.join("out");
+            fs::create_dir_all(&empty_out).expect("empty out");
+            assert!(matches!(
+                build_script_rerun_inputs(
+                    &root,
+                    &target,
+                    &[
+                        json!({
+                            "reason": "compiler-artifact",
+                            "package_id": "demo-pkg",
+                            "manifest_path": root.join("Cargo.toml"),
+                        }),
+                        json!({
+                            "reason": "build-script-executed",
+                            "package_id": "demo-pkg",
+                            "out_dir": empty_out,
+                        }),
+                    ],
+                )
+                .expect_err("missing build script output"),
+                ArtifactsError::BuildScriptOutputRead { dir: seen, source }
+                    if seen == empty_build.canonicalize().expect("canon empty build")
+                        && !source.to_string().is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1425,6 +1616,235 @@ mod proptests {
                         if path == missing_target && !source.to_string().is_empty()
                 );
                 prop_assert!(is_target_err);
+            }
+        }
+    }
+
+    mod build_script_rerun_inputs {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated ASCII filenames create valid temporary rerun-if-changed fixtures"
+        )]
+        use super::super::{ArtifactsError, build_script_rerun_inputs};
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+        use std::fs;
+
+        proptest! {
+            #![proptest_config(Config {
+                cases: 8,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                ..Config::default()
+            })]
+            #[test]
+            fn resolves_generated_rerun_file_and_dir_ignoring_foreign_and_non_rerun_lines(
+                file in "[a-z]{2,8}\\.dat",
+                sub_dir in "dir_[a-z]{1,6}",
+                sub_file in "[a-z]{2,6}\\.txt",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                let member_dir = root.join("crates/member");
+                let outside = dir.path().join("outside");
+                let target = root.join("target");
+                let build_dir = target.join("debug/build/demo-1");
+                let out_dir = build_dir.join("out");
+                let modern_build = target.join("debug/build/demo-modern");
+                let modern_out = modern_build.join("out");
+                let member_build = target.join("debug/build/member-1");
+                let member_out = member_build.join("out");
+                let external_out = outside.join("out");
+                let asset_dir = root.join(&sub_dir);
+                fs::create_dir_all(&member_dir).expect("mkdir member");
+                fs::create_dir_all(&out_dir).expect("mkdir out");
+                fs::create_dir_all(&modern_out).expect("mkdir modern out");
+                fs::create_dir_all(modern_build.join("run")).expect("mkdir run");
+                fs::create_dir_all(&member_out).expect("mkdir member out");
+                fs::create_dir_all(&external_out).expect("mkdir external out");
+                fs::create_dir_all(&asset_dir).expect("mkdir asset dir");
+                fs::write(root.join("Cargo.toml"), "[package]\n").expect("manifest");
+                fs::write(member_dir.join("Cargo.toml"), "[package]\n").expect("member manifest");
+                fs::write(outside.join("Cargo.toml"), "[package]\n").expect("foreign manifest");
+                fs::write(root.join(&file), b"payload").expect("data file");
+                let modern_file = format!("modern_{file}");
+                let shadowed_file = format!("stale_{file}");
+                let member_file = format!("member_{file}");
+                fs::write(root.join(&modern_file), b"modern").expect("modern file");
+                fs::write(root.join(&shadowed_file), b"stale").expect("stale file");
+                fs::write(member_dir.join(&member_file), b"member").expect("member file");
+                fs::write(asset_dir.join(&sub_file), b"nested").expect("nested file");
+                fs::write(
+                    build_dir.join("output"),
+                    format!(
+                        "cargo:rerun-if-changed={file}\ncargo::rerun-if-changed={sub_dir}\ncargo:rerun-if-changed=\ncargo:rustc-env=K=V\n"
+                    ),
+                )
+                .expect("output");
+                fs::write(
+                    modern_build.join("run/stdout"),
+                    format!("cargo::rerun-if-changed={modern_file}\n"),
+                )
+                .expect("run/stdout");
+                fs::write(
+                    modern_build.join("output"),
+                    format!("cargo:rerun-if-changed={shadowed_file}\n"),
+                )
+                .expect("shadowed output");
+                fs::write(
+                    member_build.join("output"),
+                    format!("cargo:rerun-if-changed={member_file}\n"),
+                )
+                .expect("member output");
+
+                let records = vec![
+                    json!({ "reason": "build-finished", "success": true }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": root.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "missing-manifest-pkg",
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "nonexistent-manifest-pkg",
+                        "manifest_path": root.join("missing/Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "demo",
+                        "manifest_path": root.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "member",
+                        "manifest_path": member_dir.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "foreign",
+                        "manifest_path": outside.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "demo",
+                        "out_dir": out_dir,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "demo",
+                        "out_dir": modern_out,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "member",
+                        "out_dir": member_out,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "demo",
+                        "out_dir": external_out,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "foreign",
+                        "out_dir": out_dir,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "out_dir": out_dir,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "demo",
+                    }),
+                ];
+                let inputs = build_script_rerun_inputs(&root, &target, &records).expect("inputs");
+                let canon_root = root.canonicalize().expect("canonical root");
+                prop_assert_eq!(
+                    inputs,
+                    vec![
+                        canon_root.join(&file),
+                        canon_root.join(&sub_dir).join(&sub_file),
+                        canon_root.join(&modern_file),
+                        canon_root.join("crates/member").join(&member_file),
+                    ]
+                );
+
+                let missing_root = dir.path().join(format!("missing_{sub_dir}"));
+                let root_err =
+                    build_script_rerun_inputs(&missing_root, &target, &[]).expect_err("root");
+                let is_root = matches!(
+                    root_err,
+                    ArtifactsError::CheckoutInvalid { path, source }
+                        if path == missing_root && !source.to_string().is_empty()
+                );
+                prop_assert!(is_root);
+
+                let missing_target = root.join(format!("missing_target_{sub_dir}"));
+                let target_err =
+                    build_script_rerun_inputs(&root, &missing_target, &[]).expect_err("target");
+                let is_target = matches!(
+                    target_err,
+                    ArtifactsError::CargoTargetResolve { path, source }
+                        if path == missing_target && !source.to_string().is_empty()
+                );
+                prop_assert!(is_target);
+
+                let absent_out = target.join(format!("debug/build/absent_{sub_dir}/out"));
+                let out_err = build_script_rerun_inputs(
+                    &root,
+                    &target,
+                    &[
+                        json!({
+                            "reason": "compiler-artifact",
+                            "package_id": "demo",
+                            "manifest_path": root.join("Cargo.toml"),
+                        }),
+                        json!({
+                            "reason": "build-script-executed",
+                            "package_id": "demo",
+                            "out_dir": absent_out,
+                        }),
+                    ],
+                )
+                .expect_err("absent out_dir");
+                let is_out = matches!(
+                    out_err,
+                    ArtifactsError::BuildScriptOutDirResolve { path, source }
+                        if path == absent_out && !source.to_string().is_empty()
+                );
+                prop_assert!(is_out);
+
+                let empty_build = target.join(format!("debug/build/empty_{sub_dir}"));
+                let empty_out = empty_build.join("out");
+                fs::create_dir_all(&empty_out).expect("mkdir empty out");
+                let read_err = build_script_rerun_inputs(
+                    &root,
+                    &target,
+                    &[
+                        json!({
+                            "reason": "compiler-artifact",
+                            "package_id": "demo",
+                            "manifest_path": root.join("Cargo.toml"),
+                        }),
+                        json!({
+                            "reason": "build-script-executed",
+                            "package_id": "demo",
+                            "out_dir": empty_out,
+                        }),
+                    ],
+                )
+                .expect_err("missing output");
+                let canon_empty = empty_build.canonicalize().expect("canon empty");
+                let is_read = matches!(
+                    read_err,
+                    ArtifactsError::BuildScriptOutputRead { dir: seen, source }
+                        if seen == canon_empty && !source.to_string().is_empty()
+                );
+                prop_assert!(is_read);
             }
         }
     }
