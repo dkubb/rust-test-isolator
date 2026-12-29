@@ -144,3 +144,28 @@ mod nominal_error {
         assert_eq!(persisted_chain.matches(&os_text).count(), 1);
     }
 }
+
+mod cargo_field {
+    mod fmt {
+        mod display {
+            mod fmt {
+                use crate::nominal::CargoField;
+
+                #[test]
+                fn renders_exact_human_labels_for_every_variant() {
+                    let cases = [
+                        (CargoField::Packages, "Cargo packages"),
+                        (CargoField::LocalDependencyPath, "local dependency path"),
+                        (CargoField::ParentTargets, "parent targets"),
+                        (CargoField::TargetDirectory, "Cargo target directory"),
+                        (CargoField::PackageName, "package name"),
+                        (CargoField::WorkspaceRoot, "Cargo workspace root"),
+                    ];
+                    for (field, expected) in cases {
+                        assert_eq!(field.to_string(), expected);
+                    }
+                }
+            }
+        }
+    }
+}
