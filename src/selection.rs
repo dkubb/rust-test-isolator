@@ -1455,6 +1455,33 @@ mod tests {
                 "invalid working source must fail to parse, got {result:?}"
             );
         }
+
+        #[test]
+        fn widens_deleted_private_helper_only_to_public_owners_when_other_private_helpers_remain() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before =
+                "pub fn alpha() -> u8 { 1 }\nfn keep() -> u8 { 2 }\nfn gone() -> u8 { 3 }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\nfn keep() -> u8 { 2 }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "deleting a private helper must widen only to public owners, got {result:?}"
+            );
+        }
     }
 
     /// Formatting, source preservation, and `{:#}` chain rendering for `SelectionError`.
@@ -1752,6 +1779,37 @@ mod proptests {
                 prop_assert!(
                     matches!(&result, Err(SelectionError::Parse(_))),
                     "invalid working source must fail to parse, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn widens_deleted_private_helper_only_to_generated_public_owners(
+                owner in "owner_[a-z]{1,6}",
+                keep in "keep_[a-z]{1,6}",
+                gone in "gone_[a-z]{1,6}",
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\nfn {keep}() -> u8 {{ 2 }}\n");
+                let before = format!("{after}fn {gone}() -> u8 {{ 3 }}\n");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected only public owner {owner}, got {result:?}"
                 );
             }
         }
