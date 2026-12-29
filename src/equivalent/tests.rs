@@ -57,7 +57,7 @@ mod rule {
                 assert_eq!(rule.substitution.span().range(), 10..19);
                 assert_eq!(rule.substitution.original(), "a == true");
                 assert_eq!(rule.substitution.replacement(), "a");
-                assert_eq!(rule.justification, "equivalent logic");
+                assert_eq!(rule.justification.as_inner(), "equivalent logic");
                 assert_eq!(rule.lint.code(), "clippy::bool_comparison");
                 assert_eq!(rule.lint.dylint_library(), None);
             }
@@ -81,7 +81,7 @@ mod rule {
                 assert_eq!(rule.substitution.span().range(), 10..19);
                 assert_eq!(rule.substitution.original(), "a == true");
                 assert_eq!(rule.substitution.replacement(), "a");
-                assert_eq!(rule.justification, "equivalent logic");
+                assert_eq!(rule.justification.as_inner(), "equivalent logic");
                 assert_eq!(rule.lint.code(), "custom_lint");
                 assert_eq!(rule.lint.dylint_library(), Some("/opt/libcustom.so"));
             }
@@ -205,6 +205,65 @@ mod rule {
 
                 assert!(matches!(result, Err(EquivalentError::InvalidDylintLibrary)));
             }
+
+            #[test]
+            fn rejects_empty_justification() {
+                let raw = sample_raw(7, "abc", "aXc", "", "clippy::bool_comparison", None);
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(
+                    result,
+                    Err(EquivalentError::MissingJustification { id }) if id.as_inner() == "M1"
+                ));
+            }
+
+            #[test]
+            fn rejects_ascii_whitespace_justification() {
+                let raw = sample_raw(7, "abc", "aXc", " \t\r\n", "clippy::bool_comparison", None);
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(
+                    result,
+                    Err(EquivalentError::MissingJustification { id }) if id.as_inner() == "M1"
+                ));
+            }
+
+            #[test]
+            fn rejects_unicode_whitespace_justification() {
+                let raw = sample_raw(
+                    7,
+                    "abc",
+                    "aXc",
+                    "\u{00a0}\u{2003}",
+                    "clippy::bool_comparison",
+                    None,
+                );
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(
+                    result,
+                    Err(EquivalentError::MissingJustification { id }) if id.as_inner() == "M1"
+                ));
+            }
+
+            #[test]
+            fn preserves_multiline_unicode_justification() {
+                let raw = sample_raw(
+                    7,
+                    "abc",
+                    "aXc",
+                    "caf\u{e9}\nline 2",
+                    "clippy::bool_comparison",
+                    None,
+                );
+
+                let rule = Rule::try_from(raw).expect("multiline unicode justification ok");
+
+                assert_eq!(rule.justification.as_inner(), "caf\u{e9}\nline 2");
+            }
         }
     }
 }
@@ -295,6 +354,32 @@ mod baseline {
             "expected CandidateError::Unchanged for M1",
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn rejects_stale_policy_substitution_with_stale_claim_error() -> TestResult {
+        let trial = Trial::new()?;
+        let policy_path = trial.root().join(".rti-equivalents.toml");
+        let stale =
+            fs::read_to_string(&policy_path)?.replace("replacement='aXc'", "replacement='aYc'");
+        fs::write(&policy_path, stale)?;
+
+        let result = trial.baseline();
+
+        let Err(err) = result else {
+            return Err("expected StaleClaim error".into());
+        };
+        ensure(
+            err.to_string() == "stale equivalence claim for M1",
+            format!("unexpected error message: {err}"),
+        )?;
+        ensure(
+            matches!(
+                err,
+                super::super::EquivalentError::StaleClaim { id } if id.as_inner() == "M1"
+            ),
+            "expected StaleClaim variant for M1",
+        )
     }
 }
 
@@ -468,6 +553,31 @@ mod check {
             "expected ClaimDisappeared for M1",
         )?;
         Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "JSON field lookup returns null for absent fields"
+    )]
+    fn serializes_non_blank_unicode_justification_in_evidence_json() -> TestResult {
+        let trial = Trial::new()?;
+        let policy_path = trial.root().join(".rti-equivalents.toml");
+        let multiline = "caf\u{e9} equivalence\nverified by clippy";
+        let updated = fs::read_to_string(&policy_path)?.replace(
+            "justification='approved fixture substitution'",
+            &format!("justification={multiline:?}"),
+        );
+        fs::write(&policy_path, updated)?;
+        trial.prepare()?;
+        trial.reply(from_ref(&trial.diagnostic()), 101, false)?;
+
+        let evidence = trial.check()?.ok_or("missing policy evidence")?;
+
+        ensure(
+            evidence["justification"] == json!(multiline),
+            format!("unexpected serialized justification: {evidence}"),
+        )
     }
 }
 

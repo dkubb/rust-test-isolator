@@ -16,6 +16,7 @@ mod rule {
             use crate::equivalent::{EquivalentError, RawRule, Rule, parse_policies};
             use crate::mutation::{CandidateError, MutantId};
             use crate::workspace::SourcePath;
+            use proptest::collection::vec as prop_vec;
             use proptest::prelude::*;
             use proptest::test_runner::{Config, TestCaseError};
 
@@ -57,7 +58,7 @@ mod rule {
                     prop_assert_eq!(clippy.substitution.span().range(), start..end);
                     prop_assert_eq!(clippy.substitution.original(), &original);
                     prop_assert_eq!(clippy.substitution.replacement(), &replacement);
-                    prop_assert_eq!(&clippy.justification, &justification);
+                    prop_assert_eq!(clippy.justification.as_inner(), &justification);
                     prop_assert_eq!(clippy.lint.code(), clippy_code);
                     prop_assert_eq!(clippy.lint.dylint_library(), None);
                 }
@@ -171,6 +172,55 @@ mod rule {
                                 && observed_id.as_inner() == "M1"
                         );
                         prop_assert!(overflow_matched);
+                    }
+                }
+
+                #[test]
+                fn validates_justification_against_independent_char_oracle(
+                    chars in prop_vec(
+                        prop_oneof![
+                            Just(' '),
+                            Just('\t'),
+                            Just('\r'),
+                            Just('\n'),
+                            Just('\u{00a0}'),
+                            Just('\u{2003}'),
+                            Just('a'),
+                            Just('\u{00e9}'),
+                            Just('\u{03b1}'),
+                            Just('\u{2014}'),
+                        ],
+                        0..16,
+                    ),
+                ) {
+                    let justification: String = chars.into_iter().collect();
+                    let expected_valid = justification.chars().any(|ch| !ch.is_whitespace());
+                    let raw = RawRule {
+                        id: MutantId::try_new(String::from("M1")).expect("valid id"),
+                        file: SourcePath::try_new(String::from("src/lib.rs")).expect("path"),
+                        source_blob: GitBlobId::try_new("0".repeat(40)).expect("blob"),
+                        start: 7,
+                        original: String::from("abc"),
+                        replacement: String::from("aXc"),
+                        justification: justification.clone(),
+                        lint: String::from("clippy::bool_comparison"),
+                        dylint_library: None,
+                    };
+
+                    let parsed = Rule::try_from(raw);
+
+                    if expected_valid {
+                        let Ok(rule) = parsed else {
+                            return Err(TestCaseError::fail("non-blank justification must decode"));
+                        };
+                        prop_assert_eq!(rule.justification.as_inner(), &justification);
+                    } else {
+                        let matched = matches!(
+                            parsed,
+                            Err(EquivalentError::MissingJustification { id: observed_id })
+                                if observed_id.as_inner() == "M1"
+                        );
+                        prop_assert!(matched);
                     }
                 }
 
