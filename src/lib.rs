@@ -594,6 +594,29 @@ pub(crate) mod test_support {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
+    /// Return an independent `git` command sanitized against ambient repository/hash/signing overrides.
+    pub(crate) fn plain_git() -> Command {
+        let mut cmd = Command::new("git");
+        for var in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DEFAULT_HASH",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultObjectFormat=sha1",
+        ]);
+        cmd
+    }
+
     /// Write a disposable executable fixture in a short-lived child process so concurrent test
     /// `fork()` calls cannot inherit a writable descriptor and trigger Linux `ETXTBSY`.
     pub(crate) fn write_test_executable(path: &Path, body: &str) -> io::Result<()> {
