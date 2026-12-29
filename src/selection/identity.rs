@@ -1,6 +1,7 @@
 //! Validated source function identities, test names, prefixes, and suite groupings.
 
 use crate::coverage::strip_raw_segments;
+use core::iter::once;
 use verin::Predicate;
 
 /// Error returned when a source-level function identity has leading or trailing whitespace.
@@ -194,6 +195,94 @@ impl ExternalShorthand {
     }
 }
 
+/// Cohesive unit, property, and external shorthand prefixes derived from one owner contract.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ClientPrefixes {
+    /// External integration-test shorthand prefix without `tests` or `proptests`.
+    external_shorthand: ExternalShorthand,
+    /// Canonical property-test prefix (`<module>::proptests::<contract>::`).
+    property: TestPrefix,
+    /// Canonical unit-test prefix (`<module>::tests::<contract>::`).
+    unit: TestPrefix,
+}
+
+impl ClientPrefixes {
+    /// Return the external shorthand prefix for this client contract.
+    #[inline]
+    #[must_use]
+    pub const fn external_shorthand(&self) -> &ExternalShorthand {
+        &self.external_shorthand
+    }
+
+    /// Construct cohesive unit, property, and external shorthand prefixes from one module path
+    /// and non-empty owner contract.
+    ///
+    /// Snapshots every `AsRef<str>` segment once before validation so interior mutability cannot
+    /// cause the three derived prefixes to disagree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestPrefixError::Empty`] if `contract` is empty, or
+    /// [`TestPrefixError::ValidPrefixPath`] if any module or contract segment is not a valid
+    /// non-raw Rust identifier.
+    #[inline]
+    pub fn from_contract<M, C>(module: &[M], contract: &[C]) -> Result<Self, TestPrefixError>
+    where
+        M: AsRef<str>,
+        C: AsRef<str>,
+    {
+        let module_parts: Vec<&str> = module.iter().map(AsRef::as_ref).collect();
+        let contract_parts: Vec<&str> = contract.iter().map(AsRef::as_ref).collect();
+        if contract_parts.is_empty() {
+            return Err(TestPrefixError::Empty);
+        }
+        let ext_parts: Vec<&str> = module_parts
+            .iter()
+            .chain(&contract_parts)
+            .copied()
+            .collect();
+        let unit_parts: Vec<&str> = module_parts
+            .iter()
+            .copied()
+            .chain(once("tests"))
+            .chain(contract_parts.iter().copied())
+            .collect();
+        let prop_parts: Vec<&str> = module_parts
+            .iter()
+            .copied()
+            .chain(once("proptests"))
+            .chain(contract_parts.iter().copied())
+            .collect();
+
+        let external_shorthand = ExternalShorthand::from_segments(&ext_parts)?;
+        #[expect(
+            clippy::return_and_then,
+            reason = "external_shorthand already validated every module and contract segment; avoid unreachable `?` branches"
+        )]
+        TestPrefix::from_segments(&unit_parts).and_then(|unit| {
+            TestPrefix::from_segments(&prop_parts).map(|property| Self {
+                external_shorthand,
+                property,
+                unit,
+            })
+        })
+    }
+
+    /// Return the canonical property-test prefix for this client contract.
+    #[inline]
+    #[must_use]
+    pub const fn property(&self) -> &TestPrefix {
+        &self.property
+    }
+
+    /// Return the canonical unit-test prefix for this client contract.
+    #[inline]
+    #[must_use]
+    pub const fn unit(&self) -> &TestPrefix {
+        &self.unit
+    }
+}
+
 /// Completeness of one Cargo target's unselected source-file inventory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum InventoryCompleteness {
@@ -357,6 +446,139 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    mod client_prefixes {
+        mod external_shorthand {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid contract segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, ExternalShorthand};
+
+            #[test]
+            fn returns_shorthand_matching_module_and_contract_segments() {
+                let prefixes = ClientPrefixes::from_contract(&["ops"], &["alpha"])
+                    .expect("valid client prefixes");
+                let expected =
+                    ExternalShorthand::from_segments(&["ops", "alpha"]).expect("valid shorthand");
+                assert_eq!(prefixes.external_shorthand(), &expected);
+            }
+        }
+
+        mod from_contract {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid contract segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{BadPrefixPath, ClientPrefixes, TestPrefixError};
+            use core::cell::Cell;
+
+            struct FlippingSegment(Cell<bool>);
+
+            impl AsRef<str> for FlippingSegment {
+                fn as_ref(&self) -> &str {
+                    if self.0.replace(true) {
+                        "mutated"
+                    } else {
+                        "alpha"
+                    }
+                }
+            }
+
+            #[test]
+            fn builds_cohesive_prefixes_snapshots_segments_once_and_rejects_empty_or_invalid() {
+                let nested = ClientPrefixes::from_contract(&["ops", "sub"], &["ty", "entry"])
+                    .expect("nested client prefixes");
+                assert_eq!(nested.unit().as_inner(), "ops::sub::tests::ty::entry::");
+                assert_eq!(
+                    nested.property().as_inner(),
+                    "ops::sub::proptests::ty::entry::"
+                );
+                assert_eq!(
+                    nested.external_shorthand().as_test_prefix().as_inner(),
+                    "ops::sub::ty::entry::"
+                );
+
+                let root = ClientPrefixes::from_contract::<&str, _>(&[], &["entry"])
+                    .expect("crate-root client prefixes");
+                assert_eq!(root.unit().as_inner(), "tests::entry::");
+                assert_eq!(root.property().as_inner(), "proptests::entry::");
+                assert_eq!(
+                    root.external_shorthand().as_test_prefix().as_inner(),
+                    "entry::"
+                );
+
+                let module = [FlippingSegment(Cell::new(false))];
+                let contract = [FlippingSegment(Cell::new(false))];
+                let snapshotted =
+                    ClientPrefixes::from_contract(&module, &contract).expect("snapshotted");
+                assert_eq!(snapshotted.unit().as_inner(), "alpha::tests::alpha::");
+                assert_eq!(
+                    snapshotted.property().as_inner(),
+                    "alpha::proptests::alpha::"
+                );
+                assert_eq!(
+                    snapshotted.external_shorthand().as_test_prefix().as_inner(),
+                    "alpha::alpha::"
+                );
+
+                assert_eq!(
+                    ClientPrefixes::from_contract::<_, &str>(&["ops"], &[]),
+                    Err(TestPrefixError::Empty)
+                );
+                assert_eq!(
+                    ClientPrefixes::from_contract::<&str, &str>(&[], &[]),
+                    Err(TestPrefixError::Empty)
+                );
+                assert_eq!(
+                    ClientPrefixes::from_contract(&["r#type"], &["entry"]),
+                    Err(TestPrefixError::ValidPrefixPath(
+                        BadPrefixPath::InvalidSegment
+                    ))
+                );
+                assert_eq!(
+                    ClientPrefixes::from_contract(&["ops"], &["a::b"]),
+                    Err(TestPrefixError::ValidPrefixPath(
+                        BadPrefixPath::InvalidSegment
+                    ))
+                );
+            }
+        }
+
+        mod property {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid contract segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, TestPrefix};
+
+            #[test]
+            fn returns_proptests_prefix_for_contract() {
+                let prefixes = ClientPrefixes::from_contract(&["ops"], &["alpha"])
+                    .expect("valid client prefixes");
+                let expected = TestPrefix::from_segments(&["ops", "proptests", "alpha"])
+                    .expect("valid prefix");
+                assert_eq!(prefixes.property(), &expected);
+            }
+        }
+
+        mod unit {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid contract segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, TestPrefix};
+
+            #[test]
+            fn returns_tests_prefix_for_contract() {
+                let prefixes = ClientPrefixes::from_contract(&["ops"], &["alpha"])
+                    .expect("valid client prefixes");
+                let expected =
+                    TestPrefix::from_segments(&["ops", "tests", "alpha"]).expect("valid prefix");
+                assert_eq!(prefixes.unit(), &expected);
             }
         }
     }
@@ -780,6 +1002,149 @@ mod proptests {
                             prop_assert!(from_value::<FunctionIdentity>(json!("")).is_err());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod client_prefixes {
+        mod external_shorthand {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, ExternalShorthand};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn equals_module_followed_by_contract_shorthand(
+                    module in vec("mod_[a-z]{1,5}", 0..3),
+                    contract in vec("fn_[a-z]{1,5}", 1..3),
+                ) {
+                    let prefixes =
+                        ClientPrefixes::from_contract(&module, &contract).expect("valid prefixes");
+                    let mut all = module;
+                    all.extend(contract);
+                    let expected = ExternalShorthand::from_segments(&all).expect("valid shorthand");
+                    prop_assert_eq!(prefixes.external_shorthand(), &expected);
+                }
+            }
+        }
+
+        mod from_contract {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{BadPrefixPath, ClientPrefixes, TestPrefixError};
+            use core::iter::once;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn derives_all_three_prefixes_from_one_contract_and_rejects_empty_or_invalid(
+                    module in vec("mod_[a-z]{1,5}", 0..3),
+                    contract in vec("fn_[a-z]{1,5}", 1..3),
+                ) {
+                    let prefixes =
+                        ClientPrefixes::from_contract(&module, &contract).expect("valid prefixes");
+                    let expected_unit: Vec<&str> = module
+                        .iter()
+                        .map(String::as_str)
+                        .chain(once("tests"))
+                        .chain(contract.iter().map(String::as_str))
+                        .collect();
+                    let expected_prop: Vec<&str> = module
+                        .iter()
+                        .map(String::as_str)
+                        .chain(once("proptests"))
+                        .chain(contract.iter().map(String::as_str))
+                        .collect();
+                    let expected_ext: Vec<&str> = module
+                        .iter()
+                        .map(String::as_str)
+                        .chain(contract.iter().map(String::as_str))
+                        .collect();
+                    prop_assert_eq!(
+                        prefixes.unit().as_inner(),
+                        &format!("{}::", expected_unit.join("::"))
+                    );
+                    prop_assert_eq!(
+                        prefixes.property().as_inner(),
+                        &format!("{}::", expected_prop.join("::"))
+                    );
+                    prop_assert_eq!(
+                        prefixes.external_shorthand().as_test_prefix().as_inner(),
+                        &format!("{}::", expected_ext.join("::"))
+                    );
+
+                    prop_assert_eq!(
+                        ClientPrefixes::from_contract::<_, &str>(&module, &[]),
+                        Err(TestPrefixError::Empty)
+                    );
+                    prop_assert_eq!(
+                        ClientPrefixes::from_contract(&module, &["r#type"]),
+                        Err(TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment))
+                    );
+                }
+            }
+        }
+
+        mod property {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, TestPrefix};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn inserts_proptests_between_module_and_contract(
+                    module in vec("mod_[a-z]{1,5}", 0..3),
+                    contract in vec("fn_[a-z]{1,5}", 1..3),
+                ) {
+                    let prefixes =
+                        ClientPrefixes::from_contract(&module, &contract).expect("valid prefixes");
+                    let mut segments = module;
+                    segments.push(String::from("proptests"));
+                    segments.extend(contract);
+                    let expected = TestPrefix::from_segments(&segments).expect("valid prefix");
+                    prop_assert_eq!(prefixes.property(), &expected);
+                }
+            }
+        }
+
+        mod unit {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build cohesive client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, TestPrefix};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn inserts_tests_between_module_and_contract(
+                    module in vec("mod_[a-z]{1,5}", 0..3),
+                    contract in vec("fn_[a-z]{1,5}", 1..3),
+                ) {
+                    let prefixes =
+                        ClientPrefixes::from_contract(&module, &contract).expect("valid prefixes");
+                    let mut segments = module;
+                    segments.push(String::from("tests"));
+                    segments.extend(contract);
+                    let expected = TestPrefix::from_segments(&segments).expect("valid prefix");
+                    prop_assert_eq!(prefixes.unit(), &expected);
                 }
             }
         }
