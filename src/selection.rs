@@ -39,10 +39,8 @@ use std::{
 
 use crate::ParseError;
 use crate::foundation::FoundationError;
-use crate::workspace::{
-    PackageName, TargetKind, TargetName, WorkspaceError, regular_relative_path,
-};
 pub use crate::workspace::{Target, source_targets, source_targets_at};
+use crate::workspace::{TargetKey, WorkspaceError, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
 use index::{Definition, Index};
 
@@ -381,9 +379,8 @@ pub(crate) struct TargetExternalCollisions {
     pub unit: BTreeSet<String>,
 }
 
-/// Per-target external shorthand collisions keyed by `(package, target_kind, target_name)`.
-pub(crate) type ExternalShorthandTable =
-    BTreeMap<(PackageName, TargetKind, TargetName), TargetExternalCollisions>;
+/// Per-target external shorthand collisions keyed by [`TargetKey`].
+pub(crate) type ExternalShorthandTable = BTreeMap<TargetKey, TargetExternalCollisions>;
 
 /// Scope selected by this file comparison.
 #[derive(Debug)]
@@ -654,7 +651,6 @@ pub(crate) fn external_shorthand_table(
     selected_files: &BTreeSet<PathBuf>,
     working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
 ) -> Result<ExternalShorthandTable, SelectionError> {
-    type TargetKey = (PackageName, TargetKind, TargetName);
     type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(String, String, String, String)>>;
 
     let mut by_target: TargetOwnerEntries = BTreeMap::new();
@@ -667,7 +663,7 @@ pub(crate) fn external_shorthand_table(
             continue;
         };
         let (canonical, rel) = captured_relative_path(root, relative)?;
-        let key = (target.package.clone(), target.kind, target.name.clone());
+        let key = target.key();
         let index = match external::parse(target.source(), &canonical, &rel, working) {
             Ok(parsed) => parsed,
             Err(err) => {

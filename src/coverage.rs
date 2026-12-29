@@ -27,7 +27,7 @@ use crate::execution::{
 };
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
 use crate::workspace::{
-    ExternalTestTarget, ExternalTestTargets, PackageName, TargetKind, TargetName,
+    ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetKind, TargetName,
 };
 use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -3140,12 +3140,8 @@ impl ClientMetrics {
 /// Cache key identifying one public client's test prefixes within one file and target.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ClientKey {
-    /// Owning Cargo package name.
-    package: PackageName,
-    /// Owning Cargo target kind.
-    target_kind: TargetKind,
-    /// Owning Cargo target name.
-    target_name: TargetName,
+    /// Owning Cargo target identity `(package, kind, name)`.
+    target: TargetKey,
     /// Canonical absolute source file path.
     file: PathBuf,
     /// Canonical unit test prefix.
@@ -3395,9 +3391,11 @@ fn collect_client_jobs(
         let abs_file = root.join(item.file);
         if item.public {
             let key = ClientKey {
-                package: item.package.clone(),
-                target_kind: item.target_kind,
-                target_name: item.target_name.clone(),
+                target: TargetKey::new(
+                    item.package.clone(),
+                    item.target_kind,
+                    item.target_name.clone(),
+                ),
                 file: abs_file,
                 unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
                 property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
@@ -3419,9 +3417,11 @@ fn collect_client_jobs(
             {
                 let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
                 let key = ClientKey {
-                    package: item.package.clone(),
-                    target_kind: item.target_kind,
-                    target_name: item.target_name.clone(),
+                    target: TargetKey::new(
+                        item.package.clone(),
+                        item.target_kind,
+                        item.target_name.clone(),
+                    ),
                     file: abs_file.clone(),
                     unit_prefix: unit_prefix.clone(),
                     property_prefix: prop_prefix.clone(),
@@ -3481,11 +3481,11 @@ fn populate_client_cache(
                                 break;
                             };
                             let key = &job.key;
-                            let package = &key.package;
-                            let target = &key.target_name;
+                            let target_key = &key.target;
+                            let package = target_key.package();
                             let bin_key = BinaryKey {
                                 package,
-                                spec: BinarySpec::Production(key.target_kind, target),
+                                spec: BinarySpec::Production(*target_key.kind(), target_key.name()),
                             };
                             let binary = binaries.get(&bin_key).ok_or(
                                 CoverageError::MissingBuiltBinary {
@@ -3501,11 +3501,7 @@ fn populate_client_cache(
                             };
                             let external_unit = ext_bin(job.external_targets.unit());
                             let external_property = ext_bin(job.external_targets.property());
-                            let target_collisions = shorthand_table.get(&(
-                                key.package.clone(),
-                                key.target_kind,
-                                key.target_name.clone(),
-                            ));
+                            let target_collisions = shorthand_table.get(target_key);
                             let spans = span_index
                                 .by_file
                                 .get(&key.file)
@@ -3590,9 +3586,11 @@ fn measure_public_item(
     let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
     let ext_shorthand = item.external_prefixes.first().map_or("", String::as_str);
     let key = ClientKey {
-        package: item.package.clone(),
-        target_kind: item.target_kind,
-        target_name: item.target_name.clone(),
+        target: TargetKey::new(
+            item.package.clone(),
+            item.target_kind,
+            item.target_name.clone(),
+        ),
         file: abs_file,
         unit_prefix: unit_prefix.to_owned(),
         property_prefix: prop_prefix.to_owned(),
@@ -3679,9 +3677,11 @@ fn measure_private_item(
     {
         let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
         let key = ClientKey {
-            package: item.package.clone(),
-            target_kind: item.target_kind,
-            target_name: item.target_name.clone(),
+            target: TargetKey::new(
+                item.package.clone(),
+                item.target_kind,
+                item.target_name.clone(),
+            ),
             file: abs_file.clone(),
             unit_prefix: unit_prefix.clone(),
             property_prefix: prop_prefix.clone(),
@@ -3790,9 +3790,11 @@ pub(crate) fn run(
             continue;
         }
         let key = ClientKey {
-            package: item.package.clone(),
-            target_kind: item.target_kind,
-            target_name: item.target_name.clone(),
+            target: TargetKey::new(
+                item.package.clone(),
+                item.target_kind,
+                item.target_name.clone(),
+            ),
             file: root.join(item.file),
             unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
             property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
@@ -3910,10 +3912,8 @@ fn item_external_collisions(
     items: &[TargetItem<'_>],
     base: &ExternalShorthandTable,
 ) -> ExternalShorthandTable {
-    type TargetOwnerEntries<'item> = BTreeMap<
-        (PackageName, TargetKind, TargetName),
-        Vec<(&'item str, &'item str, &'item str, &'item str)>,
-    >;
+    type TargetOwnerEntries<'item> =
+        BTreeMap<TargetKey, Vec<(&'item str, &'item str, &'item str, &'item str)>>;
 
     let mut merged: ExternalShorthandTable = base.clone();
     let mut by_target: TargetOwnerEntries<'_> = BTreeMap::new();
@@ -3921,7 +3921,7 @@ fn item_external_collisions(
         if !item.public {
             continue;
         }
-        let target_key = (
+        let target_key = TargetKey::new(
             item.package.clone(),
             item.target_kind,
             item.target_name.clone(),
@@ -4029,11 +4029,12 @@ fn plan_aggregate_tests<'item>(
             package: item.package,
             spec: BinarySpec::ExternalTest(target),
         });
-        let target_collisions = effective_table.get(&(
-            item.package.to_owned(),
+        let target_key = TargetKey::new(
+            item.package.clone(),
             item.target_kind,
-            item.target_name.to_owned(),
-        ));
+            item.target_name.clone(),
+        );
+        let target_collisions = effective_table.get(&target_key);
         let mut any_complete_client = false;
         for (idx, (unit_prefix, prop_prefix)) in item
             .unit_prefixes
