@@ -689,6 +689,40 @@ verus! {
             }
         }
     }
+
+    mod sibling_mod_spacing_finder {
+        mod visit {
+            mod visit_block {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+
+                #[test]
+                fn detects_unseparated_and_nested_block_mods_and_ignores_external_or_non_mod_stmts()
+                {
+                    let source = concat!(
+                        "fn holder() {\n",
+                        "    mod ext_a;\n",
+                        "    mod ext_b;\n",
+                        "    mod alpha {}\n",
+                        "    let _ = 1;\n",
+                        "    mod beta {}\n",
+                        "    mod gamma {}\n",
+                        "    {\n",
+                        "        mod inner_a {}\n",
+                        "        mod inner_b {}\n",
+                        "    }\n",
+                        "}\n",
+                    );
+                    assert_eq!(find_unseparated_sibling_mod_lines(source), vec![7, 10]);
+
+                    let separated = "fn holder() {\n    mod alpha {}\n\n    mod beta {}\n}\n";
+                    assert_eq!(
+                        find_unseparated_sibling_mod_lines(separated),
+                        Vec::<usize>::new()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -762,6 +796,44 @@ mod proptests {
                             "{prefix}{wrapper}! {{\n    #[non_exhaustive]\n    pub struct {ident};\n}}\n"
                         );
                         prop_assert_eq!(find_non_exhaustive_lines(&source), Vec::<usize>::new());
+                    }
+                }
+            }
+        }
+    }
+
+    mod sibling_mod_spacing_finder {
+        mod visit {
+            mod visit_block {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+                use proptest::prelude::*;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const FIVE: usize = 5;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(24))]
+                    #[test]
+                    fn flags_unseparated_and_nested_block_mods_ignoring_non_mod_stmts(
+                        lead in ZERO..FIVE,
+                        first in "mod_[a-z]{1,6}",
+                        second in "mod_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(lead);
+                        let bad = format!(
+                            "{prefix}fn holder() {{\n    mod ext;\n    mod {first} {{}}\n    let _ = 1;\n    mod {second} {{}}\n    mod third {{}}\n    {{\n        mod inner_a {{}}\n        mod inner_b {{}}\n    }}\n}}\n"
+                        );
+                        let first_violation = lead.checked_add(6).expect("bounded line");
+                        let nested_violation = lead.checked_add(9).expect("bounded line");
+                        prop_assert_eq!(
+                            find_unseparated_sibling_mod_lines(&bad),
+                            vec![first_violation, nested_violation]
+                        );
+                        let good = format!(
+                            "{prefix}fn holder() {{\n    mod ext;\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
+                        );
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
                     }
                 }
             }
