@@ -800,6 +800,34 @@ verus! {
                     );
                 }
             }
+
+            mod visit_stmt_macro {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+
+                #[test]
+                fn checks_verus_stmt_macros_and_ignores_other_stmt_macros() {
+                    let source = concat!(
+                        "fn holder() {\n",
+                        "    println!(\"x\");\n",
+                        "    other! {\n",
+                        "        mod ignored_a {}\n",
+                        "        mod ignored_b {}\n",
+                        "    }\n",
+                        "    verus! {\n",
+                        "        mod alpha {}\n",
+                        "        mod beta {}\n",
+                        "    }\n",
+                        "}\n",
+                    );
+                    assert_eq!(find_unseparated_sibling_mod_lines(source), vec![9]);
+
+                    let separated = "fn holder() {\n    verus! {\n        mod alpha {}\n\n        mod beta {}\n    }\n}\n";
+                    assert_eq!(
+                        find_unseparated_sibling_mod_lines(separated),
+                        Vec::<usize>::new()
+                    );
+                }
+            }
         }
     }
 }
@@ -1011,6 +1039,37 @@ mod proptests {
                         );
                         let good = format!(
                             "{prefix}mod ext_root;\nmod {outer} {{\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
+                        );
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
+                    }
+                }
+            }
+
+            mod visit_stmt_macro {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+                use proptest::prelude::*;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const FIVE: usize = 5;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(24))]
+                    #[test]
+                    fn flags_verus_stmt_macros_and_ignores_other_stmt_macros(
+                        lead in ZERO..FIVE,
+                        first in "mod_[a-z]{1,6}",
+                        second in "mod_[a-z]{1,6}",
+                        other in "other_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(lead);
+                        let bad = format!(
+                            "{prefix}fn holder() {{\n    println!(\"{first}\");\n    {other}! {{\n        mod {first} {{}}\n        mod {second} {{}}\n    }}\n    verus! {{\n        mod {first} {{}}\n        mod {second} {{}}\n    }}\n}}\n"
+                        );
+                        let expected = lead.checked_add(9).expect("bounded line");
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&bad), vec![expected]);
+                        let good = format!(
+                            "{prefix}fn holder() {{\n    verus! {{\n        mod {first} {{}}\n\n        mod {second} {{}}\n    }}\n}}\n"
                         );
                         prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
                     }
