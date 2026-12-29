@@ -26,7 +26,7 @@ use crate::execution::{
     parse_optional_package_id, result_body,
 };
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
-use crate::workspace::{ExternalTestTarget, ExternalTestTargets, TargetKind};
+use crate::workspace::{ExternalTestTarget, ExternalTestTargets, PackageName, TargetKind};
 use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -456,7 +456,7 @@ pub(crate) struct TargetItem<'item> {
     /// Full source-level identity.
     pub identity: &'item str,
     /// Owning Cargo package name.
-    pub package: &'item str,
+    pub package: &'item PackageName,
     /// Property test prefixes immediately above test leaf names.
     pub property_prefixes: &'item [String],
     /// Whether this function is public (must stand alone) or private (covered via >= 1 public client).
@@ -2075,7 +2075,7 @@ fn run_cargo_test_build(
     checkout: &Checkout,
     effective_target: &Path,
     instrumentation: Option<&LlvmTools>,
-    package: &str,
+    package: &PackageName,
     spec: BinarySpec<'_>,
 ) -> Result<(Vec<Value>, String, &'static str), CoverageError> {
     let root = checkout.root();
@@ -2091,7 +2091,7 @@ fn run_cargo_test_build(
             "--all-features",
             "--message-format=json-render-diagnostics",
             "--package",
-            package,
+            package.as_inner(),
         ]);
     if let Some(tools) = instrumentation {
         command
@@ -2133,7 +2133,7 @@ fn run_cargo_test_build(
         return Err(CoverageError::TestBuildFailed {
             detail,
             kind,
-            package: package.to_owned(),
+            package: package.as_inner().to_owned(),
             target: target_name.to_owned(),
         });
     }
@@ -2152,7 +2152,7 @@ fn build_test_binary(
     effective_target: &Path,
     project: Option<&Value>,
     instrumentation: Option<&LlvmTools>,
-    package: &str,
+    package: &PackageName,
     spec: BinarySpec<'_>,
 ) -> Result<InstrumentedBinary, CoverageError> {
     let root = checkout.root();
@@ -2173,7 +2173,7 @@ fn build_test_binary(
             validate_local_artifacts(checkout, effective_target, &records, &retry_pre_states)?;
         if !remaining_stale.is_empty() {
             return Err(CoverageError::StaleArtifactRefreshFailed {
-                package: package.to_owned(),
+                package: package.as_inner().to_owned(),
                 target: target_name,
             });
         }
@@ -2228,7 +2228,7 @@ fn build_test_binary(
         ArtifactPackageIdError::Invalid(source) => CoverageError::EmptyPackageId { source },
         ArtifactPackageIdError::NonString => CoverageError::InvalidArtifactPackageId,
     })?;
-    let mut cargo_env = package_cargo_env(project, package, manifest_path, &package_dir);
+    let mut cargo_env = package_cargo_env(project, package.as_inner(), manifest_path, &package_dir);
     cargo_env.extend(build_script_env(&records, pkg_id.as_ref()));
     cargo_env.extend(bin_exe_env(&records, pkg_id.as_ref()));
     let linked_paths = build_script_linked_paths(&records, effective_target);
@@ -2260,7 +2260,7 @@ fn build_test_binary(
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct BinaryKey<'item> {
     /// Owning Cargo package name.
-    package: &'item str,
+    package: &'item PackageName,
     /// Production or external `[[test]]` target spec.
     spec: BinarySpec<'item>,
 }
@@ -3139,7 +3139,7 @@ impl ClientMetrics {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ClientKey {
     /// Owning Cargo package name.
-    package: String,
+    package: PackageName,
     /// Owning Cargo target kind.
     target_kind: TargetKind,
     /// Owning Cargo target name.
@@ -3393,7 +3393,7 @@ fn collect_client_jobs(
         let abs_file = root.join(item.file);
         if item.public {
             let key = ClientKey {
-                package: item.package.to_owned(),
+                package: item.package.clone(),
                 target_kind: item.target_kind,
                 target_name: item.target_name.to_owned(),
                 file: abs_file,
@@ -3417,7 +3417,7 @@ fn collect_client_jobs(
             {
                 let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
                 let key = ClientKey {
-                    package: item.package.to_owned(),
+                    package: item.package.clone(),
                     target_kind: item.target_kind,
                     target_name: item.target_name.to_owned(),
                     file: abs_file.clone(),
@@ -3479,7 +3479,7 @@ fn populate_client_cache(
                                 break;
                             };
                             let key = &job.key;
-                            let package = key.package.as_str();
+                            let package = &key.package;
                             let target = key.target_name.as_str();
                             let bin_key = BinaryKey {
                                 package,
@@ -3588,7 +3588,7 @@ fn measure_public_item(
     let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
     let ext_shorthand = item.external_prefixes.first().map_or("", String::as_str);
     let key = ClientKey {
-        package: item.package.to_owned(),
+        package: item.package.clone(),
         target_kind: item.target_kind,
         target_name: item.target_name.to_owned(),
         file: abs_file,
@@ -3677,7 +3677,7 @@ fn measure_private_item(
     {
         let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
         let key = ClientKey {
-            package: item.package.to_owned(),
+            package: item.package.clone(),
             target_kind: item.target_kind,
             target_name: item.target_name.to_owned(),
             file: abs_file.clone(),
@@ -3788,7 +3788,7 @@ pub(crate) fn run(
             continue;
         }
         let key = ClientKey {
-            package: item.package.to_owned(),
+            package: item.package.clone(),
             target_kind: item.target_kind,
             target_name: item.target_name.to_owned(),
             file: root.join(item.file),
@@ -3909,7 +3909,7 @@ fn item_external_collisions(
     base: &ExternalShorthandTable,
 ) -> ExternalShorthandTable {
     type TargetOwnerEntries<'item> = BTreeMap<
-        (String, TargetKind, String),
+        (PackageName, TargetKind, String),
         Vec<(&'item str, &'item str, &'item str, &'item str)>,
     >;
 
@@ -3920,7 +3920,7 @@ fn item_external_collisions(
             continue;
         }
         let target_key = (
-            item.package.to_owned(),
+            item.package.clone(),
             item.target_kind,
             item.target_name.to_owned(),
         );
@@ -4526,13 +4526,14 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let missing_prop = vec!["proptests::uncovered::".to_owned()];
         let ext_uncovered = vec!["uncovered::".to_owned()];
 
+        let pkg = super::PackageName::try_new("cov_fixture".to_owned()).expect("pkg");
         let items = vec![
             TargetItem {
                 external_prefixes: &ext_covered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "covered",
-                package: "cov_fixture",
+                package: &pkg,
                 property_prefixes: &prop_prefixes,
                 public: true,
                 source: &source,
@@ -4546,7 +4547,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "uncovered",
-                package: "cov_fixture",
+                package: &pkg,
                 property_prefixes: &missing_prop,
                 public: true,
                 source: &source,
@@ -4560,7 +4561,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "helper",
-                package: "cov_fixture",
+                package: &pkg,
                 property_prefixes: &prop_prefixes,
                 public: false,
                 source: &source,
@@ -4650,12 +4651,13 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let mut external_targets = ExternalTestTargets::default();
         external_targets.insert(ExternalTestTarget::Unit);
         external_targets.insert(ExternalTestTarget::Property);
+        let pkg = super::PackageName::try_new("ext_cov".to_owned()).expect("pkg");
         let items = vec![TargetItem {
             external_prefixes: &ext_prefixes,
             external_targets,
             file: Path::new("src/ops.rs"),
             identity: "ops::clamp_pos",
-            package: "ext_cov",
+            package: &pkg,
             property_prefixes: &prop_prefixes,
             public: true,
             source: ops_source,
@@ -4753,12 +4755,13 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let empty = super::ExternalShorthandTable::new();
         let no_ext: Vec<String> = Vec::new();
         let span = FunctionSpan::new(0, lib_source.len()).unwrap();
+        let pkg = super::PackageName::try_new("agg_cov".to_owned()).expect("pkg");
         let make = |identity, public, unit_prefixes, property_prefixes| TargetItem {
             external_prefixes: &no_ext,
             external_targets: ExternalTestTargets::default(),
             file: Path::new("src/lib.rs"),
             identity,
-            package: "agg_cov",
+            package: &pkg,
             property_prefixes,
             public,
             source: &lib_source,
@@ -5184,12 +5187,13 @@ mod tests {
             assert!(!symbol_matches_identity("_RNvNtCs1_4demo5tests1f2ok", "f"));
 
             let empty_prefixes: Vec<String> = Vec::new();
+            let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: "domain::GitOid::is_sha1",
-                package: "symbiote-babl",
+                package: &pkg,
                 property_prefixes: &empty_prefixes,
                 public: true,
                 source: "pub fn is_sha1(&self) -> bool { true }",
@@ -5244,12 +5248,13 @@ mod tests {
             let zero_collapsed = collect_collapsed_macro_symbols(&line_zero_export, path);
             assert_eq!(zero_collapsed.len(), 1);
             let empty_prefixes: Vec<String> = Vec::new();
+            let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: "domain::GitOid::is_sha1",
-                package: "symbiote-babl",
+                package: &pkg,
                 property_prefixes: &empty_prefixes,
                 public: true,
                 source: "pub fn is_sha1(&self) -> bool { true }",

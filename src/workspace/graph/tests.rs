@@ -11,6 +11,7 @@ mod all_production_targets_at {
         reason = "fixture Cargo metadata and virtual sources must resolve"
     )]
     use super::super::all_production_targets_at;
+    use crate::workspace::{BadPackageName, PackageNameError, WorkspaceError};
     use serde_json::json;
     use std::path::Path;
 
@@ -86,6 +87,57 @@ mod all_production_targets_at {
             "packages": [{"id": "pkg", "name": "pkg", "targets": [{"name": "pkg", "kind": ["lib"], "src_path": "/elsewhere/lib.rs"}]}]
         });
         let _err5 = all_production_targets_at(root, &outside, &read).expect_err("outside root");
+    }
+
+    #[test]
+    fn accepts_mixed_unicode_packages_and_reports_invalid_package_names() {
+        let root = Path::new("/graph_unicode");
+        let mixed_read = |rel: &Path| {
+            Ok(match rel.to_str() {
+                Some("plain/src/lib.rs" | "cafe/src/lib.rs") => Some(b"pub fn ok() {}\n".to_vec()),
+                _ => None,
+            })
+        };
+        let mixed = json!({
+            "workspace_members": ["plain", "caf\u{e9}"],
+            "packages": [
+                {
+                    "id": "plain",
+                    "name": "plain",
+                    "targets": [{"name": "plain", "kind": ["lib"], "src_path": root.join("plain/src/lib.rs")}]
+                },
+                {
+                    "id": "caf\u{e9}",
+                    "name": "caf\u{e9}",
+                    "targets": [{"name": "caf\u{e9}", "kind": ["lib"], "src_path": root.join("cafe/src/lib.rs")}]
+                }
+            ]
+        });
+        let mixed_targets =
+            all_production_targets_at(root, &mixed, &mixed_read).expect("mixed Unicode workspace");
+        let mixed_pkgs: Vec<&str> = mixed_targets
+            .iter()
+            .map(|target| target.package.as_inner().as_str())
+            .collect();
+        assert_eq!(mixed_pkgs, vec!["caf\u{e9}", "plain"]);
+
+        let bad_pkg = json!({
+            "workspace_members": ["-foo"],
+            "packages": [{
+                "id": "-foo",
+                "name": "-foo",
+                "targets": [{"name": "ok", "kind": ["lib"], "src_path": root.join("plain/src/lib.rs")}]
+            }]
+        });
+        let bad_pkg_err =
+            all_production_targets_at(root, &bad_pkg, &mixed_read).expect_err("bad pkg name");
+        assert!(matches!(
+            bad_pkg_err,
+            WorkspaceError::InvalidPackageName {
+                value,
+                source: PackageNameError::ValidPackageName(BadPackageName::InvalidStart),
+            } if value == "-foo"
+        ));
     }
 }
 
@@ -250,7 +302,12 @@ mod target {
 
     mod ord {
         mod cmp {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture package names must construct cleanly"
+            )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use crate::workspace::PackageName;
             use core::cmp::Ordering;
             use std::path::PathBuf;
 
@@ -259,7 +316,7 @@ mod target {
                 let make = |kind, module: &str, name: &str, pkg: &str, dir: &str, owner| Target {
                     kind,
                     name: String::from(name),
-                    package: String::from(pkg),
+                    package: PackageName::try_new(String::from(pkg)).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from(dir),
                         file: PathBuf::from(format!("{dir}/f.rs")),
@@ -343,7 +400,12 @@ mod target {
 
     mod partial_ord {
         mod partial_cmp {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture package names must construct cleanly"
+            )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use crate::workspace::PackageName;
             use core::cmp::Ordering;
             use std::path::PathBuf;
 
@@ -352,7 +414,7 @@ mod target {
                 let bin_target = Target {
                     kind: TargetKind::Bin,
                     name: String::from("z"),
-                    package: String::from("z"),
+                    package: PackageName::try_new(String::from("z")).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from("/z"),
                         file: PathBuf::from("/z/main.rs"),
@@ -363,7 +425,7 @@ mod target {
                 let lib_target = Target {
                     kind: TargetKind::Lib,
                     name: String::from("a"),
-                    package: String::from("a"),
+                    package: PackageName::try_new(String::from("a")).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from("/a"),
                         file: PathBuf::from("/a/lib.rs"),
@@ -398,7 +460,7 @@ mod external_test_targets {
         reason = "fixture Cargo metadata must parse cleanly"
     )]
     use super::super::external_test_targets;
-    use crate::workspace::ExternalTestTarget;
+    use crate::workspace::{ExternalTestTarget, PackageName};
     use serde_json::json;
 
     #[test]
@@ -417,12 +479,14 @@ mod external_test_targets {
                 ]
             }]
         });
-        let found = external_test_targets(&metadata, "pkg").expect("external targets");
+        let pkg = PackageName::try_new("pkg".to_owned()).expect("pkg");
+        let found = external_test_targets(&metadata, &pkg).expect("external targets");
         assert_eq!(found.unit(), Some(ExternalTestTarget::Unit));
         assert_eq!(found.property(), None);
         assert!(found.has_any());
 
-        let missing = external_test_targets(&metadata, "unknown").expect("missing pkg");
+        let unknown = PackageName::try_new("unknown".to_owned()).expect("unknown");
+        let missing = external_test_targets(&metadata, &unknown).expect("missing pkg");
         assert!(!missing.has_any());
     }
 }

@@ -91,6 +91,7 @@ fn unexpected_evaluate(
 
 /// Return one selected mutation and four controls outside the selected scope.
 fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
+    use crate::workspace::PackageName;
     let other = |msg: &str| DiscoveryError::Io(io::Error::other(msg));
     let root = checkout.root();
     let source = fs::read_to_string(root.join("src/lib.rs"))?;
@@ -105,7 +106,8 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
         id: MutantId::try_new("selected".to_owned())
             .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         campaign: MutationCampaign::Rust,
-        package: "trial".to_owned(),
+        package: PackageName::try_new("trial".to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         file: SourcePath::try_new("src/lib.rs".to_owned())
             .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         function: None,
@@ -132,7 +134,8 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
         Candidate {
             id: MutantId::try_new("other-package".to_owned())
                 .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
-            package: "another".into(),
+            package: PackageName::try_new("another".to_owned())
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
             ..candidate.clone()
         },
         Candidate {

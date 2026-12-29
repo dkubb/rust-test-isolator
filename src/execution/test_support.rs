@@ -564,7 +564,11 @@ pub(super) fn callback(name: &str) {
     ] {
         let mut other = item.clone();
         match reason {
-            "package" => other.candidate.package = "another".into(),
+            "package" => {
+                use crate::workspace::PackageName;
+                other.candidate.package =
+                    PackageName::try_new("another".to_owned()).expect("fixture package");
+            }
             "campaign" => other.candidate.campaign = MutationCampaign::Exec,
             "file" => {
                 other.candidate.file =

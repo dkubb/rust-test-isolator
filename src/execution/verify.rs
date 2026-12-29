@@ -210,7 +210,7 @@ fn verus_command(
             "--locked",
             "--all-features",
             "-p",
-            &item.candidate.package,
+            item.candidate.package.as_inner(),
         ])
         .env("CARGO", env::current_exe()?)
         .env("RTI_ORIGINAL_CARGO", cargo)
@@ -293,7 +293,11 @@ pub(super) fn target(
                         .collect::<ParseResult<Vec<_>, _>>()?;
                     let rejection = if physical.status.code() == Some(CARGO_BUILD_FAILED) {
                         type_rejection(&campaign.root, item, &records, || {
-                            package_id(&campaign.root, Path::new(&cargo), &item.candidate.package)
+                            package_id(
+                                &campaign.root,
+                                Path::new(&cargo),
+                                item.candidate.package.as_inner(),
+                            )
                         })?
                     } else {
                         None
@@ -440,12 +444,12 @@ mod test_support {
     /// Bind proof evidence to the selected package and library target.
     fn proof_challenge() -> Challenge {
         use crate::mutation::{MutantId, MutationCampaign};
-        use crate::workspace::SourcePath;
+        use crate::workspace::{PackageName, SourcePath};
         Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
                 campaign: MutationCampaign::Exec,
-                package: "fixture".into(),
+                package: PackageName::try_new("fixture".to_owned()).expect("fixture package"),
                 file: SourcePath::try_new("src/lib.rs".to_owned()).expect("fixture path"),
                 function: None,
                 start: 0,

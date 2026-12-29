@@ -439,7 +439,7 @@ fn extract_binary(
         root,
         path,
         manifest_path,
-        &item.candidate.package,
+        item.candidate.package.as_inner(),
         package_id.as_ref(),
         records,
     )
@@ -460,7 +460,7 @@ fn build_original(
         Mode::TestOriginal
     };
     let (mut command, target_name, expected_kind) =
-        prepare_build_command(root, cargo, &item.candidate.package, target, mode);
+        prepare_build_command(root, cargo, item.candidate.package.as_inner(), target, mode);
     let (output, records) = run_build(&mut command, journal, None)?;
     if !output.status.success() {
         return Err(ExecutionError::TestBuildFailed {
@@ -484,7 +484,7 @@ fn build_mutant(
     let (mut command, target_name, expected_kind) = prepare_build_command(
         root,
         cargo,
-        &item.candidate.package,
+        item.candidate.package.as_inner(),
         target,
         Mode::TestMutant,
     );
@@ -498,7 +498,7 @@ fn build_mutant(
         if output.status.code().is_none() {
             return Err(failure());
         }
-        let selected_package = || package_id(root, cargo, &item.candidate.package);
+        let selected_package = || package_id(root, cargo, item.candidate.package.as_inner());
         if type_rejection(root, item, &records, selected_package)?.is_some() {
             // Remapped diagnostic names can alias a different workspace file. Require
             // the same edit to fail under the compiler's physical diagnostic paths.
@@ -1253,6 +1253,7 @@ mod test_support {
     use crate::execution::{Candidate, Observation};
     use crate::mutation::{MutantId, MutationCampaign};
     use crate::test_support::write_test_executable;
+    use crate::workspace::PackageName;
     use std::process::Command;
 
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
@@ -1355,7 +1356,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
                 campaign: MutationCampaign::Rust,
-                package: "member".into(),
+                package: PackageName::try_new("member".to_owned()).expect("valid fixture package"),
                 file: SourcePath::try_new("pkg/lib.rs".to_owned()).expect("fixture path"),
                 function: Some(owner.into()),
                 start: 0,
@@ -1852,7 +1853,7 @@ cat artifacts
             candidate: Candidate {
                 id: MutantId::try_new("ext-1".to_owned()).expect("mutant ID"),
                 campaign: MutationCampaign::Rust,
-                package: "ext_mut".into(),
+                package: PackageName::try_new("ext_mut".to_owned()).expect("valid fixture package"),
                 file: SourcePath::try_new("src/ops.rs".to_owned()).expect("path"),
                 function: Some("ops::is_pos".into()),
                 start,

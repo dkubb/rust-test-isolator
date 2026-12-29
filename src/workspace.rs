@@ -79,6 +79,15 @@ pub enum WorkspaceError {
     /// Module `#[path]` attribute did not use `#[path = "..."]` form.
     #[error("invalid module path attribute")]
     InvalidModulePathAttribute,
+    /// Cargo metadata contained an invalid package name.
+    #[error("invalid Cargo package name {value:?}")]
+    InvalidPackageName {
+        /// Underlying [`PackageNameError`] explaining the violation.
+        #[source]
+        source: PackageNameError,
+        /// Rejected package name value.
+        value: String,
+    },
     /// Filesystem I/O failure while resolving workspace paths or reading sources.
     #[error(transparent)]
     Io(#[from] io::Error),
