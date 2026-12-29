@@ -18,6 +18,8 @@ env:
   CARGO_TERM_COLOR: always
   AST_GREP_VERSION: 0.51.4
   AST_GREP_SHA256: d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1
+  VERUS_VERSION: 0.2026.12.20.7c69201
+  VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
 
 defaults:
   run:
@@ -104,6 +106,75 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps --document-private-items
+
+      - name: Verify clean working tree
+        run: |
+          changes="$(git status --porcelain)"
+          if [[ -n ${changes} ]]; then
+            printf '%s\n' "${changes}" >&2
+            exit 1
+          fi
+
+  verus:
+    name: Verus Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Cache Verus archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rti-ci/verus-${{ env.VERUS_VERSION }}.zip
+          key: verus-${{ env.VERUS_VERSION }}-${{ env.VERUS_SHA256 }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Verus 0.2026.12.20.7c69201
+        run: |
+          cache_dir="${HOME}/.cache/rti-ci"
+          archive="${cache_dir}/verus-${VERUS_VERSION}.zip"
+          verus_root="${HOME}/.local/tools/verus-${VERUS_VERSION}"
+          verus_dir="${verus_root}/verus-x86-linux"
+          tmp="$(mktemp --directory)"
+          trap 'rm --force --recursive "${tmp}"' EXIT
+          mkdir --parents "${cache_dir}"
+          if [[ ! -f ${archive} ]]; then
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-connrefused \
+              --fail --location --show-error --silent \
+              --output "${tmp}/verus.zip" \
+              "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+            printf '%s  %s\n' "${VERUS_SHA256}" "${tmp}/verus.zip" | sha256sum --check -
+            mv "${tmp}/verus.zip" "${archive}"
+          fi
+          printf '%s  %s\n' "${VERUS_SHA256}" "${archive}" | sha256sum --check -
+          rm --force --recursive "${verus_root}"
+          mkdir --parents "${verus_root}"
+          unzip -qo "${archive}" -d "${verus_root}"
+          for tool in verus cargo-verus z3; do
+            if [[ ! -x "${verus_dir}/${tool}" ]]; then
+              printf 'missing executable Verus tool: %s\n' "${verus_dir}/${tool}" >&2
+              exit 1
+            fi
+          done
+          printf '%s\n' "${verus_dir}" >> "${GITHUB_PATH:?}"
+          printf 'VERUS_Z3_PATH=%s\n' "${verus_dir}/z3" >> "${GITHUB_ENV:?}"
+          "${verus_dir}/verus" --version
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: VERUS_Z3_PATH
+
+      - name: Run Verus verification
+        run: cargo-verus verify --locked --lib
 
       - name: Verify clean working tree
         run: |
