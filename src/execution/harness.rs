@@ -1255,7 +1255,26 @@ mod test_support {
     use crate::selection::TestPrefix;
     use crate::test_support::write_test_executable;
     use crate::workspace::{PackageName, TargetName};
+    use crate::{EditSpan, SourceSubstitution};
     use std::process::Command;
+    use std::sync::Arc;
+
+    /// Build a validated fixture substitution wrapped in `Arc` for test challenges.
+    fn fixture_substitution(
+        start: usize,
+        end: usize,
+        original: &str,
+        replacement: &str,
+    ) -> Arc<SourceSubstitution> {
+        Arc::new(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(start, end).expect("fixture span"),
+                original.to_owned(),
+                replacement.to_owned(),
+            )
+            .expect("fixture substitution"),
+        )
+    }
 
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
     const LIBTEST: &str = r#"#!/bin/sh
@@ -1360,10 +1379,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
                 package: PackageName::try_new("member".to_owned()).expect("valid fixture package"),
                 file: SourcePath::try_new("pkg/lib.rs".to_owned()).expect("fixture path"),
                 function: Some(owner.into()),
-                start: 0,
-                end: 1,
-                original: "a".into(),
-                replacement: "b".into(),
+                substitution: fixture_substitution(0, 1, "a", "b"),
             },
             external_property_prefixes: Vec::new(),
             external_property_target: None,
@@ -1392,7 +1408,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
         other_kind["target"]["kind"] = json!(["bin"]);
         let compiler_error = json!({"reason":"compiler-message", "package_id":"member-id", "manifest_path":package.join("Cargo.toml"),
             "target":artifact["target"], "message":{"level":"error","message":"type mismatch","code":{"code":"E0308"},
-            "spans":[{"expansion":null,"is_primary":true,"file_name":"lib.rs","byte_start":item.candidate.start,"byte_end":item.candidate.end}]}});
+            "spans":[{"expansion":null,"is_primary":true,"file_name":"lib.rs","byte_start":*item.candidate.substitution.span().start(),"byte_end":*item.candidate.substitution.span().end()}]}});
         fs::write(root.join("compiler-error"), compiler_error.to_string())
             .expect("compiler message");
         let mut elsewhere = compiler_error.clone();
@@ -1868,10 +1884,7 @@ cat artifacts
                 package: PackageName::try_new("ext_mut".to_owned()).expect("valid fixture package"),
                 file: SourcePath::try_new("src/ops.rs".to_owned()).expect("path"),
                 function: Some("ops::is_pos".into()),
-                start,
-                end,
-                original: "x > 0".into(),
-                replacement: "true".into(),
+                substitution: fixture_substitution(start, end, "x > 0", "true"),
             },
             external_property_prefixes: vec![
                 TestPrefix::try_new(String::from("ops::proptests::is_pos::")).expect("prefix"),

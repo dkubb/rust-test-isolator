@@ -389,20 +389,12 @@ mod changed {
             "missing mutant must fail",
         )?;
         let mut invalid = candidate.clone();
-        invalid.end = invalid.start;
-        ensure(
-            changed(
-                trial.root(),
-                None,
-                Some(&document),
-                Some(&document),
-                from_ref(&invalid),
-            )
-            .is_err(),
-            "invalid span must fail",
-        )?;
-        invalid.end = candidate.end;
-        "def".clone_into(&mut invalid.original);
+        invalid.substitution =
+            super::super::alloc::sync::Arc::new(crate::SourceSubstitution::try_new(
+                *candidate.substitution.span(),
+                "def".to_owned(),
+                candidate.substitution.replacement().clone(),
+            )?);
         let forged = document.replace("abc", "def");
         ensure(
             changed(
@@ -489,7 +481,12 @@ mod changed_at {
             "stale source blob must return StaleSourceBlob for M1",
         )?;
         let mut invalid = trial.candidate().clone();
-        invalid.original = "xyz".to_owned();
+        invalid.substitution =
+            super::super::alloc::sync::Arc::new(crate::SourceSubstitution::try_new(
+                *invalid.substitution.span(),
+                "xyz".to_owned(),
+                invalid.substitution.replacement().clone(),
+            )?);
         let forged = document.replace("abc", "xyz");
         fs::write(root.join(".rti-equivalents.toml"), &forged)?;
         let forged_checkout = Checkout::capture(root, &root.join("target"), &[])?;

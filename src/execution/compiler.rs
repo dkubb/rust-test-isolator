@@ -63,14 +63,14 @@ pub(super) fn type_rejection(
     use crate::diagnostic_span::diagnostic_overlaps;
     let candidate = &item.candidate;
     let file = root.join(&candidate.file);
-    let end = candidate
-        .start
-        .checked_add(candidate.replacement.len())
+    let start = *candidate.substitution.span().start();
+    let end = start
+        .checked_add(candidate.substitution.replacement().len())
         .ok_or(ExecutionError::MutationEndOverflow)?;
-    let edit_range = u64::try_from(candidate.start)
+    let edit_range = u64::try_from(start)
         .ok()
         .zip(u64::try_from(end).ok())
-        .and_then(|(start, stop)| crate::EditRange::try_new(start, stop).ok());
+        .and_then(|(lo, hi)| crate::EditRange::try_new(lo, hi).ok());
     let mut evidence = Vec::new();
     let mut owner = None;
     for record in records {
@@ -170,7 +170,9 @@ mod test_support {
     use crate::execution::{Candidate, Challenge};
     use crate::mutation::{MutantId, MutationCampaign};
     use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+    use crate::{EditSpan, SourceSubstitution};
     use core::slice;
+    use std::sync::Arc;
     use std::{fs, io};
 
     /// Only well-formed error records can support structural rejection.
@@ -280,6 +282,10 @@ mod test_support {
         let end = start
             .checked_add(u16::from(length))
             .expect("bounded fixture");
+        let start_offset = usize::from(start);
+        let original_end = start_offset
+            .checked_add("prior".len())
+            .expect("bounded original fixture");
         let item = Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("mutation".to_owned()).expect("valid fixture mutant ID"),
@@ -287,10 +293,14 @@ mod test_support {
                 package: PackageName::try_new("member".to_owned()).expect("fixture package"),
                 file: SourcePath::try_new("member/src/lib.rs".to_owned()).expect("fixture path"),
                 function: Some("choose".into()),
-                start: usize::from(start),
-                end: usize::from(end),
-                original: "prior".into(),
-                replacement: "x".repeat(usize::from(length)),
+                substitution: Arc::new(
+                    SourceSubstitution::try_new(
+                        EditSpan::try_new(start_offset, original_end).expect("fixture span"),
+                        "prior".into(),
+                        "x".repeat(usize::from(length)),
+                    )
+                    .expect("fixture substitution"),
+                ),
             },
             external_property_prefixes: Vec::new(),
             external_property_target: None,

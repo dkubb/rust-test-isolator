@@ -453,10 +453,9 @@ fn matches_original(
     expected: &GitBlobId,
 ) -> Result<bool, EquivalentError> {
     let bytes = fs::read(root.join(&candidate.file))?;
-    Ok(
-        bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
-            && &blob(root, candidate.file.as_path())? == expected,
-    )
+    Ok(bytes.get(candidate.substitution.span().range())
+        == Some(candidate.substitution.original().as_bytes())
+        && &blob(root, candidate.file.as_path())? == expected)
 }
 
 /// Undo the claimed substitution in memory and compare the reconstructed file to the reviewed blob.
@@ -505,11 +504,11 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>, EquivalentError
             id: candidate.id.clone(),
         });
     }
-    candidate.validate()?;
+    let substitution = &candidate.substitution;
     if !(rule.file == candidate.file
-        && rule.start == candidate.start
-        && rule.original == candidate.original
-        && rule.replacement == candidate.replacement
+        && rule.start == *substitution.span().start()
+        && rule.original == *substitution.original()
+        && rule.replacement == *substitution.replacement()
         && !rule.justification.trim().is_empty())
     {
         return Err(EquivalentError::StaleOrUnjustifiedClaim {
@@ -779,8 +778,10 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
         return false;
     };
     // A runner may replace an entire expression. Attribute the lint to the bytes that differ.
-    let original = candidate.original.as_bytes();
-    let replacement = candidate.replacement.as_bytes();
+    let substitution = &candidate.substitution;
+    let edit_start = *substitution.span().start();
+    let original = substitution.original().as_bytes();
+    let replacement = substitution.replacement().as_bytes();
     let prefix = original
         .iter()
         .zip(replacement)
@@ -800,8 +801,7 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
     } else {
         prefix
     };
-    let Some(start) = candidate
-        .start
+    let Some(start) = edit_start
         .checked_add(first_changed)
         .and_then(|offset| u64::try_from(offset).ok())
     else {
@@ -810,7 +810,7 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
     let Some(end) = replacement
         .len()
         .checked_sub(suffix)
-        .and_then(|length| candidate.start.checked_add(length))
+        .and_then(|length| edit_start.checked_add(length))
         .and_then(|offset| u64::try_from(offset).ok())
     else {
         return false;
@@ -946,7 +946,8 @@ pub fn changed_at(
         let source = checkout.working_blob(candidate.file.as_path())?;
         Ok(source.is_some_and(|(id, bytes)| {
             &id == expected
-                && bytes.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
+                && bytes.get(candidate.substitution.span().range())
+                    == Some(candidate.substitution.original().as_bytes())
         }))
     })
 }
@@ -996,11 +997,11 @@ fn bind_policy_claim(
             id: claim.id.clone(),
         });
     }
-    entry.validate()?;
+    let substitution = &entry.substitution;
     if !(&entry.file == claim.file
-        && entry.start == claim.start
-        && entry.original == claim.original
-        && entry.replacement == claim.replacement)
+        && *substitution.span().start() == claim.start
+        && substitution.original() == claim.original
+        && substitution.replacement() == claim.replacement)
     {
         return Err(EquivalentError::ReviewedSubstitutionMismatch {
             id: claim.id.clone(),

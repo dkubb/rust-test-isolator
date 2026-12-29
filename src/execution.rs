@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::Arc;
 use std::{env, fs};
 
 /// Exit from a fully closed fork campaign.
@@ -135,7 +136,6 @@ where
         .args(["--in-place", "--jobs", "1"]);
     for item in selected {
         let candidate = &item.candidate;
-        let substitution = candidate.substitution()?;
         if directory
             .join(format!("{}.json", candidate.id))
             .try_exists()?
@@ -148,7 +148,7 @@ where
         edits.push(Edit {
             id: candidate.id.clone(),
             path: candidate.file.clone(),
-            substitution,
+            substitution: Arc::clone(&candidate.substitution),
         });
     }
     fs::write(
@@ -359,15 +359,16 @@ fn auto_candidate<'campaign>(
         .file;
     let current = fs::read(campaign.root.join(selected_path))?;
     let mut matching = selected.filter(|item| {
-        let candidate = &item.candidate;
-        original.get(candidate.start..candidate.end) == Some(candidate.original.as_bytes())
+        let substitution = &item.candidate.substitution;
+        let span = substitution.span();
+        original.get(span.range()) == Some(substitution.original().as_bytes())
             && original
-                .get(..candidate.start)
-                .zip(original.get(candidate.end..))
+                .get(..*span.start())
+                .zip(original.get(*span.end()..))
                 .is_some_and(|(before, after)| {
                     current.iter().copied().eq(before
                         .iter()
-                        .chain(candidate.replacement.as_bytes())
+                        .chain(substitution.replacement().as_bytes())
                         .chain(after)
                         .copied())
                 })

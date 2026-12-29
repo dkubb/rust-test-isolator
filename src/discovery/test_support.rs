@@ -48,6 +48,7 @@ use super::{Edit, Supervision, diagnostic, inventory, runner};
 use crate::checkout::{CheckoutError, GitTreeId};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
+use crate::{EditSpan, SourceSubstitution};
 use serde_json::{Value, json};
 use std::{
     env::current_exe,
@@ -55,7 +56,7 @@ use std::{
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf, absolute},
     process::{Command, ExitStatus, Output},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 /// Substitute a deterministic fork command while the real adapter validates its configuration and outputs.
 #[expect(
@@ -101,10 +102,14 @@ pub(crate) fn challenge(name: &str) -> Challenge {
             campaign: MutationCampaign::Rust,
             file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid fixture source path"),
             function: Some(name.into()),
-            start: 1,
-            end: 2,
-            original: ">".into(),
-            replacement: ">=".into(),
+            substitution: Arc::new(
+                SourceSubstitution::try_new(
+                    EditSpan::try_new(1, 2).expect("valid fixture span"),
+                    ">".into(),
+                    ">=".into(),
+                )
+                .expect("valid fixture substitution"),
+            ),
         },
         external_property_prefixes: Vec::new(),
         external_property_target: None,
