@@ -40,6 +40,7 @@ use std::{
 
 pub(crate) use graph::all_production_targets_at;
 pub use graph::{Target, TargetKind, source_targets_at};
+pub use identity::ExternalTestTarget;
 pub(crate) use identity::ExternalTestTargets;
 
 /// Failure resolving Cargo workspace targets or Rust module graphs.
