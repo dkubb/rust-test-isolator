@@ -292,6 +292,53 @@ mod source_targets_from {
 }
 
 mod target {
+    mod key {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture Cargo metadata and virtual sources must resolve"
+        )]
+        use super::super::super::source_targets_at;
+        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use serde_json::json;
+        use std::path::Path;
+
+        #[test]
+        fn projects_package_kind_and_target_name_into_target_key() {
+            let root = Path::new("/graph_key");
+            for (kind, rel_path, target_name) in [
+                (TargetKind::Lib, "src/lib.rs", "lib_name"),
+                (TargetKind::Bin, "src/main.rs", "cli_bin"),
+                (TargetKind::ProcMacro, "src/macro.rs", "derive_macro"),
+            ] {
+                let metadata = json!({
+                    "workspace_members": ["pkg"],
+                    "packages": [{
+                        "id": "pkg",
+                        "name": "pkg",
+                        "targets": [{
+                            "name": target_name,
+                            "kind": [kind.as_str()],
+                            "src_path": root.join(rel_path)
+                        }]
+                    }]
+                });
+                let targets = source_targets_at(root, Path::new(rel_path), &metadata, &|rel| {
+                    Ok((rel == Path::new(rel_path)).then_some(Vec::new()))
+                })
+                .expect("target");
+                let target = targets.first().expect("one target");
+                assert_eq!(
+                    target.key(),
+                    TargetKey::new(
+                        PackageName::try_new("pkg".to_owned()).expect("pkg"),
+                        kind,
+                        TargetName::try_new(target_name.to_owned()).expect("target_name"),
+                    )
+                );
+            }
+        }
+    }
+
     mod module {
         #[test]
         fn delegates_to_source_module_path() {

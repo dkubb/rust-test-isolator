@@ -296,6 +296,56 @@ mod source_targets_from {
 }
 
 mod target {
+    mod key {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated Cargo package and target names must resolve cleanly"
+        )]
+        use super::super::super::source_targets_at;
+        use super::super::super::test_support::cases;
+        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use proptest::prelude::*;
+        use serde_json::json;
+        use std::path::Path;
+
+        proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn projects_generated_package_kind_and_target_names(
+                pkg in "pkg_[a-z]{1,6}",
+                kind in any::<TargetKind>(),
+                target_name in "tgt_[a-z]{1,6}",
+            ) {
+                let root = Path::new("/graph_key_prop");
+                let metadata = json!({
+                    "workspace_members": [pkg],
+                    "packages": [{
+                        "id": pkg,
+                        "name": pkg,
+                        "targets": [{
+                            "name": target_name,
+                            "kind": [kind.as_str()],
+                            "src_path": root.join("src/entry.rs")
+                        }]
+                    }]
+                });
+                let targets = source_targets_at(root, Path::new("src/entry.rs"), &metadata, &|rel| {
+                    Ok((rel == Path::new("src/entry.rs")).then_some(Vec::new()))
+                })
+                .expect("target");
+                let target = targets.first().expect("one target");
+                prop_assert_eq!(
+                    target.key(),
+                    TargetKey::new(
+                        PackageName::try_new(pkg).expect("pkg"),
+                        kind,
+                        TargetName::try_new(target_name).expect("target_name"),
+                    )
+                );
+            }
+        }
+    }
+
     mod module {
         use super::super::super::test_support::cases;
         proptest::proptest! {
