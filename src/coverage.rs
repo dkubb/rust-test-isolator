@@ -679,7 +679,7 @@ verin::verus! {
 
         /// Whether every observed item on this axis was covered.
         #[must_use]
-        pub(crate) const fn is_complete(self) -> (complete: bool)
+        const fn is_complete(self) -> (complete: bool)
             ensures
                 complete == (self.spec_missed() == 0),
         {
