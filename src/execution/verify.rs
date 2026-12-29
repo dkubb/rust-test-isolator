@@ -14,7 +14,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 /// Exit status from Cargo when the selected compilation fails.
@@ -59,6 +60,38 @@ struct CommandSpec<'spec> {
     mutant: bool,
     /// Path to the `cargo-verus` executable.
     verifier: &'spec Path,
+    /// Optional sibling `z3` executable path to pin via `VERUS_Z3_PATH` when unset.
+    z3_path: Option<&'spec Path>,
+}
+
+/// Check whether a filesystem path is a regular executable file on Unix.
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolve an executable sibling `z3` next to the resolved `cargo-verus` binary when
+/// `VERUS_Z3_PATH` is unset or empty, following symlinks on the verifier binary.
+fn resolve_sibling_z3(
+    verifier: &Path,
+    existing_z3: Option<&OsStr>,
+    search_path: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if existing_z3.is_some_and(|value| !value.is_empty()) {
+        return None;
+    }
+    let located = if verifier
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        verifier.to_path_buf()
+    } else {
+        env::split_paths(search_path?)
+            .map(|dir| dir.join(verifier))
+            .find(|candidate| is_executable_file(candidate))?
+    };
+    let canonical = fs::canonicalize(&located).unwrap_or(located);
+    let sibling = canonical.parent()?.join("z3");
+    is_executable_file(&sibling).then_some(sibling)
 }
 
 /// Resolve the Cargo executable name, defaulting to `cargo` when `CARGO` is unset.
@@ -280,7 +313,8 @@ fn verus_command(spec: &CommandSpec<'_>) -> Result<Command, ExecutionError> {
         .env("RTI_VERUS_CARGO_PROXY", spec.item.target_kind.as_str())
         .env("RTI_VERUS_TARGET_NAME", spec.item.target_name.as_inner())
         .env("CARGO_TERM_COLOR", "never")
-        .env("RTI_VERUS_WIDTH", "90");
+        .env("RTI_VERUS_WIDTH", "90")
+        .envs(spec.z3_path.map(|path| ("VERUS_Z3_PATH", path.as_os_str())));
     if spec.mutant {
         command.env("RTI_VERUS_CAP_LINTS", "1");
     } else {
@@ -344,6 +378,11 @@ pub(super) fn target(
     let marker = tempfile::Builder::new()
         .prefix("verify-")
         .tempdir_in(&campaign.output)?;
+    let z3_path = resolve_sibling_z3(
+        verifier,
+        env::var_os("VERUS_Z3_PATH").as_deref(),
+        env::var_os("PATH").as_deref(),
+    );
     let spec = CommandSpec {
         campaign,
         cargo: &cargo,
@@ -352,6 +391,7 @@ pub(super) fn target(
         marker: marker.path(),
         mutant,
         verifier,
+        z3_path: z3_path.as_deref(),
     };
     let mut command = verus_command(&spec)?;
     let result = command.output()?;
@@ -411,8 +451,9 @@ mod test_support {
     )]
     //! Real process exit codes and verifier output, with injected tools and no workspace writes.
     use super::{
-        Campaign, Challenge, ExitCode, OsStr, OsString, Path, ProxyContext, TargetOutcome,
-        cargo_program, forward, package_id, target,
+        Campaign, Challenge, CommandSpec, ExitCode, OsStr, OsString, Path, ProxyContext,
+        TargetOutcome, cargo_program, forward, package_id, resolve_sibling_z3, target,
+        verus_command,
     };
     use crate::execution::Candidate;
     use crate::test_support::write_test_executable;
@@ -828,7 +869,7 @@ verification results:: 0 verified, 1 errors",
         let campaign = proof_campaign(dir.path());
         let item = proof_challenge();
         let verifier = dir.path().join("cargo-verus");
-        let baseline = super::verus_command(&super::CommandSpec {
+        let baseline = verus_command(&CommandSpec {
             campaign: &campaign,
             cargo: OsStr::new("cargo"),
             item: &item,
@@ -836,6 +877,7 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: false,
             verifier: &verifier,
+            z3_path: None,
         })
         .expect("baseline command");
         let baseline_args: Vec<&OsStr> = baseline.get_args().collect();
@@ -843,7 +885,7 @@ verification results:: 0 verified, 1 errors",
             baseline_args.get(..2),
             Some([OsStr::new("verus"), OsStr::new("verify")].as_slice())
         );
-        let mutant = super::verus_command(&super::CommandSpec {
+        let mutant = verus_command(&CommandSpec {
             campaign: &campaign,
             cargo: OsStr::new("cargo"),
             item: &item,
@@ -851,12 +893,116 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: true,
             verifier: &verifier,
+            z3_path: None,
         })
         .expect("mutant command");
         let mutant_args: Vec<&OsStr> = mutant.get_args().collect();
         assert_eq!(
             mutant_args.get(..2),
             Some([OsStr::new("verus"), OsStr::new("focus")].as_slice())
+        );
+    }
+
+    /// Verify executable sibling Z3 resolution across direct paths, symlinks, `PATH`, and overrides.
+    pub(super) fn sibling_z3(tool_name: &str) {
+        use std::env;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("z3 fixture directory");
+        let campaign = proof_campaign(dir.path());
+        let item = proof_challenge();
+        let real_dir = dir.path().join("real-verus");
+        let link_dir = dir.path().join("bin");
+        let no_z3_dir = dir.path().join("no-z3");
+        fs::create_dir_all(&real_dir).expect("real verus dir");
+        fs::create_dir_all(&link_dir).expect("link dir");
+        fs::create_dir_all(&no_z3_dir).expect("no-z3 dir");
+
+        let real_tool = real_dir.join(tool_name);
+        let z3 = real_dir.join("z3");
+        executable(&real_tool, "exit 0");
+        fs::write(&z3, "#!/bin/sh\nexit 0\n").expect("write non-executable z3");
+        fs::set_permissions(&z3, fs::Permissions::from_mode(0o644)).expect("clear exec bit");
+
+        // Non-executable z3 must not be selected.
+        assert_eq!(resolve_sibling_z3(&real_tool, None, None), None);
+
+        // Make z3 executable; direct path and empty VERUS_Z3_PATH both resolve it.
+        executable(&z3, "exit 0");
+        let canonical_z3 = fs::canonicalize(&z3).expect("canonical z3");
+        assert_eq!(
+            resolve_sibling_z3(&real_tool, None, None),
+            Some(canonical_z3.clone())
+        );
+        assert_eq!(
+            resolve_sibling_z3(&real_tool, Some(OsStr::new("")), None),
+            Some(canonical_z3.clone())
+        );
+        // Non-empty VERUS_Z3_PATH is preserved (returns None).
+        assert_eq!(
+            resolve_sibling_z3(&real_tool, Some(OsStr::new("/explicit/z3")), None),
+            None
+        );
+
+        // Symlinked cargo-verus resolves through canonicalize to the real sibling z3.
+        let link_tool = link_dir.join(tool_name);
+        symlink(&real_tool, &link_tool).expect("symlink verifier");
+        assert_eq!(
+            resolve_sibling_z3(&link_tool, None, None),
+            Some(canonical_z3.clone())
+        );
+
+        // PATH lookup skips directories without an executable tool and follows symlinks.
+        let missing_dir = dir.path().join("missing");
+        let non_exec_dir = dir.path().join("non-exec");
+        fs::create_dir_all(&non_exec_dir).expect("non-exec dir");
+        let non_exec_tool = non_exec_dir.join(tool_name);
+        fs::write(&non_exec_tool, "#!/bin/sh\n").expect("write non-exec tool");
+        fs::set_permissions(&non_exec_tool, fs::Permissions::from_mode(0o644))
+            .expect("clear tool exec bit");
+        let search =
+            env::join_paths([&missing_dir, &non_exec_dir, &link_dir]).expect("join search path");
+        assert_eq!(
+            resolve_sibling_z3(Path::new(tool_name), None, Some(search.as_os_str())),
+            Some(canonical_z3.clone())
+        );
+        assert_eq!(resolve_sibling_z3(Path::new(tool_name), None, None), None);
+
+        // Directory without sibling z3 returns None.
+        let lone_tool = no_z3_dir.join(tool_name);
+        executable(&lone_tool, "exit 0");
+        assert_eq!(resolve_sibling_z3(&lone_tool, None, None), None);
+
+        // verus_command pins VERUS_Z3_PATH when z3_path is Some and omits it when None.
+        let with_z3 = verus_command(&CommandSpec {
+            campaign: &campaign,
+            cargo: OsStr::new("cargo"),
+            item: &item,
+            json_diagnostics: false,
+            marker: dir.path(),
+            mutant: false,
+            verifier: &real_tool,
+            z3_path: Some(&canonical_z3),
+        })
+        .expect("build command with sibling z3");
+        assert!(with_z3.get_envs().any(|(key, val)| {
+            key == OsStr::new("VERUS_Z3_PATH") && val == Some(canonical_z3.as_os_str())
+        }));
+        let without_z3 = verus_command(&CommandSpec {
+            campaign: &campaign,
+            cargo: OsStr::new("cargo"),
+            item: &item,
+            json_diagnostics: false,
+            marker: dir.path(),
+            mutant: false,
+            verifier: &lone_tool,
+            z3_path: None,
+        })
+        .expect("build command without sibling z3");
+        assert!(
+            !without_z3
+                .get_envs()
+                .any(|(key, _)| key == OsStr::new("VERUS_Z3_PATH"))
         );
     }
 
@@ -983,6 +1129,11 @@ mod tests {
         fn selects_verify_for_baseline_and_focus_for_mutants() {
             super::super::test_support::baseline_and_mutant_subcommands();
         }
+
+        #[test]
+        fn resolves_executable_sibling_z3() {
+            super::super::test_support::sibling_z3("cargo-verus");
+        }
     }
 }
 
@@ -1006,6 +1157,7 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::super::test_support::cases(4))]
             #[test] fn checks_reported_count(count in 1u16..=u16::MAX){super::super::test_support::proof(count);}
+            #[test] fn resolves_generated_sibling_z3(name in "verus_[a-z0-9_-]{1,8}"){super::super::test_support::sibling_z3(&name);}
         }
     }
 }
