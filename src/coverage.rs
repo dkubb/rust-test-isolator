@@ -3893,14 +3893,21 @@ struct AggregateTestPlan<'item> {
 }
 
 /// Cache key identifying one resolved public owner's unit and property suite pair.
-type OwnerResolutionKey<'item> = (
-    BinaryKey<'item>,
-    Option<BinaryKey<'item>>,
-    Option<BinaryKey<'item>>,
-    &'item str,
-    &'item str,
-    &'item str,
-);
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OwnerResolutionKey<'item> {
+    /// Production Cargo target binary key.
+    prod_key: BinaryKey<'item>,
+    /// Optional external unit integration test binary key.
+    ext_unit: Option<BinaryKey<'item>>,
+    /// Optional external property integration test binary key.
+    ext_prop: Option<BinaryKey<'item>>,
+    /// Canonical unit test prefix.
+    unit_prefix: &'item str,
+    /// Canonical property test prefix.
+    property_prefix: &'item str,
+    /// Optional external shorthand prefix.
+    external_shorthand: &'item str,
+}
 
 /// Merge any per-target shorthand and canonical-prefix collisions among selected public `items`.
 fn item_external_collisions(
@@ -4039,14 +4046,14 @@ fn plan_aggregate_tests<'item>(
             .enumerate()
         {
             let ext_shorthand = item.external_prefixes.get(idx).map_or("", String::as_str);
-            let cache_key = (
+            let cache_key = OwnerResolutionKey {
                 prod_key,
                 ext_unit,
                 ext_prop,
-                unit_prefix.as_str(),
-                prop_prefix.as_str(),
-                ext_shorthand,
-            );
+                unit_prefix: unit_prefix.as_str(),
+                property_prefix: prop_prefix.as_str(),
+                external_shorthand: ext_shorthand,
+            };
             let (has_unit, has_prop) = if let Some(&cached) = resolved_owners.get(&cache_key) {
                 cached
             } else {
