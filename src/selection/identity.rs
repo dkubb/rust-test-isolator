@@ -38,6 +38,55 @@ impl Predicate<str> for ValidFunctionIdentity {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FunctionIdentity(String);
 
+/// Completeness of one Cargo target's unselected source-file inventory.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum InventoryCompleteness {
+    /// Every unselected source file in this target indexed cleanly.
+    #[default]
+    Complete,
+    /// Target inventory was unavailable as a whole, disabling all external shorthands.
+    IncompleteAll,
+    /// At least one unselected module failed to index, disabling all shorthands and blocking
+    /// canonical uniqueness proofs inside those modules.
+    IncompleteModules {
+        /// First failed lexical module path.
+        first: Vec<String>,
+        /// Any additional failed lexical module paths.
+        rest: Vec<Vec<String>>,
+    },
+}
+
+impl InventoryCompleteness {
+    /// Iterate over every failed lexical module path recorded for this target.
+    #[inline]
+    pub fn failed_modules(&self) -> impl Iterator<Item = &[String]> {
+        let (first, rest) = match self {
+            Self::Complete | Self::IncompleteAll => (None, &[][..]),
+            Self::IncompleteModules { first, rest } => (Some(first.as_slice()), rest.as_slice()),
+        };
+        first.into_iter().chain(rest.iter().map(Vec::as_slice))
+    }
+
+    /// Build a constructive completeness record from a list of failed lexical module paths.
+    #[inline]
+    #[must_use]
+    pub fn from_modules(modules: Vec<Vec<String>>) -> Self {
+        let mut iter = modules.into_iter();
+        iter.next()
+            .map_or(Self::Complete, |first| Self::IncompleteModules {
+                first,
+                rest: iter.collect(),
+            })
+    }
+
+    /// Whether external shorthands must be disabled for this target.
+    #[inline]
+    #[must_use]
+    pub const fn is_incomplete(&self) -> bool {
+        !matches!(*self, Self::Complete)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod valid_function_identity {
@@ -119,6 +168,62 @@ mod tests {
             }
         }
     }
+
+    mod inventory_completeness {
+        mod failed_modules {
+            use super::super::super::InventoryCompleteness;
+
+            #[test]
+            fn yields_empty_for_complete_and_all_and_every_recorded_module_otherwise() {
+                assert_eq!(InventoryCompleteness::Complete.failed_modules().count(), 0);
+                assert_eq!(
+                    InventoryCompleteness::IncompleteAll
+                        .failed_modules()
+                        .count(),
+                    0
+                );
+                let modules =
+                    InventoryCompleteness::from_modules(vec![vec![], vec![String::from("ops")]]);
+                assert_eq!(
+                    modules.failed_modules().collect::<Vec<_>>(),
+                    vec![&[][..], &[String::from("ops")][..]]
+                );
+            }
+        }
+
+        mod from_modules {
+            use super::super::super::InventoryCompleteness;
+
+            #[test]
+            fn maps_empty_to_complete_and_non_empty_to_incomplete_modules() {
+                assert_eq!(
+                    InventoryCompleteness::from_modules(Vec::new()),
+                    InventoryCompleteness::Complete
+                );
+                assert_eq!(
+                    InventoryCompleteness::from_modules(vec![
+                        vec![String::from("a")],
+                        vec![String::from("b")],
+                    ]),
+                    InventoryCompleteness::IncompleteModules {
+                        first: vec![String::from("a")],
+                        rest: vec![vec![String::from("b")]],
+                    }
+                );
+            }
+        }
+
+        mod is_incomplete {
+            use super::super::super::InventoryCompleteness;
+
+            #[test]
+            fn returns_false_only_for_complete() {
+                assert!(!InventoryCompleteness::Complete.is_incomplete());
+                assert!(InventoryCompleteness::IncompleteAll.is_incomplete());
+                assert!(InventoryCompleteness::from_modules(vec![vec![]]).is_incomplete());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +289,68 @@ mod proptests {
                             prop_assert!(from_value::<FunctionIdentity>(json!("")).is_err());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod inventory_completeness {
+        mod failed_modules {
+            use super::super::super::InventoryCompleteness;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn yields_exact_sequence_recorded_by_from_modules(
+                    modules in vec(vec("[a-z]{1,6}", 0..3), 0..4),
+                ) {
+                    let state = InventoryCompleteness::from_modules(modules.clone());
+                    let observed: Vec<Vec<String>> = state
+                        .failed_modules()
+                        .map(<[String]>::to_vec)
+                        .collect();
+                    prop_assert_eq!(observed, modules);
+                }
+            }
+        }
+
+        mod from_modules {
+            use super::super::super::InventoryCompleteness;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn builds_incomplete_modules_for_every_non_empty_list(
+                    first in vec("[a-z]{1,6}", 0..3),
+                    rest in vec(vec("[a-z]{1,6}", 0..3), 0..3),
+                ) {
+                    let mut all = vec![first.clone()];
+                    all.extend(rest.iter().cloned());
+                    prop_assert_eq!(
+                        InventoryCompleteness::from_modules(all),
+                        InventoryCompleteness::IncompleteModules { first, rest }
+                    );
+                }
+            }
+        }
+
+        mod is_incomplete {
+            use super::super::super::InventoryCompleteness;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn agrees_with_non_empty_module_failures(
+                    modules in vec(vec("[a-z]{1,6}", 0..3), 0..4),
+                ) {
+                    let state = InventoryCompleteness::from_modules(modules.clone());
+                    prop_assert_eq!(state.is_incomplete(), !modules.is_empty());
                 }
             }
         }
