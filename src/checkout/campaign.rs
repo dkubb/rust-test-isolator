@@ -1917,6 +1917,7 @@ mod tests {
             super::super::test_support::signals("file with spaces");
         }
     }
+
     /// Evidence for `interruption`.
     mod interruption {
         /// Exercise the fixed boundary values.
@@ -1925,6 +1926,7 @@ mod tests {
             super::super::test_support::signals("file with spaces");
         }
     }
+
     /// Evidence for `lifecycle_callback`.
     mod lifecycle_callback {
         /// Exercise the fixed boundary values.
@@ -1933,6 +1935,7 @@ mod tests {
             super::super::test_support::callback("file with spaces");
         }
     }
+
     /// Evidence for `run`.
     mod run {
         /// Exercise the fixed boundary values.
@@ -1979,6 +1982,7 @@ mod proptests {
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::signals(&name); }
         }
     }
+
     /// Evidence for `interruption`.
     mod interruption {
         use crate::checkout::test_support::cases;
@@ -1987,6 +1991,7 @@ mod proptests {
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::signals(&name); }
         }
     }
+
     /// Evidence for `lifecycle_callback`.
     mod lifecycle_callback {
         use crate::checkout::test_support::cases;
@@ -1995,6 +2000,7 @@ mod proptests {
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::callback(&name); }
         }
     }
+
     /// Evidence for `run`.
     mod run {
         use crate::checkout::test_support::cases;

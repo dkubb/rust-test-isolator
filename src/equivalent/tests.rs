@@ -81,6 +81,7 @@ mod baseline {
         Ok(())
     }
 }
+
 mod check {
     use super::super::EquivalentError;
     use super::super::test_support::{TestResult, Trial, ensure};

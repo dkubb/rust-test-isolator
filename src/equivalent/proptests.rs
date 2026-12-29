@@ -110,6 +110,7 @@ mod baseline {
         Ok(())
     }
 }
+
 mod check {
     use super::super::test_support::{TestResult, Trial, ensure};
     use core::ops::RangeInclusive;

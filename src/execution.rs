@@ -466,6 +466,7 @@ mod tests {
             super::super::test_support::error_boundary_cases();
         }
     }
+
     mod oracle {
         //! Reconcile the live source and the active worker before assigning evidence.
         #[test]
@@ -473,6 +474,7 @@ mod tests {
             super::super::test_support::callback("edge");
         }
     }
+
     mod execution_error {
         //! Verify contextual source formatting without duplicating underlying messages.
         #[test]
@@ -551,6 +553,7 @@ mod tests {
         }
     }
 }
+
 #[cfg(test)]
 mod proptests {
     //! Stable properties of dynamically generated mutation identities.
@@ -562,6 +565,7 @@ mod proptests {
             #[test] fn validates_reports(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::results(&name);}
         }
     }
+
     mod oracle {
         //! Matching an ordinary mutation requires all the same facts across identifiers.
         proptest::proptest! {

@@ -1355,6 +1355,7 @@ mod tests {
             super::super::test_support::roots("item [one]");
         }
     }
+
     /// Exercise capture through its Git and filesystem boundary.
     mod capture {
         /// Fixed witness for capture.
@@ -1363,6 +1364,7 @@ mod tests {
             super::super::test_support::snapshot("item [one]", b"\0raw\r\n");
         }
     }
+
     /// Exercise blob through its Git and filesystem boundary.
     mod blob {
         /// Fixed witness for blob.
@@ -1371,6 +1373,7 @@ mod tests {
             super::super::test_support::lookup("item [one]", b"\0raw\r\n");
         }
     }
+
     mod identified_blob {
         #[test]
         fn retains_captured_identity_and_bytes() {
@@ -1378,6 +1381,7 @@ mod tests {
             captured_blob("model", b"captured\0bytes");
         }
     }
+
     /// Exercise `same_input` through its Git and filesystem boundary.
     mod same_input {
         /// Fixed witness for `same_input`.
@@ -1386,6 +1390,7 @@ mod tests {
             super::super::test_support::identical("item [one]", b"\0raw\r\n");
         }
     }
+
     /// Exercise compare through its Git and filesystem boundary.
     mod compare {
         /// Fixed witness for compare.
@@ -1394,6 +1399,7 @@ mod tests {
             super::super::test_support::comparisons("item [one]", b"\0raw\r\n");
         }
     }
+
     /// Exercise `validate_outputs` through its Git and filesystem boundary.
     mod validate_outputs {
         /// Fixed witness for `validate_outputs`.
@@ -1416,6 +1422,7 @@ mod proptests {
             }
         }
     }
+
     /// Exercise capture through its Git and filesystem boundary.
     mod capture {
         use crate::checkout::test_support::cases;
@@ -1427,6 +1434,7 @@ mod proptests {
             }
         }
     }
+
     /// Exercise blob through its Git and filesystem boundary.
     mod blob {
         use crate::checkout::test_support::cases;
@@ -1438,6 +1446,7 @@ mod proptests {
             }
         }
     }
+
     mod identified_blob {
         use crate::checkout::test_support::{captured_blob, cases};
         use proptest::{collection::vec, num::u8::ANY};
@@ -1449,6 +1458,7 @@ mod proptests {
             }
         }
     }
+
     /// Exercise `same_input` through its Git and filesystem boundary.
     mod same_input {
         use crate::checkout::test_support::cases;
@@ -1460,6 +1470,7 @@ mod proptests {
             }
         }
     }
+
     /// Exercise compare through its Git and filesystem boundary.
     mod compare {
         use crate::checkout::test_support::cases;
@@ -1471,6 +1482,7 @@ mod proptests {
             }
         }
     }
+
     /// Exercise `validate_outputs` through its Git and filesystem boundary.
     mod validate_outputs {
         use crate::checkout::test_support::cases;

@@ -230,6 +230,7 @@ mod tests {
             super::super::test_support::current_source("main");
         }
     }
+
     mod parse {
         #[test]
         fn loads_each_declared_test_file_in_the_owning_module() {
@@ -249,6 +250,7 @@ mod proptests {
             }
         }
     }
+
     mod parse {
         use crate::selection::test_support::cases;
         proptest::proptest! {

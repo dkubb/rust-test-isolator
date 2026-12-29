@@ -405,6 +405,7 @@ mod tests {
                     super::super::super::super::test_support::real_checkout("root");
                 }
             }
+
             mod source_tree {
                 //! Captured working bytes agree with Git.
                 #[test]
@@ -412,6 +413,7 @@ mod tests {
                     super::super::super::super::test_support::real_checkout("tree");
                 }
             }
+
             mod invoke_mutator {
                 //! Preserve the actual supervised output.
                 #[test]
@@ -421,6 +423,7 @@ mod tests {
             }
         }
     }
+
     mod preflight_runner {
         #![expect(
             clippy::expect_used,
@@ -476,6 +479,7 @@ mod tests {
             ));
         }
     }
+
     mod discovery_error {
         use super::super::DiscoveryError;
         use crate::format_error_chain;
@@ -531,24 +535,28 @@ mod tests {
             );
         }
     }
+
     mod runner {
         #[test]
         fn preserves_program_and_checkout_arguments() {
             super::super::test_support::program("worker");
         }
     }
+
     mod write_config {
         #[test]
         fn preserves_project_settings_and_installs_callbacks() {
             super::super::test_support::configuration("subject");
         }
     }
+
     mod diagnostic {
         #[test]
         fn reports_status_and_both_child_streams() {
             super::super::test_support::streams("out", "err", 2);
         }
     }
+
     mod inventory {
         //! Refuse failed or ambiguous discovery.
         #[test]
@@ -608,6 +616,7 @@ mod tests {
         }
     }
 }
+
 #[cfg(test)]
 mod proptests {
     //! Stable properties of dynamically generated mutation identities.
@@ -622,6 +631,7 @@ mod proptests {
                     #[test] fn identifies_checkout(name in "[a-z]{1,6}") {super::super::super::super::test_support::real_checkout(&name);}
                 }
             }
+
             mod source_tree {
                 //! Match the content-sensitive Git tree independently.
                 proptest::proptest! {
@@ -629,6 +639,7 @@ mod proptests {
                     #[test] fn tree_identity(name in "[a-z]{1,6}") {super::super::super::super::test_support::real_checkout(&name);}
                 }
             }
+
             mod invoke_mutator {
                 //! Preserve generated subprocess output literally.
                 proptest::proptest! {
@@ -638,6 +649,7 @@ mod proptests {
             }
         }
     }
+
     mod preflight_runner {
         #![expect(
             clippy::expect_used,
@@ -675,24 +687,28 @@ mod proptests {
             }
         }
     }
+
     mod runner {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(4))]
             #[test] fn preserves_caller_relative_program(name in "[a-z]{1,12}"){super::super::test_support::program(&name);}
         }
     }
+
     mod write_config {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(4))]
             #[test] fn preserves_package_and_callback_arguments(name in "[a-z]{1,12}"){super::super::test_support::configuration(&name);}
         }
     }
+
     mod diagnostic {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(4))]
             #[test] fn separates_arbitrary_child_responses(out in "[a-z]{0,12}",err in "[a-z]{0,12}",code in (u8::MIN..=u8::MAX)){super::super::test_support::streams(&out,&err,i32::from(code));}
         }
     }
+
     mod inventory {
         //! Scoped identities survive discovery exactly.
         proptest::proptest! {

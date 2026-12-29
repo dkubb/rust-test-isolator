@@ -13,6 +13,7 @@ mod call_sites {
         }
     }
 }
+
 mod index {
     mod from_source {
         #[test]
@@ -20,6 +21,7 @@ mod index {
             super::super::super::test_support::source_graph("item_fixture");
         }
     }
+
     mod parse {
         #[test]
         fn preserves_declarations_and_indexes_executable_syntax() {

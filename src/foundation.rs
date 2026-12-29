@@ -4585,6 +4585,7 @@ mod tests {
             super::super::test_support::macro_origin("Example");
         }
     }
+
     mod is_verus_wrapper {
         #[test]
         fn rejects_foreign_macros() {
@@ -4691,6 +4692,7 @@ mod tests {
                     );
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_expr {
                 #[test]
@@ -4709,6 +4711,7 @@ mod tests {
                     );
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_attribute {
                 #[test]
@@ -4751,6 +4754,7 @@ mod tests {
                     }
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_type_array {
                 #[test]
@@ -4771,6 +4775,7 @@ mod tests {
             }
         }
     }
+
     /// Recognized project inputs.
     mod classify {
         #[test]
@@ -4918,6 +4923,7 @@ mod proptests {
     mod bind_verus_wrappers {
         proptest::proptest! { #![proptest_config(super::super::test_support::property_config(4))] #[test] fn binds_generated_imports(name in "Type[A-Z]{1,6}") {super::super::test_support::macro_origin(&name);} }
     }
+
     mod is_verus_wrapper {
         proptest::proptest! { #![proptest_config(super::super::test_support::property_config(4))] #[test] fn matches_resolved_origins(name in "Item[A-Z]{1,6}") {super::super::test_support::macro_origin(&name);} }
     }
@@ -5020,6 +5026,7 @@ mod proptests {
                     }
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_expr {
                 proptest::proptest! {
@@ -5031,6 +5038,7 @@ mod proptests {
                     }
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_attribute {
                 proptest::proptest! {
@@ -5042,6 +5050,7 @@ mod proptests {
                     }
                 }
             }
+
             /// Rejection is observable through the owner classifier.
             mod visit_type_array {
                 proptest::proptest! {
@@ -5055,6 +5064,7 @@ mod proptests {
             }
         }
     }
+
     /// Registered paths are independent of nearby file names.
     mod classify {
         proptest::proptest! {

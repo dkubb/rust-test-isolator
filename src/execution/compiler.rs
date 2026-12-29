@@ -427,6 +427,7 @@ mod tests {
             super::super::test_support::rejection_lines("mismatched types");
         }
     }
+
     mod type_rejection {
         //! Adjacent and overlapping intervals.
         #[test]
@@ -455,6 +456,7 @@ mod proptests {
             }
         }
     }
+
     mod type_rejection {
         //! Position independence for each diagnostic class.
         proptest::proptest! {

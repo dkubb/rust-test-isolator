@@ -63,6 +63,7 @@ mod capture {
         }
     }
 }
+
 mod expand_verus {
     proptest::proptest! {
         #![proptest_config(super::super::test_support::cases())]
@@ -72,6 +73,7 @@ mod expand_verus {
         }
     }
 }
+
 mod qualify {
     proptest::proptest! {
         #![proptest_config(super::super::test_support::cases())]
