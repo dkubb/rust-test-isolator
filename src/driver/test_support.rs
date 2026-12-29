@@ -5,7 +5,9 @@
     reason = "borrow exactly one owner, challenge or observation from a slice"
 )]
 
-use super::{Candidate, Challenge, Checkout, DriverError, Journal, Observation, Verification, run};
+use super::{
+    Candidate, Challenge, Checkout, DriverError, Journal, Observation, Request, Verification, run,
+};
 use crate::discovery::DiscoveryError;
 use crate::execution::ExecutionError;
 use crate::foundation::FoundationError;
@@ -53,6 +55,11 @@ macro_rules! ensure {
             return Err(format!($($arg)+).into());
         }
     };
+}
+
+/// Build a single-function [`Request`] from one file and qualified identity.
+const fn single_fn<'request>(file: &'request str, identity: &'request str) -> Request<'request> {
+    Request::Function { file, identity }
 }
 
 /// Run a setup command and surface its diagnostic in the test failure.
@@ -234,7 +241,7 @@ fn evaluate(
     reason = "read named fields from the JSON report fixture"
 )]
 pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
-    use super::{Request, verify};
+    use super::verify;
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
     fs::create_dir_all(root.join("src"))?;
@@ -266,14 +273,7 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
         },
     };
     let requested_path = "./src//lib.rs";
-    let report = verify(
-        Request::Function {
-            file: requested_path,
-            identity: name,
-        },
-        Ok(root.clone()),
-        &tools,
-    );
+    let report = verify(single_fn(requested_path, name), Ok(root.clone()), &tools);
     check_suite_outcome(&report, name, closed)?;
     ensure!(
         report["scope_request"] == json!({"file":requested_path,"function":name,"kind":"function"})
@@ -285,27 +285,13 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
         .context("missing journal root")?;
     ensure!(Journal::replay(journal)? == Some(report));
     for directory in [".", "./", "src/lib.rs/", "src/lib.rs/."] {
-        let invalid = verify(
-            Request::Function {
-                file: directory,
-                identity: name,
-            },
-            Ok(root.clone()),
-            &tools,
-        );
+        let invalid = verify(single_fn(directory, name), Ok(root.clone()), &tools);
         ensure!(invalid["status"] == "incomplete" && invalid["mutants"] == json!([]));
         ensure!(
             invalid["error"] == format!("expected a workspace-relative source file: {directory}")
         );
     }
-    let missing = verify(
-        Request::Function {
-            file,
-            identity: "nowhere",
-        },
-        Ok(root.clone()),
-        &tools,
-    );
+    let missing = verify(single_fn(file, "nowhere"), Ok(root.clone()), &tools);
     ensure!(
         missing["status"] == "incomplete"
             && missing["mutants"] == json!([])
@@ -314,10 +300,7 @@ pub(super) fn named_request(name: &str, closed: bool) -> TestResult {
                 .is_some_and(|reason| reason.contains("no production function nowhere"))
     );
     let failed = verify(
-        Request::Function {
-            file,
-            identity: name,
-        },
+        single_fn(file, name),
         Err(String::from("missing checkout")),
         &tools,
     );
@@ -1701,7 +1684,7 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
     reason = "read named fields from the JSON report fixture"
 )]
 pub(super) fn zero_mutant_function() -> TestResult {
-    use super::{Request, verify};
+    use super::verify;
 
     let tools = Verification {
         inventory: |_| Ok(Vec::new()),
@@ -1726,14 +1709,7 @@ pub(super) fn zero_mutant_function() -> TestResult {
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let report = verify(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "noop",
-        },
-        Ok(root),
-        &tools,
-    );
+    let report = verify(single_fn("src/lib.rs", "noop"), Ok(root), &tools);
     ensure!(
         report["status"] == "passed"
             && report["mutants"] == json!([])
@@ -1835,10 +1811,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 1. Passing unit + property suites (including CARGO_MANIFEST_DIR).
     let passed = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "ok",
-        },
+        single_fn("src/lib.rs", "ok"),
         fast,
         Ok(root.clone()),
         &tools,
@@ -1854,10 +1827,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 2. Failing test reports `failed` and replays cleanly.
     let failed = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "broken",
-        },
+        single_fn("src/lib.rs", "broken"),
         fast,
         Ok(root.clone()),
         &tools,
@@ -1874,10 +1844,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 3. Missing suite under `--fail-fast` skips execution and reports 0 executed tests.
     let missing = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "missing_prop",
-        },
+        single_fn("src/lib.rs", "missing_prop"),
         Options {
             fail_fast: true,
             ..fast
@@ -1899,10 +1866,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 4. Multiline `#[ignore = "..."]` property test fails strict libtest verification and is not counted.
     let ignored = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "ignored_prop",
-        },
+        single_fn("src/lib.rs", "ignored_prop"),
         fast,
         Ok(root.clone()),
         &tools,
@@ -1930,10 +1894,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
     // 6. A test mutating a tracked source file supersedes the run and drops `tests` evidence.
     let superseded = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "mutates_source",
-        },
+        single_fn("src/lib.rs", "mutates_source"),
         fast,
         Ok(root),
         &tools,
@@ -1977,7 +1938,7 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
     reason = "fixture verifies OUT_DIR, mtime-preserving edits, build.rs inputs, and rerun-if-changed against one crate"
 )]
 fn check_out_dir_and_freshness(tools: &Verification, fast: super::Options) -> TestResult {
-    use super::{Options, Request, verify_with_options};
+    use super::{Options, verify_with_options};
     use crate::artifacts;
     use std::env;
     use std::os::unix::fs::symlink;
@@ -2024,10 +1985,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     commit(&root, "initial")?;
 
     let fast_pass = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2035,10 +1993,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     ensure!(fast_pass["status"] == "passed", "{fast_pass}");
 
     let cov_pass = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         Options {
             coverage: true,
             fail_fast: false,
@@ -2072,10 +2027,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     }
     ensure!(tampered, "expected generated OUT_DIR/gen.rs in target/");
     let after_tamper = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2090,10 +2042,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     fs::write(&lib_path, lib_ok.replace("x > 0", "x < 0"))?;
     command(&root, "touch", &["-r", "target/.mtime-ref", "src/lib.rs"])?;
     let stale_rebuilt = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2112,10 +2061,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          }\n",
     )?;
     let untracked_build = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2140,10 +2086,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          }\n",
     )?;
     let untracked_rerun = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2170,10 +2113,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
          }\n",
     )?;
     let untracked_dir_rerun = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2196,10 +2136,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     commit(&root, "track data keep")?;
     symlink("keep.txt", root.join("data/active.txt"))?;
     let ignored_symlink = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2233,10 +2170,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", "shared", "schemas", "build.rs"])?;
     commit(&root, "track symlinked schema dir and dangling link")?;
     let tracked_dir_symlink = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2256,10 +2190,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     commit(&root, "ignore directory symlink alias")?;
     symlink("../shared", root.join("schemas/z_alias"))?;
     let ignored_dir_alias = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2278,10 +2209,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", "schemas/self_loop"])?;
     commit(&root, "track self-referencing symlink")?;
     let tracked_loop = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
+        single_fn("src/lib.rs", "check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2298,15 +2226,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     command(&root, "git", &["add", ".gitignore", "schemas/hop"])?;
     commit(&root, "track symlink into ignored hop")?;
     symlink("shared", root.join("current"))?;
-    let ignored_hop = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
-        fast,
-        Ok(root),
-        tools,
-    );
+    let ignored_hop = verify_with_options(single_fn("src/lib.rs", "check"), fast, Ok(root), tools);
     ensure!(
         ignored_hop["status"] == "incomplete"
             && ignored_hop["error"]
@@ -2323,7 +2243,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     reason = "fixture inspects named report fields"
 )]
 fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> TestResult {
-    use super::{Request, verify_with_options};
+    use super::verify_with_options;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -2353,15 +2273,7 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Test
     command(&root, "git", &["init", "-q"])?;
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
-    let dep_rejected = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "check",
-        },
-        fast,
-        Ok(root),
-        tools,
-    );
+    let dep_rejected = verify_with_options(single_fn("src/lib.rs", "check"), fast, Ok(root), tools);
     ensure!(
         dep_rejected["status"] == "incomplete"
             && dep_rejected["error"]
@@ -2380,7 +2292,7 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Test
     reason = "fixture verifies shorthand collisions, canonical-prefix reservation, mod tests, and impl Tests against one crate"
 )]
 fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> TestResult {
-    use super::{Request, verify_with_options};
+    use super::verify_with_options;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -2436,10 +2348,7 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> T
     commit(&root, "initial")?;
 
     let collision = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "Foo::f",
-        },
+        single_fn("src/lib.rs", "Foo::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2454,10 +2363,7 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> T
 
     // `tests::bar::f::` is `Bar::f`'s canonical unit prefix, so `tests::bar::f` must not claim it as shorthand.
     let reserved_canonical = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "tests::bar::f",
-        },
+        single_fn("src/lib.rs", "tests::bar::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2472,10 +2378,7 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> T
 
     // `impl api::Tests { pub fn f() }` keeps exact shorthand `api::tests::f::` without stripping `tests::`.
     let impl_tests = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "api::Tests::f",
-        },
+        single_fn("src/lib.rs", "api::Tests::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2489,10 +2392,7 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> T
     );
 
     let mod_tests = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "tests::math::f",
-        },
+        single_fn("src/lib.rs", "tests::math::f"),
         fast,
         Ok(root),
         tools,
@@ -2537,7 +2437,6 @@ pub(super) fn round3_regression_guards() -> TestResult {
 /// and distinct owners sharing a canonical prefix fail closed (Astra #2).
 #[expect(
     clippy::indexing_slicing,
-    clippy::too_many_lines,
     reason = "fixture verifies incomplete target shorthands, canonical/cross-suite ambiguity, child modules, and separate TargetKind keys"
 )]
 fn check_incomplete_target_and_canonical_ambiguity(
@@ -2573,10 +2472,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
 
     // Unindexable sibling `src/foo.rs` disables shorthands for target `inc_guard`, so `Foo::f` cannot steal `foo::f::ok`.
     let blocked = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "Foo::f",
-        },
+        single_fn("src/lib.rs", "Foo::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2595,10 +2491,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
         "pub struct Tests;\nimpl Tests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
     let ambiguous = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "Tests::f",
-        },
+        single_fn("src/lib.rs", "Tests::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2611,10 +2504,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
         "pub struct Proptests;\nimpl Proptests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
     let cross_suite = verify_with_options(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "Proptests::f",
-        },
+        single_fn("src/lib.rs", "Proptests::f"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2635,10 +2525,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
          #[cfg(test)] mod proptests { mod check { #[test] fn ok() { assert!(super::super::check(2)); } } }\n",
     )?;
     let child_module_pass = verify_with_options(
-        Request::Function {
-            file: "src/foo.rs",
-            identity: "foo::check",
-        },
+        single_fn("src/foo.rs", "foo::check"),
         fast,
         Ok(root.clone()),
         tools,
@@ -2677,7 +2564,7 @@ fn check_lib_bin_external_and_unselected_target(
     tools: &Verification,
     fast: super::Options,
 ) -> TestResult {
-    use super::{Options, Request, verify_with_options};
+    use super::{Options, verify_with_options};
     use crate::artifacts;
     use std::env;
     use std::path::PathBuf;
@@ -2720,10 +2607,7 @@ mod check {\n\
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let req = Request::Function {
-        file: "src/lib.rs",
-        identity: "check",
-    };
+    let req = single_fn("src/lib.rs", "check");
     let fast_cold = verify_with_options(req, fast, Ok(root.clone()), tools);
     ensure!(fast_cold["status"] == "passed", "{fast_cold}");
 
@@ -2792,7 +2676,7 @@ fn check_workspace_shorthands_and_mixed_cache(
     tools: &Verification,
     fast: super::Options,
 ) -> TestResult {
-    use super::{Request, verify_with_options};
+    use super::verify_with_options;
 
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -2852,20 +2736,14 @@ fn check_workspace_shorthands_and_mixed_cache(
 
     // Per-target isolation: `pkg_a::Foo::f` and `pkg_b::foo::f` both use `foo::f::` without colliding.
     let pkg_a_pass = verify_with_options(
-        Request::Function {
-            file: "pkg_a/src/lib.rs",
-            identity: "Foo::f",
-        },
+        single_fn("pkg_a/src/lib.rs", "Foo::f"),
         fast,
         Ok(root.clone()),
         tools,
     );
     ensure!(pkg_a_pass["status"] == "passed", "{pkg_a_pass}");
 
-    let pkg_b_req = Request::Function {
-        file: "pkg_b/src/lib.rs",
-        identity: "foo::f",
-    };
+    let pkg_b_req = single_fn("pkg_b/src/lib.rs", "foo::f");
     let pkg_b_warm = verify_with_options(pkg_b_req, fast, Ok(root.clone()), tools);
     ensure!(pkg_b_warm["status"] == "passed", "{pkg_b_warm}");
 
@@ -2889,7 +2767,7 @@ fn check_workspace_shorthands_and_mixed_cache(
     reason = "fixture inspects named report keys"
 )]
 pub(super) fn verify_runs_mutation_only() -> TestResult {
-    use super::{Options, Request, verify};
+    use super::{Options, verify};
 
     let defaults = Options::default();
     ensure!(defaults.coverage && defaults.mutate);
@@ -2916,14 +2794,7 @@ pub(super) fn verify_runs_mutation_only() -> TestResult {
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let report = verify(
-        Request::Function {
-            file: "src/lib.rs",
-            identity: "noop",
-        },
-        Ok(root),
-        &tools,
-    );
+    let report = verify(single_fn("src/lib.rs", "noop"), Ok(root), &tools);
     ensure!(
         report["status"] == "passed"
             && report.get("coverage").is_none()
