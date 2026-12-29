@@ -49,6 +49,7 @@ pub use identity::{
     TestNameError, TestPrefix, TestPrefixError, ValidFunctionIdentity, ValidPrefixPath,
     ValidTestPath,
 };
+pub use index::SuiteKey;
 use index::{Definition, Index};
 
 /// Failure selecting changed production functions or attributing test modules.
@@ -410,6 +411,8 @@ pub struct Selection {
     pub declarations_before: String,
     /// Additional changes independently requiring declaration qualification.
     pub declarations_changed: bool,
+    /// Deleted orphaned test modules admitted by this comparison.
+    pub deleted_orphaned_suites: BTreeSet<SuiteKey>,
     /// Added or changed functions, including owners of changed named tests.
     pub functions: Vec<Function>,
 }
@@ -996,6 +999,86 @@ fn captured_relative_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)
     Ok((canonical, normalized))
 }
 
+/// Select public owners of added, modified, or deleted test modules, returning genuinely deleted orphans.
+fn select_changed_suites(
+    old: &Index,
+    new: &Index,
+    selected: &mut BTreeSet<FunctionIdentity>,
+) -> Result<BTreeSet<SuiteKey>, SelectionError> {
+    let mut deleted_orphaned_suites = BTreeSet::new();
+    for key in old.suites.keys().chain(
+        new.suites
+            .keys()
+            .filter(|key| !old.suites.contains_key(*key)),
+    ) {
+        let after_suite = new.suites.get(key);
+        // Unchanged pre-existing suites (including untouched orphans) are
+        // intentionally skipped; new or modified retained orphans fail closed.
+        if old.suites.get(key) == after_suite {
+            continue;
+        }
+        // A pre-existing root test container emptied by deleting its child
+        // modules (e.g. `mod tests {}` or an empty `src/tests.rs`) with an
+        // unchanged header does not claim all public owners in the module;
+        // each deleted child suite is handled individually above or below.
+        if key.owner().is_empty()
+            && let Some(after_body) = after_suite
+            && !old.suites.contains_key(key)
+        {
+            let prefix = format!("{after_body} ");
+            if old.suites.iter().any(|(prior_key, prior_body)| {
+                prior_key.module() == key.module()
+                    && prior_key.class() == key.class()
+                    && prior_body.starts_with(&prefix)
+            }) {
+                continue;
+            }
+        }
+        let mut owners = new
+            .functions
+            .iter()
+            .filter(|(_, definition)| {
+                definition.public
+                    && definition.module.as_slice() == key.module()
+                    && definition.contract.starts_with(key.owner())
+            })
+            .peekable();
+        if owners.peek().is_none() {
+            // Skipping genuinely deleted suites with no matching public owner
+            // is sound: deleted public functions already returned
+            // `DeletedFunction`, and public functions narrowed to private are
+            // selected via their changed fingerprint. A container whose direct
+            // items were removed while child suites remain is NOT deleted.
+            let has_retained_descendant = new.suites.keys().any(|retained| {
+                retained.module() == key.module()
+                    && retained.class() == key.class()
+                    && retained.owner().starts_with(key.owner())
+            });
+            if after_suite.is_none() && !has_retained_descendant {
+                let _inserted = deleted_orphaned_suites.insert(key.clone());
+                continue;
+            }
+            let candidates: Vec<String> = new
+                .functions
+                .values()
+                .filter(|definition| {
+                    definition.public && definition.module.as_slice() == key.module()
+                })
+                .map(|definition| definition.contract.join("::"))
+                .collect();
+            if candidates.is_empty() {
+                return Err(SelectionError::TestModuleNoPublicOwner { label: key.label() });
+            }
+            return Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                candidates: candidates.join(", "),
+                label: key.label(),
+            });
+        }
+        selected.extend(owners.map(|(name, _)| name.clone()));
+    }
+    Ok(deleted_orphaned_suites)
+}
+
 /// Compare indexed revisions and project selected identities onto the working source.
 fn select(
     path: &Path,
@@ -1024,40 +1107,7 @@ fn select(
             selected.insert(name.clone());
         }
     }
-    for key in old.suites.keys().chain(
-        new.suites
-            .keys()
-            .filter(|key| !old.suites.contains_key(*key)),
-    ) {
-        if old.suites.get(key) == new.suites.get(key) {
-            continue;
-        }
-        let mut owners = new
-            .functions
-            .iter()
-            .filter(|(_, definition)| {
-                definition.public
-                    && definition.module == key.module
-                    && definition.contract.starts_with(&key.owner)
-            })
-            .peekable();
-        if owners.peek().is_none() {
-            let candidates: Vec<String> = new
-                .functions
-                .values()
-                .filter(|definition| definition.public && definition.module == key.module)
-                .map(|definition| definition.contract.join("::"))
-                .collect();
-            if candidates.is_empty() {
-                return Err(SelectionError::TestModuleNoPublicOwner { label: key.label() });
-            }
-            return Err(SelectionError::TestModuleNoMatchingPublicOwner {
-                candidates: candidates.join(", "),
-                label: key.label(),
-            });
-        }
-        selected.extend(owners.map(|(name, _)| name.clone()));
-    }
+    let deleted_orphaned_suites = select_changed_suites(&old, &new, &mut selected)?;
     for (name, module) in deleted_private {
         let module_has_selected = selected.iter().any(|identity| {
             new.functions
@@ -1097,6 +1147,7 @@ fn select(
         declarations_changed: old.declarations != new.declarations,
         declarations_before: old.declarations,
         declarations_after: new.declarations,
+        deleted_orphaned_suites,
     })
 }
 
@@ -1121,7 +1172,7 @@ fn resolve_with(
 ) -> Result<Function, SelectionError> {
     if !function.public
         && current.suites.keys().any(|key| {
-            (key.module.as_slice(), key.owner.as_slice())
+            (key.module(), key.owner())
                 == (function.module.as_slice(), function.contract.as_slice())
         })
     {
@@ -1482,6 +1533,522 @@ mod tests {
                 "deleting a private helper must widen only to public owners, got {result:?}"
             );
         }
+
+        #[test]
+        fn allows_deleting_orphaned_test_module_with_sibling_public_owner() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = concat!(
+                "pub fn alpha() -> u8 { 1 }\n",
+                "#[cfg(test)] mod proptests { mod alpha { #[test] fn prop() {} } }\n",
+                "#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } mod orphan { #[test] fn stale() {} } }\n",
+                "mod inner { pub fn beta() -> u8 { 2 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } } }\n",
+            );
+            let after = concat!(
+                "pub fn alpha() -> u8 { 1 }\n",
+                "#[cfg(test)] mod proptests { mod alpha { #[test] fn prop() {} } }\n",
+                "#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n",
+                "mod inner { pub fn beta() -> u8 { 2 } #[cfg(test)] mod tests { mod beta { #[test] fn ok() {} } } }\n",
+            );
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.len() == 1
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected.functions.is_empty()
+                ),
+                "deleting an orphaned test module with sibling public owners must succeed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn allows_deleting_orphaned_test_module_without_public_owners() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = "fn helper() -> u8 { 1 }\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.len() == 1
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected.functions.is_empty()
+                ),
+                "deleting an orphaned test module with no public owners must succeed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn allows_deleting_sole_orphan_leaving_empty_test_container_with_public_owner() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn root_fn() -> u8 { 1 }\n#[cfg(test)] mod tests { mod root_fn { #[test] fn ok() {} } }\nmod inner { pub fn alpha() -> u8 { 2 } #[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } } }\n";
+            let after = "pub fn root_fn() -> u8 { 1 }\n#[cfg(test)] mod tests { mod root_fn { #[test] fn ok() {} } }\nmod inner { pub fn alpha() -> u8 { 2 } #[cfg(test)] mod tests {} }\n";
+            let expected = super::super::SuiteKey::new(
+                vec!["inner".to_owned()],
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.len() == 1
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected.functions.is_empty()
+                ),
+                "deleting sole orphan leaving empty mod tests must not select public owners, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_public_owner_when_deleting_direct_root_test_container() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before =
+                "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn direct() {} }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if selected.all_functions_selected
+                            && selected.deleted_orphaned_suites.is_empty()
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "deleting a root test container with direct tests must select public owners, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn allows_deleting_sole_orphan_leaving_empty_test_container_without_public_owners() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.len() == 1
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected.functions.is_empty()
+                ),
+                "deleting sole orphan leaving empty mod tests without public owners must succeed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_public_owner_when_emptying_direct_tests_in_root_container() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before =
+                "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { #[test] fn direct() {} }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if selected.all_functions_selected
+                            && selected.deleted_orphaned_suites.is_empty()
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "emptying direct root tests must still select public owners, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_public_owner_when_adding_direct_item_to_emptied_test_container() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { const X: u8 = 1; }\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if selected.all_functions_selected
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "adding direct item to emptied test container must select public owners, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_public_owner_when_changing_header_of_emptied_test_container() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} } }\n";
+            let after =
+                "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] #[allow(dead_code)] mod tests {}\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if selected.all_functions_selected
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "changing header of emptied test container must select public owners, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_empty_root_container_with_different_suite_class_after_orphan_deletion() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod proptests { mod orphan { #[test] fn stale() {} } }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoPublicOwner { label }) if label == "tests"
+                ),
+                "switching empty root container class must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_emptying_retained_orphan_container_with_child_suite_and_sibling_owner() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { mod child { #[test] fn nested() {} } } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoMatchingPublicOwner { candidates, label })
+                        if candidates == "alpha" && label == "tests::orphan"
+                ),
+                "removing direct items from a retained orphan container with children must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_emptying_retained_orphan_container_with_child_suite_without_public_owners() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn stale() {} mod child { #[test] fn nested() {} } } }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { mod child { #[test] fn nested() {} } } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoPublicOwner { label })
+                        if label == "tests::orphan"
+                ),
+                "removing direct items from a retained orphan container without public owners must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_adding_new_empty_test_container_without_public_owners() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests {}\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoPublicOwner { label }) if label == "tests"
+                ),
+                "adding a brand-new empty test container without public owners must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_deleting_nested_orphan_leaving_empty_parent_orphan() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod parent { mod orphan { #[test] fn stale() {} } } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod parent {} }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoMatchingPublicOwner { candidates, label })
+                        if candidates == "alpha" && label == "tests::parent"
+                ),
+                "leaving an empty nested orphan module must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_public_owner_when_deleting_its_test_module() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.is_empty()
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "deleting a real test module must still select its public owner, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn selects_narrowed_private_function_when_deleting_its_test_module() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
+            let after = "fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["alpha".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "narrowing a public function to private while deleting its test module must still select it, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn relocates_orphaned_test_module_to_public_owner() {
+            use super::super::changed_functions;
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn ok() {} } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\npub fn beta() -> u8 { 2 }\n#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n";
+            let expected = super::super::SuiteKey::new(
+                Vec::new(),
+                "tests".to_owned(),
+                vec!["orphan".to_owned()],
+            );
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Ok(selected)
+                        if !selected.all_functions_selected
+                            && !selected.declarations_changed
+                            && selected.deleted_orphaned_suites.contains(&expected)
+                            && selected
+                                .functions
+                                .iter()
+                                .map(|item| item.identity.as_str())
+                                .eq(["alpha"])
+                ),
+                "relocating an orphaned test module to its public owner must select only that owner, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_adding_orphaned_test_module_with_sibling_public_owner() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn bad() {} } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                        candidates,
+                        label,
+                    }) if candidates == "alpha" && label == "tests::orphan"
+                ),
+                "adding an orphaned test module with sibling public owners must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_adding_orphaned_test_module_without_public_owners() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn bad() {} } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoPublicOwner { label })
+                        if label == "tests::orphan"
+                ),
+                "adding an orphaned test module without public owners must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_modifying_retained_orphaned_test_module_with_sibling_public_owner() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn a() {} } }\n";
+            let after = "pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn b() {} } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                        candidates,
+                        label,
+                    }) if candidates == "alpha" && label == "tests::orphan"
+                ),
+                "modifying a retained orphaned test module with sibling public owners must fail closed, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_modifying_retained_orphaned_test_module_without_public_owners() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let before = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn a() {} } }\n";
+            let after = "fn helper() -> u8 { 1 }\n#[cfg(test)] mod tests { mod orphan { #[test] fn b() {} } }\n";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], before, after, after);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(SelectionError::TestModuleNoPublicOwner { label })
+                        if label == "tests::orphan"
+                ),
+                "modifying a retained orphaned test module without public owners must fail closed, got {result:?}"
+            );
+        }
     }
 
     /// Formatting, source preservation, and `{:#}` chain rendering for `SelectionError`.
@@ -1689,7 +2256,7 @@ mod proptests {
             TestPrefixError, changed_functions,
         };
         use crate::selection::test_support::cases;
-        use proptest::prop_assert;
+        use proptest::{prop_assert, prop_oneof, strategy::Just};
         use std::path::Path;
         proptest::proptest! {
                 #![proptest_config(cases())]
@@ -1810,6 +2377,532 @@ mod proptests {
                                     .eq([owner.as_str()])
                     ),
                     "expected only public owner {owner}, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_orphaned_test_modules_with_sibling_public_owner(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let other_suite = if suite == "tests" { "proptests" } else { "tests" };
+                let shared = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {other_suite} {{ mod {owner} {{ #[test] fn alt() {{}} }} }}\nmod inner {{ pub fn sibling() -> u8 {{ 2 }} #[cfg(test)] mod {suite} {{ mod sibling {{ #[test] fn ok() {{}} }} }} }}\n"
+                );
+                let before = format!(
+                    "{shared}#[cfg(test)] mod {suite} {{ mod {owner} {{ #[test] fn ok() {{}} }} mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "{shared}#[cfg(test)] mod {suite} {{ mod {owner} {{ #[test] fn ok() {{}} }} }}\n"
+                );
+                let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected.deleted_orphaned_suites.len() == 1
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected.functions.is_empty()
+                    ),
+                    "expected empty selection on orphan delete, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_orphaned_test_modules_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let after = format!("fn {helper}() -> u8 {{ 1 }}\n");
+                let before = format!(
+                    "{after}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected.deleted_orphaned_suites.len() == 1
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected.functions.is_empty()
+                    ),
+                    "expected empty selection on orphan delete without public owners, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_sole_orphan_leaving_empty_container_with_public_owner(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let root_suite = format!(
+                    "pub fn root_fn() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod root_fn {{ #[test] fn ok() {{}} }} }}\n"
+                );
+                let before = format!(
+                    "{root_suite}mod inner {{ pub fn {owner}() -> u8 {{ 2 }} #[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "{root_suite}mod inner {{ pub fn {owner}() -> u8 {{ 2 }} #[cfg(test)] mod {suite} {{}} }}\n"
+                );
+                let expected = super::super::SuiteKey::new(vec!["inner".to_owned()], suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected.deleted_orphaned_suites.len() == 1
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected.functions.is_empty()
+                    ),
+                    "expected empty selection when leaving empty container, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn selects_generated_public_owner_when_deleting_direct_root_test_container(
+                owner in "owner_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ #[test] fn direct() {{}} }}\n"
+                );
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if selected.all_functions_selected
+                                && selected.deleted_orphaned_suites.is_empty()
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected public owner selection when deleting direct root tests, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn allows_deleting_generated_sole_orphan_leaving_empty_container_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!("fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{}}\n");
+                let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected.deleted_orphaned_suites.len() == 1
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected.functions.is_empty()
+                    ),
+                    "expected empty selection when leaving empty container without public owners, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn selects_generated_public_owner_when_emptying_direct_root_tests(
+                owner in "owner_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ #[test] fn direct() {{}} }}\n"
+                );
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{}}\n");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if selected.all_functions_selected
+                                && selected.deleted_orphaned_suites.is_empty()
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected public owner selection when emptying direct root tests, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn selects_generated_public_owner_when_adding_direct_item_to_emptied_container(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ const X: u8 = 1; }}\n"
+                );
+                let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if selected.all_functions_selected
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected owner selection when adding direct item, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn selects_generated_public_owner_when_changing_emptied_container_header(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] #[allow(dead_code)] mod {suite} {{}}\n"
+                );
+                let expected = super::super::SuiteKey::new(Vec::new(), suite.to_owned(), vec![orphan]);
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if selected.all_functions_selected
+                                && selected.deleted_orphaned_suites.contains(&expected)
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected owner selection when changing emptied container header, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_empty_root_container_with_different_suite_class(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                old_suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let new_suite = if old_suite == "tests" {
+                    "proptests"
+                } else {
+                    "tests"
+                };
+                let before = format!(
+                    "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {old_suite} {{ mod {orphan} {{ #[test] fn stale() {{}} }} }}\n"
+                );
+                let after = format!("fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {new_suite} {{}}\n");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoPublicOwner { label }) if label == new_suite
+                    ),
+                    "expected rejection when replacing empty root container with different suite class, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_emptied_retained_orphan_container_with_sibling_owner(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                child in "child_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                            candidates,
+                            label,
+                        }) if candidates == &owner && label == &expected_label
+                    ),
+                    "expected TestModuleNoMatchingPublicOwner on retained orphan container, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_emptied_retained_orphan_container_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                child in "child_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!(
+                    "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn stale() {{}} mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
+                );
+                let after = format!(
+                    "fn {helper}() -> u8 {{ 1 }}\n#[cfg(test)] mod {suite} {{ mod {orphan} {{ mod {child} {{ #[test] fn nested() {{}} }} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoPublicOwner { label })
+                            if label == &expected_label
+                    ),
+                    "expected TestModuleNoPublicOwner on retained orphan container, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn selects_generated_public_owner_when_deleting_its_test_module(
+                owner in "owner_[a-z]{1,6}",
+                other in "other_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::changed_functions;
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let after = format!("pub fn {owner}() -> u8 {{ 1 }}\npub fn {other}() -> u8 {{ 2 }}\n");
+                let before = format!(
+                    "{after}#[cfg(test)] mod {suite} {{ mod {owner} {{ #[test] fn ok() {{}} }} }}\n"
+                );
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Ok(selected)
+                            if !selected.all_functions_selected
+                                && !selected.declarations_changed
+                                && selected.deleted_orphaned_suites.is_empty()
+                                && selected
+                                    .functions
+                                    .iter()
+                                    .map(|item| item.identity.as_str())
+                                    .eq([owner.as_str()])
+                    ),
+                    "expected owner {owner} when deleting its test module, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_added_orphan_with_sibling_public_owner(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!(
+                    "{before}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn bad() {{}} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                            candidates,
+                            label,
+                        }) if candidates == &owner && label == &expected_label
+                    ),
+                    "expected TestModuleNoMatchingPublicOwner, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_modified_orphan_with_sibling_public_owner(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let base = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let before = format!(
+                    "{base}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn a() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "{base}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn b() {{}} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoMatchingPublicOwner {
+                            candidates,
+                            label,
+                        }) if candidates == &owner && label == &expected_label
+                    ),
+                    "expected TestModuleNoMatchingPublicOwner, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_added_orphan_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let before = format!("fn {helper}() -> u8 {{ 1 }}\n");
+                let after = format!(
+                    "{before}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn bad() {{}} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoPublicOwner { label })
+                            if label == &expected_label
+                    ),
+                    "expected TestModuleNoPublicOwner, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_modified_orphan_without_public_owners(
+                helper in "helper_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+                suite in prop_oneof![Just("tests"), Just("proptests")],
+            ) {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let base = format!("fn {helper}() -> u8 {{ 1 }}\n");
+                let before = format!(
+                    "{base}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn a() {{}} }} }}\n"
+                );
+                let after = format!(
+                    "{base}#[cfg(test)] mod {suite} {{ mod {orphan} {{ #[test] fn b() {{}} }} }}\n"
+                );
+                let expected_label = format!("{suite}::{orphan}");
+
+                let result = changed_functions(Path::new("src/lib.rs"), &[], &before, &after, &after);
+
+                prop_assert!(
+                    matches!(
+                        &result,
+                        Err(SelectionError::TestModuleNoPublicOwner { label })
+                            if label == &expected_label
+                    ),
+                    "expected TestModuleNoPublicOwner, got {result:?}"
                 );
             }
         }
