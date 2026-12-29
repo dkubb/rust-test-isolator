@@ -110,3 +110,10 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEA-PR80
+- id: WAVEB-BOUNDARY-DECODE
+  title: 'Step 4 Wave B: decode Candidate/Rule/Challenge at boundaries and finish verin reuse'
+  description: 'Push parsing to wire boundaries and finish direct reuse of existing verin/verus! types: boundary-decode mutation::Candidate (src/mutation.rs) and equivalent::Rule (src/equivalent.rs) into validated SourceSubstitution and NonBlankText, tighten mutation::Challenge with ExternalSuiteScope, and propagate GitTreeId, MutantId, SourcePath, and EditSpan without stripping to raw String/&str/PathBuf/Range<usize> across src/events.rs, src/selection.rs, src/coverage.rs, src/execution.rs, src/checkout/campaign.rs, and src/driver.rs. Acceptance: zero #[non_exhaustive], replay/CLI/JSON compatibility preserved, atomic commits, and all repo verification gates pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEB-DOMAIN-TYPES
