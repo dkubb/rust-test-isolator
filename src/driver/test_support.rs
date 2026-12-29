@@ -6,7 +6,8 @@
 )]
 
 use super::{
-    Candidate, Challenge, Checkout, DriverError, Journal, Observation, Request, Verification, run,
+    Candidate, Challenge, Checkout, DriverError, FunctionSelector, FunctionSelectors, Journal,
+    Observation, Request, Verification, run,
 };
 use crate::discovery::DiscoveryError;
 use crate::execution::ExecutionError;
@@ -57,9 +58,31 @@ macro_rules! ensure {
     };
 }
 
-/// Build a single-function [`Request`] from one file and qualified identity.
-const fn single_fn<'request>(file: &'request str, identity: &'request str) -> Request<'request> {
-    Request::Function { file, identity }
+/// Build a single-function [`Request`] from one non-empty file and qualified identity.
+#[expect(
+    clippy::expect_used,
+    reason = "fixture callers pass non-empty file and identity literals"
+)]
+fn single_fn<'request>(file: &'request str, identity: &'request str) -> Request<'request> {
+    Request::Functions(FunctionSelectors::single(
+        FunctionSelector::try_new(file, identity).expect("valid fixture selector"),
+    ))
+}
+
+/// Build a multi-function [`Request`] from distinct `(file, identity)` pairs.
+fn batch_fns<'request>(
+    first: (&'request str, &'request str),
+    rest: &[(&'request str, &'request str)],
+) -> TestResult<Request<'request>> {
+    let mut selectors = FunctionSelectors::single(FunctionSelector::try_new(first.0, first.1)?);
+    for &(file, identity) in rest {
+        let inserted = selectors.insert(FunctionSelector::try_new(file, identity)?);
+        ensure!(
+            inserted,
+            "fixture passed duplicate selector {identity} in {file}"
+        );
+    }
+    Ok(Request::Functions(selectors))
 }
 
 /// Run a setup command and surface its diagnostic in the test failure.
@@ -2671,7 +2694,8 @@ mod check {\n\
 /// Verify per-target external shorthand isolation across workspace members and mixed warm/cold cache updates.
 #[expect(
     clippy::indexing_slicing,
-    reason = "workspace fixture inspects named report fields"
+    clippy::too_many_lines,
+    reason = "workspace fixture inspects named report fields across fast, coverage, mutation, and mixed cache checks"
 )]
 fn check_workspace_shorthands_and_mixed_cache(
     tools: &Verification,
@@ -2748,6 +2772,42 @@ fn check_workspace_shorthands_and_mixed_cache(
     let pkg_b_warm = verify_with_options(&pkg_b_req, fast, Ok(root.clone()), tools);
     ensure!(pkg_b_warm["status"] == "passed", "{pkg_b_warm}");
 
+    // Batched multi-package request exercises --fast, --coverage, and single-call --mutate across workspace members.
+    let multi_pkg_req = batch_fns(
+        ("pkg_b/src/lib.rs", "foo::f"),
+        &[("pkg_a/src/lib.rs", "Foo::f")],
+    )?;
+    let multi_pkg_fast = verify_with_options(&multi_pkg_req, fast, Ok(root.clone()), tools);
+    ensure!(
+        multi_pkg_fast["status"] == "passed"
+            && multi_pkg_fast["scope"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2
+                    && rows[0]["package"] == "pkg_a"
+                    && rows[1]["package"] == "pkg_b"),
+        "{multi_pkg_fast}"
+    );
+    let multi_pkg_cov = verify_with_options(
+        &multi_pkg_req,
+        super::Options {
+            coverage: true,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root.clone()),
+        tools,
+    );
+    ensure!(
+        multi_pkg_cov["status"] == "passed"
+            && multi_pkg_cov["coverage"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2
+                    && rows.iter().all(|row| row["passed"] == true)),
+        "{multi_pkg_cov}"
+    );
+    verify_multi_package_mutation(&root, &multi_pkg_req)?;
+
     // Mixed warm/cold cache scenario: edit `dep_one` and build outside RTI via `cargo test`,
     // then edit `dep_two` and rerun RTI — RTI must persist freshly built `dep_two` while refreshing `dep_one`.
     fs::write(root.join("dep_one/src/lib.rs"), "pub fn a() -> u8 { 10 }\n")?;
@@ -2801,6 +2861,586 @@ pub(super) fn verify_runs_mutation_only() -> TestResult {
             && report.get("coverage").is_none()
             && report.get("tests").is_none(),
         "{report}"
+    );
+    Ok(())
+}
+
+/// Construct a synthetic Rust mutation candidate located by substring match in `relative_path`.
+fn make_candidate(
+    root: &Path,
+    id: &str,
+    pkg: &str,
+    relative_path: &str,
+    needle: &str,
+    replacement: &str,
+) -> Result<Candidate, DiscoveryError> {
+    use crate::workspace::PackageName;
+
+    let text = fs::read_to_string(root.join(relative_path))?;
+    let start = text.find(needle).ok_or_else(|| {
+        DiscoveryError::Io(io::Error::other(format!(
+            "missing {needle} in {relative_path}"
+        )))
+    })?;
+    let end = start
+        .checked_add(needle.len())
+        .ok_or_else(|| DiscoveryError::Io(io::Error::other("span overflow")))?;
+    Ok(Candidate {
+        id: MutantId::try_new(id.to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+        campaign: MutationCampaign::Rust,
+        package: PackageName::try_new(pkg.to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+        file: SourcePath::try_new(relative_path.to_owned())
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+        function: None,
+        start,
+        end,
+        original: needle.to_owned(),
+        replacement: replacement.to_owned(),
+    })
+}
+
+/// Verify multi-package batched `--mutate` invokes discovery and evaluation once across both members.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixture inspects named report fields"
+)]
+fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResult {
+    use super::{Options, verify_with_options};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static PKG_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PKG_EVALUATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn pkg_inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
+        let _prev = PKG_INVENTORY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let base = checkout.root();
+        Ok(vec![
+            make_candidate(base, "m-pkg-a", "pkg_a", "pkg_a/src/lib.rs", "1", "0")?,
+            make_candidate(
+                base,
+                "m-pkg-b",
+                "pkg_b",
+                "pkg_b/src/lib.rs",
+                "dep_one::a().wrapping_add(dep_two::b())",
+                "0",
+            )?,
+        ])
+    }
+
+    fn pkg_evaluate(
+        checkout: &Checkout,
+        _cargo_target: &Path,
+        output: &Path,
+        selected: &[Challenge],
+        observations: &mut Vec<Observation>,
+    ) -> Result<(), ExecutionError> {
+        let _prev = PKG_EVALUATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let ids: Vec<&str> = selected
+            .iter()
+            .map(|challenge| challenge.candidate.id.as_inner().as_str())
+            .collect();
+        if ids != ["m-pkg-a", "m-pkg-b"] {
+            return Err(ExecutionError::Io(io::Error::other(format!(
+                "unexpected multi-package mutant set: {ids:?}"
+            ))));
+        }
+        let journal = Journal::open(output, checkout.tree().as_inner())?;
+        for challenge in selected {
+            let obs = Observation {
+                id: challenge.candidate.id.clone(),
+                evidence: CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                detail: json!({"package": challenge.candidate.package}),
+            };
+            attest(&journal, &obs)?;
+            observations.push(obs);
+        }
+        Ok(())
+    }
+
+    PKG_INVENTORY_CALLS.store(0, Ordering::SeqCst);
+    PKG_EVALUATE_CALLS.store(0, Ordering::SeqCst);
+    let mut_tools = Verification {
+        inventory: pkg_inventory,
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected foundation",
+            )))
+        },
+        evaluate: pkg_evaluate,
+    };
+    let report = verify_with_options(
+        request,
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: None,
+            mutate: true,
+        },
+        Ok(root.to_path_buf()),
+        &mut_tools,
+    );
+    ensure!(
+        report["status"] == "passed"
+            && PKG_INVENTORY_CALLS.load(Ordering::SeqCst) == 1
+            && PKG_EVALUATE_CALLS.load(Ordering::SeqCst) == 1
+            && report["mutants"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 2),
+        "{report}"
+    );
+    assert_replayed_events(report)
+}
+
+/// Verify repeatable `--function` batching across files, lib+bin targets, `--fast`, `--coverage`,
+/// deduplicated `--mutate`, deterministic `OwnerKey` ordering, colliding-name qualification,
+/// and fail-closed invalid batches.
+#[expect(
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    reason = "end-to-end fixture verifies multi-file, multi-target batching across fast, coverage, mutate, and error paths"
+)]
+pub(super) fn batched_named_functions() -> TestResult {
+    use super::{Options, verify_with_options};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static EVALUATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn batch_inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
+        let _prev = INVENTORY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let root = checkout.root();
+        Ok(vec![
+            make_candidate(root, "m-alpha", "batch_fx", "src/lib.rs", "x > 1", "x >= 1")?,
+            make_candidate(root, "m-beta", "batch_fx", "src/lib.rs", "y > 2", "y >= 2")?,
+            make_candidate(
+                root,
+                "m-gamma",
+                "batch_fx",
+                "src/extra.rs",
+                "z > 3",
+                "z >= 3",
+            )?,
+            make_candidate(root, "m-run", "batch_fx", "src/main.rs", "v > 4", "v >= 4")?,
+        ])
+    }
+
+    fn batch_evaluate(
+        checkout: &Checkout,
+        _cargo_target: &Path,
+        output: &Path,
+        selected: &[Challenge],
+        observations: &mut Vec<Observation>,
+    ) -> Result<(), ExecutionError> {
+        let _prev = EVALUATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let expected_specs = [
+            (
+                "m-alpha",
+                TargetKind::Lib,
+                "tests::alpha::",
+                "proptests::alpha::",
+            ),
+            (
+                "m-beta",
+                TargetKind::Lib,
+                "tests::beta::",
+                "proptests::beta::",
+            ),
+            (
+                "m-gamma",
+                TargetKind::Lib,
+                "extra::tests::gamma::",
+                "extra::proptests::gamma::",
+            ),
+            ("m-run", TargetKind::Bin, "tests::run::", "proptests::run::"),
+        ];
+        if selected.len() != expected_specs.len() {
+            return Err(ExecutionError::Io(io::Error::other(format!(
+                "expected {} batched challenges, got {}",
+                expected_specs.len(),
+                selected.len()
+            ))));
+        }
+        let journal = Journal::open(output, checkout.tree().as_inner())?;
+        for (challenge, &(id, kind, unit, prop)) in selected.iter().zip(&expected_specs) {
+            let units: Vec<&str> = challenge
+                .unit_prefixes
+                .iter()
+                .map(|prefix| prefix.as_inner().as_str())
+                .collect();
+            let props: Vec<&str> = challenge
+                .property_prefixes
+                .iter()
+                .map(|prefix| prefix.as_inner().as_str())
+                .collect();
+            if !(challenge.candidate.id.as_inner() == id
+                && challenge.target_kind == kind
+                && units == [unit]
+                && props == [prop])
+            {
+                return Err(ExecutionError::Io(io::Error::other(format!(
+                    "unexpected challenge metadata for {id}: kind={:?} units={units:?} props={props:?}",
+                    challenge.target_kind
+                ))));
+            }
+            let obs = Observation {
+                id: challenge.candidate.id.clone(),
+                evidence: CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                detail: json!({"batched": true}),
+            };
+            attest(&journal, &obs)?;
+            observations.push(obs);
+        }
+        Ok(())
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='batch_fx'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod extra;\n\
+         pub fn alpha(x: i32) -> bool { if x > 1 { true } else { false } }\n\
+         pub fn beta(y: i32) -> bool { if y > 2 { true } else { false } }\n\
+         pub fn run(w: i32) -> bool { w > 0 }\n\
+         pub struct Boxed<T>(pub T);\n\
+         impl<T: Copy> Boxed<T> { pub fn get(&self) -> T { self.0 } }\n\
+         pub struct Pair<T>(pub T);\n\
+         impl Pair<u8> { pub fn val(&self) -> u8 { self.0 } }\n\
+         impl Pair<u16> { pub fn val(&self) -> u16 { self.0 } }\n\
+         #[expect(dead_code, reason = \"fixture exercises private direct-test rejection\")]\n\
+         fn priv_bad() -> bool { true }\n\
+         pub fn unselected_legacy() -> bool { false }\n\
+         #[cfg(test)] mod tests {\n\
+             mod alpha { #[test] fn ok() { assert!(super::super::alpha(2)); assert!(!super::super::alpha(1)); } }\n\
+             mod beta { #[test] fn ok() { assert!(super::super::beta(3)); assert!(!super::super::beta(2)); } }\n\
+             mod run { #[test] fn ok() { assert!(super::super::run(1)); } }\n\
+             mod priv_bad { #[test] fn direct() { assert!(super::super::priv_bad()); } }\n\
+         }\n\
+         #[cfg(test)] mod proptests {\n\
+             mod alpha { #[test] fn ok() { assert!(super::super::alpha(2)); assert!(!super::super::alpha(1)); } }\n\
+             mod beta { #[test] fn ok() { assert!(super::super::beta(3)); assert!(!super::super::beta(2)); } }\n\
+         }\n",
+    )?;
+    fs::write(
+        root.join("src/extra.rs"),
+        "pub fn gamma(z: i32) -> bool { if z > 3 { true } else { false } }\n\
+         #[cfg(test)] mod tests { mod gamma { #[test] fn ok() { assert!(super::super::gamma(4)); assert!(!super::super::gamma(3)); } } }\n\
+         #[cfg(test)] mod proptests { mod gamma { #[test] fn ok() { assert!(super::super::gamma(4)); assert!(!super::super::gamma(3)); } } }\n",
+    )?;
+    fs::write(
+        root.join("src/main.rs"),
+        "pub fn run(v: i32) -> bool { if v > 4 { true } else { false } }\n\
+         fn main() { let _ = run(5); }\n\
+         #[cfg(test)] mod tests { mod run { #[test] fn ok() { assert!(super::super::run(5)); assert!(!super::super::run(4)); } } }\n\
+         #[cfg(test)] mod proptests { mod run { #[test] fn ok() { assert!(super::super::run(5)); assert!(!super::super::run(4)); } } }\n",
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let tools = Verification {
+        inventory: batch_inventory,
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected foundation",
+            )))
+        },
+        evaluate: batch_evaluate,
+    };
+
+    // Unsorted multi-file, multi-target request (lib + bin) resolves into canonical OwnerKey order.
+    let multi_req = batch_fns(
+        ("src/lib.rs", "beta"),
+        &[
+            ("src/lib.rs", "alpha"),
+            ("src/extra.rs", "extra::gamma"),
+            ("src/main.rs", "run"),
+        ],
+    )?;
+    let expected_order = [
+        ("src/main.rs", "run"),
+        ("src/extra.rs", "extra::gamma"),
+        ("src/lib.rs", "alpha"),
+        ("src/lib.rs", "beta"),
+    ];
+
+    // 1. Batched `--fast` mode passes all 4 functions in one run while ignoring unselected legacy items.
+    let fast_report = verify_with_options(
+        &multi_req,
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    let fast_scope: Vec<(&str, &str)> = fast_report["scope"]
+        .as_array()
+        .context("missing fast scope")?
+        .iter()
+        .filter_map(|row| Some((row["file"].as_str()?, row["function"].as_str()?)))
+        .collect();
+    ensure!(
+        fast_report["status"] == "passed"
+            && fast_scope == expected_order
+            && fast_report["scope_request"]["kind"] == "functions"
+            && fast_report["tests"]["passed"] == true,
+        "{fast_report}"
+    );
+
+    // 1b. Colliding identities across `src/lib.rs::run` and `src/main.rs::run` qualify missing-suite diagnostics by file.
+    let colliding_req = batch_fns(("src/lib.rs", "run"), &[("src/main.rs", "run")])?;
+    let colliding_fast = verify_with_options(
+        &colliding_req,
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        colliding_fast["status"] == "failed"
+            && colliding_fast["tests"]["missing"]
+                .as_array()
+                .is_some_and(|rows| rows
+                    .iter()
+                    .any(|item| item == "missing property tests for run in src/lib.rs")),
+        "{colliding_fast}"
+    );
+
+    // 2. Batched `--coverage` mode measures all 4 functions in one invocation.
+    let cov_report = verify_with_options(
+        &multi_req,
+        Options {
+            coverage: true,
+            fail_fast: false,
+            jobs: None,
+            mutate: false,
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    ensure!(
+        cov_report["status"] == "passed"
+            && cov_report["coverage"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 4
+                    && rows.iter().all(|row| row["passed"] == true)),
+        "{cov_report}"
+    );
+
+    // 3. Batched `--mutate` mode calls inventory and evaluate exactly once across all 4 functions.
+    INVENTORY_CALLS.store(0, Ordering::SeqCst);
+    EVALUATE_CALLS.store(0, Ordering::SeqCst);
+    let mut_report = verify_with_options(
+        &multi_req,
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: None,
+            mutate: true,
+        },
+        Ok(root.clone()),
+        &tools,
+    );
+    let mut_ids: Vec<&str> = mut_report["mutants"]
+        .as_array()
+        .context("missing mutants")?
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    ensure!(
+        mut_report["status"] == "passed"
+            && INVENTORY_CALLS.load(Ordering::SeqCst) == 1
+            && EVALUATE_CALLS.load(Ordering::SeqCst) == 1
+            && mut_ids == ["m-alpha", "m-beta", "m-gamma", "m-run"],
+        "{mut_report}"
+    );
+    assert_replayed_events(mut_report)?;
+
+    // 4. Fail-closed diagnostics for duplicate aliases, missing file/function, private direct tests,
+    //    ambiguity, and malformed generics.
+    INVENTORY_CALLS.store(0, Ordering::SeqCst);
+    EVALUATE_CALLS.store(0, Ordering::SeqCst);
+    let mutate_only = Options {
+        coverage: false,
+        fail_fast: false,
+        jobs: None,
+        mutate: true,
+    };
+    for (req, expected_fragment) in [
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("./src//lib.rs", "alpha")])?,
+            "duplicate --function selection alpha in src/lib.rs",
+        ),
+        (
+            batch_fns(
+                ("src/lib.rs", "Boxed<T>::get"),
+                &[("src/lib.rs", "Boxed::get")],
+            )?,
+            "duplicate --function selection Boxed < T >::get in src/lib.rs",
+        ),
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("src/lib.rs", "missing_fn")])?,
+            "no production function missing_fn",
+        ),
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("src/missing.rs", "nope")])?,
+            "missing from the captured working tree",
+        ),
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("src/lib.rs", "priv_bad")])?,
+            "private function priv_bad",
+        ),
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("src/lib.rs", "Pair::val")])?,
+            "ambiguous production function Pair::val",
+        ),
+        (
+            batch_fns(("src/lib.rs", "alpha"), &[("src/lib.rs", "beta<oops")])?,
+            "no production function beta<oops",
+        ),
+    ] {
+        let rejected = verify_with_options(&req, mutate_only, Ok(root.clone()), &tools);
+        ensure!(
+            rejected["status"] == "incomplete"
+                && rejected["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(expected_fragment)),
+            "expected '{expected_fragment}' in {rejected}"
+        );
+    }
+    ensure!(
+        INVENTORY_CALLS.load(Ordering::SeqCst) == 0 && EVALUATE_CALLS.load(Ordering::SeqCst) == 0,
+        "rejected batches must not invoke mutation tools"
+    );
+    Ok(())
+}
+
+/// Property-driven workspace-backed verification of `named_scope` batch resolution:
+/// same-file cache hit, normalized path duplicate, generic duplicate, malformed generic rejection,
+/// and zero mutation dispatch on rejected batches.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "fixture inspects named report fields"
+)]
+pub(super) fn batched_named_property(
+    first_fn: &str,
+    second_fn: &str,
+    type_name: &str,
+) -> TestResult {
+    use super::{Options, verify_with_options};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static PROP_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='prop_batch'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        format!(
+            "pub fn {first_fn}(x: i32) -> bool {{ x > 0 }}\n\
+             pub fn {second_fn}(y: i32) -> bool {{ y > 1 }}\n\
+             pub struct {type_name}<T>(pub T);\n\
+             impl<T: Copy> {type_name}<T> {{ pub fn get(&self) -> T {{ self.0 }} }}\n"
+        ),
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+
+    let tools = Verification {
+        inventory: |_| {
+            let _prev = PROP_INVENTORY_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        },
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected foundation",
+            )))
+        },
+        evaluate: unexpected_evaluate,
+    };
+    let mutate_only = Options {
+        coverage: false,
+        fail_fast: false,
+        jobs: None,
+        mutate: true,
+    };
+
+    // 1. Distinct same-file selectors hit the per-file target cache and resolve in OwnerKey order.
+    PROP_INVENTORY_CALLS.store(0, Ordering::SeqCst);
+    let valid_req = batch_fns(("src/lib.rs", second_fn), &[("src/lib.rs", first_fn)])?;
+    let valid_report = verify_with_options(&valid_req, mutate_only, Ok(root.clone()), &tools);
+    let resolved_names: Vec<&str> = valid_report["scope"]
+        .as_array()
+        .context("missing property batch scope")?
+        .iter()
+        .filter_map(|row| row["function"].as_str())
+        .collect();
+    let mut expected_names = vec![first_fn, second_fn];
+    expected_names.sort_unstable();
+    ensure!(
+        valid_report["status"] == "passed"
+            && resolved_names == expected_names
+            && PROP_INVENTORY_CALLS.load(Ordering::SeqCst) == 1,
+        "{valid_report}"
+    );
+
+    PROP_INVENTORY_CALLS.store(0, Ordering::SeqCst);
+    let generic_full = format!("{type_name}<T>::get");
+    let generic_omitted = format!("{type_name}::get");
+    let malformed = format!("{second_fn}<oops");
+    let failures = [
+        (
+            batch_fns(("src/lib.rs", first_fn), &[("./src//lib.rs", first_fn)])?,
+            format!("duplicate --function selection {first_fn} in src/lib.rs"),
+        ),
+        (
+            batch_fns(
+                ("src/lib.rs", &generic_full),
+                &[("src/lib.rs", &generic_omitted)],
+            )?,
+            format!("duplicate --function selection {type_name} < T >::get in src/lib.rs"),
+        ),
+        (
+            batch_fns(("src/lib.rs", first_fn), &[("src/lib.rs", &malformed)])?,
+            format!("no production function {malformed}"),
+        ),
+    ];
+    for (req, expected_fragment) in failures {
+        let rejected = verify_with_options(&req, mutate_only, Ok(root.clone()), &tools);
+        ensure!(
+            rejected["status"] == "incomplete"
+                && rejected["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(expected_fragment.as_str())),
+            "expected '{expected_fragment}' in {rejected}"
+        );
+    }
+    ensure!(
+        PROP_INVENTORY_CALLS.load(Ordering::SeqCst) == 0,
+        "rejected property batch must not invoke inventory"
     );
     Ok(())
 }

@@ -197,7 +197,7 @@ const fn set_toggle(
 
 /// Parse foreground CLI flags and selection arguments.
 fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
-    use super::driver::{Options, Request};
+    use super::driver::{FunctionSelector, FunctionSelectors, Options, Request};
 
     let mut json = false;
     let mut verbose = false;
@@ -248,11 +248,13 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
                     return Err(CliError::ExpectedFunctionArgs);
                 };
                 for value in [file, identity] {
-                    if value.is_empty() || value.starts_with('-') {
+                    if value.starts_with('-') {
                         return Err(CliError::ExpectedFunctionArgs);
                     }
                 }
-                selection = Some(Request::Function { file, identity });
+                let selector = FunctionSelector::try_new(file, identity)
+                    .map_err(|_empty| CliError::ExpectedFunctionArgs)?;
+                selection = Some(Request::Functions(FunctionSelectors::single(selector)));
             }
             reference => {
                 if reference.is_empty() {
@@ -708,7 +710,15 @@ mod test_support {
                 selections.push(match request {
                     Request::AllFunctions => Some("all-functions".to_owned()),
                     Request::Diff(reference) => reference.map(str::to_owned),
-                    Request::Function { file, identity } => Some(format!("{identity} in {file}")),
+                    Request::Functions(selectors) => Some(
+                        selectors
+                            .iter()
+                            .map(|selector| {
+                                format!("{} in {}", selector.identity(), selector.file())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
                 });
                 report.clone()
             },

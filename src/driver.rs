@@ -175,6 +175,14 @@ enum DriverError {
     /// Mutation inventory discovery failed.
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
+    /// Two `--function` selectors resolved to the same target, file, and function identity.
+    #[error("duplicate --function selection {identity} in {}", file.display())]
+    DuplicateFunctionSelection {
+        /// Workspace-relative source file.
+        file: PathBuf,
+        /// Resolved qualified function identity.
+        identity: FunctionIdentity,
+    },
     /// Foundation verification returned an empty list of checks.
     #[error("empty foundation receipt")]
     EmptyFoundationReceipt,
@@ -488,22 +496,22 @@ impl<'request> FunctionSelectors<'request> {
     pub fn iter(&self) -> impl Iterator<Item = FunctionSelector<'request>> + '_ {
         iter::once(self.first).chain(self.rest.iter().copied())
     }
+
+    /// Return the sole selector when this set contains exactly one entry.
+    fn as_single(&self) -> Option<FunctionSelector<'request>> {
+        self.rest.is_empty().then_some(self.first)
+    }
 }
 
 /// The request that selects which functions to challenge in the captured working tree.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Request<'request> {
     /// Every public production function across all workspace library and binary targets.
     AllFunctions,
     /// Git comparison. With no reference, compare HEAD to the working tree.
     Diff(Option<&'request str>),
-    /// An exact production identity in a workspace-relative file.
-    Function {
-        /// Path relative to the workspace root.
-        file: &'request str,
-        /// Qualified identity reported by RTI, including its module and type where applicable.
-        identity: &'request str,
-    },
+    /// One or more exact production identities in workspace-relative files.
+    Functions(FunctionSelectors<'request>),
 }
 
 /// Execution phases requested for a foreground run.
@@ -542,7 +550,7 @@ pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verif
     verify(&Request::Diff(reference), root, tools)
 }
 
-/// Verify a Git comparison or named function using mutation-only compatibility options.
+/// Verify a Git comparison or named functions using mutation-only compatibility options.
 ///
 /// For coverage + mutation (matching [`Options::default()`] and the CLI default) or fast
 /// test-only mode, call [`verify_with_options`] directly.
@@ -587,9 +595,29 @@ pub fn verify_with_options(
         Request::Diff(reference) => {
             report["selection"] = json!(reference.unwrap_or("HEAD versus working source"));
         }
-        Request::Function { file, identity } => {
-            report["selection"] = json!(format!("{identity} in {file}"));
-            report["scope_request"] = json!({"kind":"function","file":file,"function":identity});
+        Request::Functions(selectors) => {
+            if let Some(only) = selectors.as_single() {
+                report["selection"] = json!(format!("{} in {}", only.identity(), only.file()));
+                report["scope_request"] = json!({
+                    "kind": "function",
+                    "file": only.file(),
+                    "function": only.identity(),
+                });
+            } else {
+                let selection = selectors
+                    .iter()
+                    .map(|selector| format!("{} in {}", selector.identity(), selector.file()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let entries: Vec<_> = selectors
+                    .iter()
+                    .map(|selector| {
+                        json!({"file": selector.file(), "function": selector.identity()})
+                    })
+                    .collect();
+                report["selection"] = json!(selection);
+                report["scope_request"] = json!({"kind": "functions", "functions": entries});
+            }
         }
     }
     if let Err(error) = root
@@ -974,53 +1002,89 @@ fn all_functions_scope(checkout: &Checkout, project: &Value) -> Result<Scope, Dr
     })
 }
 
-/// Resolve one explicit function and keep its attested bytes for candidate validation.
+/// Resolve one or more explicit functions into one canonical scope and keep attested source bytes.
 fn named_scope(
     checkout: &Checkout,
     project: &Value,
-    requested: &str,
-    identity: &str,
+    selectors: &FunctionSelectors<'_>,
 ) -> Result<Scope, DriverError> {
-    if matches!(requested.rsplit('/').next(), Some("" | "." | "..")) {
-        return Err(DriverError::ExpectedWorkspaceRelativeFile {
-            requested: requested.to_owned(),
-        });
+    let mut by_identity: BTreeMap<OwnerKey, Owner> = BTreeMap::new();
+    let mut sources: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut targets_by_file: BTreeMap<PathBuf, Target> = BTreeMap::new();
+    for selector in selectors.iter() {
+        let requested = selector.file();
+        if matches!(requested.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err(DriverError::ExpectedWorkspaceRelativeFile {
+                requested: requested.to_owned(),
+            });
+        }
+        let requested_file = Path::new(requested);
+        let normalized = requested_file
+            .strip_prefix(".")
+            .unwrap_or(requested_file)
+            .components()
+            .collect::<PathBuf>();
+        let target = match targets_by_file.entry(normalized.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let file = normalized.as_path();
+                let bytes = checkout.working_file(file)?.ok_or_else(|| {
+                    DriverError::MissingWorkingTreeFile {
+                        path: file.to_path_buf(),
+                    }
+                })?;
+                let targets =
+                    selection::source_targets_at(checkout.root(), file, project, &|path| {
+                        checkout
+                            .working_file(path)
+                            .map_err(WorkspaceError::source_read)
+                    })?;
+                let [target]: [Target; 1] = targets.try_into().map_err(|found: Vec<Target>| {
+                    DriverError::TargetCountMismatch {
+                        count: found.len(),
+                        path: file.to_path_buf(),
+                    }
+                })?;
+                let _inserted = sources.insert(normalized.clone(), String::from_utf8(bytes)?);
+                entry.insert(target)
+            }
+        };
+        let function = selection::named_function(
+            checkout.root(),
+            normalized.as_path(),
+            target,
+            selector.identity(),
+            &|path| {
+                checkout
+                    .working_file(path)
+                    .map_err(SelectionError::source_read)
+            },
+        )?;
+        let key = OwnerKey {
+            target: target.key(),
+            file: function.file.clone(),
+            identity: function.identity.clone(),
+        };
+        match by_identity.entry(key) {
+            Entry::Occupied(_) => {
+                return Err(DriverError::DuplicateFunctionSelection {
+                    file: function.file,
+                    identity: function.identity,
+                });
+            }
+            Entry::Vacant(entry) => {
+                let _inserted = entry.insert(Owner {
+                    target: target.clone(),
+                    function,
+                });
+            }
+        }
     }
-    let requested_file = Path::new(requested);
-    let normalized = requested_file
-        .strip_prefix(".")
-        .unwrap_or(requested_file)
-        .components()
-        .collect::<PathBuf>();
-    let file = normalized.as_path();
-    let source =
-        checkout
-            .working_file(file)?
-            .ok_or_else(|| DriverError::MissingWorkingTreeFile {
-                path: file.to_path_buf(),
-            })?;
-    let targets = selection::source_targets_at(checkout.root(), file, project, &|path| {
-        checkout
-            .working_file(path)
-            .map_err(WorkspaceError::source_read)
-    })?;
-    let [target]: [Target; 1] =
-        targets
-            .try_into()
-            .map_err(|found: Vec<Target>| DriverError::TargetCountMismatch {
-                count: found.len(),
-                path: file.to_path_buf(),
-            })?;
-    let function = selection::named_function(checkout.root(), file, &target, identity, &|path| {
-        checkout
-            .working_file(path)
-            .map_err(SelectionError::source_read)
-    })?;
     Ok(Scope {
-        owners: vec![Owner { target, function }],
+        owners: by_identity.into_values().collect(),
         declarations: Vec::new(),
         skipped: Vec::new(),
-        sources: BTreeMap::from([(file.to_owned(), String::from_utf8(source)?)]),
+        sources,
     })
 }
 
@@ -2118,8 +2182,8 @@ fn assess(
                 Some(&comparison),
             )
         }
-        Request::Function { file, identity } => (
-            named_scope(checkout, project, file, identity)?,
+        Request::Functions(selectors) => (
+            named_scope(checkout, project, selectors)?,
             [].as_slice(),
             None,
         ),
@@ -2671,11 +2735,16 @@ mod tests {
 
     mod verify_with_options {
         #![expect(
+            clippy::expect_used,
             clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on report objects"
+            reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
         )]
-        use super::super::{Options, Request, Verification, verify_with_options};
+        use super::super::{
+            FunctionSelector, FunctionSelectors, Options, Request, Verification,
+            verify_with_options,
+        };
         use crate::execution::ExecutionError;
+        use serde_json::json;
         use std::io;
 
         #[test]
@@ -2708,15 +2777,51 @@ mod tests {
             assert_eq!(diff_rep["selection"], "HEAD");
 
             let fn_rep = verify_with_options(
-                &Request::Function {
-                    file: "src/lib.rs",
-                    identity: "demo",
-                },
+                &Request::Functions(FunctionSelectors::single(
+                    FunctionSelector::try_new("src/lib.rs", "demo").expect("valid selector"),
+                )),
                 Options::default(),
                 Err("missing repo".to_owned()),
                 &tools,
             );
-            assert_eq!(fn_rep["scope_request"]["kind"], "function");
+            assert_eq!(fn_rep["selection"], "demo in src/lib.rs");
+            assert_eq!(
+                fn_rep["scope_request"],
+                json!({"kind": "function", "file": "src/lib.rs", "function": "demo"})
+            );
+
+            let mut batch = FunctionSelectors::single(
+                FunctionSelector::try_new("src/lib.rs", "beta").expect("valid selector"),
+            );
+            assert!(batch.insert(
+                FunctionSelector::try_new("src/alpha.rs", "alpha::run").expect("valid selector")
+            ));
+            let batch_rep = verify_with_options(
+                &Request::Functions(batch),
+                Options::default(),
+                Err("missing repo".to_owned()),
+                &tools,
+            );
+            assert_eq!(
+                batch_rep["selection"],
+                "alpha::run in src/alpha.rs, beta in src/lib.rs"
+            );
+            assert_eq!(
+                batch_rep["scope_request"],
+                json!({
+                    "kind": "functions",
+                    "functions": [
+                        {"file": "src/alpha.rs", "function": "alpha::run"},
+                        {"file": "src/lib.rs", "function": "beta"}
+                    ]
+                })
+            );
+        }
+
+        #[test]
+        fn batches_multiple_named_functions_across_modes_and_targets()
+        -> super::super::test_support::TestResult {
+            super::super::test_support::batched_named_functions()
         }
 
         #[test]
@@ -5017,10 +5122,14 @@ mod proptests {
 
     mod verify_with_options {
         #![expect(
+            clippy::expect_used,
             clippy::indexing_slicing,
-            reason = "test assertions inspect named keys on report objects"
+            reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
         )]
-        use super::super::{Options, Request, Verification, verify_with_options};
+        use super::super::{
+            FunctionSelector, FunctionSelectors, Options, Request, Verification,
+            verify_with_options,
+        };
         use proptest::prelude::*;
         use proptest::test_runner::FileFailurePersistence;
 
@@ -5029,6 +5138,7 @@ mod proptests {
             #[test]
             fn records_scope_request_metadata_across_modes(
                 name in "fn_[a-z]{1,6}",
+                other in "fn_[a-z]{1,6}",
                 coverage in any::<bool>(),
                 mutate in any::<bool>(),
             ) {
@@ -5050,12 +5160,56 @@ mod proptests {
                 let diff_rep = verify_with_options(&Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&diff_rep["selection"], name.as_str());
                 let fn_rep = verify_with_options(
-                    &Request::Function { file: "src/lib.rs", identity: &name },
+                    &Request::Functions(FunctionSelectors::single(
+                        FunctionSelector::try_new("src/lib.rs", &name).expect("valid selector"),
+                    )),
                     opts,
                     Err("no repo".to_owned()),
                     &tools,
                 );
+                prop_assert_eq!(&fn_rep["scope_request"]["kind"], "function");
                 prop_assert_eq!(&fn_rep["scope_request"]["function"], name.as_str());
+
+                let mut multi = FunctionSelectors::single(
+                    FunctionSelector::try_new("src/b.rs", &other).expect("valid selector"),
+                );
+                let inserted = multi.insert(
+                    FunctionSelector::try_new("src/a.rs", &name).expect("valid selector"),
+                );
+                prop_assert!(inserted);
+                let multi_rep = verify_with_options(
+                    &Request::Functions(multi),
+                    opts,
+                    Err("no repo".to_owned()),
+                    &tools,
+                );
+                prop_assert_eq!(&multi_rep["scope_request"]["kind"], "functions");
+                prop_assert_eq!(
+                    multi_rep["scope_request"]["functions"].as_array().map(Vec::len),
+                    Some(2)
+                );
+                let expected_selection = format!("{name} in src/a.rs, {other} in src/b.rs");
+                prop_assert_eq!(
+                    multi_rep["selection"].as_str(),
+                    Some(expected_selection.as_str())
+                );
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 2, max_shrink_iters: 0, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+            #[test]
+            fn resolves_generated_batched_workspace_scopes(
+                first in "alpha_[a-z]{1,5}",
+                second in "beta_[a-z]{1,5}",
+                type_suffix in "[A-Z][a-z]{1,5}",
+            ) {
+                let checked = super::super::test_support::batched_named_property(
+                    &first,
+                    &second,
+                    &format!("Box{type_suffix}"),
+                );
+                prop_assert!(checked.is_ok(), "{checked:#?}");
             }
         }
     }
