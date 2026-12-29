@@ -40,3 +40,15 @@ tasks:
   git_head_revision: 93af04ed20589af38c3874654b5e415036bd05f9
   gh_pull_request: dkubb/rust-test-isolator#77
   evidence: 'Rebase-merged PR #77 onto main as post-merge commits 795be251..93af04ed (16 atomic commits); passed fmt, clippy, rustdoc, cargo-verus verify --lib, and workspace tests.'
+- id: BASE-PR78
+  title: 'Purge #[non_exhaustive] and enforce exhaustive types'
+  description: 'Allow clippy exhaustive enums/structs, remove all #[non_exhaustive] attributes, and add ast-grep and verus_syn guards.'
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - BASE-PR77
+  git_branch: dkubb/refactor/purge-non-exhaustive
+  git_base_revision: 93af04ed20589af38c3874654b5e415036bd05f9
+  git_head_revision: 9c713fa75604e21204cbc4f27e0ec8a97a0a31df
+  gh_pull_request: dkubb/rust-test-isolator#78
+  evidence: 'Rebase-merged PR #78 onto main as post-merge commits 93af04ed..9c713fa7 (4 atomic commits); added rules/ast-grep/no-non-exhaustive.yml and src/hygiene.rs guard.'
