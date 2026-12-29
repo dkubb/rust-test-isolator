@@ -1,4 +1,4 @@
-//! Validated Verus module-scope planning and AST soundness classification.
+//! Validated Verus module- and function-scope planning and AST soundness classification.
 
 use super::{Campaign, Challenge};
 use crate::foundation::{is_known_verus_wrapper_path, is_verus_wrapper};
@@ -9,9 +9,9 @@ use crate::workspace::graph::{
 };
 use crate::workspace::{PackageName, TargetKind, TargetName, source_targets};
 use core::ops::Range;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -20,10 +20,10 @@ use verin::Predicate;
 use verus_syn::ext::IdentExt as _;
 use verus_syn::punctuated::Punctuated;
 use verus_syn::spanned::Spanned as _;
-use verus_syn::visit::Visit;
+use verus_syn::visit::{self, Visit};
 use verus_syn::{
-    Attribute, Block, ExprMacro, FnMode, ImplItem, Item, ItemMod, Macro, Meta, Signature,
-    StmtMacro, Token, TraitItem,
+    Attribute, Block, ExprMacro, FnMode, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, ItemMacro,
+    ItemMod, ItemTrait, Macro, Meta, Signature, StmtMacro, Token, TraitItem, TraitItemFn, Type,
 };
 
 /// Body-local Verus solver hints that cannot affect callers outside the function body.
@@ -144,10 +144,101 @@ impl ModulePath {
     }
 }
 
+/// Error returned when a Verus `--verify-function` selector is malformed.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub(super) enum FunctionSelectorError {
+    /// One `::`-delimited identifier segment was empty or not a valid Rust identifier.
+    #[error(transparent)]
+    InvalidSegment(#[from] IdentSegmentError),
+    /// Selector had more than two `::`-separated segments (`fn` or `Type::method` only).
+    #[error("Verus function selector must be `fn` or `Type::method`")]
+    TooManySegments,
+}
+
+/// Constructive Verus `--verify-function` selector (`fn` or `Type::method`).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum FunctionSelector {
+    /// Unqualified local free function identifier.
+    Free(IdentSegment),
+    /// Local nominal type or trait receiver paired with its method identifier.
+    Method {
+        /// Method identifier segment.
+        method: IdentSegment,
+        /// Nominal receiver type or trait identifier segment.
+        receiver: IdentSegment,
+    },
+}
+
+impl FunctionSelector {
+    /// Parse a Verus `--verify-function` selector (`fn` or `Type::method`), rejecting 3+ segments
+    /// and any invalid Rust identifier segment.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "match borrowed slice of str segments cleanly without ref patterns"
+    )]
+    pub(super) fn parse(raw: &str) -> Result<Self, FunctionSelectorError> {
+        let parts: Vec<&str> = raw.split("::").collect();
+        match parts.as_slice() {
+            [name] => Ok(Self::Free(IdentSegment::try_new((*name).to_owned())?)),
+            [receiver, method] => Ok(Self::Method {
+                method: IdentSegment::try_new((*method).to_owned())?,
+                receiver: IdentSegment::try_new((*receiver).to_owned())?,
+            }),
+            _ => Err(FunctionSelectorError::TooManySegments),
+        }
+    }
+
+    /// Format this constructive selector as the `--verify-function` CLI argument string.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow FunctionSelector fields cleanly without ref patterns"
+    )]
+    pub(super) fn to_selector_string(&self) -> String {
+        match self {
+            Self::Free(name) => name.as_inner().clone(),
+            Self::Method { method, receiver } => {
+                format!("{}::{}", receiver.as_inner(), method.as_inner())
+            }
+        }
+    }
+}
+
+impl Serialize for FunctionSelector {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_selector_string())
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "serde default deserialize_in_place delegates cleanly to deserialize"
+)]
+impl<'de> Deserialize<'de> for FunctionSelector {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
 /// Selector strategy derived from the unmutated Verus AST for one candidate span.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub(super) enum ScopeStrategy {
+    /// Unambiguous executable function body inside `module` eligible for function-level verification.
+    Function {
+        /// Validated `--verify-function` selector.
+        function: FunctionSelector,
+        /// Validated module path from crate root.
+        module: ModulePath,
+        /// When true (e.g. `const fn`), a scoped pass must be rechecked at full crate scope.
+        recheck_crate_on_pass: bool,
+    },
     /// Executable body inside `module` eligible for module-level verification.
     Module {
         /// Validated module path from crate root.
@@ -184,6 +275,13 @@ impl Scope {
 /// Constructive Verus verification scope passed to `cargo-verus focus -- ...`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum VerifyScope {
+    /// Verify one unambiguous function within one validated module.
+    Function {
+        /// Validated `--verify-function` selector.
+        function: FunctionSelector,
+        /// Validated crate-relative module path.
+        module: ModulePath,
+    },
     /// Verify one validated module (crate root when `module.joined().is_none()`).
     Module {
         /// Validated crate-relative module path.
@@ -199,13 +297,20 @@ impl VerifyScope {
         !matches!(*self, Self::Crate)
     }
 
-    /// Widen a failing or zero-verified narrow scope (`Module -> Crate -> None`).
+    /// Widen a failing or zero-verified narrow scope (`Function -> Module -> Crate -> None`).
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow VerifyScope fields cleanly without ref patterns"
+    )]
     #[expect(
         clippy::rest_pattern_accessible_field,
-        reason = "widening any module scope drops its module path"
+        reason = "widening drops narrower selector fields intentionally"
     )]
-    pub(super) const fn next_fallback(&self) -> Option<Self> {
-        match *self {
+    pub(super) fn next_fallback(&self) -> Option<Self> {
+        match self {
+            Self::Function { module, .. } => Some(Self::Module {
+                module: module.clone(),
+            }),
             Self::Module { .. } => Some(Self::Crate),
             Self::Crate => None,
         }
@@ -218,6 +323,11 @@ impl VerifyScope {
     )]
     pub(super) fn as_json(&self) -> Value {
         match self {
+            Self::Function { function, module } => json!({
+                "kind": "function",
+                "module": module.joined(),
+                "function": function.to_selector_string(),
+            }),
             Self::Module { module } => json!({
                 "kind": "module",
                 "module": module.joined(),
@@ -266,6 +376,17 @@ impl ScopeResolution {
 )]
 pub(super) fn initial_mutant_scope(scope: Option<&Scope>) -> (VerifyScope, bool) {
     match scope.map(Scope::strategy) {
+        Some(ScopeStrategy::Function {
+            function,
+            module,
+            recheck_crate_on_pass,
+        }) => (
+            VerifyScope::Function {
+                function: function.clone(),
+                module: module.clone(),
+            },
+            *recheck_crate_on_pass,
+        ),
         Some(ScopeStrategy::Module {
             module,
             recheck_crate_on_pass,
@@ -483,10 +604,336 @@ impl<'ast> Visit<'ast> for NestedItemFinder<'_> {
     }
 }
 
+/// Standard statement/expression macros that cannot expand to Verus function items.
+const NON_ITEM_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "concat",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprintln",
+    "file",
+    "format",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "println",
+    "stringify",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+/// Return whether `mac` is a known unqualified standard macro that cannot synthesize Verus items.
+fn is_non_item_macro(mac: &Macro) -> bool {
+    mac.path.leading_colon.is_none()
+        && mac.path.segments.len() == 1
+        && mac
+            .path
+            .segments
+            .first()
+            .is_some_and(|seg| NON_ITEM_MACROS.contains(&unraw_ident(&seg.ident).as_str()))
+}
+
+/// Extract the nominal local type name for an inherent `impl` receiver ONLY when `ty` is a
+/// single-segment unqualified path naming a `struct`/`enum`/`union` declared directly in the same
+/// module. References, primitives, qualified paths, aliases, and parent types return `None`.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow Type::Path cleanly without ref patterns"
+)]
+fn nominal_local_type_name(ty: &Type, local_types: &BTreeSet<String>) -> Option<IdentSegment> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some()
+        || type_path.path.leading_colon.is_some()
+        || type_path.path.segments.len() != 1
+    {
+        return None;
+    }
+    let name = unraw_ident(&type_path.path.segments.first()?.ident);
+    if !local_types.contains(&name) {
+        return None;
+    }
+    IdentSegment::try_new(name).ok()
+}
+
+/// Extract a trailing type identifier from `ty` solely for collision detection so impls on
+/// `&T`, `(T)`, `model::T`, or `T` register `T::method` as a potential Verus substring match target.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow Type variants cleanly without ref patterns"
+)]
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "non-path receiver types do not emit nominal Type::method suffixes"
+)]
+fn collision_type_tail(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .map(|seg| unraw_ident(&seg.ident)),
+        Type::Reference(type_ref) => collision_type_tail(&type_ref.elem),
+        Type::Paren(paren) => collision_type_tail(&paren.elem),
+        _ => None,
+    }
+}
+
+/// Visitor that gathers nested function/method names and opaque macros inside blocks,
+/// `const` items, and `static` items so Verus substring matching can never silently collide.
+struct NestedFnCollector {
+    /// Set when an opaque non-Verus macro invocation appears in a nested scope.
+    has_opaque_macro: bool,
+    /// Collected selector strings that Verus `--verify-function` could substring-match.
+    selectors: Vec<String>,
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "only nested functions, impl/trait methods, and macros affect selector uniqueness"
+)]
+impl<'ast> Visit<'ast> for NestedFnCollector {
+    fn visit_item_fn(&mut self, i: &'ast ItemFn) {
+        self.selectors.push(unraw_ident(&i.sig.ident));
+        visit::visit_item_fn(self, i);
+    }
+
+    fn visit_impl_item_fn(&mut self, i: &'ast ImplItemFn) {
+        self.selectors.push(unraw_ident(&i.sig.ident));
+        visit::visit_impl_item_fn(self, i);
+    }
+
+    fn visit_trait_item_fn(&mut self, i: &'ast TraitItemFn) {
+        self.selectors.push(unraw_ident(&i.sig.ident));
+        visit::visit_trait_item_fn(self, i);
+    }
+
+    fn visit_item_macro(&mut self, i: &'ast ItemMacro) {
+        if i.ident.is_none() {
+            if is_verus_wrapper(i) {
+                if let Ok(inner) = verus_syn::parse2::<verus_syn::File>(i.mac.tokens.clone()) {
+                    for item in &inner.items {
+                        self.visit_item(item);
+                    }
+                } else {
+                    self.has_opaque_macro = true;
+                }
+            } else {
+                self.has_opaque_macro = true;
+            }
+        }
+    }
+
+    fn visit_stmt_macro(&mut self, i: &'ast StmtMacro) {
+        if !is_non_item_macro(&i.mac) {
+            self.has_opaque_macro = true;
+        }
+    }
+
+    fn visit_expr_macro(&mut self, i: &'ast ExprMacro) {
+        if !is_non_item_macro(&i.mac) {
+            self.has_opaque_macro = true;
+        }
+    }
+}
+
+/// Module-level symbol table used to prove a `--verify-function` selector is unambiguous.
+struct ModuleSymbols {
+    /// True if any opaque non-Verus macro could synthesize colliding functions.
+    has_opaque_macro: bool,
+    /// Nominal `struct`/`enum`/`union` types declared directly in this module.
+    local_types: BTreeSet<String>,
+    /// All function/method selector names present in this module (including nested items).
+    selectors: Vec<String>,
+}
+
+impl ModuleSymbols {
+    /// Scan all items belonging directly to one module (recursing into `verus!` wrappers only).
+    fn scan(items: &[Item]) -> Self {
+        let mut symbols = Self {
+            has_opaque_macro: false,
+            local_types: BTreeSet::new(),
+            selectors: Vec::new(),
+        };
+        symbols.scan_items(items);
+        symbols
+    }
+
+    /// Collect nested functions/methods and opaque macros from one executable block.
+    fn scan_block(&mut self, block: &Block) {
+        let mut nested = NestedFnCollector {
+            has_opaque_macro: false,
+            selectors: Vec::new(),
+        };
+        nested.visit_block(block);
+        self.has_opaque_macro |= nested.has_opaque_macro;
+        self.selectors.extend(nested.selectors);
+    }
+
+    /// Collect nested functions/methods and opaque macros from one `const`/`static` expression.
+    fn scan_expr(&mut self, expr: &verus_syn::Expr) {
+        let mut nested = NestedFnCollector {
+            has_opaque_macro: false,
+            selectors: Vec::new(),
+        };
+        nested.visit_expr(expr);
+        self.has_opaque_macro |= nested.has_opaque_macro;
+        self.selectors.extend(nested.selectors);
+    }
+
+    /// Scan methods, associated constants, and item macros inside one `impl` block.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow ImplItem variants cleanly without ref patterns"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other impl items cannot define Verus functions or opaque macros"
+    )]
+    fn scan_impl(&mut self, item_impl: &ItemImpl) {
+        let tail = collision_type_tail(&item_impl.self_ty);
+        for member in &item_impl.items {
+            match member {
+                ImplItem::Fn(method) => {
+                    let method_name = unraw_ident(&method.sig.ident);
+                    if let Some(ty_name) = &tail {
+                        self.selectors.push(format!("{ty_name}::{method_name}"));
+                    }
+                    self.selectors.push(method_name);
+                    self.scan_block(&method.block);
+                }
+                ImplItem::Const(item_const) => {
+                    if let Some(expr) = &item_const.expr {
+                        self.scan_expr(expr);
+                    }
+                }
+                ImplItem::Macro(_) => self.has_opaque_macro = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Scan methods, associated constants, and item macros inside one `trait` block.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow TraitItem variants cleanly without ref patterns"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other trait items cannot define Verus functions or opaque macros"
+    )]
+    fn scan_trait(&mut self, item_trait: &ItemTrait) {
+        let trait_name = unraw_ident(&item_trait.ident);
+        for member in &item_trait.items {
+            match member {
+                TraitItem::Fn(method) => {
+                    let method_name = unraw_ident(&method.sig.ident);
+                    self.selectors.push(format!("{trait_name}::{method_name}"));
+                    self.selectors.push(method_name);
+                    if let Some(block) = &method.default {
+                        self.scan_block(block);
+                    }
+                }
+                TraitItem::Const(item_const) => {
+                    if let Some((_, expr)) = &item_const.default {
+                        self.scan_expr(expr);
+                    }
+                }
+                TraitItem::Macro(_) => self.has_opaque_macro = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// Populate `local_types`, `selectors`, and `has_opaque_macro` across `items`.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow Item variants cleanly without ref patterns"
+    )]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "other Rust items do not introduce nominal types or Verus function selectors"
+    )]
+    fn scan_items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Struct(item_struct) => {
+                    let _new = self.local_types.insert(unraw_ident(&item_struct.ident));
+                }
+                Item::Enum(item_enum) => {
+                    let _new = self.local_types.insert(unraw_ident(&item_enum.ident));
+                }
+                Item::Union(item_union) => {
+                    let _new = self.local_types.insert(unraw_ident(&item_union.ident));
+                }
+                Item::Fn(func) => {
+                    self.selectors.push(unraw_ident(&func.sig.ident));
+                    self.scan_block(&func.block);
+                }
+                Item::Impl(item_impl) => self.scan_impl(item_impl),
+                Item::Trait(item_trait) => self.scan_trait(item_trait),
+                Item::Const(item_const) => {
+                    if let Some(expr) = &item_const.expr {
+                        self.scan_expr(expr);
+                    }
+                }
+                Item::Static(item_static) => {
+                    if let Some(expr) = &item_static.expr {
+                        self.scan_expr(expr);
+                    }
+                }
+                Item::Macro(item_macro) => {
+                    if is_verus_wrapper(item_macro) {
+                        if let Ok(inner) =
+                            verus_syn::parse2::<verus_syn::File>(item_macro.mac.tokens.clone())
+                        {
+                            self.scan_items(&inner.items);
+                        } else {
+                            self.has_opaque_macro = true;
+                        }
+                    } else if item_macro.ident.is_none() {
+                        self.has_opaque_macro = true;
+                    } else {
+                        // Named `macro_rules!` definitions do not expand into functions.
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Return whether `candidate` matches exactly one collected selector in this module and no
+    /// opaque macro could synthesize a colliding name.
+    fn is_unambiguous(&self, candidate: &str) -> bool {
+        !self.has_opaque_macro
+            && self
+                .selectors
+                .iter()
+                .filter(|name| name.contains(candidate))
+                .count()
+                == 1
+    }
+}
+
 /// Classify a candidate inside one Verus executable function body, checking allowlisted
-/// attributes and nested-item/macro overlaps.
+/// attributes, nested-item/macro overlaps, and unambiguous `--verify-function` eligibility.
 fn classify_exec_body(
     module: &ModulePath,
+    symbols: &ModuleSymbols,
+    selector: Option<FunctionSelector>,
     attrs: &[Attribute],
     sig: &Signature,
     block: &Block,
@@ -509,12 +956,110 @@ fn classify_exec_body(
             strategy: nested_strategy,
         };
     }
+    if let Some(function) = selector
+        && symbols.is_unambiguous(&function.to_selector_string())
+    {
+        return Scope {
+            strategy: ScopeStrategy::Function {
+                function,
+                module: module.clone(),
+                recheck_crate_on_pass: const_fn,
+            },
+        };
+    }
     Scope {
         strategy: ScopeStrategy::Module {
             module: module.clone(),
             recheck_crate_on_pass: const_fn,
         },
     }
+}
+
+/// Classify a candidate inside one `verus!` `impl` block.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow AST item variants cleanly without ref patterns"
+)]
+fn find_in_impl(
+    module: &ModulePath,
+    symbols: &ModuleSymbols,
+    item_impl: &ItemImpl,
+    target: &Range<usize>,
+) -> Scope {
+    if !attrs_allow_narrow_scope(&item_impl.attrs) {
+        return Scope::crate_only();
+    }
+    // Trait impls (`impl Tr for Local`) widen cleanly to Module because Verus names
+    // trait impl methods differently from inherent `Local::method` selectors.
+    let receiver = if item_impl.trait_.is_none() {
+        nominal_local_type_name(&item_impl.self_ty, &symbols.local_types)
+    } else {
+        None
+    };
+    for member in &item_impl.items {
+        if let ImplItem::Fn(method) = member
+            && range_contains(&method.span().byte_range(), target)
+        {
+            let selector = receiver.and_then(|ty| {
+                Some(FunctionSelector::Method {
+                    method: IdentSegment::try_new(unraw_ident(&method.sig.ident)).ok()?,
+                    receiver: ty,
+                })
+            });
+            return classify_exec_body(
+                module,
+                symbols,
+                selector,
+                &method.attrs,
+                &method.sig,
+                &method.block,
+                target,
+            );
+        }
+    }
+    Scope::crate_only()
+}
+
+/// Classify a candidate inside one `verus!` `trait` default method.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "borrow AST item variants cleanly without ref patterns"
+)]
+fn find_in_trait(
+    module: &ModulePath,
+    symbols: &ModuleSymbols,
+    item_trait: &ItemTrait,
+    target: &Range<usize>,
+) -> Scope {
+    if !attrs_allow_narrow_scope(&item_trait.attrs) {
+        return Scope::crate_only();
+    }
+    let receiver = IdentSegment::try_new(unraw_ident(&item_trait.ident)).ok();
+    for member in &item_trait.items {
+        if let TraitItem::Fn(method) = member
+            && range_contains(&method.span().byte_range(), target)
+        {
+            let Some(block) = &method.default else {
+                return Scope::crate_only();
+            };
+            let selector = receiver.and_then(|ty| {
+                Some(FunctionSelector::Method {
+                    method: IdentSegment::try_new(unraw_ident(&method.sig.ident)).ok()?,
+                    receiver: ty,
+                })
+            });
+            return classify_exec_body(
+                module,
+                symbols,
+                selector,
+                &method.attrs,
+                &method.sig,
+                block,
+                target,
+            );
+        }
+    }
+    Scope::crate_only()
 }
 
 /// Locate the innermost Verus item enclosing `target` inside `items`.
@@ -528,6 +1073,7 @@ fn classify_exec_body(
 )]
 fn find_in_items(
     module: &ModulePath,
+    symbols: &ModuleSymbols,
     items: &[Item],
     target: &Range<usize>,
     in_verus: bool,
@@ -548,8 +1094,9 @@ fn find_in_items(
                         return Some(Scope::crate_only());
                     };
                     let child_module = module.child(seg);
+                    let child_symbols = ModuleSymbols::scan(content);
                     return Some(
-                        find_in_items(&child_module, content, target, in_verus)
+                        find_in_items(&child_module, &child_symbols, content, target, in_verus)
                             .unwrap_or_else(Scope::crate_only),
                     );
                 }
@@ -565,14 +1112,19 @@ fn find_in_items(
                         return Some(Scope::crate_only());
                     }
                     return Some(
-                        find_in_items(module, &inner.items, target, true)
+                        find_in_items(module, symbols, &inner.items, target, true)
                             .unwrap_or_else(Scope::crate_only),
                     );
                 }
             }
             Item::Fn(func) if in_verus => {
+                let selector = IdentSegment::try_new(unraw_ident(&func.sig.ident))
+                    .ok()
+                    .map(FunctionSelector::Free);
                 return Some(classify_exec_body(
                     module,
+                    symbols,
+                    selector,
                     &func.attrs,
                     &func.sig,
                     &func.block,
@@ -580,45 +1132,10 @@ fn find_in_items(
                 ));
             }
             Item::Impl(item_impl) if in_verus => {
-                if !attrs_allow_narrow_scope(&item_impl.attrs) {
-                    return Some(Scope::crate_only());
-                }
-                for member in &item_impl.items {
-                    if let ImplItem::Fn(method) = member
-                        && range_contains(&method.span().byte_range(), target)
-                    {
-                        return Some(classify_exec_body(
-                            module,
-                            &method.attrs,
-                            &method.sig,
-                            &method.block,
-                            target,
-                        ));
-                    }
-                }
-                return Some(Scope::crate_only());
+                return Some(find_in_impl(module, symbols, item_impl, target));
             }
             Item::Trait(item_trait) if in_verus => {
-                if !attrs_allow_narrow_scope(&item_trait.attrs) {
-                    return Some(Scope::crate_only());
-                }
-                for member in &item_trait.items {
-                    if let TraitItem::Fn(method) = member
-                        && range_contains(&method.span().byte_range(), target)
-                    {
-                        let Some(block) = &method.default else {
-                            return Some(Scope::crate_only());
-                        };
-                        return Some(classify_exec_body(
-                            module,
-                            &method.attrs,
-                            &method.sig,
-                            block,
-                            target,
-                        ));
-                    }
-                }
-                return Some(Scope::crate_only());
+                return Some(find_in_trait(module, symbols, item_trait, target));
             }
             _ => return Some(Scope::crate_only()),
         }
@@ -650,7 +1167,9 @@ pub(super) fn extract_scope(module_path: &ModulePath, source: &str, span: Range<
         return Scope::crate_only();
     }
     let target = start..end;
-    find_in_items(module_path, &parsed.items, &target, false).unwrap_or_else(Scope::crate_only)
+    let symbols = ModuleSymbols::scan(&parsed.items);
+    find_in_items(module_path, &symbols, &parsed.items, &target, false)
+        .unwrap_or_else(Scope::crate_only)
 }
 
 /// Reconstruct the unmutated source bytes from `text` by reversing only the active `candidate`.
@@ -1037,9 +1556,492 @@ mod tests {
     )]
     //! Focused single-rule soundness tests for Verus module-scope planning.
 
+    use std::path::{Path, PathBuf};
+
     /// Construct the crate-root `ModulePath` in tests.
     fn root_path() -> super::ModulePath {
         super::ModulePath::try_new(Vec::new()).expect("empty root module path is valid")
+    }
+
+    /// Construct a validated `FunctionSelector` in tests.
+    fn fn_sel(raw: &str) -> super::FunctionSelector {
+        super::FunctionSelector::parse(raw).expect("valid fixture selector")
+    }
+
+    /// Locate an executable `verus` binary on `PATH` for ignored live-Verus soundness tests.
+    fn require_verus_on_path() -> PathBuf {
+        use std::env;
+        let search = env::var_os("PATH").expect("PATH must be set for live_verus_soundness");
+        env::split_paths(&search)
+            .map(|dir| dir.join("verus"))
+            .find(|candidate| super::super::is_executable_file(candidate))
+            .expect("executable `verus` binary must be on PATH for live_verus_soundness")
+    }
+
+    /// Invoke real `verus --crate-type=lib` on `source` using the exact flags of `scope`.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow VerifyScope fields cleanly without ref patterns"
+    )]
+    fn run_live_verus(
+        verus_bin: &Path,
+        z3_path: Option<&Path>,
+        source: &str,
+        scope: &super::VerifyScope,
+        recheck_crate_on_pass: bool,
+    ) -> (bool, String, String) {
+        use std::fs;
+        use std::process::Command;
+        let dir = tempfile::tempdir().expect("live verus dir");
+        let file = dir.path().join("lib.rs");
+        fs::write(&file, source).expect("write live verus fixture");
+        let invoke = |active: &super::VerifyScope| {
+            let mut cmd = Command::new(verus_bin);
+            cmd.args(["--crate-type=lib", "--multiple-errors", "0"])
+                .envs(z3_path.map(|path| ("VERUS_Z3_PATH", path.as_os_str())));
+            match active {
+                super::VerifyScope::Function { function, module } => {
+                    if let Some(joined) = module.joined() {
+                        cmd.args(["--verify-only-module", &joined]);
+                    } else {
+                        cmd.arg("--verify-root");
+                    }
+                    cmd.args(["--verify-function", &function.to_selector_string()]);
+                }
+                super::VerifyScope::Module { module } => {
+                    if let Some(joined) = module.joined() {
+                        cmd.args(["--verify-only-module", &joined]);
+                    } else {
+                        cmd.arg("--verify-root");
+                    }
+                }
+                super::VerifyScope::Crate => {}
+            }
+            let out = cmd.arg(&file).output().expect("spawn live verus");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (ok, stdout, stderr) = invoke(scope);
+        if ok && recheck_crate_on_pass && *scope != super::VerifyScope::Crate {
+            return invoke(&super::VerifyScope::Crate);
+        }
+        (ok, stdout, stderr)
+    }
+
+    /// Assert clean control passes and mutated source fails with `expected_diag` at `expected_scope`.
+    fn assert_live_soundness_case(
+        verus_bin: &Path,
+        z3_path: Option<&Path>,
+        clean: &str,
+        needle: &str,
+        replacement: &str,
+        expected_scope: &super::VerifyScope,
+        expected_diag: &str,
+    ) {
+        let start = clean.find(needle).expect("needle present");
+        let end = start.checked_add(needle.len()).expect("bounded");
+        let scope = super::extract_scope(&root_path(), clean, start..end);
+        let (verify_scope, recheck) = super::initial_mutant_scope(Some(&scope));
+        assert_eq!(&verify_scope, expected_scope);
+        let (clean_ok, clean_out, clean_err) =
+            run_live_verus(verus_bin, z3_path, clean, &verify_scope, recheck);
+        let clean_summary =
+            super::super::final_summary(&clean_out).expect("clean summary must be present");
+        assert!(
+            clean_ok
+                && clean_summary.verified >= 1
+                && clean_summary.errors == 0
+                && (!clean_summary.partial || verify_scope.allows_partial_summary()),
+            "clean control must verify >= 1 item with 0 errors:\nstdout:\n{clean_out}\nstderr:\n{clean_err}"
+        );
+        let mutated = clean.replacen(needle, replacement, 1);
+        let (mut_ok, mut_out, mut_err) =
+            run_live_verus(verus_bin, z3_path, &mutated, &verify_scope, recheck);
+        let mut_summary =
+            super::super::final_summary(&mut_out).expect("mutated summary must be present");
+        let expected_line = format!("error: {expected_diag}");
+        let has_exact_diag = mut_out
+            .lines()
+            .chain(mut_err.lines())
+            .any(|line| line.trim() == expected_line);
+        assert!(
+            !mut_ok
+                && mut_summary.errors >= 1
+                && (!mut_summary.partial || verify_scope.allows_partial_summary())
+                && has_exact_diag,
+            "mutated case must report >= 1 verification error with `{expected_line}`:\nstdout:\n{mut_out}\nstderr:\n{mut_err}"
+        );
+    }
+
+    /// Verify real Verus missing-function and missing-module outputs trigger `is_selector_mismatch`.
+    fn assert_live_missing_selectors(verus_bin: &Path, z3_path: Option<&Path>) {
+        let tiny = "use vstd::prelude::*;\nverus! { pub fn ok(x: u8) -> u8 { x } }\n";
+        for missing_scope in [
+            super::VerifyScope::Function {
+                function: fn_sel("nonexistent_fn"),
+                module: root_path(),
+            },
+            super::VerifyScope::Module {
+                module: super::ModulePath::try_new(vec!["nonexistent_mod".to_owned()])
+                    .expect("valid"),
+            },
+        ] {
+            let (ok, stdout, stderr) =
+                run_live_verus(verus_bin, z3_path, tiny, &missing_scope, false);
+            assert!(!ok, "missing selector must fail real Verus");
+            assert!(
+                super::is_selector_mismatch(&stdout, &stderr),
+                "is_selector_mismatch must recognize real Verus output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Verus"]
+    fn live_verus_soundness() {
+        use std::env;
+        let verus_bin = require_verus_on_path();
+        let z3 = super::super::resolve_sibling_z3(
+            &verus_bin,
+            env::var_os("VERUS_Z3_PATH").as_deref(),
+            env::var_os("PATH").as_deref(),
+        );
+        // 1. #[vstd::contrib::auto_spec] widens to Crate and catches caller proof break.
+        let auto_spec = concat!(
+            "use vstd::prelude::*;\n",
+            "verus! {\n",
+            "#[vstd::contrib::auto_spec]\n",
+            "pub fn helper(x: u8) -> u8 requires x < 10 { x + 1 }\n",
+            "pub fn caller(x: u8) requires x < 10 { assert(helper(x) == x + 1); }\n",
+            "}\n",
+        );
+        assert_live_soundness_case(
+            &verus_bin,
+            z3.as_deref(),
+            auto_spec,
+            "x + 1 }",
+            "x + 2 }",
+            &super::VerifyScope::Crate,
+            "assertion failed",
+        );
+
+        // 2. Nested `fn inner()` widens to Module and catches inner postcondition break.
+        let nested = concat!(
+            "use vstd::prelude::*;\n",
+            "verus! {\n",
+            "pub fn outer(x: u8) -> (r: u8) requires x < 10, ensures r == x + 1 {\n",
+            "    fn inner(y: u8) -> (z: u8) requires y < 10, ensures z == y + 1 { y + 1 }\n",
+            "    inner(x)\n",
+            "}\n",
+            "}\n",
+        );
+        assert_live_soundness_case(
+            &verus_bin,
+            z3.as_deref(),
+            nested,
+            "y + 1 }",
+            "y + 2 }",
+            &super::VerifyScope::Module {
+                module: root_path(),
+            },
+            "postcondition not satisfied",
+        );
+
+        // 3. Expression macro `vstd::open_local_invariant!` with nested fn widens to Crate.
+        let inv_macro = concat!(
+            "use vstd::prelude::*;\n",
+            "use vstd::invariant::*;\n",
+            "verus! {\n",
+            "pub struct Pred;\n",
+            "impl InvariantPredicate<int, u8> for Pred {\n",
+            "    closed spec fn inv(k: int, v: u8) -> bool { v < 10 }\n",
+            "}\n",
+            "pub fn use_inv(inv: Tracked<&LocalInvariant<int, u8, Pred>>) -> (r: u8) ensures r == 1 {\n",
+            "    let mut out: u8 = 0;\n",
+            "    vstd::open_local_invariant!(inv.borrow() => inner => {\n",
+            "        fn inner_fn(y: u8) -> (z: u8) requires y < 10, ensures z == y + 1 opens_invariants none no_unwind { y + 1 }\n",
+            "        out = inner_fn(0);\n",
+            "    });\n",
+            "    out\n",
+            "}\n",
+            "}\n",
+        );
+        assert_live_soundness_case(
+            &verus_bin,
+            z3.as_deref(),
+            inv_macro,
+            "{ y + 1 }",
+            "{ y + 2 }",
+            &super::VerifyScope::Crate,
+            "postcondition not satisfied",
+        );
+
+        // 4. Submodule nominal `Type::method` narrows to Function and verifies cleanly.
+        let sub_method = concat!(
+            "pub mod sub {\n",
+            "    use vstd::prelude::*;\n",
+            "    verus! {\n",
+            "    pub struct Counter;\n",
+            "    impl Counter {\n",
+            "        pub fn inc(&self, x: u8) -> (r: u8) requires x < 10, ensures r == x + 1 { x + 1 }\n",
+            "    }\n",
+            "    }\n",
+            "}\n",
+        );
+        let sub_path = super::ModulePath::try_new(vec!["sub".to_owned()]).expect("valid");
+        assert_live_soundness_case(
+            &verus_bin,
+            z3.as_deref(),
+            sub_method,
+            "x + 1 }",
+            "x + 2 }",
+            &super::VerifyScope::Function {
+                function: fn_sel("Counter::inc"),
+                module: sub_path,
+            },
+            "postcondition not satisfied",
+        );
+
+        // 5. Real Verus missing-function and missing-module diagnostics match `is_selector_mismatch`.
+        assert_live_missing_selectors(&verus_bin, z3.as_deref());
+    }
+
+    mod function_selector {
+        //! Constructive `FunctionSelector` (`Free` | `Method`) parsing and deserialization.
+
+        mod parse {
+            //! Admit `fn` and `Type::method`; reject 3+ segments and malformed identifiers.
+            use super::super::super::{FunctionSelector, FunctionSelectorError, IdentSegment};
+
+            #[test]
+            fn parses_free_and_method_selectors_and_rejects_malformed_inputs() {
+                let free = FunctionSelector::parse("foo").expect("free");
+                assert_eq!(
+                    free,
+                    FunctionSelector::Free(IdentSegment::try_new("foo".to_owned()).expect("seg"))
+                );
+                assert_eq!(free.to_selector_string(), "foo");
+                let method = FunctionSelector::parse("Item::check").expect("method");
+                assert_eq!(
+                    method,
+                    FunctionSelector::Method {
+                        method: IdentSegment::try_new("check".to_owned()).expect("method"),
+                        receiver: IdentSegment::try_new("Item".to_owned()).expect("receiver"),
+                    }
+                );
+                assert_eq!(method.to_selector_string(), "Item::check");
+                assert_eq!(
+                    FunctionSelector::parse("a::b::c"),
+                    Err(FunctionSelectorError::TooManySegments)
+                );
+                for bad in [
+                    "", "a b", "::foo", "foo::", "a::::b", "a::b::c", "*", "a:b", "--flag", "1x",
+                    "a\0b",
+                ] {
+                    let _err = FunctionSelector::parse(bad).expect_err("invalid selector");
+                    let bad_json = serde_json::to_string(bad).expect("json");
+                    let _de = serde_json::from_str::<FunctionSelector>(&bad_json)
+                        .expect_err("deserialization rejects invalid selector");
+                }
+                assert_eq!(
+                    serde_json::from_str::<FunctionSelector>("\"Item::check\"")
+                        .expect("valid json"),
+                    method
+                );
+            }
+        }
+
+        mod to_selector_string {
+            //! Formats `Free` and `Method` variants cleanly.
+            use super::super::fn_sel;
+
+            #[test]
+            fn formats_free_and_method_selectors() {
+                assert_eq!(fn_sel("alpha").to_selector_string(), "alpha");
+                assert_eq!(fn_sel("Alpha::beta").to_selector_string(), "Alpha::beta");
+            }
+        }
+
+        mod serialize {
+            //! Serializes `Free` and `Method` selectors as compact JSON strings.
+            use super::super::fn_sel;
+
+            #[test]
+            fn serializes_selectors_as_strings() {
+                assert_eq!(
+                    serde_json::to_string(&fn_sel("alpha")).expect("serialize"),
+                    "\"alpha\""
+                );
+                assert_eq!(
+                    serde_json::to_string(&fn_sel("Item::check")).expect("serialize"),
+                    "\"Item::check\""
+                );
+            }
+        }
+
+        mod deserialize {
+            //! Deserializes valid selector strings and rejects malformed JSON strings.
+            use super::super::super::FunctionSelector;
+            use super::super::fn_sel;
+
+            #[test]
+            fn deserializes_valid_and_rejects_malformed_json() {
+                assert_eq!(
+                    serde_json::from_str::<FunctionSelector>("\"Item::check\"").expect("valid"),
+                    fn_sel("Item::check")
+                );
+                let _err = serde_json::from_str::<FunctionSelector>("\"a::b::c\"")
+                    .expect_err("3-segment selector must fail");
+            }
+        }
+    }
+
+    mod nested_fn_collector {
+        //! Direct `verus_syn::visit::Visit` witness tests for `NestedFnCollector`.
+
+        mod visit {
+            //! Each visitor callback records nested selectors or marks opaque macros.
+
+            mod visit_item_fn {
+                //! Records nested free function identifiers.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn records_nested_free_fn_ident() {
+                    let block =
+                        verus_syn::parse_str::<Block>("{ fn inner_free() {} }").expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert_eq!(collector.selectors, vec!["inner_free".to_owned()]);
+                }
+            }
+
+            mod visit_impl_item_fn {
+                //! Records nested inherent and trait impl method identifiers.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn records_nested_impl_method_ident() {
+                    let block = verus_syn::parse_str::<Block>("{ struct S; impl S { fn m() {} } }")
+                        .expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert_eq!(collector.selectors, vec!["m".to_owned()]);
+                }
+            }
+
+            mod visit_trait_item_fn {
+                //! Records nested trait method identifiers.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn records_nested_trait_method_ident() {
+                    let block =
+                        verus_syn::parse_str::<Block>("{ trait T { fn tm() {} } }").expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert_eq!(collector.selectors, vec!["tm".to_owned()]);
+                }
+            }
+
+            mod visit_item_macro {
+                //! Marks non-Verus and unparseable Verus item macros opaque; recurses into valid `verus!` wrappers.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn marks_opaque_item_macro() {
+                    let block =
+                        verus_syn::parse_str::<Block>("{ mod m { gen_fn!(); } }").expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert!(collector.has_opaque_macro);
+
+                    let valid_verus = verus_syn::parse_str::<Block>(
+                        "{ mod m { ::vstd::prelude::verus! { fn inside() {} } } }",
+                    )
+                    .expect("valid verus block");
+                    let mut parsed = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    parsed.visit_block(&valid_verus);
+                    assert!(!parsed.has_opaque_macro);
+                    assert_eq!(parsed.selectors, vec!["inside".to_owned()]);
+
+                    let broken_verus = verus_syn::parse_str::<Block>(
+                        "{ mod m { ::vstd::prelude::verus! { ! } } }",
+                    )
+                    .expect("broken verus block");
+                    let mut broken = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    broken.visit_block(&broken_verus);
+                    assert!(broken.has_opaque_macro);
+                }
+            }
+
+            mod visit_stmt_macro {
+                //! Marks non-allowlisted statement macro invocations as opaque.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn marks_opaque_stmt_macro() {
+                    let block =
+                        verus_syn::parse_str::<Block>("{ custom_stmt!(); }").expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert!(collector.has_opaque_macro);
+                }
+            }
+
+            mod visit_expr_macro {
+                //! Marks non-allowlisted expression macro invocations as opaque.
+                use super::super::super::super::NestedFnCollector;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn marks_opaque_expr_macro() {
+                    let block = verus_syn::parse_str::<Block>("{ let _ = custom_expr!(); }")
+                        .expect("block");
+                    let mut collector = NestedFnCollector {
+                        has_opaque_macro: false,
+                        selectors: Vec::new(),
+                    };
+                    collector.visit_block(&block);
+                    assert!(collector.has_opaque_macro);
+                }
+            }
+        }
     }
 
     mod valid_ident_segment {
@@ -1333,12 +2335,19 @@ mod tests {
         //! Constructive `VerifyScope` widening, partial summary rules, and telemetry JSON.
 
         mod allows_partial_summary {
-            //! Crate forbids partial summaries; Module permits them.
+            //! Crate forbids partial summaries; Function and Module permit them.
             use super::super::super::VerifyScope;
-            use super::super::root_path;
+            use super::super::{fn_sel, root_path};
 
             #[test]
             fn rejects_partial_only_at_crate_scope() {
+                assert!(
+                    VerifyScope::Function {
+                        function: fn_sel("f"),
+                        module: root_path(),
+                    }
+                    .allows_partial_summary()
+                );
                 assert!(
                     VerifyScope::Module {
                         module: root_path(),
@@ -1350,27 +2359,32 @@ mod tests {
         }
 
         mod next_fallback {
-            //! Widening ascends Module -> Crate -> None.
+            //! Widening ascends Function -> Module -> Crate -> None.
             use super::super::super::{ModulePath, VerifyScope};
+            use super::super::fn_sel;
 
             #[test]
-            fn widens_module_to_crate_then_none() {
-                let module_scope = VerifyScope::Module {
-                    module: ModulePath::try_new(vec!["a".to_owned()]).expect("valid"),
+            fn widens_function_to_module_to_crate_then_none() {
+                let module = ModulePath::try_new(vec!["a".to_owned()]).expect("valid");
+                let fn_scope = VerifyScope::Function {
+                    function: fn_sel("f"),
+                    module: module.clone(),
                 };
+                let module_scope = VerifyScope::Module { module };
+                assert_eq!(fn_scope.next_fallback(), Some(module_scope.clone()));
                 assert_eq!(module_scope.next_fallback(), Some(VerifyScope::Crate));
                 assert_eq!(VerifyScope::Crate.next_fallback(), None);
             }
         }
 
         mod as_json {
-            //! Structured JSON identifies kind and optional module path.
+            //! Structured JSON identifies kind, optional module path, and optional function.
             use super::super::super::{ModulePath, VerifyScope};
-            use super::super::root_path;
+            use super::super::{fn_sel, root_path};
             use serde_json::json;
 
             #[test]
-            fn formats_module_and_crate_telemetry() {
+            fn formats_function_module_and_crate_telemetry() {
                 assert_eq!(VerifyScope::Crate.as_json(), json!({"kind": "crate"}));
                 assert_eq!(
                     VerifyScope::Module {
@@ -1379,12 +2393,21 @@ mod tests {
                     .as_json(),
                     json!({"kind": "module", "module": null})
                 );
+                let sub = ModulePath::try_new(vec!["sub".to_owned()]).expect("valid");
                 assert_eq!(
                     VerifyScope::Module {
-                        module: ModulePath::try_new(vec!["sub".to_owned()]).expect("valid"),
+                        module: sub.clone(),
                     }
                     .as_json(),
                     json!({"kind": "module", "module": "sub"})
+                );
+                assert_eq!(
+                    VerifyScope::Function {
+                        function: fn_sel("Item::check"),
+                        module: sub,
+                    }
+                    .as_json(),
+                    json!({"kind": "function", "module": "sub", "function": "Item::check"})
                 );
             }
         }
@@ -1393,9 +2416,10 @@ mod tests {
     mod initial_mutant_scope {
         //! Map resolved `ScopeStrategy` to `(VerifyScope, recheck_crate_on_pass)`.
         use super::super::{ModulePath, Scope, ScopeStrategy, VerifyScope, initial_mutant_scope};
+        use super::fn_sel;
 
         #[test]
-        fn maps_module_crate_and_missing_entries() {
+        fn maps_function_module_crate_and_missing_entries() {
             assert_eq!(initial_mutant_scope(None), (VerifyScope::Crate, false));
             assert_eq!(
                 initial_mutant_scope(Some(&Scope::crate_only())),
@@ -1404,12 +2428,28 @@ mod tests {
             let sub = ModulePath::try_new(vec!["sub".to_owned()]).expect("valid");
             assert_eq!(
                 initial_mutant_scope(Some(&Scope {
-                    strategy: ScopeStrategy::Module {
+                    strategy: ScopeStrategy::Function {
+                        function: fn_sel("f"),
                         module: sub.clone(),
                         recheck_crate_on_pass: true,
                     },
                 })),
-                (VerifyScope::Module { module: sub }, true)
+                (
+                    VerifyScope::Function {
+                        function: fn_sel("f"),
+                        module: sub.clone(),
+                    },
+                    true,
+                )
+            );
+            assert_eq!(
+                initial_mutant_scope(Some(&Scope {
+                    strategy: ScopeStrategy::Module {
+                        module: sub.clone(),
+                        recheck_crate_on_pass: false,
+                    },
+                })),
+                (VerifyScope::Module { module: sub }, false)
             );
         }
     }
@@ -1479,7 +2519,7 @@ mod tests {
     mod extract_scope {
         //! Focused single-rule soundness tests for Verus AST scope extraction.
         use super::super::{ModulePath, Scope, ScopeStrategy, extract_scope};
-        use super::root_path;
+        use super::{fn_sel, root_path};
         use core::ops::Range;
 
         fn span_of(source: &str, needle: &str) -> Range<usize> {
@@ -1513,7 +2553,8 @@ mod tests {
             assert_eq!(
                 extract_scope(&root_path(), src, span_of(src, "    x + 1")),
                 Scope {
-                    strategy: ScopeStrategy::Module {
+                    strategy: ScopeStrategy::Function {
+                        function: fn_sel("pure_exec"),
                         module: root_path(),
                         recheck_crate_on_pass: false,
                     },
@@ -1522,7 +2563,8 @@ mod tests {
             assert_eq!(
                 extract_scope(&root_path(), src, span_of(src, "x + 0")),
                 Scope {
-                    strategy: ScopeStrategy::Module {
+                    strategy: ScopeStrategy::Function {
+                        function: fn_sel("const_exec"),
                         module: root_path(),
                         recheck_crate_on_pass: true,
                     },
@@ -1542,6 +2584,213 @@ mod tests {
                     "`{crate_only}` must require Crate scope"
                 );
             }
+        }
+
+        #[test]
+        fn narrows_local_inherent_methods_raw_idents_and_trait_defaults() {
+            let src = concat!(
+                "use vstd::prelude::*;\n",
+                "pub struct LocalStruct;\n",
+                "pub enum LocalEnum { A }\n",
+                "pub union LocalUnion { v: u8 }\n",
+                "verus! {\n",
+                "pub fn r#type(x: u8) -> u8 { x + 11 }\n",
+                "impl LocalStruct { pub fn struct_m(&self) -> u8 { 12 } }\n",
+                "impl LocalEnum { pub fn enum_m(&self) -> u8 { 13 } }\n",
+                "impl LocalUnion { pub fn union_m(&self) -> u8 { 14 } }\n",
+                "pub trait Greeter { fn greet(&self) -> u8 { 15 } }\n",
+                "}\n",
+            );
+            for (needle, expected_fn) in [
+                ("x + 11", "type"),
+                ("12", "LocalStruct::struct_m"),
+                ("13", "LocalEnum::enum_m"),
+                ("14", "LocalUnion::union_m"),
+                ("15", "Greeter::greet"),
+            ] {
+                assert_eq!(
+                    extract_scope(&root_path(), src, span_of(src, needle)).strategy,
+                    ScopeStrategy::Function {
+                        function: fn_sel(expected_fn),
+                        module: root_path(),
+                        recheck_crate_on_pass: false,
+                    },
+                    "expected Function({expected_fn}) for `{needle}`"
+                );
+            }
+        }
+
+        #[test]
+        fn widens_trait_impls_and_non_local_receivers_to_module() {
+            let src = concat!(
+                "use vstd::prelude::*;\n",
+                "pub struct ParentType;\n",
+                "pub mod sub {\n",
+                "    use super::ParentType as Renamed;\n",
+                "    use vstd::prelude::*;\n",
+                "    verus! {\n",
+                "    pub struct Local;\n",
+                "    pub trait Tr { fn m(&self) -> u8; }\n",
+                "    impl Tr for Local { fn m(&self) -> u8 { 26 } }\n",
+                "    impl Tr for &Local { fn m(&self) -> u8 { 27 } }\n",
+                "    impl Tr for u32 { fn m(&self) -> u8 { 28 } }\n",
+                "    impl Tr for Renamed { fn m(&self) -> u8 { 29 } }\n",
+                "    impl super::ParentType { pub fn far(&self) -> u8 { 30 } }\n",
+                "    impl Renamed { pub fn aliased(&self) -> u8 { 31 } }\n",
+                "    impl ::Local { pub fn leading(&self) -> u8 { 132 } }\n",
+                "    impl [u8] { pub fn slice_m(&self) -> u8 { 133 } }\n",
+                "    }\n",
+                "}\n",
+            );
+            let sub = ModulePath::try_new(vec!["sub".to_owned()]).expect("valid");
+            for needle in ["26", "27", "28", "29", "30", "31", "132", "133"] {
+                assert_eq!(
+                    extract_scope(&root_path(), src, span_of(src, needle)).strategy,
+                    ScopeStrategy::Module {
+                        module: sub.clone(),
+                        recheck_crate_on_pass: false,
+                    },
+                    "receiver `{needle}` must widen to Module"
+                );
+            }
+        }
+
+        #[test]
+        fn widens_substring_collisions_and_associated_const_fns_to_module() {
+            let sub_collisions = concat!(
+                "use vstd::prelude::*;\n",
+                "verus! {\n",
+                "pub fn foo() -> u8 { 41 }\n",
+                "pub fn foo_bar() -> u8 { 42 }\n",
+                "pub struct Item;\n",
+                "pub struct MyItem;\n",
+                "pub struct RefHost;\n",
+                "pub struct ParenHost;\n",
+                "pub trait Tr {\n",
+                "    const TC: u8 = { fn in_trait_const() -> u8 { 0 } in_trait_const() };\n",
+                "    fn ref_c(&self) -> u8;\n",
+                "    fn paren_c(&self) -> u8;\n",
+                "}\n",
+                "impl Item {\n",
+                "    const IC: u8 = { fn in_impl_const() -> u8 { 0 } in_impl_const() };\n",
+                "    pub fn check(&self) -> u8 { 43 }\n",
+                "}\n",
+                "impl MyItem { pub fn check(&self) -> u8 { 44 } }\n",
+                "impl RefHost { pub fn ref_c(&self) -> u8 { 51 } }\n",
+                "impl Tr for &RefHost { fn ref_c(&self) -> u8 { 52 } }\n",
+                "impl ParenHost { pub fn paren_c(&self) -> u8 { 53 } }\n",
+                "impl Tr for (ParenHost) { fn paren_c(&self) -> u8 { 54 } }\n",
+                "pub fn host_impl() -> u8 { struct L; impl L { fn nested_impl() -> u8 { 0 } } 45 }\n",
+                "pub fn nested_impl() -> u8 { 46 }\n",
+                "pub fn host_trait() -> u8 { trait T { fn nested_trait() -> u8 { 0 } } 47 }\n",
+                "pub fn nested_trait() -> u8 { 48 }\n",
+                "const C: u8 = { fn in_const() -> u8 { 0 } in_const() };\n",
+                "pub fn in_const() -> u8 { 49 }\n",
+                "static S: u8 = { fn in_static() -> u8 { 0 } in_static() };\n",
+                "pub fn in_static() -> u8 { 50 }\n",
+                "pub fn in_impl_const() -> u8 { 55 }\n",
+                "pub fn in_trait_const() -> u8 { 56 }\n",
+                "}\n",
+            );
+            for widened in ["41", "43", "46", "48", "49", "50", "51", "53", "55", "56"] {
+                assert_eq!(
+                    extract_scope(
+                        &root_path(),
+                        sub_collisions,
+                        span_of(sub_collisions, widened)
+                    )
+                    .strategy,
+                    ScopeStrategy::Module {
+                        module: root_path(),
+                        recheck_crate_on_pass: false,
+                    },
+                    "colliding selector `{widened}` must widen to Module"
+                );
+            }
+            assert_eq!(
+                extract_scope(&root_path(), sub_collisions, span_of(sub_collisions, "42")).strategy,
+                ScopeStrategy::Function {
+                    function: fn_sel("foo_bar"),
+                    module: root_path(),
+                    recheck_crate_on_pass: false,
+                }
+            );
+            assert_eq!(
+                extract_scope(&root_path(), sub_collisions, span_of(sub_collisions, "44")).strategy,
+                ScopeStrategy::Function {
+                    function: fn_sel("MyItem::check"),
+                    module: root_path(),
+                    recheck_crate_on_pass: false,
+                }
+            );
+        }
+
+        #[test]
+        fn widens_modules_with_opaque_macros_to_module() {
+            for (label, src, needle) in [
+                (
+                    "top-level item macro",
+                    "other_macro! { fn hidden() { 77 } }\n::vstd::prelude::verus! {\npub fn visible() -> u8 { 61 }\n}\n",
+                    "61",
+                ),
+                (
+                    "nested stmt macro",
+                    "::vstd::prelude::verus! {\npub fn alpha() -> u8 { opaque_gen!(); 62 }\npub fn beta() -> u8 { 63 }\n}\n",
+                    "63",
+                ),
+                (
+                    "nested expr macro",
+                    "::vstd::prelude::verus! {\npub fn alpha() -> u8 { let _ = opaque_expr!(1); 62 }\npub fn beta() -> u8 { 63 }\n}\n",
+                    "63",
+                ),
+                (
+                    "nested item macro",
+                    "::vstd::prelude::verus! {\npub fn alpha() -> u8 { mod inner { opaque_gen!(); } 62 }\npub fn beta() -> u8 { 63 }\n}\n",
+                    "63",
+                ),
+                (
+                    "const expr macro",
+                    "::vstd::prelude::verus! {\nconst C: u8 = { opaque_gen!(); 0 };\npub fn beta() -> u8 { 64 }\n}\n",
+                    "64",
+                ),
+                (
+                    "impl item macro",
+                    "::vstd::prelude::verus! {\nstruct S;\nimpl S { gen_methods!(); }\npub fn beta() -> u8 { 64 }\n}\n",
+                    "64",
+                ),
+                (
+                    "trait item macro",
+                    "::vstd::prelude::verus! {\ntrait T { gen_methods!(); }\npub fn beta() -> u8 { 64 }\n}\n",
+                    "64",
+                ),
+                (
+                    "qualified stmt macro",
+                    "::vstd::prelude::verus! {\npub fn alpha() -> u8 { my_mod::assert!(true); 65 }\npub fn beta() -> u8 { 66 }\n}\n",
+                    "66",
+                ),
+            ] {
+                assert_eq!(
+                    extract_scope(&root_path(), src, span_of(src, needle)).strategy,
+                    ScopeStrategy::Module {
+                        module: root_path(),
+                        recheck_crate_on_pass: false,
+                    },
+                    "{label} must widen to Module"
+                );
+            }
+            let std_macro = concat!(
+                "::vstd::prelude::verus! {\n",
+                "pub fn ok_assert() -> u8 { assert!(true); let _ = vec![1u8]; 67 }\n",
+                "}\n",
+            );
+            assert_eq!(
+                extract_scope(&root_path(), std_macro, span_of(std_macro, "67")).strategy,
+                ScopeStrategy::Function {
+                    function: fn_sel("ok_assert"),
+                    module: root_path(),
+                    recheck_crate_on_pass: false,
+                }
+            );
         }
 
         #[test]
@@ -1679,7 +2928,8 @@ mod tests {
         fn handles_empty_boundary_and_outside_verus_spans() {
             let src = "use vstd::prelude::*;\nverus! { pub fn eof() -> u8 { 9 } }";
             let pos = src.find('9').expect("9");
-            let expected = ScopeStrategy::Module {
+            let expected = ScopeStrategy::Function {
+                function: fn_sel("eof"),
                 module: root_path(),
                 recheck_crate_on_pass: false,
             };
@@ -1718,9 +2968,9 @@ mod tests {
     }
 
     mod resolve_scopes {
-        //! Resolve Verus module scopes with ancestor attribute checks and explicit fallback reasons.
+        //! Resolve Verus function/module scopes with ancestor attribute checks and fallback reasons.
         use super::super::{ModulePath, Scope, ScopeStrategy, resolve_scopes};
-        use super::root_path;
+        use super::{fn_sel, root_path};
         use crate::checkout::GitTreeId;
         use crate::execution::{Campaign, Challenge};
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
@@ -1840,13 +3090,15 @@ mod tests {
             let resolved = resolve_scopes(&campaign, cargo.as_os_str(), None);
             assert_eq!(resolved.fallback_reason(), None);
             let root_scope = Scope {
-                strategy: ScopeStrategy::Module {
+                strategy: ScopeStrategy::Function {
+                    function: fn_sel("alpha"),
                     module: root_path(),
                     recheck_crate_on_pass: false,
                 },
             };
             let other_scope = Scope {
-                strategy: ScopeStrategy::Module {
+                strategy: ScopeStrategy::Function {
+                    function: fn_sel("beta"),
                     module: ModulePath::try_new(vec!["other".to_owned()]).expect("valid"),
                     recheck_crate_on_pass: false,
                 },
@@ -2071,6 +3323,217 @@ mod proptests {
     /// Construct the crate-root `ModulePath` in property tests.
     fn root_path() -> super::ModulePath {
         super::ModulePath::try_new(Vec::new()).expect("empty root module path is valid")
+    }
+
+    mod function_selector {
+        //! Parameterized properties on constructive `FunctionSelector`.
+
+        mod parse {
+            //! Valid `fn` and `Type::method` round-trip; 3+ segments and invalid tokens fail serde.
+            use super::super::super::FunctionSelector;
+            use crate::discovery::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn round_trips_valid_and_rejects_malformed(
+                    ty in "[a-z0-9_]{1,5}",
+                    method in "[a-z0-9_]{1,5}",
+                    third in "[a-z0-9_]{1,4}",
+                ) {
+                    let raw = format!("T_{ty}::fn_{method}");
+                    let sel = FunctionSelector::parse(&raw).expect("valid");
+                    assert_eq!(sel.to_selector_string(), raw);
+                    let json = serde_json::to_string(&sel).expect("serialize");
+                    assert_eq!(serde_json::from_str::<FunctionSelector>(&json).expect("deserialize"), sel);
+                    let triple_json = serde_json::to_string(&format!("{raw}::extra_{third}")).expect("json");
+                    let _err = serde_json::from_str::<FunctionSelector>(&triple_json)
+                        .expect_err("3-segment selector must fail deserialization");
+                }
+            }
+        }
+
+        mod to_selector_string {
+            //! Returns the exact formatted selector string.
+            use super::super::super::FunctionSelector;
+            use crate::discovery::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn formats_generated_free_selector(suffix in "[a-z0-9_]{1,6}") {
+                    let name = format!("fn_{suffix}");
+                    let sel = FunctionSelector::parse(&name).expect("valid");
+                    assert_eq!(sel.to_selector_string(), name);
+                }
+            }
+        }
+
+        mod serialize {
+            //! Any generated `FunctionSelector` serializes to its quoted selector string.
+            use super::super::super::FunctionSelector;
+            use crate::discovery::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn serializes_generated_selector(suffix in "[a-z0-9_]{1,6}") {
+                    let name = format!("fn_{suffix}");
+                    let sel = FunctionSelector::parse(&name).expect("valid");
+                    assert_eq!(serde_json::to_string(&sel).expect("serialize"), format!("\"{name}\""));
+                }
+            }
+        }
+
+        mod deserialize {
+            //! Any generated selector JSON round-trips through `Deserialize`.
+            use super::super::super::FunctionSelector;
+            use crate::discovery::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn deserializes_generated_selector(suffix in "[a-z0-9_]{1,6}") {
+                    let name = format!("fn_{suffix}");
+                    let json = format!("\"{name}\"");
+                    let sel = serde_json::from_str::<FunctionSelector>(&json).expect("deserialize");
+                    assert_eq!(sel.to_selector_string(), name);
+                }
+            }
+        }
+    }
+
+    mod nested_fn_collector {
+        //! Parameterized properties on `NestedFnCollector` visitor callbacks.
+
+        mod visit {
+            //! Generated nested functions and opaque macros are always recorded.
+
+            mod visit_item_fn {
+                //! Records generated nested free function names.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn records_generated_free_fn(suffix in "[a-z0-9_]{1,5}") {
+                        let name = format!("fn_{suffix}");
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ fn {name}() {{}} }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert_eq!(collector.selectors, vec![name]);
+                    }
+                }
+            }
+
+            mod visit_impl_item_fn {
+                //! Records generated nested impl method names.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn records_generated_impl_method(suffix in "[a-z0-9_]{1,5}") {
+                        let name = format!("m_{suffix}");
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ struct S; impl S {{ fn {name}() {{}} }} }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert_eq!(collector.selectors, vec![name]);
+                    }
+                }
+            }
+
+            mod visit_trait_item_fn {
+                //! Records generated nested trait method names.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn records_generated_trait_method(suffix in "[a-z0-9_]{1,5}") {
+                        let name = format!("tm_{suffix}");
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ trait T {{ fn {name}() {{}} }} }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert_eq!(collector.selectors, vec![name]);
+                    }
+                }
+            }
+
+            mod visit_item_macro {
+                //! Marks opaque and unparseable `verus!` item macros; collects functions inside valid `verus!` wrappers.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn marks_generated_item_macro(suffix in "[a-z0-9_]{1,5}") {
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ mod m {{ mac_{suffix}!(); }} }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert!(collector.has_opaque_macro);
+
+                        let name = format!("inside_{suffix}");
+                        let valid_verus = verus_syn::parse_str::<Block>(&format!(
+                            "{{ mod m {{ ::vstd::prelude::verus! {{ fn {name}() {{}} }} }} }}"
+                        ))
+                        .expect("valid verus block");
+                        let mut parsed = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        parsed.visit_block(&valid_verus);
+                        assert!(!parsed.has_opaque_macro);
+                        assert_eq!(parsed.selectors, vec![name]);
+
+                        let broken_verus = verus_syn::parse_str::<Block>(
+                            "{ mod m { ::vstd::prelude::verus! { ! } } }"
+                        )
+                        .expect("broken verus block");
+                        let mut broken = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        broken.visit_block(&broken_verus);
+                        assert!(broken.has_opaque_macro);
+                    }
+                }
+            }
+
+            mod visit_stmt_macro {
+                //! Marks generated opaque statement macros.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn marks_generated_stmt_macro(suffix in "[a-z0-9_]{1,5}") {
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ mac_{suffix}!(); }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert!(collector.has_opaque_macro);
+                    }
+                }
+            }
+
+            mod visit_expr_macro {
+                //! Marks generated opaque expression macros.
+                use super::super::super::super::NestedFnCollector;
+                use crate::discovery::test_support::cases;
+                use verus_syn::Block;
+                use verus_syn::visit::Visit as _;
+                proptest::proptest! {
+                    #![proptest_config(cases(4))]
+                    #[test]
+                    fn marks_generated_expr_macro(suffix in "[a-z0-9_]{1,5}") {
+                        let block = verus_syn::parse_str::<Block>(&format!("{{ let _ = mac_{suffix}!(); }}")).expect("block");
+                        let mut collector = NestedFnCollector { has_opaque_macro: false, selectors: Vec::new() };
+                        collector.visit_block(&block);
+                        assert!(collector.has_opaque_macro);
+                    }
+                }
+            }
+        }
     }
 
     mod valid_ident_segment {
@@ -2452,8 +3915,8 @@ mod proptests {
     }
 
     mod extract_scope {
-        //! Generated Verus functions extract to `ScopeStrategy::Module`.
-        use super::super::{Scope, ScopeStrategy, extract_scope};
+        //! Generated Verus functions extract to `ScopeStrategy::Function`.
+        use super::super::{FunctionSelector, Scope, ScopeStrategy, extract_scope};
         use super::root_path;
         use crate::discovery::test_support::cases;
         use proptest::bool::ANY;
@@ -2474,7 +3937,8 @@ mod proptests {
                 assert_eq!(
                     extract_scope(&root_path(), &src, start..end),
                     Scope {
-                        strategy: ScopeStrategy::Module {
+                        strategy: ScopeStrategy::Function {
+                            function: FunctionSelector::parse(&name).expect("valid"),
                             module: root_path(),
                             recheck_crate_on_pass: const_fn,
                         },
@@ -2486,7 +3950,7 @@ mod proptests {
 
     mod resolve_scopes {
         //! Generated Verus functions resolve end-to-end through `resolve_scopes`.
-        use super::super::{Scope, ScopeStrategy, resolve_scopes};
+        use super::super::{FunctionSelector, Scope, ScopeStrategy, resolve_scopes};
         use super::root_path;
         use crate::checkout::GitTreeId;
         use crate::discovery::test_support::cases;
@@ -2498,7 +3962,7 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test]
-            fn resolves_generated_verus_modules(suffix in "[a-z0-9_]{1,6}") {
+            fn resolves_generated_verus_functions(suffix in "[a-z0-9_]{1,6}") {
                 let name = format!("fn_{suffix}");
                 let dir = tempfile::tempdir().expect("fixture dir");
                 fs::create_dir_all(dir.path().join("src")).expect("src");
@@ -2549,7 +4013,8 @@ mod proptests {
                 assert_eq!(
                     resolved.scopes().get(&candidate.id),
                     Some(&Scope {
-                        strategy: ScopeStrategy::Module {
+                        strategy: ScopeStrategy::Function {
+                            function: FunctionSelector::parse(&name).expect("valid"),
                             module: root_path(),
                             recheck_crate_on_pass: false,
                         },

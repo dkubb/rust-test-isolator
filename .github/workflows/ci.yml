@@ -176,6 +176,9 @@ jobs:
       - name: Run Verus verification
         run: cargo-verus verify --locked --lib
 
+      - name: Run live Verus scoping soundness test
+        run: cargo test --locked --lib -- execution::verify::plan::tests::live_verus_soundness --ignored --nocapture
+
       - name: Verify clean working tree
         run: |
           changes="$(git status --porcelain)"
