@@ -564,3 +564,119 @@ mod workspace_member_packages {
         super::super::test_support::member_packages_controls("app");
     }
 }
+
+mod is_non_workspace_manifest {
+    #![expect(
+        clippy::expect_used,
+        reason = "fixture Cargo metadata must resolve cleanly"
+    )]
+    use super::super::is_non_workspace_manifest;
+    use crate::workspace::WorkspaceError;
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn distinguishes_nested_standalone_manifests_from_workspace_members() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_ws");
+        fs::create_dir_all(&real_root).expect("real_ws");
+        let link_root = tmp.path().join("link_ws");
+        symlink(&real_root, &link_root).expect("link_ws");
+        let canon_root = real_root.canonicalize().expect("canon_root");
+        let real_metadata = json!({
+            "workspace_members": ["root", "member"],
+            "packages": [
+                { "id": "root", "name": "root", "manifest_path": canon_root.join("Cargo.toml"), "targets": [] },
+                { "id": "member", "name": "member", "manifest_path": canon_root.join("crates/member/Cargo.toml"), "targets": [] }
+            ]
+        });
+        assert!(
+            is_non_workspace_manifest(&link_root, Path::new("xtask/Cargo.toml"), &real_metadata)
+                .expect("symlinked real workspace root resolves standalone manifest")
+        );
+        assert!(
+            !is_non_workspace_manifest(
+                &link_root,
+                Path::new("crates/member/Cargo.toml"),
+                &real_metadata,
+            )
+            .expect("symlinked real workspace root recognizes member manifest")
+        );
+
+        let root = Path::new("/graph_manifest");
+        let metadata = json!({
+            "workspace_members": ["root", "member"],
+            "packages": [
+                { "id": "root", "name": "root", "manifest_path": root.join("Cargo.toml"), "targets": [] },
+                { "id": "member", "name": "member", "manifest_path": root.join("crates/member/Cargo.toml"), "targets": [] }
+            ]
+        });
+        assert!(
+            !is_non_workspace_manifest(root, Path::new("Cargo.toml"), &metadata).expect("root")
+        );
+        assert!(
+            !is_non_workspace_manifest(root, Path::new("crates/member/Cargo.toml"), &metadata)
+                .expect("member")
+        );
+        assert!(
+            !is_non_workspace_manifest(
+                root,
+                Path::new("crates/member/fixtures/Cargo.toml"),
+                &metadata,
+            )
+            .expect("nested manifest inside non-root member")
+        );
+        assert!(
+            !is_non_workspace_manifest(root, Path::new("src/fixtures/Cargo.toml"), &metadata)
+                .expect("under src")
+        );
+        assert!(
+            !is_non_workspace_manifest(root, Path::new("xtask/src/main.rs"), &metadata)
+                .expect("not manifest")
+        );
+        assert!(
+            is_non_workspace_manifest(root, Path::new("xtask/Cargo.toml"), &metadata)
+                .expect("standalone xtask")
+        );
+    }
+
+    #[test]
+    fn rejects_nonexistent_relative_workspace_root() {
+        let metadata = json!({
+            "workspace_members": [],
+            "packages": []
+        });
+        let err = is_non_workspace_manifest(
+            Path::new("nonexistent_relative_workspace_root"),
+            Path::new("xtask/Cargo.toml"),
+            &metadata,
+        )
+        .expect_err("nonexistent relative root must return Io error");
+        assert!(matches!(err, WorkspaceError::Io(_)));
+
+        let outside = is_non_workspace_manifest(
+            Path::new("/graph_manifest"),
+            Path::new("../outside/Cargo.toml"),
+            &metadata,
+        )
+        .expect_err("parent escape must fail");
+        assert!(matches!(
+            outside,
+            WorkspaceError::SourceOutsideWorkspace { path }
+                if path == Path::new("../outside/Cargo.toml")
+        ));
+
+        let malformed = is_non_workspace_manifest(
+            Path::new("/graph_manifest"),
+            Path::new("xtask/Cargo.toml"),
+            &json!({}),
+        )
+        .expect_err("malformed metadata must fail");
+        assert!(matches!(
+            malformed,
+            WorkspaceError::InvalidMetadataField { field: "packages" }
+        ));
+    }
+}
