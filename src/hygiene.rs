@@ -661,6 +661,32 @@ pub struct Clean;
                     assert_eq!(find_non_exhaustive_lines(source), vec![2, 4, 6]);
                 }
             }
+
+            mod visit_item_macro {
+                use crate::hygiene::{NonExhaustiveFinder, find_non_exhaustive_lines};
+                use crate::parser::parse_file;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn inspects_verus_macros_and_ignores_other_or_unparseable_macros() {
+                    let source = "\
+other_macro! {
+    #[non_exhaustive]
+    pub struct Ignored;
+}
+verus! { fn }
+verus! {
+    #[non_exhaustive]
+    pub struct Caught;
+}
+";
+                    let parsed = parse_file(source).expect("fixture parses");
+                    let mut finder = NonExhaustiveFinder { lines: Vec::new() };
+                    finder.visit_file(&parsed);
+                    assert_eq!(finder.lines, vec![7]);
+                    assert_eq!(find_non_exhaustive_lines(source), vec![7]);
+                }
+            }
         }
     }
 }
@@ -696,6 +722,46 @@ mod proptests {
                         );
                         let expected_line = blank_lines.checked_add(2).expect("bounded line");
                         prop_assert_eq!(find_non_exhaustive_lines(&source), vec![expected_line]);
+                    }
+                }
+            }
+
+            mod visit_item_macro {
+                use crate::hygiene::find_non_exhaustive_lines;
+                use proptest::prelude::*;
+                use proptest::sample::select;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const SIX: usize = 6;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(32))]
+                    #[test]
+                    fn detects_non_exhaustive_inside_verus_macros(
+                        blank_lines in ZERO..SIX,
+                        ident in "Item[a-z]{1,8}",
+                        wrapper in select(&["verus", "vstd::prelude::verus", "verin::verus"]),
+                    ) {
+                        let prefix = "\n".repeat(blank_lines);
+                        let source = format!(
+                            "{prefix}{wrapper}! {{ fn }}\n{wrapper}! {{\n    #[non_exhaustive]\n    pub struct {ident};\n}}\n"
+                        );
+                        let expected_line = blank_lines.checked_add(3).expect("bounded line");
+                        prop_assert_eq!(find_non_exhaustive_lines(&source), vec![expected_line]);
+                    }
+
+                    #[test]
+                    fn ignores_non_verus_macros(
+                        blank_lines in ZERO..SIX,
+                        ident in "Item[a-z]{1,8}",
+                        wrapper in "other_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(blank_lines);
+                        let source = format!(
+                            "{prefix}{wrapper}! {{\n    #[non_exhaustive]\n    pub struct {ident};\n}}\n"
+                        );
+                        prop_assert_eq!(find_non_exhaustive_lines(&source), Vec::<usize>::new());
                     }
                 }
             }
