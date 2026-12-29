@@ -109,7 +109,7 @@ pub(super) struct BlobStore {
 
 impl BlobStore {
     /// Read one Git blob object ID, caching its bytes for repeated lookups.
-    pub(super) fn read(&self, root: &Path, hash: &GitBlobId) -> Result<Vec<u8>, CheckoutError> {
+    fn read(&self, root: &Path, hash: &GitBlobId) -> Result<Vec<u8>, CheckoutError> {
         if let Some(cached) = self.blobs.borrow().get(hash) {
             return Ok(cached.clone());
         }
