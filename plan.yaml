@@ -28,3 +28,15 @@ tasks:
   git_base_revision: 56e4783dca8ea53159e8c21e09db6b6bf2c3bf23
   git_head_revision: 795be251459350fbd90e68362dc3869639a171c7
   evidence: Committed directly on main at 795be251459350fbd90e68362dc3869639a171c7 (range 56e4783d..795be251, 1 commit); passed fmt, clippy, rustdoc, cargo-verus verify --lib, and workspace tests.
+- id: BASE-PR77
+  title: Replace Result<_, String> with typed thiserror error enums
+  description: Replace stringly typed errors across artifacts, candidate validation, parser, workspace, foundation, selection, and checkout with exhaustive thiserror enums and format_error_chain.
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - BASE-VERIN
+  git_branch: dkubb/refactor/typed-thiserror-errors
+  git_base_revision: 795be251459350fbd90e68362dc3869639a171c7
+  git_head_revision: 93af04ed20589af38c3874654b5e415036bd05f9
+  gh_pull_request: dkubb/rust-test-isolator#77
+  evidence: 'Rebase-merged PR #77 onto main as post-merge commits 795be251..93af04ed (16 atomic commits); passed fmt, clippy, rustdoc, cargo-verus verify --lib, and workspace tests.'
