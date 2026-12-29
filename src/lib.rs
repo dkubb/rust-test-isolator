@@ -509,6 +509,168 @@ pub fn format_error_chain(error: &dyn Error) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    //! Cross-module test helpers shared across unit and property suites.
+    #![expect(
+        clippy::redundant_pub_crate,
+        reason = "crate-visible test helper shared across sibling test modules while satisfying unreachable_pub"
+    )]
+
+    mod tests {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture helper regressions must fail immediately on setup or command error"
+        )]
+        use super::{write_test_executable, write_test_executable_in};
+        use std::fs::{self, OpenOptions};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use std::process::Command;
+
+        #[test]
+        fn writes_executable_with_owner_only_mode_and_streams_body() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let script = dir.path().join("hello");
+            write_test_executable(&script, "#!/bin/sh\nprintf 'ok %s\\n' \"$1\"\n")
+                .expect("write fixture");
+            let mode = fs::metadata(&script)
+                .expect("script metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+            let out = Command::new(&script)
+                .arg("world")
+                .output()
+                .expect("run script");
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"ok world\n");
+        }
+
+        #[test]
+        fn handles_leading_hyphen_relative_path() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_test_executable_in(
+                Some(dir.path()),
+                Path::new("-lead-hyphen"),
+                "#!/bin/sh\necho hyphen-ok\n",
+            )
+            .expect("write leading-hyphen relative fixture");
+            let script = dir.path().join("-lead-hyphen");
+            let mode = fs::metadata(&script)
+                .expect("script metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+            let out = Command::new(&script).output().expect("run hyphen script");
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"hyphen-ok\n");
+        }
+
+        #[test]
+        fn reports_stderr_when_parent_directory_is_missing() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let missing = dir.path().join("no-such-parent/tool");
+            let err = write_test_executable(&missing, "#!/bin/sh\n")
+                .expect_err("missing parent must fail");
+            let message = err.to_string();
+            assert!(message.contains("no-such-parent/tool"), "{message}");
+            let (_, after_status) = message
+                .split_once("exit status:")
+                .expect("expected formatted exit status in error");
+            let (_, stderr_detail) = after_status
+                .split_once(": ")
+                .expect("expected shell stderr diagnostic after exit status");
+            assert!(
+                !stderr_detail.trim().is_empty(),
+                "expected non-empty shell stderr detail in error: {message}"
+            );
+        }
+
+        #[test]
+        fn replaces_open_writable_fixture_without_busy_inode() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let script = dir.path().join("busy-tool");
+            let open_writer = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&script)
+                .expect("hold open writable descriptor on prior inode");
+            write_test_executable(&script, "#!/bin/sh\necho fresh-inode\n")
+                .expect("replace fixture with fresh inode");
+            let out = Command::new(&script)
+                .output()
+                .expect("execute replaced fixture while old inode remains open");
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"fresh-inode\n");
+            drop(open_writer);
+        }
+    }
+
+    use std::io::{self, Write as _};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Write a disposable executable fixture in a short-lived child process so concurrent test
+    /// `fork()` calls cannot inherit a writable descriptor and trigger Linux `ETXTBSY`.
+    pub(crate) fn write_test_executable(path: &Path, body: &str) -> io::Result<()> {
+        write_test_executable_in(None, path, body)
+    }
+
+    /// Execute the child-process fixture writer, optionally rooted in `cwd` for relative paths.
+    fn write_test_executable_in(cwd: Option<&Path>, path: &Path, body: &str) -> io::Result<()> {
+        let mut command = Command::new("/bin/sh");
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        let mut child = match command
+            .args([
+                "-c",
+                "case \"$1\" in -*) target=\"./$1\" ;; *) target=\"$1\" ;; esac; rm -f -- \"$target\" && umask 077 && cat > \"$target\" && chmod -- 0700 \"$target\"",
+                "_",
+            ])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => return Err(err),
+        };
+        let write_result = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing piped stdin for test executable helper"))
+            .and_then(|mut stdin| stdin.write_all(body.as_bytes()));
+        let output = match child.wait_with_output() {
+            Ok(output) => output,
+            Err(err) => return Err(err),
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(io::Error::other(if detail.is_empty() {
+                format!(
+                    "write executable fixture {}: {}",
+                    path.display(),
+                    output.status
+                )
+            } else {
+                format!(
+                    "write executable fixture {}: {}: {detail}",
+                    path.display(),
+                    output.status
+                )
+            }));
+        }
+        write_result
+    }
+}
+
+#[cfg(test)]
 mod format_error_chain_fixture {
     #![expect(
         clippy::question_mark_used,

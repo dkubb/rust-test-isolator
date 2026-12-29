@@ -1251,7 +1251,8 @@ mod test_support {
     use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
     use crate::execution::{Candidate, Observation};
     use crate::mutation::{MutantId, MutationCampaign};
-    use std::{os::unix::fs::PermissionsExt as _, process::Command};
+    use crate::test_support::write_test_executable;
+    use std::process::Command;
 
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
     const LIBTEST: &str = r#"#!/bin/sh
@@ -1322,9 +1323,8 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
     }
 
     /// Make a disposable executable used by the subprocess adapters.
-    fn executable(path: &Path, body: &str) {
-        fs::write(path, body).expect("write executable");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("mark executable");
+    pub(super) fn executable(path: &Path, body: &str) {
+        write_test_executable(path, body).expect("write fixture executable");
     }
 
     /// Exercise independent kills and failure attribution across a generated test-module name.
@@ -1912,13 +1912,12 @@ mod tests {
             clippy::expect_used,
             reason = "fixed positive timeout and temp fixture paths are deterministic"
         )]
+        use super::super::test_support::executable;
         use super::super::{Binary, suite_with_timeout};
         use core::num::NonZeroU64;
         use serde_json::json;
         use std::collections::BTreeSet;
         use std::ffi::OsString;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
 
         #[test]
         fn independent_results() {
@@ -1935,7 +1934,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let root = dir.path();
             let fake_bin = root.join("fake-libtest");
-            fs::write(
+            executable(
                 &fake_bin,
                 "#!/bin/sh\n\
                  case \"$2\" in\n\
@@ -1951,10 +1950,7 @@ mod tests {
                      exec sleep 5\n\
                      ;;\n\
                  esac\n",
-            )
-            .expect("write fake binary");
-            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))
-                .expect("chmod fake binary");
+            );
             let binary = Binary {
                 path: fake_bin,
                 package: root.to_path_buf(),

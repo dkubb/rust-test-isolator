@@ -15,12 +15,13 @@ use crate::checkout::GitTreeId;
 pub(super) use crate::discovery::test_support::cases;
 use crate::discovery::test_support::{Stub, challenge, output};
 use crate::mutation::{MutantId, MutationCampaign};
+use crate::test_support::write_test_executable;
 use crate::workspace::SourcePath;
 use core::slice;
 use serde_json::json;
 use std::{
     fs, io,
-    os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _},
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Output},
 };
@@ -606,15 +607,14 @@ pub(super) fn callback(name: &str) {
     .expect("restore valid recovery record");
     let fake = |tool: &str, body: &str| -> PathBuf {
         let path = folder.join(tool);
-        fs::write(
+        write_test_executable(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho {tool} >> '{}'\n{body}\n",
                 folder.join("invoked").display()
             ),
         )
         .expect("fixture executable");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("enable executable");
         path
     };
     let cargo = fake("cargo", "exit 17");
@@ -743,15 +743,14 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
     });
     let json_line = serde_json::to_string(&record).expect("diagnostic json");
     let verifier = folder.join("structure_verifier");
-    fs::write(
+    write_test_executable(
         &verifier,
-        format!(
+        &format!(
             "#!/bin/sh\necho structure_verifier >> '{}'\nif [ \"$RTI_VERUS_PHYSICAL_DIAGNOSTICS\" = 1 ]; then\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[E0308]: mismatched types\\n' >&2\nexit 101\n",
             folder.join("invoked").display()
         ),
     )
     .expect("structure verifier script");
-    fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).expect("chmod");
     fs::write(folder.join("invoked"), "").expect("reset log");
     oracle_with(
         folder,

@@ -2,11 +2,11 @@
 
 use super::{EquivalentError, baseline, check};
 use crate::mutation::{Candidate, Challenge};
+use crate::test_support::write_test_executable;
 use core::error::Error;
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -121,11 +121,10 @@ impl Trial {
         );
         fs::write(path.join(".rti-equivalents.toml"), config)?;
         let command = path.join("cargo-fixture");
-        fs::write(
+        write_test_executable(
             &command,
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > arguments\nprintf '%s' \"$DYLINT_RUSTFLAGS\" > dylint_flags\ncat messages\nexit \"$(cat code)\"\n",
         )?;
-        fs::set_permissions(&command, fs::Permissions::from_mode(0o700))?;
         let end: usize = 10;
         let challenge = serde_json::from_value(json!({
             "candidate":{"id":"M1","file":"src/lib.rs","start":EDIT_START,"end":end,"package":"subject","original":"abc","replacement":"aXc","campaign":"rust","function":"f"},
