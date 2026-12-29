@@ -1,5 +1,8 @@
 //! Translate command-line requests and reports at the process boundary.
 
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
 use core::fmt;
 use core::num::{NonZeroUsize, ParseIntError};
 use rust_test_isolator::checkout::CheckoutError;
@@ -379,6 +382,60 @@ fn write_mutant_row(out: &mut impl io::Write, row: &Value) -> io::Result<()> {
     }
 }
 
+/// Count how many entries share each function identity across `scope`, falling back to `rows`.
+fn coverage_function_counts<'report>(
+    rows: &'report [Value],
+    scope: Option<&'report [Value]>,
+) -> BTreeMap<&'report str, usize> {
+    let source = scope.filter(|entries| !entries.is_empty()).unwrap_or(rows);
+    let mut counts: BTreeMap<&'report str, usize> = BTreeMap::new();
+    for entry in source {
+        if let Some(name) = entry["function"].as_str() {
+            let count = counts.entry(name).or_insert(0);
+            *count = count.wrapping_add(1);
+        }
+    }
+    counts
+}
+
+/// Format human-readable coverage summary rows, qualifying colliding function names by file path.
+fn write_coverage_rows(
+    out: &mut impl io::Write,
+    rows: &[Value],
+    scope: Option<&[Value]>,
+) -> io::Result<()> {
+    let counts = coverage_function_counts(rows, scope);
+    for row in rows {
+        let status = if row["passed"].as_bool() == Some(true) {
+            "covered"
+        } else {
+            "uncovered"
+        };
+        let function = row["function"].as_str().unwrap_or("unknown");
+        let collides = counts.get(function).copied().unwrap_or(0) > 1;
+        let label = match (collides, row["file"].as_str()) {
+            (true, Some(file)) => format!("{function} in {file}"),
+            _ => function.to_owned(),
+        };
+        let combined_ok = row["combined_passed"].as_bool() == Some(true);
+        if row["visibility"].as_str() == Some("private") {
+            let clients = row["covering_clients"].as_array().map_or(0, Vec::len);
+            writeln!(
+                out,
+                "coverage {label} [private] {status} (clients={clients}, combined={combined_ok})",
+            )?;
+        } else {
+            let unit_ok = row.pointer("/unit/covered").and_then(Value::as_bool) == Some(true);
+            let prop_ok = row.pointer("/property/covered").and_then(Value::as_bool) == Some(true);
+            writeln!(
+                out,
+                "coverage {label} {status} (unit={unit_ok}, property={prop_ok}, combined={combined_ok})",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Show the caller the selected source, survivors, and full event log.
 fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io::Result<()> {
     writeln!(
@@ -433,30 +490,8 @@ fn write_summary(out: &mut impl io::Write, report: &Value, verbose: bool) -> io:
         }
     }
     if let Some(rows) = report["coverage"].as_array() {
-        for row in rows {
-            let status = if row["passed"].as_bool() == Some(true) {
-                "covered"
-            } else {
-                "uncovered"
-            };
-            let function = row["function"].as_str().unwrap_or("unknown");
-            let combined_ok = row["combined_passed"].as_bool() == Some(true);
-            if row["visibility"].as_str() == Some("private") {
-                let clients = row["covering_clients"].as_array().map_or(0, Vec::len);
-                writeln!(
-                    out,
-                    "coverage {function} [private] {status} (clients={clients}, combined={combined_ok})",
-                )?;
-            } else {
-                let unit_ok = row.pointer("/unit/covered").and_then(Value::as_bool) == Some(true);
-                let prop_ok =
-                    row.pointer("/property/covered").and_then(Value::as_bool) == Some(true);
-                writeln!(
-                    out,
-                    "coverage {function} {status} (unit={unit_ok}, property={prop_ok}, combined={combined_ok})",
-                )?;
-            }
-        }
+        let scope_rows = report["scope"].as_array().map(Vec::as_slice);
+        write_coverage_rows(out, rows, scope_rows)?;
     }
     if let Some(rows) = report["zero_mutant_functions"].as_array() {
         for row in rows {
@@ -800,6 +835,88 @@ mod tests {
         }
 
         #[test]
+        fn qualifies_colliding_coverage_rows_by_file() {
+            let mut colliding_cov = sample("survived");
+            let _replaced_cov = colliding_cov
+                .as_object_mut()
+                .expect("report object")
+                .insert(
+                    "coverage".to_owned(),
+                    serde_json::json!([
+                        {
+                            "file": "src/lib.rs",
+                            "function": "run",
+                            "visibility": "public",
+                            "passed": true,
+                            "combined_passed": true,
+                            "unit": {"covered": true},
+                            "property": {"covered": true}
+                        },
+                        {
+                            "file": "src/main.rs",
+                            "function": "run",
+                            "visibility": "public",
+                            "passed": false,
+                            "combined_passed": false,
+                            "unit": {"covered": true},
+                            "property": {"covered": false}
+                        },
+                        {
+                            "file": "src/other.rs",
+                            "function": "unique_fn",
+                            "visibility": "public",
+                            "passed": true,
+                            "combined_passed": true,
+                            "unit": {"covered": true},
+                            "property": {"covered": true}
+                        }
+                    ]),
+                );
+            let colliding_out = request(&[], &colliding_cov).output;
+            assert!(colliding_out.contains(
+                "coverage run in src/lib.rs covered (unit=true, property=true, combined=true)\n"
+            ));
+            assert!(colliding_out.contains(
+                "coverage run in src/main.rs uncovered (unit=true, property=false, combined=false)\n"
+            ));
+            assert!(colliding_out.contains(
+                "coverage unique_fn covered (unit=true, property=true, combined=true)\n"
+            ));
+        }
+
+        #[test]
+        fn qualifies_single_fail_fast_coverage_row_using_full_scope() {
+            let mut fail_fast = sample("survived");
+            let obj = fail_fast.as_object_mut().expect("report object");
+            let _inserted_scope = obj.insert(
+                "scope".to_owned(),
+                serde_json::json!([
+                    {"file": "src/lib.rs", "function": "run"},
+                    {"file": "src/main.rs", "function": "run"}
+                ]),
+            );
+            let _replaced_cov = obj.insert(
+                "coverage".to_owned(),
+                serde_json::json!([
+                    {
+                        "file": "src/lib.rs",
+                        "function": "run",
+                        "visibility": "public",
+                        "passed": false,
+                        "combined_passed": false,
+                        "unit": {"covered": true},
+                        "property": {"covered": false}
+                    }
+                ]),
+            );
+            let output = request(&[], &fail_fast).output;
+            assert!(output.contains(
+                "coverage run in src/lib.rs uncovered (unit=true, property=false, combined=false)\n"
+            ));
+            assert!(!output.contains("coverage run uncovered"));
+        }
+
+        #[test]
         fn resolves_coverage_and_mutate_flag_matrix() {
             use super::super::parse_run_args;
             let parse = |args: &[&str]| {
@@ -964,9 +1081,48 @@ mod proptests {
                     prop_assert!(request(&[&reference],&message).output.lines().any(|line| line==expected_line));
                     let human=request(&[&reference],&sample(status));
                     prop_assert!(human.output.contains("diagnostic\n"));
+                    prop_assert!(human.output.contains("coverage pub_fn covered (unit=true, property=true, combined=true)\n"));
+                    prop_assert!(human.output.contains("coverage priv_fn [private] uncovered (clients=0, combined=false)\n"));
                     prop_assert!(human.output.contains("open 42\n"));
                     prop_assert!(human.output.ends_with("Events: journal\n"));
                 }
+                let mut colliding = sample("survived");
+                let obj = colliding.as_object_mut().expect("report object");
+                let _inserted_scope = obj.insert(
+                    "scope".to_owned(),
+                    serde_json::json!([
+                        {"file": "src/lib.rs", "function": reference},
+                        {"file": "src/main.rs", "function": reference},
+                        {"file": "src/other.rs", "function": "unique_fn"}
+                    ]),
+                );
+                let _inserted_cov = obj.insert(
+                    "coverage".to_owned(),
+                    serde_json::json!([
+                        {
+                            "file": "src/lib.rs",
+                            "function": reference,
+                            "visibility": "public",
+                            "passed": false,
+                            "combined_passed": false,
+                            "unit": {"covered": true},
+                            "property": {"covered": false}
+                        },
+                        {
+                            "file": "src/other.rs",
+                            "function": "unique_fn",
+                            "visibility": "public",
+                            "passed": true,
+                            "combined_passed": true,
+                            "unit": {"covered": true},
+                            "property": {"covered": true}
+                        }
+                    ]),
+                );
+                let colliding_out = request(&[], &colliding).output;
+                let lib_line = format!("coverage {reference} in src/lib.rs uncovered (unit=true, property=false, combined=false)\n");
+                prop_assert!(colliding_out.contains(&lib_line));
+                prop_assert!(colliding_out.contains("coverage unique_fn covered (unit=true, property=true, combined=true)\n"));
                 let help=request(&["-h"],&Value::Null);
                 prop_assert_eq!(help.selections,Vec::<Option<String>>::new());
                 prop_assert!(help.output.contains("Usage: rti "));
