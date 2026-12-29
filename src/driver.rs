@@ -23,6 +23,7 @@ extern crate alloc;
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
 use crate::coverage::{self, CoverageError, TargetItem};
+use crate::declaration::QualifiedDeclaration;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
 use crate::execution::{ExecutionError, Observation};
@@ -790,8 +791,8 @@ impl SkippedFile {
 struct Scope {
     /// Working production functions reached by the selected source or test changes.
     owners: Vec<Owner>,
-    /// Changed files that also require foundation checks.
-    declarations: Vec<PathBuf>,
+    /// Changed files that also require foundation checks, preserving external test provenance.
+    declarations: Vec<QualifiedDeclaration>,
     /// Changed non-production files skipped cleanly during diff scoping.
     skipped: Vec<SkippedFile>,
     /// Working bytes, decoded once per owner file and shared by both validation stages.
@@ -991,10 +992,21 @@ fn resolve_rust_target(
 }
 
 /// Resolve each executable, then qualify any remaining syntax in the diff.
-fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Scope, DriverError> {
+#[expect(
+    clippy::type_complexity,
+    reason = "injectable owner-insertion hook preserves add_owner without a new type alias"
+)]
+fn scope_with(
+    root: &Path,
+    comparison: &Comparison<'_>,
+    project: &Value,
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, CheckoutError>,
+    insert_owner: fn(&mut BTreeMap<OwnerKey, Owner>, &Target, Function) -> Result<(), DriverError>,
+) -> Result<Scope, DriverError> {
     let changes = comparison.changes();
     let mut by_identity = BTreeMap::new();
-    let mut declarations = Vec::new();
+    let mut declaration_paths = Vec::new();
+    let mut external_tests = BTreeSet::new();
     let mut skipped = Vec::new();
     let mut unresolved = Vec::new();
     for change in changes {
@@ -1016,7 +1028,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
                 path,
                 change.before.as_deref(),
                 change.after.as_deref(),
-                &mut declarations,
+                &mut declaration_paths,
                 &mut skipped,
             )?;
             continue;
@@ -1029,6 +1041,9 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
                 return Err(target_error);
             }
         };
+        if target.owner().is_some() {
+            let _inserted = external_tests.insert(path.clone());
+        }
         let before = source(&change.path, change.before.as_deref())?;
         let after = checked_rust_source(change)?;
         let result = selection::select_source(
@@ -1037,11 +1052,7 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             &target,
             &|file| comparison.before(file).map_err(SelectionError::source_read),
             &|file| comparison.after(file).map_err(SelectionError::source_read),
-            &|file| {
-                comparison
-                    .working(file)
-                    .map_err(SelectionError::source_read)
-            },
+            &|file| working(file).map_err(SelectionError::source_read),
         )?;
         if result.declarations_changed || result.functions.is_empty() {
             let verified = verifies_functions(project, &target, path, &result.functions)?;
@@ -1063,25 +1074,14 @@ fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Sc
             });
         }
         for function in result.functions {
-            add_owner(&mut by_identity, &target, function)?;
+            insert_owner(&mut by_identity, &target, function)?;
         }
     }
     let owners: Vec<_> = by_identity.into_values().collect();
-    let mut sources = BTreeMap::new();
-    for owner in &owners {
-        let file = owner.function.file.as_path();
-        if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
-            let bytes =
-                comparison
-                    .working(file)?
-                    .ok_or_else(|| DriverError::MissingWorkingSource {
-                        path: file.to_path_buf(),
-                    })?;
-            let _source = entry.insert(String::from_utf8(bytes)?);
-        }
-    }
-    qualify_declarations(unresolved, &sources, &mut declarations)?;
-    qualify_manifests(root, changes, project, &owners, &mut declarations)?;
+    let sources = load_owner_sources(&owners, working)?;
+    qualify_declarations(unresolved, &sources, &mut declaration_paths)?;
+    qualify_manifests(root, changes, project, &owners, &mut declaration_paths)?;
+    let declarations = tag_declarations(declaration_paths, &external_tests);
     Ok(Scope {
         owners,
         declarations,
@@ -1726,17 +1726,20 @@ fn results(
 fn nominal_check(
     checkout: &Checkout,
     comparison: &Comparison<'_>,
-    declarations: &[PathBuf],
+    declarations: &[QualifiedDeclaration],
     journal: &Journal,
     project: &Value,
 ) -> Result<Option<String>, DriverError> {
     use crate::nominal;
     use alloc::collections::BTreeSet;
-
     let mut names = BTreeSet::new();
     for change in comparison.changes() {
+        // External `#[cfg(test)]` files carry only test-local items and never
+        // introduce production nominal bindings in the crate namespace.
         if change.path.extension().is_none_or(|ext| ext != "rs")
-            || !declarations.contains(&change.path)
+            || !declarations
+                .iter()
+                .any(|decl| decl.path == change.path && !decl.external_test)
         {
             continue;
         }
@@ -1751,17 +1754,13 @@ fn nominal_check(
     if names.is_empty() {
         return Ok(None);
     }
+    let left = comparison.left_endpoint();
     journal.record(
         "nominal_parent_requested",
         None,
-        &json!({"left_endpoint":comparison.left_endpoint(),"names":names}),
+        &json!({"left_endpoint":left,"names":names}),
     )?;
-    Ok(nominal::qualify(
-        checkout,
-        comparison.left_endpoint(),
-        &names,
-        project,
-    )?)
+    Ok(nominal::qualify(checkout, left, &names, project)?)
 }
 
 /// Project every owner in `scope` to a `TargetItem` using pre-resolved external test targets.
@@ -2087,6 +2086,49 @@ fn assess(
         tools,
         report,
     )
+}
+
+/// Resolve each executable and declaration in a Git diff using the captured working checkout.
+fn scope(root: &Path, comparison: &Comparison<'_>, project: &Value) -> Result<Scope, DriverError> {
+    scope_with(
+        root,
+        comparison,
+        project,
+        &|file| comparison.working(file),
+        add_owner,
+    )
+}
+
+/// Decode each selected owner's working source bytes once, failing closed on missing or invalid UTF-8.
+fn load_owner_sources(
+    owners: &[Owner],
+    working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, CheckoutError>,
+) -> Result<BTreeMap<PathBuf, String>, DriverError> {
+    let mut sources = BTreeMap::new();
+    for owner in owners {
+        let file = owner.function.file.as_path();
+        if let Entry::Vacant(entry) = sources.entry(file.to_owned()) {
+            let bytes = working(file)?.ok_or_else(|| DriverError::MissingWorkingSource {
+                path: file.to_path_buf(),
+            })?;
+            let _source = entry.insert(String::from_utf8(bytes)?);
+        }
+    }
+    Ok(sources)
+}
+
+/// Pair each qualified declaration path with whether diff scoping resolved it as an external test file.
+fn tag_declarations(
+    paths: Vec<PathBuf>,
+    external_tests: &BTreeSet<PathBuf>,
+) -> Vec<QualifiedDeclaration> {
+    paths
+        .into_iter()
+        .map(|path| QualifiedDeclaration {
+            external_test: external_tests.contains(&path),
+            path,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2698,6 +2740,7 @@ mod tests {
         #[test]
         fn rejects_non_utf8_before_source_in_nominal_check() -> TestResult {
             use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
             let (_temp, root) = arrange_git_repo(
                 DEFAULT_MANIFEST,
@@ -2709,7 +2752,10 @@ mod tests {
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
             let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-            let declarations = [PathBuf::from("src/lib.rs")];
+            let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
             let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
 
@@ -2722,6 +2768,7 @@ mod tests {
         #[test]
         fn rejects_non_utf8_after_source_in_nominal_check() -> TestResult {
             use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
             let (_temp, root) = arrange_git_repo(
                 DEFAULT_MANIFEST,
@@ -2733,7 +2780,10 @@ mod tests {
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
             let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-            let declarations = [PathBuf::from("src/lib.rs")];
+            let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
             let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
 
@@ -2746,6 +2796,7 @@ mod tests {
         #[test]
         fn rejects_changed_nominal_binding_in_nominal_check() -> TestResult {
             use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
             let (_temp, root) = arrange_git_repo(
                 DEFAULT_MANIFEST,
@@ -2757,7 +2808,10 @@ mod tests {
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
             let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-            let declarations = [PathBuf::from("src/lib.rs")];
+            let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
             let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
 
@@ -2770,6 +2824,7 @@ mod tests {
         #[test]
         fn rejects_unwritable_journal_in_nominal_check() -> TestResult {
             use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
             let (_temp, root) = arrange_git_repo(
                 DEFAULT_MANIFEST,
@@ -2787,13 +2842,289 @@ mod tests {
             let events_path = journal_dir.join("events.jsonl");
             fs::remove_file(&events_path)?;
             fs::create_dir_all(&events_path)?;
-            let declarations = [PathBuf::from("src/lib.rs")];
+            let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
             let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
 
             ensure_ok(
                 matches!(&result, Err(DriverError::Io(_))),
                 format!("expected Io journal error, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn rejects_inconsistent_scope_owner_in_scope_with() -> TestResult {
+            use super::super::{Checkout, DriverError, scope_with};
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 2 }\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+
+            let result = scope_with(
+                &root,
+                &comparison,
+                &project,
+                &|file| comparison.working(file),
+                |_, _, function| {
+                    Err(DriverError::InconsistentScope {
+                        identity: function.identity.as_inner().to_owned(),
+                    })
+                },
+            );
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::InconsistentScope { identity }) if identity == "alpha"),
+                format!("expected InconsistentScope, got {}", result.is_ok()),
+            )
+        }
+
+        #[test]
+        fn rejects_conflicting_duplicate_function_in_add_owner() -> TestResult {
+            use super::super::{BTreeMap, DriverError, add_owner};
+            use crate::selection::{changed_functions, source_targets_at};
+
+            let before = "pub fn alpha() -> u8 { 1 }\n";
+            let after_a = "pub fn alpha() -> u8 { 2 }\n";
+            let after_b = "pub fn alpha() -> u8 { 22 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", before.as_bytes())],
+                &[("src/lib.rs", after_a.as_bytes())],
+            )?;
+            let project = default_project(&root);
+            let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                Ok(fs::read(root.join(path)).ok())
+            })?;
+            let Some(target) = targets.first() else {
+                return Err("expected single target".into());
+            };
+            let first_sel =
+                changed_functions(Path::new("src/lib.rs"), &[], before, after_a, after_a)?;
+            let Some(first) = first_sel.functions.into_iter().next() else {
+                return Err("expected selected owner".into());
+            };
+            let second_sel =
+                changed_functions(Path::new("src/lib.rs"), &[], before, after_b, after_b)?;
+            let Some(conflicting) = second_sel.functions.into_iter().next() else {
+                return Err("expected conflicting owner".into());
+            };
+            let mut owners = BTreeMap::new();
+            add_owner(&mut owners, target, first)?;
+
+            let result = add_owner(&mut owners, target, conflicting);
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::InconsistentScope { identity }) if identity == "alpha"),
+                format!("expected InconsistentScope from add_owner, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn rejects_working_source_read_error_in_scope_with() -> TestResult {
+            use super::super::{Checkout, CheckoutError, DriverError, add_owner, scope_with};
+            use core::cell::Cell;
+            use std::io;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 2 }\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+            let calls = Cell::<u8>::new(0);
+
+            let result = scope_with(
+                &root,
+                &comparison,
+                &project,
+                &|file| {
+                    let count = calls.get();
+                    calls.set(count.wrapping_add(1));
+                    if count == 2 {
+                        return Err(CheckoutError::Io(io::Error::other("read failed")));
+                    }
+                    comparison.working(file)
+                },
+                add_owner,
+            );
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::Checkout(_))),
+                format!("expected Checkout error, got {}", result.is_ok()),
+            )
+        }
+
+        #[test]
+        fn rejects_missing_working_source_in_scope_with() -> TestResult {
+            use super::super::{Checkout, DriverError, add_owner, scope_with};
+            use core::cell::Cell;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 2 }\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+            let calls = Cell::<u8>::new(0);
+
+            let result = scope_with(
+                &root,
+                &comparison,
+                &project,
+                &|file| {
+                    let count = calls.get();
+                    calls.set(count.wrapping_add(1));
+                    if count == 2 {
+                        return Ok(None);
+                    }
+                    comparison.working(file)
+                },
+                add_owner,
+            );
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::MissingWorkingSource { path }) if path.as_os_str() == "src/lib.rs"),
+                format!("expected MissingWorkingSource, got {}", result.is_ok()),
+            )
+        }
+
+        #[test]
+        fn rejects_non_utf8_working_source_in_scope_with() -> TestResult {
+            use super::super::{Checkout, DriverError, add_owner, scope_with};
+            use core::cell::Cell;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 2 }\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+            let calls = Cell::<u8>::new(0);
+
+            let result = scope_with(
+                &root,
+                &comparison,
+                &project,
+                &|file| {
+                    let count = calls.get();
+                    calls.set(count.wrapping_add(1));
+                    if count == 2 {
+                        return Ok(Some(vec![u8::MAX]));
+                    }
+                    comparison.working(file)
+                },
+                add_owner,
+            );
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::FromUtf8(_))),
+                format!("expected FromUtf8 error, got {}", result.is_ok()),
+            )
+        }
+
+        #[test]
+        fn loads_working_owner_source_when_root_is_non_canonical() -> TestResult {
+            use super::super::{Checkout, scope};
+
+            let after = "pub fn alpha() -> u8 { 2 }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", after.as_bytes())],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+            let non_canonical = root.join("src/..");
+
+            let scoped = scope(&non_canonical, &comparison, &project)?;
+
+            ensure_ok(
+                scoped
+                    .sources
+                    .get(Path::new("src/lib.rs"))
+                    .map(String::as_str)
+                    == Some(after),
+                format!("expected working source bytes, got {:?}", scoped.sources),
+            )
+        }
+
+        #[test]
+        fn skips_external_test_file_with_local_struct_in_nominal_check() -> TestResult {
+            use super::super::{Checkout, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
+
+            let lib = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let before = b"mod alpha { #[test] fn ok() {} }\nmod orphan { struct Fixture; #[test] fn stale() {} }\n";
+            let after = b"mod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib), ("src/tests.rs", before)],
+                &[("src/tests.rs", after)],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let journal_dir = root.join("target/journal");
+            fs::create_dir_all(&journal_dir)?;
+            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let declarations = [QualifiedDeclaration {
+                external_test: true,
+                path: PathBuf::from("src/tests.rs"),
+            }];
+
+            let result =
+                nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}))?;
+
+            ensure_ok(
+                result.is_none(),
+                format!("external test file must be skipped by nominal_check, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn tags_external_test_declarations_separately_from_production_declarations() -> TestResult {
+            use super::super::{Checkout, scope};
+            use crate::declaration::QualifiedDeclaration;
+
+            let lib_before = b"pub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let lib_after =
+                b"pub struct Added;\npub fn alpha() -> u8 { 1 }\n#[cfg(test)] mod tests;\n";
+            let tests_before = b"mod alpha { #[test] fn ok() {} }\n";
+            let tests_after = b"// comment\nmod alpha { #[test] fn ok() {} }\n";
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", lib_before), ("src/tests.rs", tests_before)],
+                &[("src/lib.rs", lib_after), ("src/tests.rs", tests_after)],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let project = default_project(&root);
+
+            let scoped = scope(&root, &comparison, &project)?;
+
+            ensure_ok(
+                scoped.declarations.contains(&QualifiedDeclaration {
+                    external_test: false,
+                    path: PathBuf::from("src/lib.rs"),
+                }) && scoped.declarations.contains(&QualifiedDeclaration {
+                    external_test: true,
+                    path: PathBuf::from("src/tests.rs"),
+                }),
+                format!("unexpected tagged declarations: {:?}", scoped.declarations),
             )
         }
     }
@@ -3316,6 +3647,7 @@ mod proptests {
             ) {
                 use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
                 use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
                 let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let mut invalid = valid.as_bytes().to_vec();
@@ -3334,7 +3666,10 @@ mod proptests {
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
                 let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-                let declarations = [PathBuf::from("src/lib.rs")];
+                let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
                 let result = nominal_check(
                     &checkout,
@@ -3356,6 +3691,7 @@ mod proptests {
             ) {
                 use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
                 use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
                 let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
                 let mut invalid = valid.as_bytes().to_vec();
@@ -3374,7 +3710,10 @@ mod proptests {
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
                 let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-                let declarations = [PathBuf::from("src/lib.rs")];
+                let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
                 let result = nominal_check(
                     &checkout,
@@ -3398,6 +3737,7 @@ mod proptests {
                     DEFAULT_MANIFEST, arrange_git_repo, default_project,
                 };
                 use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
                 let before = format!("pub struct Before{suffix};\n");
                 let after = format!("pub struct After{suffix};\n");
@@ -3415,7 +3755,10 @@ mod proptests {
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
                 let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
-                let declarations = [PathBuf::from("src/lib.rs")];
+                let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
                 let result = nominal_check(
                     &checkout,
@@ -3434,6 +3777,7 @@ mod proptests {
             ) {
                 use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
                 use super::super::{Checkout, DriverError, Journal, nominal_check};
+            use crate::declaration::QualifiedDeclaration;
 
                 let before = "pub fn alpha() -> u8 { 1 }\n";
                 let after = format!("{before}pub struct Added{suffix};\n");
@@ -3454,7 +3798,10 @@ mod proptests {
                 let events_path = journal_dir.join("events.jsonl");
                 fs::remove_file(&events_path)?;
                 fs::create_dir_all(&events_path)?;
-                let declarations = [PathBuf::from("src/lib.rs")];
+                let declarations = [QualifiedDeclaration {
+                external_test: false,
+                path: PathBuf::from("src/lib.rs"),
+            }];
 
                 let result = nominal_check(
                     &checkout,
@@ -3465,6 +3812,366 @@ mod proptests {
                 );
 
                 prop_assert!(matches!(&result, Err(DriverError::Io(_))));
+            }
+
+            #[test]
+            fn rejects_generated_inconsistent_scope_owner_in_scope_with(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, scope_with};
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = scope_with(
+                    &root,
+                    &comparison,
+                    &default_project(&root),
+                    &|file| comparison.working(file),
+                    |_, _, function| {
+                        Err(DriverError::InconsistentScope {
+                            identity: function.identity.as_inner().to_owned(),
+                        })
+                    },
+                );
+
+                let matched = matches!(
+                    &result,
+                    Err(DriverError::InconsistentScope { identity }) if identity == &owner
+                );
+                prop_assert!(matched, "expected InconsistentScope for {owner}");
+            }
+
+            #[test]
+            fn rejects_generated_conflicting_duplicate_function_in_add_owner(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{BTreeMap, DriverError, add_owner};
+                use crate::selection::{changed_functions, source_targets_at};
+                use std::path::Path;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after_a = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let after_b = format!("pub fn {owner}() -> u8 {{ 22 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after_a.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let project = default_project(&root);
+                let targets = source_targets_at(&root, Path::new("src/lib.rs"), &project, &|path| {
+                    Ok(fs::read(root.join(path)).ok())
+                })
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(target) = targets.first() else {
+                    return Err(TestCaseError::fail("expected single target"));
+                };
+                let first_sel =
+                    changed_functions(Path::new("src/lib.rs"), &[], &before, &after_a, &after_a)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(first) = first_sel.functions.into_iter().next() else {
+                    return Err(TestCaseError::fail("expected selected owner"));
+                };
+                let second_sel =
+                    changed_functions(Path::new("src/lib.rs"), &[], &before, &after_b, &after_b)
+                        .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let Some(conflicting) = second_sel.functions.into_iter().next() else {
+                    return Err(TestCaseError::fail("expected conflicting owner"));
+                };
+                let mut owners = BTreeMap::new();
+                add_owner(&mut owners, target, first)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let result = add_owner(&mut owners, target, conflicting);
+
+                let matched = matches!(
+                    &result,
+                    Err(DriverError::InconsistentScope { identity }) if identity == &owner
+                );
+                prop_assert!(
+                    matched,
+                    "expected InconsistentScope from add_owner for {owner}, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_working_source_read_error_in_scope_with(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, CheckoutError, DriverError, add_owner, scope_with};
+                use core::cell::Cell;
+                use std::io;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let calls = Cell::<u8>::new(0);
+
+                let result = scope_with(
+                    &root,
+                    &comparison,
+                    &default_project(&root),
+                    &|file| {
+                        let count = calls.get();
+                        calls.set(count.wrapping_add(1));
+                        if count == 2 {
+                            return Err(CheckoutError::Io(io::Error::other("read failed")));
+                        }
+                        comparison.working(file)
+                    },
+                    add_owner,
+                );
+
+                prop_assert!(matches!(&result, Err(DriverError::Checkout(_))));
+            }
+
+            #[test]
+            fn rejects_generated_missing_working_source_in_scope_with(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, add_owner, scope_with};
+                use core::cell::Cell;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let calls = Cell::<u8>::new(0);
+
+                let result = scope_with(
+                    &root,
+                    &comparison,
+                    &default_project(&root),
+                    &|file| {
+                        let count = calls.get();
+                        calls.set(count.wrapping_add(1));
+                        if count == 2 {
+                            return Ok(None);
+                        }
+                        comparison.working(file)
+                    },
+                    add_owner,
+                );
+
+                let matched = matches!(
+                    &result,
+                    Err(DriverError::MissingWorkingSource { path }) if path.as_os_str() == "src/lib.rs"
+                );
+                prop_assert!(matched, "expected MissingWorkingSource");
+            }
+
+            #[test]
+            fn rejects_generated_non_utf8_working_source_in_scope_with(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, add_owner, scope_with};
+                use core::cell::Cell;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let calls = Cell::<u8>::new(0);
+
+                let result = scope_with(
+                    &root,
+                    &comparison,
+                    &default_project(&root),
+                    &|file| {
+                        let count = calls.get();
+                        calls.set(count.wrapping_add(1));
+                        if count == 2 {
+                            return Ok(Some(vec![u8::MAX]));
+                        }
+                        comparison.working(file)
+                    },
+                    add_owner,
+                );
+
+                prop_assert!(matches!(&result, Err(DriverError::FromUtf8(_))));
+            }
+
+            #[test]
+            fn loads_generated_owner_source_when_root_is_non_canonical(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+                use std::path::Path;
+
+                let before = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let after = format!("pub fn {owner}() -> u8 {{ 2 }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let non_canonical = root.join("src/..");
+
+                let scoped = scope(&non_canonical, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert_eq!(
+                    scoped.sources.get(Path::new("src/lib.rs")).map(String::as_str),
+                    Some(after.as_str())
+                );
+            }
+
+            #[test]
+            fn skips_generated_external_test_file_in_nominal_check(
+                owner in "owner_[a-z]{1,6}",
+                orphan in "orphan_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+                use super::super::{Checkout, Journal, nominal_check};
+                use crate::declaration::QualifiedDeclaration;
+
+                let lib = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n");
+                let before = format!(
+                    "mod {owner} {{ #[test] fn ok() {{}} }}\nmod {orphan} {{ struct Fixture; #[test] fn stale() {{}} }}\n"
+                );
+                let after = format!("mod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", lib.as_bytes()), ("src/tests.rs", before.as_bytes())],
+                    &[("src/tests.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let declarations = [QualifiedDeclaration {
+                    external_test: true,
+                    path: PathBuf::from("src/tests.rs"),
+                }];
+
+                let result = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &declarations,
+                    &journal,
+                    &serde_json::json!({}),
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                prop_assert!(result.is_none());
+            }
+
+            #[test]
+            fn tags_generated_external_and_production_declarations_separately(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, scope};
+                use crate::declaration::QualifiedDeclaration;
+
+                let lib_before = format!("pub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n");
+                let lib_after = format!(
+                    "pub struct Added;\npub fn {owner}() -> u8 {{ 1 }}\n#[cfg(test)] mod tests;\n"
+                );
+                let tests_before = format!("mod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let tests_after = format!("// comment\nmod {owner} {{ #[test] fn ok() {{}} }}\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[
+                        ("src/lib.rs", lib_before.as_bytes()),
+                        ("src/tests.rs", tests_before.as_bytes()),
+                    ],
+                    &[
+                        ("src/lib.rs", lib_after.as_bytes()),
+                        ("src/tests.rs", tests_after.as_bytes()),
+                    ],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let scoped = scope(&root, &comparison, &default_project(&root))
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+
+                let lib_decl = QualifiedDeclaration {
+                    external_test: false,
+                    path: PathBuf::from("src/lib.rs"),
+                };
+                let tests_decl = QualifiedDeclaration {
+                    external_test: true,
+                    path: PathBuf::from("src/tests.rs"),
+                };
+                prop_assert!(scoped.declarations.contains(&lib_decl));
+                prop_assert!(scoped.declarations.contains(&tests_decl));
             }
         }
     }
