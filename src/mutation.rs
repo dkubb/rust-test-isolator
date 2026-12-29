@@ -25,7 +25,7 @@ pub enum MutationCampaign {
 pub struct MutantId(String);
 
 /// One substitution advertised by the pinned mutation runner.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Candidate {
     /// Generator that owns the substitution.
     pub campaign: MutationCampaign,

@@ -205,7 +205,7 @@ fn validate_report(
             .and_then(|id| pending.remove(&id))
             .ok_or(ExecutionError::UnexpectedOrDuplicateResult)?;
         let actual = serde_json::from_value::<Candidate>(mutant.clone())?;
-        if serde_json::to_value(actual)? != serde_json::to_value(&item.candidate)? {
+        if actual != item.candidate {
             return Err(ExecutionError::MutantDefinitionChanged {
                 id: item.candidate.id.clone(),
             });

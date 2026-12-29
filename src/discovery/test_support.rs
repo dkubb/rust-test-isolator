@@ -336,7 +336,7 @@ pub(super) fn configuration(name: &str) {
         }
         Ok(output(0, &json!([])))
     });
-    assert!(inventory(&stub).expect("configured inventory").is_empty());
+    assert_eq!(inventory(&stub).expect("configured inventory"), []);
     fs::write(source, "[operator_oracles]\nadd = ['custom']\n").expect("overridden oracle");
     let error = inventory(&stub).expect_err("unsupported configured oracle");
     assert_eq!(
