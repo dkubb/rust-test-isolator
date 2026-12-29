@@ -599,7 +599,7 @@ verin::verus! {
             clippy::option_if_let_else,
             reason = "Verus proof block requires an explicit match arm on Result"
         )]
-        pub(crate) fn zero() -> (result: Self)
+        fn zero() -> (result: Self)
             ensures
                 result.spec_missed() == 0,
                 result.spec_total() == 0,
