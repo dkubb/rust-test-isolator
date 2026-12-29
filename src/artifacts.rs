@@ -724,9 +724,15 @@ pub(crate) fn build_script_rerun_inputs(
 /// `build-script-executed` records.
 #[expect(
     clippy::question_mark_used,
-    clippy::single_call_fn,
     clippy::std_instead_of_alloc,
     reason = "propagate invalid build-script target paths from the shared artifacts module"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "propagate invalid build-script target paths from the shared artifacts module"
+    )
 )]
 pub(crate) fn build_script_out_dirs(
     root: &Path,
@@ -1108,6 +1114,139 @@ mod tests {
             super::super::test_support::target_directories("project");
         }
     }
+
+    mod build_script_out_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture directories and Cargo JSON records must initialize cleanly"
+        )]
+        use super::super::{ArtifactsError, build_script_out_dirs};
+        use serde_json::json;
+        use std::fs;
+
+        #[test]
+        fn collects_deduplicated_local_out_dirs_and_excludes_foreign_and_external_dirs() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let outside = dir.path().join("external");
+            let target = root.join("target");
+            let local_out_a = target.join("debug/build/demo-a-123/out");
+            let local_out_b = target.join("debug/build/demo-b-789/out");
+            let foreign_in_target_out = target.join("debug/build/ext-456/out");
+            let external_out = outside.join("out");
+            fs::create_dir_all(&local_out_a).expect("local out a");
+            fs::create_dir_all(&local_out_b).expect("local out b");
+            fs::create_dir_all(&foreign_in_target_out).expect("foreign out");
+            fs::create_dir_all(&external_out).expect("external out");
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+            fs::write(outside.join("Cargo.toml"), "[package]\nname = \"ext\"\n")
+                .expect("ext manifest");
+
+            let records = vec![
+                json!({ "reason": "build-finished", "success": true }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "manifest_path": root.join("Cargo.toml"),
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "missing-manifest-pkg",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "nonexistent-manifest-pkg",
+                    "manifest_path": root.join("missing/Cargo.toml"),
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-a-pkg",
+                    "manifest_path": root.join("Cargo.toml"),
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-b-pkg",
+                    "manifest_path": root.join("Cargo.toml"),
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "ext-pkg",
+                    "manifest_path": outside.join("Cargo.toml"),
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                    "out_dir": local_out_a,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-b-pkg",
+                    "out_dir": local_out_b,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                    "out_dir": local_out_a,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                    "out_dir": "",
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                    "out_dir": target.join("debug/build/nonexistent/out"),
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                    "out_dir": external_out,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "ext-pkg",
+                    "out_dir": foreign_in_target_out,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "out_dir": local_out_a,
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-a-pkg",
+                }),
+            ];
+
+            let found = build_script_out_dirs(&root, &target, &records).expect("out dirs");
+            assert_eq!(
+                found,
+                vec![
+                    local_out_a.canonicalize().expect("canonical local out a"),
+                    local_out_b.canonicalize().expect("canonical local out b"),
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_missing_checkout_root_and_target_directory() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let target = root.join("target");
+            fs::create_dir_all(&target).expect("target");
+            let missing_root = dir.path().join("no_repo");
+            assert!(matches!(
+                build_script_out_dirs(&missing_root, &target, &[]).expect_err("missing root"),
+                ArtifactsError::CheckoutInvalid { path, source }
+                    if path == missing_root && !source.to_string().is_empty()
+            ));
+            let missing_target = root.join("no_target");
+            assert!(matches!(
+                build_script_out_dirs(&root, &missing_target, &[]).expect_err("missing target"),
+                ArtifactsError::CargoTargetResolve { path, source }
+                    if path == missing_target && !source.to_string().is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1142,6 +1281,150 @@ mod proptests {
             #[test]
             fn separates_generated_roots(name in "project[a-z]{1,9}") {
                 super::super::test_support::target_directories(&name);
+            }
+        }
+    }
+
+    mod build_script_out_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated ASCII names create valid temporary build-script directories"
+        )]
+        use super::super::{ArtifactsError, build_script_out_dirs};
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+        use std::fs;
+
+        proptest! {
+            #![proptest_config(Config {
+                cases: 8,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                ..Config::default()
+            })]
+            #[test]
+            fn returns_only_canonical_local_out_dir_excluding_distinct_foreign_out_dir(
+                pkg in "[a-z]{2,8}",
+                hash in "[a-f0-9]{6}",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                let outside = dir.path().join("outside");
+                let target = root.join("target");
+                let out_dir_a = target.join(format!("debug/build/{pkg}-a-{hash}/out"));
+                let out_dir_b = target.join(format!("debug/build/{pkg}-b-{hash}/out"));
+                let foreign_out = target.join(format!("debug/build/ext-{hash}/out"));
+                let external_out = outside.join("out");
+                fs::create_dir_all(&out_dir_a).expect("mkdir out a");
+                fs::create_dir_all(&out_dir_b).expect("mkdir out b");
+                fs::create_dir_all(&foreign_out).expect("mkdir foreign out");
+                fs::create_dir_all(&external_out).expect("mkdir external out");
+                fs::write(root.join("Cargo.toml"), "[package]\n").expect("manifest");
+                fs::write(outside.join("Cargo.toml"), "[package]\n").expect("foreign manifest");
+                let pkg_b = format!("{pkg}-b");
+
+                let records = vec![
+                    json!({ "reason": "build-finished", "success": true }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": root.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "missing-manifest-pkg",
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "nonexistent-manifest-pkg",
+                        "manifest_path": root.join("missing/Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg,
+                        "manifest_path": root.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_b,
+                        "manifest_path": root.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": "foreign-pkg",
+                        "manifest_path": outside.join("Cargo.toml"),
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                        "out_dir": out_dir_a,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg_b,
+                        "out_dir": out_dir_b,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                        "out_dir": out_dir_a,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                        "out_dir": "",
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                        "out_dir": target.join(format!("debug/build/nonexistent-{hash}/out")),
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                        "out_dir": external_out,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": "foreign-pkg",
+                        "out_dir": foreign_out,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "out_dir": out_dir_a,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg,
+                    }),
+                ];
+                let found = build_script_out_dirs(&root, &target, &records).expect("out dirs");
+                prop_assert_eq!(
+                    found,
+                    vec![
+                        out_dir_a.canonicalize().expect("canonical out a"),
+                        out_dir_b.canonicalize().expect("canonical out b"),
+                    ]
+                );
+
+                let missing_root = dir.path().join(format!("missing_root_{pkg}"));
+                let root_err =
+                    build_script_out_dirs(&missing_root, &target, &[]).expect_err("missing root");
+                let is_root_err = matches!(
+                    root_err,
+                    ArtifactsError::CheckoutInvalid { path, source }
+                        if path == missing_root && !source.to_string().is_empty()
+                );
+                prop_assert!(is_root_err);
+
+                let missing_target = root.join(format!("missing_target_{pkg}"));
+                let target_err =
+                    build_script_out_dirs(&root, &missing_target, &[]).expect_err("missing target");
+                let is_target_err = matches!(
+                    target_err,
+                    ArtifactsError::CargoTargetResolve { path, source }
+                        if path == missing_target && !source.to_string().is_empty()
+                );
+                prop_assert!(is_target_err);
             }
         }
     }
