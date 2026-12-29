@@ -1065,28 +1065,27 @@ fn ensure_external_baseline<'cache>(
     ext_name: &str,
     journal: &Journal,
 ) -> Result<&'cache mut ExternalBaseline, ExecutionError> {
-    if !cache.contains_key(ext_name) {
-        let ext_target = BuildTarget::ExternalTest(ext_name);
-        let strict_binary = build_original(&campaign.root, cargo, item, ext_target, true, journal)?;
-        let binary = build_original(&campaign.root, cargo, item, ext_target, false, journal)?;
-        for original in [&strict_binary, &binary] {
-            checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
-        }
-        let strict_names = listing(&strict_binary)?;
-        let capped_names = listing(&binary)?;
-        let _inserted = cache.insert(
-            ext_name.to_owned(),
-            ExternalBaseline {
+    use std::collections::btree_map::Entry;
+    match cache.entry(ext_name.to_owned()) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let ext_target = BuildTarget::ExternalTest(ext_name);
+            let strict_binary =
+                build_original(&campaign.root, cargo, item, ext_target, true, journal)?;
+            let binary = build_original(&campaign.root, cargo, item, ext_target, false, journal)?;
+            for original in [&strict_binary, &binary] {
+                checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
+            }
+            let strict_names = listing(&strict_binary)?;
+            let capped_names = listing(&binary)?;
+            Ok(entry.insert(ExternalBaseline {
                 binary,
                 capped_names,
                 strict_names,
                 tests: BTreeSet::new(),
-            },
-        );
+            }))
+        }
     }
-    cache
-        .get_mut(ext_name)
-        .ok_or(ExecutionError::MissingExternalBaseline)
 }
 
 /// Resolve one suite's baseline names, falling back to an external `[[test]]` target when empty.
