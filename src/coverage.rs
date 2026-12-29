@@ -25,7 +25,9 @@ use crate::execution::{
     ArtifactPackageIdError, LibtestStatus, PackageId, PackageIdError, has_result,
     parse_optional_package_id, result_body,
 };
-use crate::selection::{ExternalShorthandTable, FunctionIdentity, TargetExternalCollisions};
+use crate::selection::{
+    ExternalShorthandTable, FunctionIdentity, TargetExternalCollisions, TestName,
+};
 use crate::workspace::{
     ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetKind, TargetName,
 };
@@ -521,7 +523,7 @@ const MAX_ARG_BYTES: usize = 0x0001_0000;
 /// Compiled test executable and its runtime environment.
 struct InstrumentedBinary {
     /// Exact test names indexed by normalized parent module prefix (`mod::tests::owner`).
-    by_prefix: BTreeMap<String, Vec<String>>,
+    by_prefix: BTreeMap<String, Vec<TestName>>,
     /// Cargo package and build-script runtime environment variables (`CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, `cargo:rustc-env`).
     cargo_env: Vec<(String, String)>,
     /// Dynamic-library search path matching Cargo's test runner.
@@ -1938,34 +1940,14 @@ fn dynamic_library_path(
 }
 
 /// Index exact test names by normalized parent module prefix for O(1) suite lookup.
-fn index_tests_by_prefix(tests: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
-    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn index_tests_by_prefix(tests: &BTreeSet<TestName>) -> BTreeMap<String, Vec<TestName>> {
+    let mut by_prefix: BTreeMap<String, Vec<TestName>> = BTreeMap::new();
     for name in tests {
-        let normalized = strip_raw_segments(name);
-        if let Some((parent, leaf)) = normalized.rsplit_once("::")
-            && !parent.is_empty()
-            && !leaf.is_empty()
-        {
-            by_prefix
-                .entry(parent.to_owned())
-                .or_default()
-                .push(name.clone());
+        if let Some(parent) = name.normalized_parent() {
+            by_prefix.entry(parent).or_default().push(name.clone());
         }
     }
     by_prefix
-}
-
-/// Confirm a libtest terse name is a valid `::`-separated Rust identifier path (including
-/// Unicode UAX #31 identifiers, raw identifiers, and edition-2015 keywords such as `try`).
-fn is_valid_test_path(name: &str) -> bool {
-    use syn::ext::IdentExt as _;
-    use syn::parse::Parser as _;
-
-    !name.is_empty()
-        && name.split("::").all(|segment| {
-            syn::parse_str::<syn::Ident>(segment).is_ok()
-                || syn::Ident::parse_any.parse_str(segment).is_ok()
-        })
 }
 
 /// List all test names inside a compiled test executable under bounded checkout supervision.
@@ -1976,7 +1958,7 @@ fn list_instrumented_tests(
     library_path: &OsStr,
     cargo_env: &[(String, String)],
     target_name: &str,
-) -> Result<BTreeSet<String>, CoverageError> {
+) -> Result<BTreeSet<TestName>, CoverageError> {
     let budget = batch_budget(1);
     let mut sentinel = Command::new(binary_path);
     apply_test_runtime_env(&mut sentinel, package_dir, library_path, cargo_env);
@@ -2035,15 +2017,15 @@ fn list_instrumented_tests(
                     row: row.to_owned(),
                     target: target_name.to_owned(),
                 })?;
-        if !is_valid_test_path(name) {
-            return Err(CoverageError::MalformedTestName {
+        let test_name = TestName::try_new(name.to_owned()).map_err(|_err| {
+            CoverageError::MalformedTestName {
                 name: name.to_owned(),
                 target: target_name.to_owned(),
-            });
-        }
+            }
+        })?;
         match kind {
             "test" => {
-                if !tests.insert(name.to_owned()) {
+                if !tests.insert(test_name) {
                     return Err(CoverageError::DuplicateTestName {
                         name: name.to_owned(),
                         target: target_name.to_owned(),
@@ -2448,7 +2430,7 @@ pub(crate) fn span_lines(source: &str, span: FunctionSpan) -> LineSpan {
 /// Run exact test names against an instrumented binary and write a `.profraw` file.
 fn run_suite_profile(
     binary: &InstrumentedBinary,
-    tests: &[String],
+    tests: &[TestName],
     profraw: &Path,
 ) -> Result<(), CoverageError> {
     let mut command = Command::new(&binary.path);
@@ -2461,7 +2443,7 @@ fn run_suite_profile(
     command
         .env("LLVM_PROFILE_FILE", profraw)
         .args(["--exact", "--test-threads=1"])
-        .args(tests);
+        .args(tests.iter().map(|name| name.as_inner().as_str()));
     if env::var_os("PROPTEST_RNG_SEED").is_none() {
         command.env("PROPTEST_RNG_SEED", "0");
     }
@@ -2472,14 +2454,14 @@ fn run_suite_profile(
             return Err(CoverageError::SuiteExecutionTimedOut {
                 diagnostic: diagnostic(&output),
                 secs: budget.idle.as_secs(),
-                tests: tests.to_vec(),
+                tests: tests.iter().map(|name| name.as_inner().clone()).collect(),
             });
         }
     };
     if !output.status.success() {
         return Err(CoverageError::SuiteExecutionFailed {
             diagnostic: diagnostic(&output),
-            tests: tests.to_vec(),
+            tests: tests.iter().map(|name| name.as_inner().clone()).collect(),
         });
     }
     Ok(())
@@ -3110,11 +3092,11 @@ struct ClientMetrics {
     /// Combined unit+property metrics indexed by file span slot (if any test ran).
     combined: Option<Vec<Metrics>>,
     /// Property suite metrics indexed by file span slot and executed test names.
-    property: (Vec<String>, Option<Vec<Metrics>>),
+    property: (Vec<TestName>, Option<Vec<Metrics>>),
     /// Collapsed single-line symbols observed in the property suite LLVM export.
     property_collapsed: Vec<CollapsedSymbol>,
     /// Unit suite metrics indexed by file span slot and executed test names.
-    unit: (Vec<String>, Option<Vec<Metrics>>),
+    unit: (Vec<TestName>, Option<Vec<Metrics>>),
     /// Collapsed single-line symbols observed in the unit suite LLVM export.
     unit_collapsed: Vec<CollapsedSymbol>,
 }
@@ -3208,7 +3190,7 @@ fn resolve_suite_binary<'bin>(
     external_shorthand: &str,
     collisions: Option<&TargetExternalCollisions>,
     suite: SuiteClass,
-) -> Result<(&'bin InstrumentedBinary, Vec<String>), CoverageError> {
+) -> Result<(&'bin InstrumentedBinary, Vec<TestName>), CoverageError> {
     let prefixes =
         allowed_external_prefixes(canonical_prefix, external_shorthand, collisions, suite)?;
     let inline_tests = indexed_tests(production, &[canonical_prefix.to_owned()]);
@@ -3552,7 +3534,7 @@ fn populate_client_cache(
 }
 
 /// Format one suite's span metrics as JSON.
-fn suite_json(tests: &[String], metrics: Option<Metrics>) -> (bool, Value) {
+fn suite_json(tests: &[TestName], metrics: Option<Metrics>) -> (bool, Value) {
     let Some(measured) = metrics else {
         return (
             false,
@@ -3829,7 +3811,7 @@ pub(crate) fn run(
 }
 
 /// Look up exact test names matching any prefix using the binary's pre-built prefix index.
-fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<String> {
+fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<TestName> {
     let mut found = Vec::new();
     for prefix in prefixes {
         let key = prefix.trim_end_matches("::");
@@ -3841,7 +3823,7 @@ fn indexed_tests(binary: &InstrumentedBinary, prefixes: &[String]) -> Vec<String
 }
 
 /// Pair of a compiled test binary key and the exact test names to run in it.
-type SuiteGroup<'item> = (BinaryKey<'item>, Vec<String>);
+type SuiteGroup<'item> = (BinaryKey<'item>, Vec<TestName>);
 
 /// Resolve matching tests across both the production binary and any external `[[test]]` binary.
 fn resolve_suite_entries<'item>(
@@ -3882,13 +3864,13 @@ fn resolve_suite_entries<'item>(
 /// Deduplicated exact test names per binary for an aggregate test-only pass.
 struct AggregateTestPlan<'item> {
     /// Exact test names to run against each compiled binary.
-    by_binary: BTreeMap<BinaryKey<'item>, BTreeSet<String>>,
+    by_binary: BTreeMap<BinaryKey<'item>, BTreeSet<TestName>>,
     /// Missing-suite diagnostics for functions lacking unit or property tests.
     missing: Vec<String>,
     /// Exact property test identities mapped by `(binary, test_name)`.
-    property_tests: BTreeSet<(BinaryKey<'item>, String)>,
+    property_tests: BTreeSet<(BinaryKey<'item>, TestName)>,
     /// Exact unit test identities mapped by `(binary, test_name)`.
-    unit_tests: BTreeSet<(BinaryKey<'item>, String)>,
+    unit_tests: BTreeSet<(BinaryKey<'item>, TestName)>,
 }
 
 /// Cache key identifying one resolved public owner's unit and property suite pair.
@@ -3983,8 +3965,8 @@ fn item_external_collisions(
 /// Record one suite's resolved test groups into the aggregate plan's per-binary and per-suite sets.
 fn record_suite_groups<'item>(
     groups: Vec<SuiteGroup<'item>>,
-    suite_set: &mut BTreeSet<(BinaryKey<'item>, String)>,
-    by_binary: &mut BTreeMap<BinaryKey<'item>, BTreeSet<String>>,
+    suite_set: &mut BTreeSet<(BinaryKey<'item>, TestName)>,
+    by_binary: &mut BTreeMap<BinaryKey<'item>, BTreeSet<TestName>>,
 ) -> bool {
     let any = !groups.is_empty();
     for (bin_key, tests) in groups {
@@ -4107,18 +4089,18 @@ fn plan_aggregate_tests<'item>(
 
 /// Partition sorted test names into bounded argument batches well below OS `ARG_MAX`.
 fn batch_test_names<'name>(
-    tests: &'name BTreeSet<String>,
-) -> Result<Vec<Vec<&'name str>>, CoverageError> {
-    let mut batches: Vec<Vec<&'name str>> = Vec::new();
-    let mut current: Vec<&'name str> = Vec::new();
+    tests: &'name BTreeSet<TestName>,
+) -> Result<Vec<Vec<&'name TestName>>, CoverageError> {
+    let mut batches: Vec<Vec<&'name TestName>> = Vec::new();
+    let mut current: Vec<&'name TestName> = Vec::new();
     let mut current_bytes: usize = 0;
     for name in tests {
-        let entry_bytes = name.len().wrapping_add(1);
+        let entry_bytes = name.as_inner().len().wrapping_add(1);
         if entry_bytes > MAX_ARG_BYTES {
             return Err(CoverageError::OversizedTestName {
                 bytes: entry_bytes,
                 max_bytes: MAX_ARG_BYTES,
-                name: name.clone(),
+                name: name.as_inner().clone(),
             });
         }
         if !current.is_empty() && current_bytes.wrapping_add(entry_bytes) > MAX_ARG_BYTES {
@@ -4126,7 +4108,7 @@ fn batch_test_names<'name>(
             current = Vec::new();
             current_bytes = 0;
         }
-        current.push(name.as_str());
+        current.push(name);
         current_bytes = current_bytes.wrapping_add(entry_bytes);
     }
     if !current.is_empty() {
@@ -4152,7 +4134,7 @@ fn batch_budget(test_count: usize) -> TimeoutBudget {
 }
 
 /// Verify that libtest executed every requested test with zero failures and zero ignored tests.
-fn verify_libtest_output(stdout: &str, expected: &[&str]) -> bool {
+fn verify_libtest_output(stdout: &str, expected: &[&TestName]) -> bool {
     let summary_prefix = format!(
         "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured;",
         expected.len()
@@ -4160,7 +4142,7 @@ fn verify_libtest_output(stdout: &str, expected: &[&str]) -> bool {
     result_body(stdout, &summary_prefix).is_some_and(|body| {
         expected
             .iter()
-            .all(|name| has_result(body, name, LibtestStatus::Ok))
+            .all(|name| has_result(body, name.as_inner(), LibtestStatus::Ok))
     })
 }
 
@@ -4180,9 +4162,16 @@ fn parse_summary_counts(summary: &str) -> (usize, usize) {
 }
 
 /// Identify which expected test names actually completed (`ok` or `FAILED`) in `stdout`.
-fn completed_tests_in_output<'name>(stdout: &str, expected: &[&'name str]) -> BTreeSet<&'name str> {
+fn completed_tests_in_output<'name>(
+    stdout: &str,
+    expected: &[&'name TestName],
+) -> BTreeSet<&'name TestName> {
     let mut completed = BTreeSet::new();
-    let expected_set: BTreeSet<&str> = expected.iter().copied().collect();
+    let expected_map: BTreeMap<&str, &'name TestName> = expected
+        .iter()
+        .copied()
+        .map(|name| (name.as_inner().as_str(), name))
+        .collect();
     if let Some((body, summary)) = stdout
         .trim_end()
         .rsplit_once('\n')
@@ -4210,7 +4199,7 @@ fn completed_tests_in_output<'name>(stdout: &str, expected: &[&'name str]) -> BT
         {
             for line in section.trim_start_matches('\n').lines().skip(1) {
                 if let Some(name) = line.strip_prefix("    ")
-                    && let Some(&matched) = expected_set.get(name)
+                    && let Some(&matched) = expected_map.get(name)
                 {
                     completed.insert(matched);
                 }
@@ -4223,7 +4212,7 @@ fn completed_tests_in_output<'name>(stdout: &str, expected: &[&'name str]) -> BT
         {
             for line in section.trim_start_matches('\n').lines().skip(1) {
                 if let Some(name) = line.strip_prefix("    ")
-                    && let Some(&matched) = expected_set.get(name)
+                    && let Some(&matched) = expected_map.get(name)
                 {
                     completed.insert(matched);
                 }
@@ -4232,8 +4221,9 @@ fn completed_tests_in_output<'name>(stdout: &str, expected: &[&'name str]) -> BT
         return completed;
     }
     for &name in expected {
-        let plain_prefix = format!("test {name} ... ");
-        let panic_prefix = format!("test {name} - should panic ... ");
+        let raw = name.as_inner();
+        let plain_prefix = format!("test {raw} ... ");
+        let panic_prefix = format!("test {raw} - should panic ... ");
         if stdout.lines().any(|row| {
             (row.contains(&plain_prefix) || row.contains(&panic_prefix))
                 && (row.ends_with("ok") || row.ends_with("FAILED"))
@@ -4298,14 +4288,14 @@ pub(crate) fn run_tests(
                 if let Some(threads) = jobs {
                     command.arg(format!("--test-threads={threads}"));
                 }
-                command.args(&batch);
+                command.args(batch.iter().map(|name| name.as_inner().as_str()));
                 let budget = batch_budget(batch.len());
                 match checkout.run_with_timeout(&mut command, budget)? {
                     TimedOutput::TimedOut(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let completed = completed_tests_in_output(&stdout, &batch);
                         for &test in &completed {
-                            let test_key = (key, test.to_owned());
+                            let test_key = (key, test.clone());
                             if plan.unit_tests.contains(&test_key) {
                                 executed_unit = executed_unit.wrapping_add(1);
                             }
@@ -4317,6 +4307,7 @@ pub(crate) fn run_tests(
                             .iter()
                             .copied()
                             .filter(|name| !completed.contains(name))
+                            .map(|name| name.as_inner().as_str())
                             .collect();
                         let partial = diagnostic(&output);
                         let message = if partial.trim().is_empty() {
@@ -4349,7 +4340,7 @@ pub(crate) fn run_tests(
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let completed = completed_tests_in_output(&stdout, &batch);
                         for &test in &completed {
-                            let test_key = (key, test.to_owned());
+                            let test_key = (key, test.clone());
                             if plan.unit_tests.contains(&test_key) {
                                 executed_unit = executed_unit.wrapping_add(1);
                             }
@@ -5410,8 +5401,8 @@ mod tests {
         )]
         use super::super::test_support::check_aggregate_tests;
         use super::super::{
-            BTreeSet, MAX_ARG_BYTES, batch_test_names, completed_tests_in_output, hash_dir_files,
-            is_valid_test_path, package_cargo_env, verify_libtest_output,
+            BTreeSet, MAX_ARG_BYTES, TestName, batch_test_names, completed_tests_in_output,
+            hash_dir_files, package_cargo_env, verify_libtest_output,
         };
         use serde_json::json;
         use std::fs;
@@ -5469,6 +5460,14 @@ mod tests {
             assert_eq!(lookup(&build_env, "CARGO_PKG_VERSION_PATCH"), Some("3"));
             assert_eq!(lookup(&build_env, "CARGO_PKG_VERSION_PRE"), Some(""));
 
+            let tn = |raw: &str| TestName::try_new(raw.to_owned()).expect("valid test name");
+            let one = tn("a::tests::f::one");
+            let two = tn("a::tests::f::two");
+            let prop_ok = tn("proptests::f::ok");
+            let unit_ok = tn("tests::f::ok");
+            let unit_ignored = tn("tests::f::ignored");
+            let unit_fails = tn("tests::f::fails");
+
             let spoofed_failures_block = "\
 running 2 tests
 test a::tests::f::one ... ok
@@ -5484,11 +5483,8 @@ successes:
 
 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ";
-            let completed = completed_tests_in_output(
-                spoofed_failures_block,
-                &["a::tests::f::one", "a::tests::f::two"],
-            );
-            assert_eq!(completed, BTreeSet::from(["a::tests::f::one"]));
+            let completed = completed_tests_in_output(spoofed_failures_block, &[&one, &two]);
+            assert_eq!(completed, BTreeSet::from([&one]));
 
             // Fabricated `successes:` block printed inside a failing test's captured output must not spoof counts.
             let fabricated_successes_in_failure = "\
@@ -5517,12 +5513,9 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
 ";
             let completed_strict = completed_tests_in_output(
                 fabricated_successes_in_failure,
-                &["proptests::f::ok", "tests::f::ignored", "tests::f::fails"],
+                &[&prop_ok, &unit_ignored, &unit_fails],
             );
-            assert_eq!(
-                completed_strict,
-                BTreeSet::from(["proptests::f::ok", "tests::f::fails"])
-            );
+            assert_eq!(completed_strict, BTreeSet::from([&prop_ok, &unit_fails]));
 
             // Triple newline before `successes:` (emitted when a passing test prints stdout ending in `\n`)
             // and partial serial output (`... hiok`) must both be parsed accurately.
@@ -5544,25 +5537,38 @@ successes:
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ";
             assert_eq!(
-                completed_tests_in_output(
-                    triple_newline_successes,
-                    &["proptests::f::ok", "tests::f::ok"],
-                ),
-                BTreeSet::from(["proptests::f::ok", "tests::f::ok"])
+                completed_tests_in_output(triple_newline_successes, &[&prop_ok, &unit_ok]),
+                BTreeSet::from([&prop_ok, &unit_ok])
             );
             assert_eq!(
                 completed_tests_in_output(
                     "running 2 tests\ntest a::tests::f::one ... hiok\n",
-                    &["a::tests::f::one", "a::tests::f::two"],
+                    &[&one, &two],
                 ),
-                BTreeSet::from(["a::tests::f::one"])
+                BTreeSet::from([&one])
             );
 
             // Unicode UAX #31 combining identifiers (`q\u{0301}`) and edition-2015 keywords (`try`) are valid test names.
-            assert!(is_valid_test_path("tests::f::q\u{0301}"));
-            assert!(is_valid_test_path("tests::r#type::case_1"));
-            assert!(is_valid_test_path("f::try"));
-            assert!(!is_valid_test_path("tests::f::bad name"));
+            assert_eq!(
+                TestName::try_new("tests::f::q\u{0301}".to_owned())
+                    .expect("combining Unicode identifier")
+                    .as_inner(),
+                "tests::f::q\u{0301}"
+            );
+            assert_eq!(
+                TestName::try_new("tests::r#type::case_1".to_owned())
+                    .expect("raw identifier segment")
+                    .as_inner(),
+                "tests::r#type::case_1"
+            );
+            assert_eq!(
+                TestName::try_new("f::try".to_owned())
+                    .expect("edition-2015 keyword")
+                    .as_inner(),
+                "f::try"
+            );
+            let _bad_name = TestName::try_new("tests::f::bad name".to_owned())
+                .expect_err("whitespace in test name must be rejected");
 
             // Workspace-inherited manifest fields (`version.workspace = true`) resolve for both nested members
             // and non-virtual root workspace manifests when metadata is absent.
@@ -5610,21 +5616,29 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         #[test]
         fn partitions_batches_and_verifies_libtest_output() {
+            let tn = |raw: &str| TestName::try_new(raw.to_owned()).expect("valid test name");
             let count: usize = 1_200;
-            let names: BTreeSet<String> = (0..count)
-                .map(|idx| format!("module::tests::owner::case_{idx:04}_{}", "x".repeat(64)))
+            let names: BTreeSet<TestName> = (0..count)
+                .map(|idx| {
+                    tn(&format!(
+                        "module::tests::owner::case_{idx:04}_{}",
+                        "x".repeat(64)
+                    ))
+                })
                 .collect();
             let batches = batch_test_names(&names).expect("valid batches");
             assert!(batches.len() > 1);
             for batch in &batches {
-                let bytes: usize = batch.iter().map(|name| name.len().wrapping_add(1)).sum();
+                let bytes: usize = batch
+                    .iter()
+                    .map(|name| name.as_inner().len().wrapping_add(1))
+                    .sum();
                 assert!(bytes <= MAX_ARG_BYTES);
             }
-            let flattened: BTreeSet<String> =
-                batches.into_iter().flatten().map(str::to_owned).collect();
+            let flattened: BTreeSet<TestName> = batches.into_iter().flatten().cloned().collect();
             assert_eq!(flattened, names);
 
-            let oversized = BTreeSet::from(["x".repeat(MAX_ARG_BYTES)]);
+            let oversized = BTreeSet::from([tn(&"x".repeat(MAX_ARG_BYTES))]);
             let err = batch_test_names(&oversized).expect_err("oversized test name rejected");
             assert!(matches!(
                 err,
@@ -5637,6 +5651,8 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     && name.len() == MAX_ARG_BYTES
             ));
 
+            let one = tn("a::tests::f::one");
+            let two = tn("a::tests::f::two");
             let ok = "\
 running 2 tests
 hitest a::tests::f::one ... ok
@@ -5650,10 +5666,7 @@ successes:
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
 ";
-            assert!(verify_libtest_output(
-                ok,
-                &["a::tests::f::one", "a::tests::f::two"]
-            ));
+            assert!(verify_libtest_output(ok, &[&one, &two]));
             let spoofed_ignore = "\
 running 2 tests
 test a::tests::f::one ... ignored, saved transcript
@@ -5668,10 +5681,7 @@ successes:
 
 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ";
-            assert!(!verify_libtest_output(
-                spoofed_ignore,
-                &["a::tests::f::one", "a::tests::f::two"]
-            ));
+            assert!(!verify_libtest_output(spoofed_ignore, &[&one, &two]));
             let missing_line = "\
 running 1 test
 test a::tests::f::one ... ok
@@ -5683,10 +5693,7 @@ successes:
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ";
-            assert!(!verify_libtest_output(
-                missing_line,
-                &["a::tests::f::one", "a::tests::f::two"]
-            ));
+            assert!(!verify_libtest_output(missing_line, &[&one, &two]));
         }
     }
 
