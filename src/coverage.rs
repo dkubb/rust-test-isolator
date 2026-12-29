@@ -3134,7 +3134,23 @@ impl ClientMetrics {
 }
 
 /// Cache key identifying one public client's test prefixes within one file and target.
-type ClientKey = (String, TargetKind, String, PathBuf, String, String, String);
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ClientKey {
+    /// Owning Cargo package name.
+    package: String,
+    /// Owning Cargo target kind.
+    target_kind: TargetKind,
+    /// Owning Cargo target name.
+    target_name: String,
+    /// Canonical absolute source file path.
+    file: PathBuf,
+    /// Canonical unit test prefix.
+    unit_prefix: String,
+    /// Canonical property test prefix.
+    property_prefix: String,
+    /// Optional external shorthand prefix.
+    external_shorthand: String,
+}
 
 /// Return accepted external binary prefixes for one owner: always its canonical prefix, plus
 /// its exact `<module>::<owner>::` shorthand when not disallowed by per-target collisions or an incomplete target inventory.
@@ -3376,15 +3392,15 @@ fn collect_client_jobs(
     for (item, &slot) in items.iter().zip(span_index.item_slots.iter()) {
         let abs_file = root.join(item.file);
         if item.public {
-            let key = (
-                item.package.to_owned(),
-                item.target_kind,
-                item.target_name.to_owned(),
-                abs_file,
-                item.unit_prefixes.first().cloned().unwrap_or_default(),
-                item.property_prefixes.first().cloned().unwrap_or_default(),
-                item.external_prefixes.first().cloned().unwrap_or_default(),
-            );
+            let key = ClientKey {
+                package: item.package.to_owned(),
+                target_kind: item.target_kind,
+                target_name: item.target_name.to_owned(),
+                file: abs_file,
+                unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
+                property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
+                external_shorthand: item.external_prefixes.first().cloned().unwrap_or_default(),
+            };
             if seen.insert(key.clone()) {
                 jobs.push(ClientJob {
                     external_property: item.external_property_target.map(str::to_owned),
@@ -3401,15 +3417,15 @@ fn collect_client_jobs(
                 .enumerate()
             {
                 let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
-                let key = (
-                    item.package.to_owned(),
-                    item.target_kind,
-                    item.target_name.to_owned(),
-                    abs_file.clone(),
-                    unit_prefix.clone(),
-                    prop_prefix.clone(),
-                    ext_shorthand,
-                );
+                let key = ClientKey {
+                    package: item.package.to_owned(),
+                    target_kind: item.target_kind,
+                    target_name: item.target_name.to_owned(),
+                    file: abs_file.clone(),
+                    unit_prefix: unit_prefix.clone(),
+                    property_prefix: prop_prefix.clone(),
+                    external_shorthand: ext_shorthand,
+                };
                 if seen.insert(key.clone()) {
                     jobs.push(ClientJob {
                         external_property: item.external_property_target.map(str::to_owned),
@@ -3465,9 +3481,11 @@ fn populate_client_cache(
                                 break;
                             };
                             let key = &job.key;
+                            let package = key.package.as_str();
+                            let target = key.target_name.as_str();
                             let bin_key = BinaryKey {
-                                package: key.0.as_str(),
-                                spec: BinarySpec::Production(key.1, key.2.as_str()),
+                                package,
+                                spec: BinarySpec::Production(key.target_kind, target),
                             };
                             let binary = binaries.get(&bin_key).ok_or(
                                 CoverageError::MissingBuiltBinary {
@@ -3476,22 +3494,25 @@ fn populate_client_cache(
                             )?;
                             let external_unit = job.external_unit.as_deref().and_then(|name| {
                                 binaries.get(&BinaryKey {
-                                    package: key.0.as_str(),
+                                    package,
                                     spec: BinarySpec::ExternalTest(name),
                                 })
                             });
                             let external_property =
                                 job.external_property.as_deref().and_then(|name| {
                                     binaries.get(&BinaryKey {
-                                        package: key.0.as_str(),
+                                        package,
                                         spec: BinarySpec::ExternalTest(name),
                                     })
                                 });
-                            let target_collisions =
-                                shorthand_table.get(&(key.0.clone(), key.1, key.2.clone()));
+                            let target_collisions = shorthand_table.get(&(
+                                key.package.clone(),
+                                key.target_kind,
+                                key.target_name.clone(),
+                            ));
                             let spans = span_index
                                 .by_file
-                                .get(&key.3)
+                                .get(&key.file)
                                 .map_or(&[][..], Vec::as_slice);
                             let metrics = measure_client(
                                 cov_work,
@@ -3501,11 +3522,11 @@ fn populate_client_cache(
                                 external_property,
                                 target_collisions,
                                 index,
-                                &key.3,
+                                &key.file,
                                 spans,
-                                &key.4,
-                                &key.5,
-                                &key.6,
+                                &key.unit_prefix,
+                                &key.property_prefix,
+                                &key.external_shorthand,
                             )?;
                             if fail_fast
                                 && let Some(slot) = job.public_slot
@@ -3572,15 +3593,15 @@ fn measure_public_item(
     let unit_prefix = item.unit_prefixes.first().map_or("", String::as_str);
     let prop_prefix = item.property_prefixes.first().map_or("", String::as_str);
     let ext_shorthand = item.external_prefixes.first().map_or("", String::as_str);
-    let key = (
-        item.package.to_owned(),
-        item.target_kind,
-        item.target_name.to_owned(),
-        abs_file,
-        unit_prefix.to_owned(),
-        prop_prefix.to_owned(),
-        ext_shorthand.to_owned(),
-    );
+    let key = ClientKey {
+        package: item.package.to_owned(),
+        target_kind: item.target_kind,
+        target_name: item.target_name.to_owned(),
+        file: abs_file,
+        unit_prefix: unit_prefix.to_owned(),
+        property_prefix: prop_prefix.to_owned(),
+        external_shorthand: ext_shorthand.to_owned(),
+    };
     let client = cache
         .get(&key)
         .ok_or(CoverageError::MissingCachedClientMetrics { public: true })?;
@@ -3661,15 +3682,15 @@ fn measure_private_item(
         .enumerate()
     {
         let ext_shorthand = item.external_prefixes.get(idx).cloned().unwrap_or_default();
-        let key = (
-            item.package.to_owned(),
-            item.target_kind,
-            item.target_name.to_owned(),
-            abs_file.clone(),
-            unit_prefix.clone(),
-            prop_prefix.clone(),
-            ext_shorthand,
-        );
+        let key = ClientKey {
+            package: item.package.to_owned(),
+            target_kind: item.target_kind,
+            target_name: item.target_name.to_owned(),
+            file: abs_file.clone(),
+            unit_prefix: unit_prefix.clone(),
+            property_prefix: prop_prefix.clone(),
+            external_shorthand: ext_shorthand,
+        };
         let client = cache
             .get(&key)
             .ok_or(CoverageError::MissingCachedClientMetrics { public: false })?;
@@ -3772,15 +3793,15 @@ pub(crate) fn run(
         if !item.public {
             continue;
         }
-        let key = (
-            item.package.to_owned(),
-            item.target_kind,
-            item.target_name.to_owned(),
-            root.join(item.file),
-            item.unit_prefixes.first().cloned().unwrap_or_default(),
-            item.property_prefixes.first().cloned().unwrap_or_default(),
-            item.external_prefixes.first().cloned().unwrap_or_default(),
-        );
+        let key = ClientKey {
+            package: item.package.to_owned(),
+            target_kind: item.target_kind,
+            target_name: item.target_name.to_owned(),
+            file: root.join(item.file),
+            unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
+            property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
+            external_shorthand: item.external_prefixes.first().cloned().unwrap_or_default(),
+        };
         if fail_fast && !cache.contains_key(&key) {
             continue;
         }
