@@ -14,7 +14,9 @@ use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
 use super::alloc::collections::BTreeSet;
-use super::{ExternalTestTarget, ExternalTestTargets, PackageName, TargetName, WorkspaceError};
+use super::{
+    ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetName, WorkspaceError,
+};
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
 /// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
@@ -149,6 +151,13 @@ pub struct Target {
 }
 
 impl Target {
+    /// Canonical `(package, kind, name)` identity for this Cargo target.
+    #[must_use]
+    #[inline]
+    pub fn key(&self) -> TargetKey {
+        TargetKey::new(self.package.clone(), self.kind, self.name.clone())
+    }
+
     /// Lexical module path from this target's root.
     #[must_use]
     #[inline]
