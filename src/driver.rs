@@ -384,6 +384,62 @@ pub struct Verification {
     pub evaluate: Evaluate,
 }
 
+/// Error returned when an explicit function selector omits its file path or identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub enum FunctionSelectorError {
+    /// File path argument was empty.
+    #[error("function selector file path cannot be empty")]
+    EmptyFile,
+    /// Qualified function identity argument was empty.
+    #[error("function selector identity cannot be empty")]
+    EmptyIdentity,
+}
+
+/// One explicit production function selector pairing a non-empty workspace-relative
+/// file path with a non-empty qualified identity, preserving original caller spellings.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct FunctionSelector<'request> {
+    /// Non-empty path relative to the workspace root.
+    file: &'request str,
+    /// Non-empty qualified identity reported by RTI, including its module and type where applicable.
+    identity: &'request str,
+}
+
+impl<'request> FunctionSelector<'request> {
+    /// Construct a validated function selector preserving the caller's exact spellings.
+    ///
+    /// # Errors
+    ///
+    /// Rejects empty `file` or empty `identity` strings (checking `file` first).
+    #[inline]
+    pub const fn try_new(
+        file: &'request str,
+        identity: &'request str,
+    ) -> Result<Self, FunctionSelectorError> {
+        if file.is_empty() {
+            return Err(FunctionSelectorError::EmptyFile);
+        }
+        if identity.is_empty() {
+            return Err(FunctionSelectorError::EmptyIdentity);
+        }
+        Ok(Self { file, identity })
+    }
+
+    /// Return the caller-supplied workspace-relative file path.
+    #[inline]
+    #[must_use]
+    pub const fn file(self) -> &'request str {
+        self.file
+    }
+
+    /// Return the caller-supplied qualified function identity.
+    #[inline]
+    #[must_use]
+    pub const fn identity(self) -> &'request str {
+        self.identity
+    }
+}
+
 /// The request that selects which functions to challenge in the captured working tree.
 #[derive(Clone, Copy, Debug)]
 pub enum Request<'request> {
@@ -2398,6 +2454,78 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
+    mod function_selector {
+        mod try_new {
+            use super::super::super::{FunctionSelector, FunctionSelectorError};
+
+            #[test]
+            fn rejects_empty_file() {
+                assert_eq!(
+                    FunctionSelector::try_new("", "alpha"),
+                    Err(FunctionSelectorError::EmptyFile)
+                );
+            }
+
+            #[test]
+            fn rejects_empty_identity() {
+                assert_eq!(
+                    FunctionSelector::try_new("src/lib.rs", ""),
+                    Err(FunctionSelectorError::EmptyIdentity)
+                );
+            }
+
+            #[test]
+            fn prefers_empty_file_when_both_components_are_empty() {
+                assert_eq!(
+                    FunctionSelector::try_new("", ""),
+                    Err(FunctionSelectorError::EmptyFile)
+                );
+            }
+
+            #[test]
+            fn accepts_single_byte_minimum_length_components() {
+                let result = FunctionSelector::try_new("a", "b");
+                assert_eq!(
+                    result.map(|sel| (sel.file(), sel.identity())),
+                    Ok(("a", "b"))
+                );
+            }
+
+            #[test]
+            fn accepts_non_empty_file_and_identity() {
+                let result = FunctionSelector::try_new("./src//lib.rs", "Policy < R >::check");
+                assert_eq!(
+                    result.map(|sel| (sel.file(), sel.identity())),
+                    Ok(("./src//lib.rs", "Policy < R >::check"))
+                );
+            }
+        }
+
+        mod file {
+            #![expect(clippy::expect_used, reason = "valid test fixture selector")]
+            use super::super::super::FunctionSelector;
+
+            #[test]
+            fn returns_original_file_spelling() {
+                let selector =
+                    FunctionSelector::try_new("./src//lib.rs", "alpha").expect("valid selector");
+                assert_eq!(selector.file(), "./src//lib.rs");
+            }
+        }
+
+        mod identity {
+            #![expect(clippy::expect_used, reason = "valid test fixture selector")]
+            use super::super::super::FunctionSelector;
+
+            #[test]
+            fn returns_original_identity_spelling() {
+                let selector = FunctionSelector::try_new("src/lib.rs", "Policy < R >::check")
+                    .expect("valid selector");
+                assert_eq!(selector.identity(), "Policy < R >::check");
+            }
+        }
+    }
+
     mod options {
         mod default {
             use super::super::super::Options;
@@ -4562,6 +4690,85 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
+    mod function_selector {
+        mod try_new {
+            use super::super::super::{FunctionSelector, FunctionSelectorError};
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn accepts_non_empty_and_rejects_empty_components(
+                    file in "[a-zA-Z0-9_./:-]{1,12}",
+                    identity in "[a-zA-Z0-9_:<> ]{1,12}",
+                ) {
+                    prop_assert_eq!(
+                        FunctionSelector::try_new("", ""),
+                        Err(FunctionSelectorError::EmptyFile)
+                    );
+                    prop_assert_eq!(
+                        FunctionSelector::try_new("", &identity),
+                        Err(FunctionSelectorError::EmptyFile)
+                    );
+                    prop_assert_eq!(
+                        FunctionSelector::try_new(&file, ""),
+                        Err(FunctionSelectorError::EmptyIdentity)
+                    );
+                    let selector = FunctionSelector::try_new(&file, &identity);
+                    prop_assert_eq!(
+                        selector.map(|item| (item.file(), item.identity())),
+                        Ok((file.as_str(), identity.as_str()))
+                    );
+                }
+            }
+        }
+
+        mod file {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selector components are non-empty"
+            )]
+            use super::super::super::FunctionSelector;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn echoes_supplied_file(
+                    file in "[a-zA-Z0-9_./:-]{1,12}",
+                    identity in "[a-zA-Z0-9_:<> ]{1,12}",
+                ) {
+                    let selector = FunctionSelector::try_new(&file, &identity).expect("valid selector");
+                    prop_assert_eq!(selector.file(), file.as_str());
+                }
+            }
+        }
+
+        mod identity {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selector components are non-empty"
+            )]
+            use super::super::super::FunctionSelector;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn echoes_supplied_identity(
+                    file in "[a-zA-Z0-9_./:-]{1,12}",
+                    identity in "[a-zA-Z0-9_:<> ]{1,12}",
+                ) {
+                    let selector = FunctionSelector::try_new(&file, &identity).expect("valid selector");
+                    prop_assert_eq!(selector.identity(), identity.as_str());
+                }
+            }
+        }
+    }
+
     mod options {
         mod default {
             use super::super::super::Options;
