@@ -6661,6 +6661,36 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             assert!(!stale_v2.contains(&canon_out));
         }
     }
+
+    mod binary_role {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::coverage::BinaryRole;
+
+                    #[test]
+                    fn renders_exact_description_for_every_binary_role() {
+                        let expected = [
+                            (BinaryRole::CompiledTest, "compiled test binary"),
+                            (
+                                BinaryRole::CoverageClient,
+                                "instrumented binary for coverage client",
+                            ),
+                            (BinaryRole::ExternalTest, "built external test binary"),
+                            (
+                                BinaryRole::LlvmCovExport,
+                                "instrumented binary for llvm-cov export",
+                            ),
+                            (BinaryRole::ProductionTest, "built production test binary"),
+                        ];
+                        for (role, label) in expected {
+                            assert_eq!(role.to_string(), label);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7162,6 +7192,45 @@ mod proptests {
                 unique in "unique_[a-z]{1,6}",
             ) {
                 check_aggregate_collision_labels(&shared, &unique);
+            }
+        }
+    }
+
+    mod binary_role {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::coverage::BinaryRole;
+                    use proptest::prelude::*;
+                    use proptest::test_runner::Config;
+
+                    proptest! {
+                        #![proptest_config(Config::with_cases(16))]
+                        #[test]
+                        fn matches_expected_role_description(context in "[a-z]{1,8}") {
+                            let expected_roles = [
+                                (BinaryRole::CompiledTest, "compiled test binary"),
+                                (
+                                    BinaryRole::CoverageClient,
+                                    "instrumented binary for coverage client",
+                                ),
+                                (BinaryRole::ExternalTest, "built external test binary"),
+                                (
+                                    BinaryRole::LlvmCovExport,
+                                    "instrumented binary for llvm-cov export",
+                                ),
+                                (BinaryRole::ProductionTest, "built production test binary"),
+                            ];
+                            for (role, expected) in expected_roles {
+                                prop_assert_eq!(role.to_string(), expected);
+                                prop_assert_eq!(
+                                    format!("{context}:{role}"),
+                                    format!("{context}:{expected}")
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
