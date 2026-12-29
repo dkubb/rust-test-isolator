@@ -93,3 +93,13 @@ tasks:
   git_branch: dkubb/ci/restore-github-actions
   git_base_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
   gh_pull_request: dkubb/rust-test-isolator#81
+- id: OPS-DAG-CHART
+  title: Integrate dag-chart task DAG and AGENTS.md workflow rules
+  description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
+  status: active
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEA-PR80
+  git_branch: dkubb/add/integrate-dag-chart
+  git_base_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
+  gh_pull_request: dkubb/rust-test-isolator#82
