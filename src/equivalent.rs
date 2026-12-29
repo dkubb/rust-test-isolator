@@ -755,6 +755,7 @@ pub fn baseline(
 
 /// Check the primary diagnostic span against the changed bytes in the selected file.
 fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> bool {
+    use crate::diagnostic_span::diagnostic_overlaps;
     let candidate = &item.candidate;
     let Some(path) = span["file_name"].as_str() else {
         return false;
@@ -821,7 +822,7 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
     span["is_primary"] == true
         && span.get("expansion").is_some_and(Value::is_null)
         && same_file
-        && crate::diagnostic_overlaps(diagnostic, edit)
+        && diagnostic_overlaps(diagnostic, edit)
 }
 
 /// Return evidence only when this exact mutant triggers the approved diagnostic on the edited bytes.

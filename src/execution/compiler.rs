@@ -60,6 +60,7 @@ pub(super) fn type_rejection(
     records: &[Value],
     selected_package: impl FnOnce() -> Result<PackageId, ExecutionError>,
 ) -> Result<Option<Value>, ExecutionError> {
+    use crate::diagnostic_span::diagnostic_overlaps;
     let candidate = &item.candidate;
     let file = root.join(&candidate.file);
     let end = candidate
@@ -131,9 +132,7 @@ pub(super) fn type_rejection(
                                 .and_then(Value::as_u64)
                                 .zip(span.get("byte_end").and_then(Value::as_u64))
                                 .and_then(|(lo, hi)| crate::DiagnosticSpan::try_new(lo, hi).ok())
-                                .is_some_and(|diagnostic| {
-                                    crate::diagnostic_overlaps(diagnostic, edit)
-                                })
+                                .is_some_and(|diagnostic| diagnostic_overlaps(diagnostic, edit))
                         });
                         span.get("is_primary").and_then(Value::as_bool) == Some(true)
                             && span.get("expansion").is_some_and(Value::is_null)
