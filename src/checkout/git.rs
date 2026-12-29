@@ -1408,6 +1408,31 @@ mod tests {
             super::super::test_support::outputs("item [one]", b"\0raw\r\n");
         }
     }
+
+    mod batch_reader {
+        mod drop {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup, BatchReader spawn, and pid check must succeed"
+            )]
+            use super::super::super::{BatchReader, capture};
+            use crate::checkout::test_support::Fixture;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+
+            #[test]
+            fn reaps_git_cat_file_child_process_on_drop() {
+                let fixture = Fixture::create();
+                let _tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let reader = BatchReader::spawn(&fixture.paths.root).expect("spawn batch reader");
+                let raw_pid = i32::try_from(reader.child.id()).expect("pid fits i32");
+                let pid = Pid::from_raw(raw_pid).expect("non-zero pid");
+                assert_eq!(test_kill_process(pid), Ok(()));
+                drop(reader);
+                assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1491,6 +1516,36 @@ mod proptests {
             #![proptest_config(cases(3))]
             #[test] fn allows_only_preserved_seed_history(name in "item_[a-z ]{0,8}", bytes in vec(ANY,0..12)) {
                 super::super::test_support::outputs(&name,&bytes);
+            }
+        }
+    }
+
+    mod batch_reader {
+        mod drop {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup, BatchReader lifecycle, and pid check must succeed"
+            )]
+            use super::super::super::{BatchReader, capture};
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn reaps_child_process_after_drop_in_fresh_checkout(stem in "[a-z]{2,8}") {
+                    let fixture = Fixture::create();
+                    fixture.write(&format!("{stem}.txt"), b"seed");
+                    let _tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let reader = BatchReader::spawn(&fixture.paths.root).expect("spawn");
+                    let raw_pid = i32::try_from(reader.child.id()).expect("pid fits i32");
+                    let pid = Pid::from_raw(raw_pid).expect("non-zero pid");
+                    prop_assert_eq!(test_kill_process(pid), Ok(()));
+                    drop(reader);
+                    prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+                }
             }
         }
     }
