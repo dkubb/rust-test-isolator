@@ -1986,7 +1986,7 @@ fn build_target_items<'scope>(
                 .flatten();
             Ok(TargetItem {
                 external_targets: external.copied().unwrap_or_default(),
-                file: owner.function.file.as_path(),
+                file: &owner.function.file,
                 identity: &owner.function.identity,
                 package: &owner.target.package,
                 source: source.as_str(),

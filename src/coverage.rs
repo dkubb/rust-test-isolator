@@ -30,7 +30,8 @@ use crate::selection::{
     TargetExternalCollisions, TestName, TestPrefix,
 };
 use crate::workspace::{
-    ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetKind, TargetName,
+    ExternalTestTarget, ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind,
+    TargetName,
 };
 use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -279,8 +280,7 @@ pub(crate) enum CoverageError {
     },
     /// Proc-macro span collapse mapped a function's coverage regions to a single line outside its span.
     #[error(
-        "proc-macro span collapse prevented line/branch coverage attribution for {identity} in {}:{start_line}-{end_line} (LLVM mapped `{symbol}` to collapsed line {collapsed_line}; upgrade the proc-macro crate such as verin to preserve token spans)",
-        file.display()
+        "proc-macro span collapse prevented line/branch coverage attribution for {identity} in {file}:{start_line}-{end_line} (LLVM mapped `{symbol}` to collapsed line {collapsed_line}; upgrade the proc-macro crate such as verin to preserve token spans)"
     )]
     ProcMacroSpanCollapse {
         /// Line number to which LLVM collapsed the function regions.
@@ -288,7 +288,7 @@ pub(crate) enum CoverageError {
         /// Inclusive end line of the function span.
         end_line: usize,
         /// Workspace-relative source file.
-        file: PathBuf,
+        file: SourcePath,
         /// Qualified function identity.
         identity: String,
         /// Inclusive start line of the function span.
@@ -456,7 +456,7 @@ pub(crate) struct TargetItem<'item> {
     /// Optional external `[[test]]` unit and property targets declared by the package.
     pub external_targets: ExternalTestTargets,
     /// Workspace-relative source file.
-    pub file: &'item Path,
+    pub file: &'item SourcePath,
     /// Full source-level identity.
     pub identity: &'item FunctionIdentity,
     /// Owning Cargo package name.
@@ -3074,7 +3074,7 @@ fn check_proc_macro_span_collapse(
         return Err(CoverageError::ProcMacroSpanCollapse {
             collapsed_line: entry.line.as_usize(),
             end_line: *lines.end(),
-            file: item.file.to_path_buf(),
+            file: item.file.clone(),
             identity: item.identity.as_inner().to_owned(),
             start_line: *lines.start(),
             symbol: entry.symbol.clone(),
@@ -3988,7 +3988,7 @@ fn format_item_label(
     identity_counts: &BTreeMap<&FunctionIdentity, usize>,
 ) -> String {
     if identity_counts.get(item.identity).copied().unwrap_or(0) > 1 {
-        format!("{} in {}", item.identity, item.file.display())
+        format!("{} in {}", item.identity, item.file)
     } else {
         item.identity.as_inner().clone()
     }
@@ -4417,7 +4417,6 @@ mod test_support {
     use crate::{FunctionSpan, Journal};
     use serde_json::{Value, json};
     use std::fs;
-    use std::path::Path;
     use tempfile::TempDir;
 
     /// Subprocess probe executed via `--exact --ignored` by `package_cargo_env` tests.
@@ -4555,13 +4554,14 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let pkg = super::PackageName::try_new("cov_fixture".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("cov_fixture".to_owned()).expect("tgt");
+        let file = super::SourcePath::try_new("src/lib.rs".to_owned()).expect("file");
         let id_covered = super::FunctionIdentity::try_new("covered".to_owned()).expect("id");
         let id_uncovered = super::FunctionIdentity::try_new("uncovered".to_owned()).expect("id");
         let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
         let items = vec![
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_covered,
                 package: &pkg,
                 source: &source,
@@ -4572,7 +4572,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_uncovered,
                 package: &pkg,
                 source: &source,
@@ -4583,7 +4583,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_helper,
                 package: &pkg,
                 source: &source,
@@ -4682,6 +4682,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let pkg = super::PackageName::try_new("cov_ff_fixture".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("cov_ff_fixture".to_owned()).expect("tgt");
+        let file = super::SourcePath::try_new("src/lib.rs".to_owned()).expect("file");
         let id_covered = super::FunctionIdentity::try_new("covered".to_owned()).expect("id");
         let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
         let id_uncovered = super::FunctionIdentity::try_new("uncovered".to_owned()).expect("id");
@@ -4690,7 +4691,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         let fail_fast_items = vec![
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_covered,
                 package: &pkg,
                 source: &source,
@@ -4701,7 +4702,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_helper,
                 package: &pkg,
                 source: &source,
@@ -4712,7 +4713,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_uncovered,
                 package: &pkg,
                 source: &source,
@@ -4723,7 +4724,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity: &id_poisoned,
                 package: &pkg,
                 source: &source,
@@ -4811,10 +4812,11 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         external_targets.insert(ExternalTestTarget::Property);
         let pkg = super::PackageName::try_new("ext_cov".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("ext_cov".to_owned()).expect("tgt");
+        let file = super::SourcePath::try_new("src/ops.rs".to_owned()).expect("file");
         let id = super::FunctionIdentity::try_new("ops::clamp_pos".to_owned()).expect("id");
         let items = vec![TargetItem {
             external_targets,
-            file: Path::new("src/ops.rs"),
+            file: &file,
             identity: &id,
             package: &pkg,
             source: ops_source,
@@ -4859,7 +4861,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         };
         use crate::workspace::{ExternalTestTargets, PackageName, TargetKind, TargetName};
         use std::ffi::OsString;
-        use std::path::{Path, PathBuf};
+        use std::path::PathBuf;
 
         let pkg = PackageName::try_new(String::from("demo")).expect("package");
         let target = TargetName::try_new(String::from("demo")).expect("target");
@@ -4908,9 +4910,12 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         let binaries = BTreeMap::from([(lib_key, lib_bin), (bin_key, bin_bin)]);
         let shared_suites = OwnerSuites::Public(Some(shared_client));
         let unique_suites = OwnerSuites::Public(Some(unique_client));
+        let lib_file = super::SourcePath::try_new("src/lib.rs".to_owned()).expect("lib file");
+        let main_file = super::SourcePath::try_new("src/main.rs".to_owned()).expect("main file");
+        let other_file = super::SourcePath::try_new("src/other.rs".to_owned()).expect("other file");
         let make_item = |file, identity, suites, target_kind| TargetItem {
             external_targets: ExternalTestTargets::default(),
-            file: Path::new(file),
+            file,
             identity,
             package: &pkg,
             source: "pub fn f() {}",
@@ -4920,9 +4925,9 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             target_name: &target,
         };
         let items = [
-            make_item("src/lib.rs", &shared_id, &shared_suites, TargetKind::Lib),
-            make_item("src/main.rs", &shared_id, &shared_suites, TargetKind::Bin),
-            make_item("src/other.rs", &unique_id, &unique_suites, TargetKind::Lib),
+            make_item(&lib_file, &shared_id, &shared_suites, TargetKind::Lib),
+            make_item(&main_file, &shared_id, &shared_suites, TargetKind::Bin),
+            make_item(&other_file, &unique_id, &unique_suites, TargetKind::Lib),
         ];
         let plan = plan_aggregate_tests(&binaries, &items, &ExternalShorthandTable::new())
             .expect("aggregate plan");
@@ -5007,9 +5012,10 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         let span = FunctionSpan::new(0, lib_source.len()).unwrap();
         let pkg = super::PackageName::try_new("agg_cov".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("agg_cov".to_owned()).expect("tgt");
+        let file = super::SourcePath::try_new("src/lib.rs".to_owned()).expect("file");
         let make = |identity, suites| TargetItem {
             external_targets: ExternalTestTargets::default(),
-            file: Path::new("src/lib.rs"),
+            file: &file,
             identity,
             package: &pkg,
             source: &lib_source,
@@ -5088,9 +5094,10 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         );
 
         let main_span = FunctionSpan::new(0, main_source.len()).expect("main span");
+        let main_file = super::SourcePath::try_new("src/main.rs".to_owned()).expect("main file");
         let main_missing = TargetItem {
             external_targets: ExternalTestTargets::default(),
-            file: Path::new("src/main.rs"),
+            file: &main_file,
             identity: &id_missing,
             package: &pkg,
             source: main_source,
@@ -5577,9 +5584,10 @@ mod tests {
             let id_shim = FunctionIdentity::try_new(String::from("shim")).expect("id");
             let id_later = FunctionIdentity::try_new(String::from("later")).expect("id");
 
+            let file = super::super::SourcePath::try_new(String::from("src/lib.rs")).expect("file");
             let make = |identity, suites| TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("src/lib.rs"),
+                file: &file,
                 identity,
                 package: &pkg,
                 source,
@@ -5676,9 +5684,12 @@ mod tests {
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
                 .expect("id");
+            let source_file =
+                super::super::SourcePath::try_new("crates/symbiote-babl/src/domain.rs".to_owned())
+                    .expect("file");
             let item = TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("crates/symbiote-babl/src/domain.rs"),
+                file: &source_file,
                 identity: &id,
                 package: &pkg,
                 source: "pub fn is_sha1(&self) -> bool { true }",
@@ -5700,7 +5711,7 @@ mod tests {
                 err,
                 super::super::CoverageError::ProcMacroSpanCollapse {
                     collapsed_line: 247, end_line: 236, file, identity, start_line: 229, symbol,
-                } if file == Path::new("crates/symbiote-babl/src/domain.rs")
+                } if file.as_inner() == "crates/symbiote-babl/src/domain.rs"
                     && identity == "domain::GitOid::is_sha1" && symbol.contains("GitOid7is_sha1")
             ));
 
@@ -5737,9 +5748,12 @@ mod tests {
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
                 .expect("id");
+            let source_file =
+                super::super::SourcePath::try_new("crates/symbiote-babl/src/domain.rs".to_owned())
+                    .expect("file");
             let item = TargetItem {
                 external_targets: ExternalTestTargets::default(),
-                file: Path::new("crates/symbiote-babl/src/domain.rs"),
+                file: &source_file,
                 identity: &id,
                 package: &pkg,
                 source: "pub fn is_sha1(&self) -> bool { true }",
@@ -5765,7 +5779,7 @@ mod tests {
                     identity,
                     start_line: 229,
                     symbol,
-                } if file == Path::new("crates/symbiote-babl/src/domain.rs")
+                } if file.as_inner() == "crates/symbiote-babl/src/domain.rs"
                     && identity == "domain::GitOid::is_sha1"
                     && symbol.contains("GitOid7is_sha1")
             ));
@@ -7588,9 +7602,11 @@ mod proptests {
                 let id_shim = FunctionIdentity::try_new(String::from("shim")).expect("shim");
                 let id_later = FunctionIdentity::try_new(later).expect("later id");
 
+                let file =
+                    super::super::SourcePath::try_new(String::from("src/lib.rs")).expect("file");
                 let make = |identity, suites| TargetItem {
                     external_targets: ExternalTestTargets::default(),
-                    file: Path::new("src/lib.rs"),
+                    file: &file,
                     identity,
                     package: &pkg,
                     source,
