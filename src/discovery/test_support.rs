@@ -20,6 +20,30 @@ pub(crate) fn cases(cases: u32) -> Config {
     }
 }
 
+/// Subprocess probe invoked via `--exact --ignored` by `preflight` tests.
+#[test]
+#[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+fn assert_preflight_matches_expected() {
+    use crate::discovery::preflight;
+    use std::env;
+    let expected =
+        PathBuf::from(env::var_os("RTI_TEST_PREFLIGHT_EXPECTED").expect("expected path"));
+    assert_eq!(preflight().expect("preflight ok"), expected);
+}
+
+/// Subprocess probe invoked via `--exact --ignored` by `preflight` missing-runner tests.
+#[test]
+#[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+fn assert_preflight_reports_missing() {
+    use crate::discovery::{DiscoveryError, preflight};
+    let err = preflight().expect_err("missing runner must fail");
+    assert!(matches!(
+        err,
+        DiscoveryError::RunnerNotFound { explicit: false, path }
+            if path == Path::new("cargo-verus-mutants")
+    ));
+}
+
 use super::{Edit, Supervision, diagnostic, inventory, runner};
 use crate::checkout::{CheckoutError, GitTreeId};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};

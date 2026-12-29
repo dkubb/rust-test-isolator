@@ -642,6 +642,80 @@ mod tests {
             }
         }
     }
+
+    mod preflight {
+        //! Controlled subprocess checks for ambient `RTI_MUTANTS` and `PATH` resolution.
+        #![expect(
+            clippy::expect_used,
+            reason = "subprocess preflight fixtures must create scripts and execute cleanly"
+        )]
+        use crate::test_support::write_test_executable;
+        use std::env;
+        use std::process::Command;
+
+        const PROBE_OK: &str = "discovery::test_support::assert_preflight_matches_expected";
+        const PROBE_MISSING: &str = "discovery::test_support::assert_preflight_reports_missing";
+
+        #[test]
+        fn resolves_explicit_rti_mutants_override() {
+            let exe = env::current_exe().expect("test binary");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let explicit_bin = dir.path().join("custom-mutants");
+            write_test_executable(&explicit_bin, "#!/bin/sh\n").expect("explicit bin");
+            let out = Command::new(&exe)
+                .args(["--exact", PROBE_OK, "--ignored"])
+                .env("RTI_TEST_PREFLIGHT_EXPECTED", &explicit_bin)
+                .env("RTI_MUTANTS", &explicit_bin)
+                .env("PATH", "")
+                .output()
+                .expect("run explicit subprocess");
+            assert!(
+                out.status.success(),
+                "explicit failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn falls_back_to_path_when_override_unset() {
+            let exe = env::current_exe().expect("test binary");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path_bin = dir.path().join("cargo-verus-mutants");
+            write_test_executable(&path_bin, "#!/bin/sh\n").expect("path bin");
+            let out = Command::new(&exe)
+                .args(["--exact", PROBE_OK, "--ignored"])
+                .env("RTI_TEST_PREFLIGHT_EXPECTED", &path_bin)
+                .env_remove("RTI_MUTANTS")
+                .env("PATH", dir.path())
+                .output()
+                .expect("run PATH subprocess");
+            assert!(
+                out.status.success(),
+                "PATH failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn reports_missing_runner_when_absent_from_path() {
+            let exe = env::current_exe().expect("test binary");
+            let empty_dir = tempfile::tempdir().expect("empty dir");
+            let out = Command::new(&exe)
+                .args(["--exact", PROBE_MISSING, "--ignored"])
+                .env_remove("RTI_MUTANTS")
+                .env("PATH", empty_dir.path())
+                .output()
+                .expect("run missing subprocess");
+            assert!(
+                out.status.success(),
+                "missing failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -800,6 +874,91 @@ mod proptests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    mod preflight {
+        //! Subprocess-isolated properties for `RTI_MUTANTS` and `PATH` resolution.
+        #![expect(
+            clippy::expect_used,
+            reason = "subprocess preflight fixtures must execute cleanly"
+        )]
+        use crate::test_support::write_test_executable;
+        use proptest::prelude::*;
+        use std::env;
+        use std::fs;
+        use std::process::Command;
+
+        const PROBE_OK: &str = "discovery::test_support::assert_preflight_matches_expected";
+        const PROBE_MISSING: &str = "discovery::test_support::assert_preflight_reports_missing";
+
+        proptest! {
+            #![proptest_config(super::super::test_support::cases(3))]
+            #[test]
+            fn resolves_generated_explicit_runner_via_subprocess_env(
+                bin_name in "mutants_[a-z]{1,8}",
+            ) {
+                let exe = env::current_exe().expect("test binary");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let bin = dir.path().join(&bin_name);
+                write_test_executable(&bin, "#!/bin/sh\n").expect("write bin");
+                let out = Command::new(&exe)
+                    .args(["--exact", PROBE_OK, "--ignored"])
+                    .env("RTI_TEST_PREFLIGHT_EXPECTED", &bin)
+                    .env("RTI_MUTANTS", &bin)
+                    .env("PATH", "")
+                    .output()
+                    .expect("run subprocess");
+                prop_assert!(
+                    out.status.success(),
+                    "subprocess failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+
+            #[test]
+            fn resolves_path_fallback_in_generated_subdir(sub in "bin_[a-z]{1,6}") {
+                let exe = env::current_exe().expect("test binary");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let bin_dir = dir.path().join(&sub);
+                fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
+                let path_bin = bin_dir.join("cargo-verus-mutants");
+                write_test_executable(&path_bin, "#!/bin/sh\n").expect("write path bin");
+                let out = Command::new(&exe)
+                    .args(["--exact", PROBE_OK, "--ignored"])
+                    .env("RTI_TEST_PREFLIGHT_EXPECTED", &path_bin)
+                    .env_remove("RTI_MUTANTS")
+                    .env("PATH", &bin_dir)
+                    .output()
+                    .expect("run PATH subprocess");
+                prop_assert!(
+                    out.status.success(),
+                    "PATH subprocess failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+
+            #[test]
+            fn reports_missing_runner_for_empty_generated_path_dir(sub in "empty_[a-z]{1,6}") {
+                let exe = env::current_exe().expect("test binary");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let empty_dir = dir.path().join(&sub);
+                fs::create_dir_all(&empty_dir).expect("mkdir empty_dir");
+                let out = Command::new(&exe)
+                    .args(["--exact", PROBE_MISSING, "--ignored"])
+                    .env_remove("RTI_MUTANTS")
+                    .env("PATH", &empty_dir)
+                    .output()
+                    .expect("run missing subprocess");
+                prop_assert!(
+                    out.status.success(),
+                    "missing subprocess failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
             }
         }
     }
