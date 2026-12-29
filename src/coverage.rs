@@ -707,7 +707,7 @@ pub(crate) struct Metrics {
 
 impl Metrics {
     /// Unobserved metrics for a function span with no mapped execution data (`is_complete() == false`).
-    pub(crate) fn unobserved() -> Self {
+    fn unobserved() -> Self {
         let zero = AxisCoverage::zero();
         Self {
             branches: zero,
