@@ -103,3 +103,10 @@ tasks:
   git_branch: dkubb/add/integrate-dag-chart
   git_base_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
   gh_pull_request: dkubb/rust-test-isolator#82
+- id: WAVEB-DOMAIN-TYPES
+  title: 'Step 4 Wave B: introduce shared domain newtypes and eliminate swappable tuples'
+  description: 'Introduce shared domain newtypes (PackageName, TargetName, TargetKey, FunctionIdentity, TestName, TestPrefix, ExternalShorthand, ExternalTestTarget, ClientPrefixes, OwnerSuites, and constructive InventoryCompleteness) across src/coverage.rs, src/selection.rs, src/workspace/graph.rs, src/mutation.rs, and src/driver.rs. Eliminate ClientKey (7-tuple), OwnerResolutionKey (6-tuple), OwnerKey (5-tuple), parallel prefix slices, "::" sentinel leakage, Target.module duplication, and the TargetExternalCollisions.incomplete contradiction where incomplete can disagree with incomplete_modules. Acceptance: zero #[non_exhaustive], external CLI/JSON wire compatibility preserved, atomic commits, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, cargo test --locked --workspace --all-targets, and diff-scoped rti) pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEA-PR80
