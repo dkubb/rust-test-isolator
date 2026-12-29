@@ -397,3 +397,128 @@ pub enum ExecutionError {
         key: String,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    mod incomplete_mutant {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "fixed valid mutant IDs construct error formatting fixtures"
+                    )]
+                    use crate::execution::error::{ExecutionError, IncompleteMutant};
+                    use crate::mutation::MutantId;
+                    use std::io;
+
+                    #[test]
+                    fn formats_single_incomplete_mutant_with_nested_cause_chain() {
+                        let first = MutantId::try_new("mut-1".to_owned()).expect("valid id");
+                        let entry = IncompleteMutant {
+                            cause: Box::new(ExecutionError::MissingOracleReceipt {
+                                id: first.clone(),
+                                source: io::Error::other("disk full"),
+                            }),
+                            id: first,
+                        };
+                        assert_eq!(
+                            entry.to_string(),
+                            "mut-1: missing oracle receipt for mut-1: disk full"
+                        );
+                    }
+
+                    #[test]
+                    fn formats_incomplete_mutants_collection_with_cause_chains() {
+                        let first = MutantId::try_new("mut-1".to_owned()).expect("valid id");
+                        let second = MutantId::try_new("mut-2".to_owned()).expect("valid id");
+                        let batch = ExecutionError::IncompleteMutants {
+                            failures: vec![
+                                IncompleteMutant {
+                                    cause: Box::new(ExecutionError::MissingOracleReceipt {
+                                        id: first.clone(),
+                                        source: io::Error::other("disk full"),
+                                    }),
+                                    id: first,
+                                },
+                                IncompleteMutant {
+                                    cause: Box::new(ExecutionError::ActiveEditMismatch),
+                                    id: second,
+                                },
+                            ],
+                        };
+                        assert_eq!(
+                            batch.to_string(),
+                            "incomplete mutants: mut-1: missing oracle receipt for mut-1: disk full; mut-2: active Rust edit does not match the selection"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod incomplete_mutant {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated ASCII identifiers satisfy MutantId invariants"
+                    )]
+                    use crate::execution::error::{ExecutionError, IncompleteMutant};
+                    use crate::mutation::MutantId;
+                    use proptest::prelude::*;
+                    use proptest::test_runner::Config;
+                    use std::io;
+
+                    proptest! {
+                        #![proptest_config(Config::with_cases(32))]
+                        #[test]
+                        fn joins_ids_and_nested_cause_chains_for_single_and_batch_diagnostics(
+                            first_raw in "[a-z][a-z0-9-]{0,10}",
+                            second_raw in "[a-z][a-z0-9-]{0,10}",
+                            first_detail in "[a-z0-9 ]{1,16}",
+                            second_detail in "[a-z0-9 ]{1,16}",
+                        ) {
+                            let first_id = MutantId::try_new(first_raw.clone()).expect("valid id");
+                            let second_id = MutantId::try_new(second_raw.clone()).expect("valid id");
+                            let first_entry = IncompleteMutant {
+                                cause: Box::new(ExecutionError::MissingOracleReceipt {
+                                    id: first_id.clone(),
+                                    source: io::Error::other(first_detail.clone()),
+                                }),
+                                id: first_id,
+                            };
+                            prop_assert_eq!(
+                                first_entry.to_string(),
+                                format!(
+                                    "{first_raw}: missing oracle receipt for {first_raw}: {first_detail}"
+                                )
+                            );
+
+                            let second_entry = IncompleteMutant {
+                                cause: Box::new(ExecutionError::MissingOracleReceipt {
+                                    id: second_id.clone(),
+                                    source: io::Error::other(second_detail.clone()),
+                                }),
+                                id: second_id,
+                            };
+                            let batch = ExecutionError::IncompleteMutants {
+                                failures: vec![first_entry, second_entry],
+                            };
+                            prop_assert_eq!(
+                                batch.to_string(),
+                                format!(
+                                    "incomplete mutants: {first_raw}: missing oracle receipt for {first_raw}: {first_detail}; {second_raw}: missing oracle receipt for {second_raw}: {second_detail}"
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
