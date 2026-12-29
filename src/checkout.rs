@@ -1264,6 +1264,47 @@ mod tests {
             );
         }
     }
+
+    mod hash_files {
+        #![expect(clippy::expect_used, reason = "hash_files fixture must hash cleanly")]
+        use super::super::hash_files;
+        use crate::checkout::test_support::Fixture;
+
+        #[test]
+        fn returns_exact_git_blob_digests_in_order_and_handles_empty_and_quoted_paths() {
+            let fixture = Fixture::create();
+            assert_eq!(
+                hash_files(&fixture.paths.root, &[]).expect("empty"),
+                Vec::new()
+            );
+
+            fixture.write("empty.txt", b"");
+            fixture.write("hello.txt", b"hello\n");
+            let files = vec![
+                fixture.paths.root.join("empty.txt"),
+                fixture.paths.root.join("hello.txt"),
+            ];
+            let batch = hash_files(&fixture.paths.root, &files).expect("batch");
+            let oids: Vec<&str> = batch.iter().map(|oid| oid.as_inner().as_str()).collect();
+            assert_eq!(
+                oids,
+                vec![
+                    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                    "ce013625030ba8dba906f756967f9e9ca394464a",
+                ]
+            );
+
+            fixture.write("has\"quote.txt", b"hello\n");
+            let quoted = vec![fixture.paths.root.join("has\"quote.txt")];
+            let fallback = hash_files(&fixture.paths.root, &quoted).expect("quoted fallback");
+            let fallback_oids: Vec<&str> =
+                fallback.iter().map(|oid| oid.as_inner().as_str()).collect();
+            assert_eq!(
+                fallback_oids,
+                vec!["ce013625030ba8dba906f756967f9e9ca394464a"]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1709,6 +1750,49 @@ mod proptests {
                 fixture.write("sample.txt", format!("{body}!").as_bytes());
                 let altered = hash_file(&fixture.paths.root, &path).expect("hash altered");
                 prop_assert_ne!(altered, actual);
+            }
+        }
+    }
+
+    mod hash_files {
+        #![expect(
+            clippy::expect_used,
+            reason = "hash_files and independent git hash-object must succeed"
+        )]
+        use super::super::hash_files;
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::plain_git;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn matches_independent_git_hash_object_for_each_file(
+                first in "[a-z0-9]{0,12}",
+                second in "[a-z0-9]{0,12}",
+            ) {
+                let fixture = Fixture::create();
+                let first_path = fixture.paths.root.join("a.txt");
+                let second_path = fixture.paths.root.join("b.txt");
+                fixture.write("a.txt", first.as_bytes());
+                fixture.write("b.txt", second.as_bytes());
+                let batch =
+                    hash_files(&fixture.paths.root, &[first_path.clone(), second_path.clone()])
+                        .expect("batch");
+                let mut expected = Vec::new();
+                for path in [&first_path, &second_path] {
+                    let out = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["hash-object", "--"])
+                        .arg(path)
+                        .output()
+                        .expect("plain git hash-object");
+                    prop_assert!(out.status.success());
+                    expected.push(String::from_utf8(out.stdout).expect("utf8").trim().to_owned());
+                }
+                let actual: Vec<String> =
+                    batch.into_iter().map(|oid| oid.as_inner().to_owned()).collect();
+                prop_assert_eq!(actual, expected);
             }
         }
     }
