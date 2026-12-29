@@ -550,7 +550,7 @@ impl FunctionHit {
     }
 
     /// Missed function count (`0` when hit, `1` when missed).
-    pub(crate) const fn missed(self) -> usize {
+    const fn missed(self) -> usize {
         match self {
             Self::Hit => 0,
             Self::Missed => 1,
@@ -5206,6 +5206,21 @@ mod tests {
                         "lines": {"total": four, "missed": two},
                         "regions": {"total": six, "missed": three},
                         "branches": {"total": two, "missed": one},
+                    })
+                );
+            }
+
+            #[test]
+            fn renders_missed_function_axis() {
+                let one: usize = 1;
+                let zero: usize = 0;
+                assert_eq!(
+                    Metrics::unobserved().to_json(),
+                    json!({
+                        "functions": {"total": one, "missed": one},
+                        "lines": {"total": zero, "missed": zero},
+                        "regions": {"total": zero, "missed": zero},
+                        "branches": {"total": zero, "missed": zero},
                     })
                 );
             }
