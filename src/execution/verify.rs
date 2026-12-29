@@ -11,7 +11,7 @@ use crate::workspace::TargetKind;
 use core::result::Result as ParseResult;
 use serde_json::json;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -29,8 +29,45 @@ pub(super) enum TargetOutcome {
     StructureRejected,
 }
 
-/// Cargo-verus uses CARGO for metadata and compilation. Only the selected root
-/// gets a rustc display option; dependencies keep their regular fingerprints.
+/// Environment inputs for proxying `cargo-verus` inner Cargo and `RUSTC_WRAPPER` calls.
+struct ProxyContext<'ctx> {
+    /// Original `RUSTC_WRAPPER` saved before chaining this executable as wrapper.
+    original_rustc_wrapper: Option<OsString>,
+    /// Whether Cargo is compiling the primary workspace package rather than a dependency.
+    primary_package: bool,
+    /// Real `cargo` executable path to invoke for `check` and `metadata`.
+    real: &'ctx OsStr,
+    /// Active `RUSTC_WRAPPER` passed by `cargo-verus` before wrapping.
+    rustc_wrapper: Option<OsString>,
+    /// Current `rti` executable path used when chaining `RUSTC_WRAPPER`.
+    wrapper: &'ctx Path,
+}
+
+/// Parameters for constructing one proxied `cargo-verus verus verify` or `focus` invocation.
+struct CommandSpec<'spec> {
+    /// Campaign context owning the checkout root and output directory.
+    campaign: &'spec Campaign,
+    /// Real `cargo` executable path forwarded via `RTI_ORIGINAL_CARGO`.
+    cargo: &'spec OsStr,
+    /// Selected challenge identifying package, target kind, and target name.
+    item: &'spec Challenge,
+    /// Whether to request JSON diagnostics with physical source paths.
+    json_diagnostics: bool,
+    /// Per-attempt scratch directory passed to `--log-dir` to refresh root verification.
+    marker: &'spec Path,
+    /// Whether this invocation checks a mutated source rather than the baseline.
+    mutant: bool,
+    /// Path to the `cargo-verus` executable.
+    verifier: &'spec Path,
+}
+
+/// Resolve the Cargo executable name, defaulting to `cargo` when `CARGO` is unset.
+fn cargo_program(configured: Option<OsString>) -> OsString {
+    configured.unwrap_or_else(|| OsString::from("cargo"))
+}
+
+/// Cargo-verus uses `CARGO` for metadata and check-only compilation. Only the selected root
+/// receives diagnostic flags via chained `RUSTC_WRAPPER`; dependencies keep their fingerprints.
 ///
 /// # Errors
 ///
@@ -43,40 +80,64 @@ where
     let operation = args
         .next()
         .ok_or(ExecutionError::MissingInnerCargoCommand)?;
-    let real = env::var_os("RTI_ORIGINAL_CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let mut command = Command::new(&real);
+    let real = cargo_program(env::var_os("RTI_ORIGINAL_CARGO"));
+    let wrapper = env::current_exe()?;
+    let context = ProxyContext {
+        original_rustc_wrapper: env::var_os("RTI_ORIGINAL_RUSTC_WRAPPER"),
+        primary_package: env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+        real: &real,
+        rustc_wrapper: env::var_os("RUSTC_WRAPPER"),
+        wrapper: &wrapper,
+    };
     let flags = |name: &str| env::var(name).map_err(ExecutionError::from);
-    forward(
-        &mut command,
-        operation,
-        args,
-        &real,
-        flags,
-        env::var_os("RTI_VERUS_REFRESH"),
-    )
+    forward(operation, args, &context, flags, &[])
 }
 
-/// Translate only the selected target's Cargo build to a single-target rustc invocation.
+/// Forward Cargo (`check`/`metadata`) or chained `RUSTC_WRAPPER` invocations with root-only flags.
 fn forward(
-    command: &mut Command,
     operation: OsString,
     args: impl Iterator<Item = OsString>,
-    real: &OsString,
+    context: &ProxyContext<'_>,
     flag: impl Fn(&str) -> Result<String, ExecutionError>,
-    refresh: Option<OsString>,
+    extra_env: &[(&str, &OsStr)],
 ) -> Result<ExitCode, ExecutionError> {
+    if let Some(original) = context.original_rustc_wrapper.as_deref() {
+        let mut command = Command::new(original);
+        command
+            .envs(extra_env.iter().copied())
+            .env_remove("RTI_VERUS_CARGO_PROXY")
+            .env_remove("RTI_ORIGINAL_RUSTC_WRAPPER")
+            .env_remove("RTI_VERUS_CAP_LINTS")
+            .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
+            .env_remove("RTI_VERUS_WIDTH")
+            .env("RUSTC_WRAPPER", original)
+            .arg(operation)
+            .args(args);
+        if context.primary_package {
+            command
+                .arg("--diagnostic-width")
+                .arg(flag("RTI_VERUS_WIDTH")?);
+            if matches!(flag("RTI_VERUS_CAP_LINTS").as_deref(), Ok("1")) {
+                command.args(["--cap-lints", "allow"]);
+            }
+            if matches!(flag("RTI_VERUS_PHYSICAL_DIAGNOSTICS").as_deref(), Ok("1")) {
+                command.arg("--remap-path-scope=macro,coverage,debuginfo,object");
+            }
+        }
+        let status = command.status()?;
+        return Ok(ExitCode::from(u8::try_from(
+            status.code().ok_or(ExecutionError::CargoInterrupted)?,
+        )?));
+    }
+    let mut command = Command::new(context.real);
     command
-        .env_remove("RTI_VERUS_CARGO_PROXY")
-        .env_remove("RTI_VERUS_CAP_LINTS")
-        .env_remove("RTI_VERUS_REFRESH")
-        .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
-        .env_remove("RTI_VERUS_WIDTH")
+        .envs(extra_env.iter().copied())
         .env_remove("RTI_VERUS_TARGET_NAME")
         .env_remove("RTI_ORIGINAL_CARGO")
-        .env("CARGO", real);
+        .env("CARGO", context.real);
     match operation.to_str() {
-        Some("build") => {
-            command.arg("rustc").args(args);
+        Some("check") => {
+            command.arg("check").args(args);
             let target = flag("RTI_VERUS_CARGO_PROXY")?;
             match TargetKind::parse(&target) {
                 Ok(
@@ -94,25 +155,24 @@ fn forward(
                 }
                 Err(_) => return Err(ExecutionError::UnsupportedVerusTarget { target }),
             }
+            let original = context
+                .rustc_wrapper
+                .as_deref()
+                .ok_or(ExecutionError::Var(env::VarError::NotPresent))?;
+            // Keep RTI_VERUS_CARGO_PROXY set so main routes the chained RUSTC_WRAPPER back here.
             command
-                .args(["--", "--diagnostic-width"])
-                .arg(flag("RTI_VERUS_WIDTH")?);
-            if matches!(flag("RTI_VERUS_CAP_LINTS").as_deref(), Ok("1")) {
-                command.args(["--cap-lints", "allow"]);
-            }
-            if matches!(flag("RTI_VERUS_PHYSICAL_DIAGNOSTICS").as_deref(), Ok("1")) {
-                command.arg("--remap-path-scope=macro,coverage,debuginfo,object");
-            }
-            if let Some(directory) = refresh {
-                let mut argument = OsString::from("--remap-path-prefix=");
-                argument.push(&directory);
-                argument.push("=");
-                argument.push(directory);
-                command.arg(argument);
-            }
+                .env("RTI_ORIGINAL_RUSTC_WRAPPER", original)
+                .env("RUSTC_WRAPPER", context.wrapper);
         }
         Some("metadata") => {
-            command.arg(operation).args(args);
+            command
+                .env_remove("RTI_VERUS_CARGO_PROXY")
+                .env_remove("RTI_VERUS_CAP_LINTS")
+                .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
+                .env_remove("RTI_VERUS_WIDTH")
+                .env_remove("RTI_ORIGINAL_RUSTC_WRAPPER")
+                .arg(operation)
+                .args(args);
         }
         _ => {
             return Err(ExecutionError::UnexpectedCargoVerusOperation {
@@ -192,40 +252,73 @@ fn failed_obligation(stdout: &str, stderr: &str, cargo_target: &str) -> bool {
     failed && found && attributed
 }
 
-/// Prepare the proxied `cargo verus build` command for one target verification.
-fn verus_command(
-    campaign: &Campaign,
-    item: &Challenge,
-    mutant: bool,
-    verifier: &Path,
-    cargo: &OsString,
-    marker: &Path,
-) -> Result<Command, ExecutionError> {
-    let mut command = Command::new(verifier);
+/// Prepare the proxied `cargo verus verify` (baseline, verifying dependencies) or
+/// `cargo verus focus` (mutant, crate-only) command for one check-only target verification.
+fn verus_command(spec: &CommandSpec<'_>) -> Result<Command, ExecutionError> {
+    let subcommand = if spec.mutant { "focus" } else { "verify" };
+    let mut command = Command::new(spec.verifier);
+    command.current_dir(&spec.campaign.root).args([
+        "verus",
+        subcommand,
+        "--locked",
+        "--all-features",
+        "-p",
+        spec.item.candidate.package.as_inner(),
+        "--fwd-verus-args-to",
+        "roots",
+    ]);
+    if spec.json_diagnostics {
+        command.arg("--message-format=json");
+    }
     command
-        .current_dir(&campaign.root)
-        .args([
-            "verus",
-            "build",
-            "--locked",
-            "--all-features",
-            "-p",
-            item.candidate.package.as_inner(),
-        ])
+        .args(["--", "--log-dir"])
+        .arg(spec.marker)
         .env("CARGO", env::current_exe()?)
-        .env("RTI_ORIGINAL_CARGO", cargo)
+        .env("RTI_ORIGINAL_CARGO", spec.cargo)
+        .env_remove("RTI_ORIGINAL_RUSTC_WRAPPER")
         .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
-        .env("RTI_VERUS_CARGO_PROXY", item.target_kind.as_str())
-        .env("RTI_VERUS_TARGET_NAME", item.target_name.as_inner())
+        .env("RTI_VERUS_CARGO_PROXY", spec.item.target_kind.as_str())
+        .env("RTI_VERUS_TARGET_NAME", spec.item.target_name.as_inner())
         .env("CARGO_TERM_COLOR", "never")
-        .env("RTI_VERUS_WIDTH", "90")
-        .env("RTI_VERUS_REFRESH", marker);
-    if mutant {
+        .env("RTI_VERUS_WIDTH", "90");
+    if spec.mutant {
         command.env("RTI_VERUS_CAP_LINTS", "1");
     } else {
         command.env_remove("RTI_VERUS_CAP_LINTS");
     }
+    if spec.json_diagnostics {
+        command.env("RTI_VERUS_PHYSICAL_DIAGNOSTICS", "1");
+    }
     Ok(command)
+}
+
+/// Rerun a type-failing mutant with physical diagnostic paths to confirm a structural kill.
+fn check_structure_rejection(
+    spec: &CommandSpec<'_>,
+) -> Result<Option<serde_json::Value>, ExecutionError> {
+    let physical_marker = spec.marker.join("physical");
+    let physical_spec = CommandSpec {
+        json_diagnostics: true,
+        marker: &physical_marker,
+        ..*spec
+    };
+    let physical = verus_command(&physical_spec)?.output()?;
+    let diagnostics = String::from_utf8(physical.stdout)?;
+    let records = diagnostics
+        .lines()
+        .filter(|line| !line.starts_with("verification results:: "))
+        .map(serde_json::from_str)
+        .collect::<ParseResult<Vec<_>, _>>()?;
+    if physical.status.code() != Some(CARGO_BUILD_FAILED) {
+        return Ok(None);
+    }
+    type_rejection(&spec.campaign.root, spec.item, &records, || {
+        package_id(
+            &spec.campaign.root,
+            Path::new(spec.cargo),
+            spec.item.candidate.package.as_inner(),
+        )
+    })
 }
 
 /// Verify the selected target and retain a proof or structural failure for attribution.
@@ -245,13 +338,22 @@ pub(super) fn target(
         )
     };
     let path = campaign.output.join(format!("{key}.verus.log"));
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    // Warm Cargo skips verifier output. Recompile the selected crate after its dependencies
-    // with an unused directory mapped to itself, preserving dependency fingerprints.
+    let cargo = cargo_program(env::var_os("CARGO"));
+    // Warm Cargo skips verifier output. Pass a per-attempt `--log-dir` to the root crate via
+    // `cargo-verus verify`/`focus --fwd-verus-args-to roots`, preserving dependency fingerprints.
     let marker = tempfile::Builder::new()
         .prefix("verify-")
         .tempdir_in(&campaign.output)?;
-    let mut command = verus_command(campaign, item, mutant, verifier, &cargo, marker.path())?;
+    let spec = CommandSpec {
+        campaign,
+        cargo: &cargo,
+        item,
+        json_diagnostics: false,
+        marker: marker.path(),
+        mutant,
+        verifier,
+    };
+    let mut command = verus_command(&spec)?;
     let result = command.output()?;
     let log = format!(
         "{}\n{}",
@@ -280,32 +382,11 @@ pub(super) fn target(
                     )?;
                     return Err(ExecutionError::VerusVerificationFailed { key });
                 }
-                if has_type_rejection_line(&stderr) {
-                    let physical = command
-                        .arg("--message-format=json")
-                        .env("RTI_VERUS_PHYSICAL_DIAGNOSTICS", "1")
-                        .output()?;
-                    let diagnostics = String::from_utf8(physical.stdout)?;
-                    let records = diagnostics
-                        .lines()
-                        .filter(|line| !line.starts_with("verification results:: "))
-                        .map(serde_json::from_str)
-                        .collect::<ParseResult<Vec<_>, _>>()?;
-                    let rejection = if physical.status.code() == Some(CARGO_BUILD_FAILED) {
-                        type_rejection(&campaign.root, item, &records, || {
-                            package_id(
-                                &campaign.root,
-                                Path::new(&cargo),
-                                item.candidate.package.as_inner(),
-                            )
-                        })?
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = rejection {
-                        receipt(campaign, item, CheckEvidence::Structure, reason)?;
-                        return Ok(TargetOutcome::StructureRejected);
-                    }
+                if has_type_rejection_line(&stderr)
+                    && let Some(reason) = check_structure_rejection(&spec)?
+                {
+                    receipt(campaign, item, CheckEvidence::Structure, reason)?;
+                    return Ok(TargetOutcome::StructureRejected);
                 }
             }
             return Err(ExecutionError::UnattributedVerusFailure { key });
@@ -330,12 +411,13 @@ mod test_support {
     )]
     //! Real process exit codes and verifier output, with injected tools and no workspace writes.
     use super::{
-        Campaign, Challenge, ExitCode, OsString, Path, TargetOutcome, forward, package_id, target,
+        Campaign, Challenge, ExitCode, OsStr, OsString, Path, ProxyContext, TargetOutcome,
+        cargo_program, forward, package_id, target,
     };
     use crate::execution::Candidate;
     use crate::test_support::write_test_executable;
     use core::iter;
-    use std::{fs, process::Command};
+    use std::fs;
 
     /// Make a tiny executable implementing the adapter protocol under test.
     fn executable(path: &Path, script: &str) {
@@ -343,99 +425,216 @@ mod test_support {
             .expect("write fixture executable");
     }
 
-    /// Check translation of metadata and compilation arguments, and propagation of nonzero statuses.
-    pub(super) fn proxy(code: u8) {
+    /// Exercise chained `RUSTC_WRAPPER` forwarding for dependencies, primary roots, and missing wrapper errors.
+    fn proxy_wrapper_checks(
+        code: u8,
+        program: &Path,
+        wrapper: &Path,
+        orig_wrapper: &Path,
+        extra_env: &[(&str, &OsStr)],
+        read_args: &impl Fn() -> String,
+        read_env: &impl Fn() -> String,
+    ) {
         use std::io;
-
-        super::verus_cargo_proxy(iter::empty()).expect_err("a missing Cargo operation is rejected");
-        let dir = tempfile::tempdir().expect("fixture directory");
-        let program = dir.path().join("cargo");
-        let arguments = dir.path().join("args");
-        executable(
-            &program,
-            &format!("echo \"$@\" > \"$ARGS_FILE\"\nexit {code}"),
-        );
         let unexpected = || {
             Err(super::ExecutionError::Io(io::Error::other(
                 "unexpected flag",
             )))
         };
-        let invoke = |operation: &str, kind: &str| {
+        let dep_ctx = ProxyContext {
+            original_rustc_wrapper: Some(orig_wrapper.to_path_buf().into_os_string()),
+            primary_package: false,
+            real: program.as_os_str(),
+            rustc_wrapper: Some(wrapper.to_path_buf().into_os_string()),
+            wrapper,
+        };
+        assert_eq!(
             forward(
-                Command::new(&program).env("ARGS_FILE", &arguments),
-                OsString::from(operation),
-                [OsString::from("--locked")].into_iter(),
-                &program.clone().into_os_string(),
+                OsString::from("rustc"),
+                [OsString::from("--crate-name"), OsString::from("dep")].into_iter(),
+                &dep_ctx,
+                |_| unexpected(),
+                extra_env,
+            )
+            .expect("dependency wrapper forwarding"),
+            ExitCode::from(code)
+        );
+        assert_eq!(read_args(), "rustc --crate-name dep");
+        assert!(read_env().contains(&format!("proxy=|orig=|wrap={}|", orig_wrapper.display())));
+
+        let primary_ctx = ProxyContext {
+            original_rustc_wrapper: Some(orig_wrapper.to_path_buf().into_os_string()),
+            primary_package: true,
+            real: program.as_os_str(),
+            rustc_wrapper: Some(wrapper.to_path_buf().into_os_string()),
+            wrapper,
+        };
+        assert_eq!(
+            forward(
+                OsString::from("rustc"),
+                [OsString::from("--crate-name"), OsString::from("root")].into_iter(),
+                &primary_ctx,
                 |key| match key {
-                    "RTI_VERUS_CARGO_PROXY" => Ok(kind.into()),
-                    "RTI_VERUS_TARGET_NAME" => Ok("checker".into()),
+                    "RTI_VERUS_WIDTH" => Ok("91".into()),
+                    "RTI_VERUS_CAP_LINTS" | "RTI_VERUS_PHYSICAL_DIAGNOSTICS" => Ok("1".into()),
+                    _ => unexpected(),
+                },
+                extra_env,
+            )
+            .expect("primary wrapper forwarding"),
+            ExitCode::from(code)
+        );
+        assert_eq!(
+            read_args(),
+            "rustc --crate-name root --diagnostic-width 91 --cap-lints allow --remap-path-scope=macro,coverage,debuginfo,object"
+        );
+        assert!(read_env().contains(&format!("proxy=|orig=|wrap={}|", orig_wrapper.display())));
+
+        assert_eq!(
+            forward(
+                OsString::from("rustc"),
+                [OsString::from("--crate-name"), OsString::from("root")].into_iter(),
+                &primary_ctx,
+                |key| match key {
                     "RTI_VERUS_WIDTH" => Ok("91".into()),
                     _ => unexpected(),
                 },
-                None,
+                extra_env,
             )
+            .expect("primary baseline wrapper forwarding"),
+            ExitCode::from(code)
+        );
+        assert_eq!(read_args(), "rustc --crate-name root --diagnostic-width 91");
+
+        assert_eq!(cargo_program(None), OsString::from("cargo"));
+        assert_eq!(
+            cargo_program(Some(OsString::from("/custom/cargo"))),
+            OsString::from("/custom/cargo")
+        );
+        let _missing = super::verus_cargo_proxy(iter::empty())
+            .expect_err("a missing Cargo operation is rejected");
+        let _bad_op = super::verus_cargo_proxy([OsString::from("bad")].into_iter())
+            .expect_err("unknown Cargo operation is rejected");
+        let missing_wrap_ctx = ProxyContext {
+            original_rustc_wrapper: None,
+            primary_package: false,
+            real: program.as_os_str(),
+            rustc_wrapper: None,
+            wrapper,
         };
+        let _missing_wrap = forward(
+            OsString::from("check"),
+            iter::empty(),
+            &missing_wrap_ctx,
+            |key| match key {
+                "RTI_VERUS_CARGO_PROXY" => Ok("lib".into()),
+                _ => unexpected(),
+            },
+            extra_env,
+        )
+        .expect_err("missing RUSTC_WRAPPER must fail");
+    }
+
+    /// Check `check`/`metadata` forwarding, chained `RUSTC_WRAPPER` flags, and status propagation.
+    pub(super) fn proxy(code: u8) {
+        use std::io;
+
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let program = dir.path().join("cargo");
+        let wrapper = dir.path().join("rti-wrapper");
+        let orig_wrapper = dir.path().join("verus-wrapper");
+        let arguments = dir.path().join("args");
+        let env_dump = dir.path().join("env");
+        let script = format!(
+            "printf '%s\\n' \"$*\" > \"$ARGS_FILE\"\nprintf 'proxy=%s|orig=%s|wrap=%s|cap=%s|phys=%s|width=%s|target=%s|cargo=%s\\n' \"${{RTI_VERUS_CARGO_PROXY:-}}\" \"${{RTI_ORIGINAL_RUSTC_WRAPPER:-}}\" \"${{RUSTC_WRAPPER:-}}\" \"${{RTI_VERUS_CAP_LINTS:-}}\" \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" \"${{RTI_VERUS_WIDTH:-}}\" \"${{RTI_VERUS_TARGET_NAME:-}}\" \"${{CARGO:-}}\" > \"$ENV_FILE\"\nexit {code}"
+        );
+        executable(&program, &script);
+        executable(&orig_wrapper, &script);
+        let unexpected = || {
+            Err(super::ExecutionError::Io(io::Error::other(
+                "unexpected flag",
+            )))
+        };
+        let extra_env = [
+            ("ARGS_FILE", arguments.as_os_str()),
+            ("ENV_FILE", env_dump.as_os_str()),
+        ];
         let read_args = || {
             fs::read_to_string(&arguments)
                 .expect("read arguments")
                 .trim_end()
                 .to_owned()
         };
+        let read_env = || {
+            fs::read_to_string(&env_dump)
+                .expect("read env")
+                .trim_end()
+                .to_owned()
+        };
+        let invoke = |operation: &str, kind: &str| {
+            let ctx = ProxyContext {
+                original_rustc_wrapper: None,
+                primary_package: false,
+                real: program.as_os_str(),
+                rustc_wrapper: Some(orig_wrapper.clone().into_os_string()),
+                wrapper: &wrapper,
+            };
+            forward(
+                OsString::from(operation),
+                [OsString::from("--locked")].into_iter(),
+                &ctx,
+                |key| match key {
+                    "RTI_VERUS_CARGO_PROXY" => Ok(kind.into()),
+                    "RTI_VERUS_TARGET_NAME" => Ok("checker".into()),
+                    _ => unexpected(),
+                },
+                &extra_env,
+            )
+        };
         for (operation, kind, expected) in [
             ("metadata", "lib", "metadata --locked"),
-            (
-                "build",
-                "bin",
-                "rustc --locked --bin checker -- --diagnostic-width 91",
-            ),
-            (
-                "build",
-                "lib",
-                "rustc --locked --lib -- --diagnostic-width 91",
-            ),
+            ("check", "bin", "check --locked --bin checker"),
+            ("check", "lib", "check --locked --lib"),
         ] {
             assert_eq!(
                 invoke(operation, kind).expect("valid forwarding"),
                 ExitCode::from(code)
             );
             assert_eq!(read_args(), expected);
+            if operation == "check" {
+                assert!(read_env().contains(&format!(
+                    "orig={}|wrap={}|",
+                    orig_wrapper.display(),
+                    wrapper.display()
+                )));
+            } else {
+                assert!(read_env().starts_with("proxy=|orig=|"));
+            }
         }
         for kind in ["cdylib", "dylib", "proc-macro", "rlib", "staticlib"] {
             assert_eq!(
-                invoke("build", kind).expect("library target"),
+                invoke("check", kind).expect("library target"),
                 ExitCode::from(code)
             );
-            assert_eq!(read_args(), "rustc --locked --lib -- --diagnostic-width 91");
+            assert_eq!(read_args(), "check --locked --lib");
         }
-        assert_eq!(
-            forward(
-                Command::new(&program).env("ARGS_FILE", &arguments),
-                OsString::from("build"),
-                [OsString::from("--locked")].into_iter(),
-                &program.clone().into_os_string(),
-                |key| match key {
-                    "RTI_VERUS_CARGO_PROXY" => Ok("lib".into()),
-                    "RTI_VERUS_CAP_LINTS" => Ok("1".into()),
-                    "RTI_VERUS_TARGET_NAME" => Ok("checker".into()),
-                    "RTI_VERUS_WIDTH" => Ok("91".into()),
-                    _ => unexpected(),
-                },
-                None,
-            )
-            .expect("mutant lint-cap forwarding"),
-            ExitCode::from(code)
+        proxy_wrapper_checks(
+            code,
+            &program,
+            &wrapper,
+            &orig_wrapper,
+            &extra_env,
+            &read_args,
+            &read_env,
         );
-        assert_eq!(
-            read_args(),
-            "rustc --locked --lib -- --diagnostic-width 91 --cap-lints allow"
-        );
+
         assert!(matches!(
-            invoke("bad", "lib").expect_err("unknown Cargo operation"),
+            invoke("build", "lib").expect_err("unknown Cargo operation"),
             super::ExecutionError::UnexpectedCargoVerusOperation { operation }
-                if operation == "bad"
+                if operation == "build"
         ));
         assert!(matches!(
-            invoke("build", "integration-test").expect_err("unsupported Cargo target"),
+            invoke("check", "integration-test").expect_err("unsupported Cargo target"),
             super::ExecutionError::UnsupportedVerusTarget { target }
                 if target == "integration-test"
         ));
@@ -544,7 +743,7 @@ verification results:: 0 verified, 1 errors",
         }
     }
 
-    /// Verify that a physical Verus `E0308` type rejection writes a structure receipt and succeeds.
+    /// Verify that a physical Verus type rejection writes a structure receipt and succeeds.
     fn structure_rejection(dir: &Path, campaign: &Campaign, item: &Challenge, program: &Path) {
         use serde_json::json;
         use std::env;
@@ -560,59 +759,58 @@ verification results:: 0 verified, 1 errors",
         )
         .expect("fixture lock");
         fs::write(dir.join("src/lib.rs"), "pub fn f() -> u8 { 1 }\n").expect("fixture source");
-        let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+        let cargo = cargo_program(env::var_os("CARGO"));
         let pkg_id = package_id(dir, Path::new(&cargo), "fixture").expect("fixture package id");
-        for code in super::super::compiler::TYPE_REJECTION_CODES {
-            let record = json!({
-                "reason": "compiler-message",
-                "package_id": pkg_id,
-                "manifest_path": dir.join("Cargo.toml"),
-                "target": {"name": item.target_name, "kind": [item.target_kind]},
-                "message": {
-                    "level": "error",
-                    "message": "mismatched types",
-                    "code": {"code": code},
-                    "spans": [{
-                        "file_name": item.candidate.file,
-                        "byte_start": item.candidate.start,
-                        "byte_end": item.candidate.start.checked_add(item.candidate.replacement.len()).expect("bounded"),
-                        "is_primary": true,
-                        "expansion": null
-                    }]
-                }
-            });
-            let json_line = serde_json::to_string(&record).expect("diagnostic json");
-            executable(
-                program,
-                &format!(
-                    "case \"$*\" in *--all-features*) ;; *) exit 18 ;; esac\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
-                ),
-            );
-            let outcome = target(campaign, item, true, program, &mut Vec::new())
-                .expect("attributed structural error is a structural kill");
-            assert_eq!(outcome, TargetOutcome::StructureRejected);
-            let receipt_path = dir.join("one.json");
-            let saved: serde_json::Value =
-                serde_json::from_slice(&fs::read(&receipt_path).expect("structure receipt"))
-                    .expect("valid structure json");
-            assert_eq!(
-                saved.get("evidence").and_then(serde_json::Value::as_str),
-                Some("structure")
-            );
-            fs::remove_file(&receipt_path).expect("clear structure receipt");
-            let _baseline = target(campaign, item, false, program, &mut Vec::new())
-                .expect_err("baseline structural error must fail");
-            assert!(!receipt_path.exists());
-            executable(
-                program,
-                &format!(
-                    "if [ \"$RTI_VERUS_PHYSICAL_DIAGNOSTICS\" = 1 ]; then\n  printf '%s\\n' '{json_line}'\n  exit 0\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
-                ),
-            );
-            let _unexpected_exit = target(campaign, item, true, program, &mut Vec::new())
-                .expect_err("non-101 physical diagnostic rerun must not claim structure kill");
-            assert!(!receipt_path.exists());
-        }
+        let code = "E0308";
+        let record = json!({
+            "reason": "compiler-message",
+            "package_id": pkg_id,
+            "manifest_path": dir.join("Cargo.toml"),
+            "target": {"name": item.target_name, "kind": [item.target_kind]},
+            "message": {
+                "level": "error",
+                "message": "mismatched types",
+                "code": {"code": code},
+                "spans": [{
+                    "file_name": item.candidate.file,
+                    "byte_start": item.candidate.start,
+                    "byte_end": item.candidate.start.checked_add(item.candidate.replacement.len()).expect("bounded"),
+                    "is_primary": true,
+                    "expansion": null
+                }]
+            }
+        });
+        let json_line = serde_json::to_string(&record).expect("diagnostic json");
+        executable(
+            program,
+            &format!(
+                "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
+            ),
+        );
+        let outcome = target(campaign, item, true, program, &mut Vec::new())
+            .expect("attributed structural error is a structural kill");
+        assert_eq!(outcome, TargetOutcome::StructureRejected);
+        let receipt_path = dir.join("one.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).expect("structure receipt"))
+                .expect("valid structure json");
+        assert_eq!(
+            saved.get("evidence").and_then(serde_json::Value::as_str),
+            Some("structure")
+        );
+        fs::remove_file(&receipt_path).expect("clear structure receipt");
+        let _baseline = target(campaign, item, false, program, &mut Vec::new())
+            .expect_err("baseline structural error must fail");
+        assert!(!receipt_path.exists());
+        executable(
+            program,
+            &format!(
+                "if [ \"$RTI_VERUS_PHYSICAL_DIAGNOSTICS\" = 1 ]; then\n  printf '%s\\n' '{json_line}'\n  exit 0\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
+            ),
+        );
+        let _unexpected_exit = target(campaign, item, true, program, &mut Vec::new())
+            .expect_err("non-101 physical diagnostic rerun must not claim structure kill");
+        assert!(!receipt_path.exists());
     }
 
     /// Append the fixture compilation target line when a diagnostic omits one.
@@ -624,7 +822,45 @@ verification results:: 0 verified, 1 errors",
         }
     }
 
-    /// Exercise clean, stale, failed, and unlocated proof responses.
+    /// Verify baseline runs `cargo verus verify` (with deps) while mutants run `cargo verus focus`.
+    pub(super) fn baseline_and_mutant_subcommands() {
+        let dir = tempfile::tempdir().expect("subcommand fixture dir");
+        let campaign = proof_campaign(dir.path());
+        let item = proof_challenge();
+        let verifier = dir.path().join("cargo-verus");
+        let baseline = super::verus_command(&super::CommandSpec {
+            campaign: &campaign,
+            cargo: OsStr::new("cargo"),
+            item: &item,
+            json_diagnostics: false,
+            marker: dir.path(),
+            mutant: false,
+            verifier: &verifier,
+        })
+        .expect("baseline command");
+        let baseline_args: Vec<&OsStr> = baseline.get_args().collect();
+        assert_eq!(
+            baseline_args.get(..2),
+            Some([OsStr::new("verus"), OsStr::new("verify")].as_slice())
+        );
+        let mutant = super::verus_command(&super::CommandSpec {
+            campaign: &campaign,
+            cargo: OsStr::new("cargo"),
+            item: &item,
+            json_diagnostics: false,
+            marker: dir.path(),
+            mutant: true,
+            verifier: &verifier,
+        })
+        .expect("mutant command");
+        let mutant_args: Vec<&OsStr> = mutant.get_args().collect();
+        assert_eq!(
+            mutant_args.get(..2),
+            Some([OsStr::new("verus"), OsStr::new("focus")].as_slice())
+        );
+    }
+
+    /// Exercise clean, partial-rejected, stale, failed, and unlocated proof responses.
     pub(super) fn proof(count: u16) {
         const OK: i32 = 0;
         const FAILED: i32 = super::CARGO_BUILD_FAILED;
@@ -693,7 +929,7 @@ verification results:: 0 verified, 1 errors",
                 executable(
                     &program,
                     &format!(
-                        "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\ntest -d \"$RTI_VERUS_REFRESH\" || exit 120\nprintf %s \"$RTI_VERUS_REFRESH\" > marker\nprintf '%s\\n' '{summary}'\nprintf '%s\\n' '{diagnostic}' >&2\nexit {code}"
+                        "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\nmarker=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--log-dir' ]; then marker=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ntest -d \"$marker\" || exit 120\nprintf %s \"$marker\" > marker\nprintf '%s\\n' '{summary}'\nprintf '%s\\n' '{diagnostic}' >&2\nexit {code}"
                     ),
                 );
                 let mut output = Vec::new();
@@ -731,7 +967,7 @@ mod tests {
     mod verus_cargo_proxy {
         //! Preserve the complete subprocess result.
         #[test]
-        fn forwards_metadata_and_root_build() {
+        fn forwards_metadata_and_root_check() {
             super::super::test_support::proxy(7);
         }
     }
@@ -741,6 +977,11 @@ mod tests {
         #[test]
         fn summary_and_failure() {
             super::super::test_support::proof(1);
+        }
+
+        #[test]
+        fn selects_verify_for_baseline_and_focus_for_mutants() {
+            super::super::test_support::baseline_and_mutant_subcommands();
         }
     }
 }

@@ -339,7 +339,7 @@ pub enum ExecutionError {
     /// Re-running a structurally rejected mutant with physical diagnostic paths failed to confirm the error.
     #[error("could not confirm the type error at the mutation's physical source path")]
     UnconfirmedPhysicalTypeError,
-    /// Proxied `cargo-verus` received an inner subcommand other than `build` or `metadata`.
+    /// Proxied `cargo-verus` received an inner subcommand other than `check` or `metadata`.
     #[error("unexpected cargo-verus operation {operation}")]
     UnexpectedCargoVerusOperation {
         /// Observed subcommand spelling.
