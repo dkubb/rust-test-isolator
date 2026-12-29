@@ -721,6 +721,33 @@ verus! {
                     );
                 }
             }
+
+            mod visit_file {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+
+                #[test]
+                fn detects_top_level_and_nested_mods_ignoring_external_and_non_mod_items() {
+                    let source = concat!(
+                        "mod ext_a;\n",
+                        "mod ext_b;\n",
+                        "mod alpha {}\n",
+                        "fn sep() {}\n",
+                        "mod beta {}\n",
+                        "/*\n\n*/\n",
+                        "mod gamma {\n",
+                        "    mod nested_a {}\n",
+                        "    mod nested_b {}\n",
+                        "}\n",
+                    );
+                    assert_eq!(find_unseparated_sibling_mod_lines(source), vec![9, 11]);
+
+                    let separated = "mod alpha {}\n\nmod beta {}\n";
+                    assert_eq!(
+                        find_unseparated_sibling_mod_lines(separated),
+                        Vec::<usize>::new()
+                    );
+                }
+            }
         }
     }
 }
@@ -832,6 +859,40 @@ mod proptests {
                         );
                         let good = format!(
                             "{prefix}fn holder() {{\n    mod ext;\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
+                        );
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
+                    }
+                }
+            }
+
+            mod visit_file {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+                use proptest::prelude::*;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const FIVE: usize = 5;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(24))]
+                    #[test]
+                    fn flags_top_level_and_nested_file_mods_ignoring_external_and_non_mod_items(
+                        lead in ZERO..FIVE,
+                        first in "mod_[a-z]{1,6}",
+                        second in "mod_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(lead);
+                        let bad = format!(
+                            "{prefix}mod ext;\nmod {first} {{}}\nfn sep() {{}}\nmod {second} {{}}\nmod third {{\n    mod inner_a {{}}\n    mod inner_b {{}}\n}}\n"
+                        );
+                        let top_violation = lead.checked_add(5).expect("bounded line");
+                        let nested_violation = lead.checked_add(7).expect("bounded line");
+                        prop_assert_eq!(
+                            find_unseparated_sibling_mod_lines(&bad),
+                            vec![top_violation, nested_violation]
+                        );
+                        let good = format!(
+                            "{prefix}mod ext;\nmod {first} {{}}\n\nmod {second} {{}}\n"
                         );
                         prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
                     }
