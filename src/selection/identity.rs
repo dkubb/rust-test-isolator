@@ -1,5 +1,6 @@
 //! Validated source function identities, test names, prefixes, and suite groupings.
 
+use crate::coverage::strip_raw_segments;
 use verin::Predicate;
 
 /// Error returned when a source-level function identity has leading or trailing whitespace.
@@ -37,6 +38,58 @@ impl Predicate<str> for ValidFunctionIdentity {
 #[verin::domain(non_empty, predicate(ValidFunctionIdentity), error_copy)]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FunctionIdentity(String);
+
+/// Error returned when a libtest name contains an invalid Rust identifier segment.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+#[error("invalid Rust test path")]
+pub struct BadTestPath;
+
+/// Pure predicate confirming a `::`-separated Rust identifier path with exact segment spellings.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidTestPath;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidTestPath {
+    type Error = BadTestPath;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if is_valid_test_path(value) {
+            Ok(())
+        } else {
+            Err(BadTestPath)
+        }
+    }
+}
+
+/// Validated libtest terse test path (`::`-separated Rust identifier segments).
+///
+/// No artificial byte or character upper bound is imposed because libtest test paths mirror
+/// arbitrarily nested Rust module hierarchies.
+#[verin::domain(non_empty, predicate(ValidTestPath), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TestName(String);
+
+impl TestName {
+    /// Strip `r#` raw-identifier prefixes from every `::`-separated segment.
+    #[inline]
+    #[must_use]
+    pub fn normalized(&self) -> String {
+        strip_raw_segments(self.as_inner())
+    }
+
+    /// Return the normalized parent module prefix before the leaf test identifier, if present.
+    #[inline]
+    #[must_use]
+    pub fn normalized_parent(&self) -> Option<String> {
+        self.normalized()
+            .rsplit_once("::")
+            .map(|(parent, _)| parent.to_owned())
+    }
+}
 
 /// Completeness of one Cargo target's unselected source-file inventory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -85,6 +138,32 @@ impl InventoryCompleteness {
     pub const fn is_incomplete(&self) -> bool {
         !matches!(*self, Self::Complete)
     }
+}
+
+/// Confirm a libtest terse name is a valid `::`-separated Rust identifier path.
+fn is_valid_test_path(name: &str) -> bool {
+    !name.is_empty() && name.split("::").all(is_valid_test_segment)
+}
+
+/// Confirm one `::`-delimited segment is an exact Rust identifier (or edition-2015 keyword such as `try`)
+/// with no surrounding whitespace, comments, control characters, BOM, or standalone `_`.
+fn is_valid_test_segment(segment: &str) -> bool {
+    use syn::ext::IdentExt as _;
+    use syn::parse::Parser as _;
+
+    if segment.is_empty()
+        || matches!(segment, "_" | "self" | "Self" | "super" | "crate")
+        || segment.starts_with('\u{feff}')
+        || segment
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        || segment.contains('/')
+    {
+        return false;
+    }
+    syn::Ident::parse_any
+        .parse_str(segment)
+        .is_ok_and(|ident| ident == segment)
 }
 
 #[cfg(test)]
@@ -224,6 +303,123 @@ mod tests {
             }
         }
     }
+
+    mod test_name {
+        mod normalized {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid test path fixtures must construct cleanly"
+            )]
+            use super::super::super::TestName;
+
+            #[test]
+            fn strips_raw_identifier_prefixes_while_preserving_original_spelling() {
+                let raw = TestName::try_new(String::from("ops::tests::r#type::r#match::case_1"))
+                    .expect("valid raw test name");
+                assert_eq!(raw.as_inner(), "ops::tests::r#type::r#match::case_1");
+                assert_eq!(raw.normalized(), "ops::tests::type::match::case_1");
+            }
+        }
+
+        mod normalized_parent {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid test path fixtures must construct cleanly"
+            )]
+            use super::super::super::TestName;
+
+            #[test]
+            fn returns_normalized_parent_prefix_or_none_for_top_level_leaf() {
+                let nested = TestName::try_new(String::from("ops::tests::r#type::case"))
+                    .expect("nested test name");
+                assert_eq!(
+                    nested.normalized_parent().as_deref(),
+                    Some("ops::tests::type")
+                );
+                let top = TestName::try_new(String::from("leaf")).expect("top-level leaf");
+                assert_eq!(top.normalized_parent(), None);
+            }
+        }
+    }
+
+    mod valid_test_path {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "valid test path fixtures must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadTestPath, TestName, TestNameError, ValidTestPath,
+                    };
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    #[test]
+                    fn enforces_exact_rust_identifier_path_segments() {
+                        for valid in [
+                            "leaf",
+                            "f::try",
+                            "tests::f::q\u{0301}",
+                            "tests::r#type::case_1",
+                            "caf\u{e9}::tests::gr\u{f6}\u{df}e::case",
+                        ] {
+                            assert_eq!(ValidTestPath::check(valid), Ok(()), "{valid}");
+                            let parsed =
+                                TestName::try_new(valid.to_owned()).expect("valid test name");
+                            assert_eq!(parsed.as_inner(), valid);
+                            assert_eq!(to_value(&parsed).expect("serialize"), json!(valid));
+                            let decoded: TestName = from_value(json!(valid)).expect("deserialize");
+                            assert_eq!(decoded, parsed);
+                        }
+                        assert_eq!(TestName::try_new(String::new()), Err(TestNameError::Empty));
+                        assert_eq!(ValidTestPath::check(""), Err(BadTestPath));
+                        for invalid in [
+                            "::",
+                            "::a",
+                            "a::",
+                            "a::::b",
+                            "_",
+                            "self",
+                            "Self",
+                            "super",
+                            "crate",
+                            "tests::_::case",
+                            "tests::self::case",
+                            "tests::super::case",
+                            "tests::crate::case",
+                            "tests::Self::case",
+                            " a",
+                            "a ",
+                            "a:: b",
+                            "a\n::b",
+                            "a\0b",
+                            "a/b",
+                            "a /* c */::b",
+                            "a::b // x",
+                            "\u{feff}a::b",
+                            "a\u{200e}",
+                            "1bad",
+                            "tests::f::bad name",
+                            "tests::r#self::case",
+                            "tests::r#super::case",
+                            "tests::r#crate::case",
+                            "tests::r#Self::case",
+                        ] {
+                            assert_eq!(
+                                TestName::try_new(invalid.to_owned()),
+                                Err(TestNameError::ValidTestPath(BadTestPath)),
+                                "{invalid:?}"
+                            );
+                            let _err = from_value::<TestName>(json!(invalid))
+                                .expect_err("invalid JSON test name");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +547,131 @@ mod proptests {
                 ) {
                     let state = InventoryCompleteness::from_modules(modules.clone());
                     prop_assert_eq!(state.is_incomplete(), !modules.is_empty());
+                }
+            }
+        }
+    }
+
+    mod test_name {
+        mod normalized {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated raw non-reserved identifiers are valid Rust paths"
+            )]
+            use super::super::super::TestName;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn removes_every_raw_prefix_from_valid_segments(
+                    segments in vec("seg_[a-z]{1,5}", 1..4),
+                ) {
+                    let raw_joined = segments
+                        .iter()
+                        .map(|seg| format!("r#{seg}"))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let name = TestName::try_new(raw_joined).expect("valid raw test name");
+                    prop_assert_eq!(name.normalized(), segments.join("::"));
+                }
+            }
+        }
+
+        mod normalized_parent {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated identifiers form valid Rust test paths"
+            )]
+            use super::super::super::TestName;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn returns_parent_path_before_leaf_segment(
+                    parents in vec("mod_[a-z]{1,5}", 1..4),
+                    leaf in "case_[a-z]{1,5}",
+                ) {
+                    let raw = format!(
+                        "{}::r#{leaf}",
+                        parents
+                            .iter()
+                            .map(|seg| format!("r#{seg}"))
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    );
+                    let name = TestName::try_new(raw).expect("valid test name");
+                    prop_assert_eq!(name.normalized_parent(), Some(parents.join("::")));
+                }
+            }
+        }
+    }
+
+    mod valid_test_path {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated valid test names must round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadTestPath, TestName, TestNameError, ValidTestPath,
+                    };
+                    use proptest::collection::vec;
+                    use proptest::prelude::*;
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                        #[test]
+                        fn round_trips_valid_paths_and_rejects_comments_spaces_or_bom(
+                            segments in vec("id_[a-z]{1,5}", 1..4),
+                            bad_wrapper in prop_oneof![
+                                Just(" "),
+                                Just("\n"),
+                                Just("\u{feff}"),
+                                Just("/*c*/"),
+                            ],
+                        ) {
+                            let valid = segments.join("::");
+                            prop_assert_eq!(ValidTestPath::check(&valid), Ok(()));
+                            let parsed = TestName::try_new(valid.clone()).expect("valid test name");
+                            prop_assert_eq!(parsed.as_inner(), &valid);
+                            prop_assert_eq!(to_value(&parsed).expect("serialize"), json!(valid));
+                            let decoded: TestName = from_value(json!(valid)).expect("deserialize");
+                            prop_assert_eq!(decoded, parsed);
+
+                            prop_assert_eq!(ValidTestPath::check(""), Err(BadTestPath));
+                            prop_assert!(from_value::<TestName>(json!("")).is_err());
+                            for invalid in [
+                                format!("{bad_wrapper}{valid}"),
+                                format!("{valid}::"),
+                                format!("{valid}\0x"),
+                                format!("{valid}/x"),
+                                format!("{valid}\u{200e}"),
+                                format!("{valid}::1bad"),
+                            ] {
+                                prop_assert_eq!(
+                                    TestName::try_new(invalid.clone()),
+                                    Err(TestNameError::ValidTestPath(BadTestPath))
+                                );
+                                prop_assert!(from_value::<TestName>(json!(invalid)).is_err());
+                            }
+                            for reserved in ["_", "self", "Self", "super", "crate"] {
+                                let reserved_path = format!("{valid}::{reserved}");
+                                prop_assert_eq!(
+                                    TestName::try_new(reserved_path.clone()),
+                                    Err(TestNameError::ValidTestPath(BadTestPath))
+                                );
+                                prop_assert!(from_value::<TestName>(json!(reserved_path)).is_err());
+                            }
+                        }
+                    }
                 }
             }
         }
