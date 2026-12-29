@@ -2100,6 +2100,91 @@ mod tests {
             }
         }
     }
+
+    mod hash_object {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and blob hashing must succeed"
+        )]
+        use super::super::{CheckoutError, hash_object};
+        use crate::checkout::test_support::Fixture;
+        use crate::test_support::write_test_executable;
+        use std::env;
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        const SELF_TEST: &str = "checkout::git::tests::hash_object::rejects_empty_invalid_utf8_and_malformed_oid_stdout_from_git";
+
+        #[test]
+        fn computes_exact_known_empty_and_nonempty_git_blob_oids() {
+            let fixture = Fixture::create();
+            fixture.write("empty.txt", b"");
+            fixture.write("hello.txt", b"hello\n");
+            let empty_oid = hash_object(&fixture.paths.root, &fixture.paths.root.join("empty.txt"))
+                .expect("empty hash");
+            assert_eq!(
+                empty_oid.as_inner(),
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+            );
+            let hello_oid = hash_object(&fixture.paths.root, &fixture.paths.root.join("hello.txt"))
+                .expect("hello hash");
+            assert_eq!(
+                hello_oid.as_inner(),
+                "ce013625030ba8dba906f756967f9e9ca394464a"
+            );
+            let missing_err =
+                hash_object(&fixture.paths.root, &fixture.paths.root.join("missing.txt"))
+                    .expect_err("nonexistent file fails git hash-object");
+            assert!(matches!(
+                missing_err,
+                CheckoutError::GitCommandFailed { command, stderr }
+                    if !command.is_empty() && !stderr.is_empty()
+            ));
+        }
+
+        #[test]
+        fn rejects_empty_invalid_utf8_and_malformed_oid_stdout_from_git() {
+            if let Ok(mode) = env::var("RTI_TEST_HASH_OBJECT_MODE") {
+                let root = PathBuf::from(env::var_os("RTI_TEST_HASH_OBJECT_ROOT").expect("root"));
+                let file = PathBuf::from(env::var_os("RTI_TEST_HASH_OBJECT_FILE").expect("file"));
+                let err = hash_object(&root, &file).expect_err("bad git stdout must fail");
+                match mode.as_str() {
+                    "empty" => {
+                        assert!(
+                            matches!(err, CheckoutError::GitHashEmpty { path } if path == file)
+                        );
+                    }
+                    "utf8" => assert!(matches!(err, CheckoutError::Utf8(_))),
+                    "malformed" => assert!(matches!(err, CheckoutError::GitBlobId(_))),
+                    other => assert_eq!(other, "empty|utf8|malformed"),
+                }
+                return;
+            }
+            for (mode, script) in [
+                ("empty", "#!/bin/sh\nexit 0\n"),
+                ("utf8", "#!/bin/sh\nprintf '\\377\\n'\n"),
+                ("malformed", "#!/bin/sh\nprintf 'not-a-valid-oid\\n'\n"),
+            ] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                write_test_executable(&dir.path().join("git"), script).expect("write fake git");
+                let target = dir.path().join("sample.txt");
+                let out = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", SELF_TEST])
+                    .env("PATH", dir.path())
+                    .env("RTI_TEST_HASH_OBJECT_MODE", mode)
+                    .env("RTI_TEST_HASH_OBJECT_ROOT", dir.path())
+                    .env("RTI_TEST_HASH_OBJECT_FILE", &target)
+                    .output()
+                    .expect("run hash_object subprocess probe");
+                assert!(
+                    out.status.success(),
+                    "hash_object {mode} probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2925,6 +3010,82 @@ mod proptests {
                     prop_assert!(
                         out.status.success(),
                         "malformed ls-tree probe failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+                }
+            }
+        }
+    }
+
+    mod hash_object {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and hash_object must succeed"
+        )]
+        use super::super::{CheckoutError, hash_object};
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::{plain_git, write_test_executable};
+        use proptest::prelude::*;
+        use std::env;
+        use std::process::Command;
+
+        const SELF_TEST: &str = "checkout::git::tests::hash_object::rejects_empty_invalid_utf8_and_malformed_oid_stdout_from_git";
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn matches_independent_git_hash_object_and_changes_on_edit(body in "[a-z0-9]{0,24}") {
+                let fixture = Fixture::create();
+                let path = fixture.paths.root.join("a.txt");
+                fixture.write("a.txt", body.as_bytes());
+                let actual = hash_object(&fixture.paths.root, &path).expect("hash_object");
+                let out = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["hash-object", "--"])
+                    .arg(&path)
+                    .output()
+                    .expect("plain git hash-object");
+                prop_assert!(out.status.success());
+                let expected = String::from_utf8(out.stdout).expect("utf8");
+                prop_assert_eq!(actual.as_inner(), expected.trim());
+
+                fixture.write("a.txt", format!("{body}!").as_bytes());
+                let altered = hash_object(&fixture.paths.root, &path).expect("altered");
+                prop_assert_ne!(altered, actual);
+
+                let missing_err =
+                    hash_object(&fixture.paths.root, &fixture.paths.root.join("missing.txt"))
+                        .expect_err("nonexistent file fails git hash-object");
+                let is_cmd_err = matches!(
+                    missing_err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if !command.is_empty() && !stderr.is_empty()
+                );
+                prop_assert!(is_cmd_err);
+            }
+
+            #[test]
+            fn rejects_empty_invalid_utf8_and_malformed_oid_stdout_from_git(stem in "[a-z]{2,8}") {
+                for (mode, script) in [
+                    ("empty", "#!/bin/sh\nexit 0\n"),
+                    ("utf8", "#!/bin/sh\nprintf '\\377\\n'\n"),
+                    ("malformed", "#!/bin/sh\nprintf 'not-a-valid-oid\\n'\n"),
+                ] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    write_test_executable(&dir.path().join("git"), script).expect("write fake git");
+                    let target = dir.path().join(format!("{stem}.txt"));
+                    let out = Command::new(env::current_exe().expect("test binary"))
+                        .args(["--exact", SELF_TEST])
+                        .env("PATH", dir.path())
+                        .env("RTI_TEST_HASH_OBJECT_MODE", mode)
+                        .env("RTI_TEST_HASH_OBJECT_ROOT", dir.path())
+                        .env("RTI_TEST_HASH_OBJECT_FILE", &target)
+                        .output()
+                        .expect("run hash_object subprocess probe");
+                    prop_assert!(
+                        out.status.success(),
+                        "hash_object {mode} probe failed: {}",
                         String::from_utf8_lossy(&out.stderr)
                     );
                     prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
