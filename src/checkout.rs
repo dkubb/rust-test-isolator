@@ -1239,6 +1239,31 @@ mod tests {
             assert_eq!(output.stdout, b"true\n");
         }
     }
+
+    mod hash_file {
+        #![expect(clippy::expect_used, reason = "hash_file fixture must hash cleanly")]
+        use super::super::hash_file;
+        use crate::checkout::test_support::Fixture;
+
+        #[test]
+        fn computes_exact_known_git_blob_digests() {
+            let fixture = Fixture::create();
+            fixture.write("empty.txt", b"");
+            fixture.write("hello.txt", b"hello\n");
+            let empty_oid = hash_file(&fixture.paths.root, &fixture.paths.root.join("empty.txt"))
+                .expect("hash empty");
+            assert_eq!(
+                empty_oid.as_inner(),
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+            );
+            let hello_oid = hash_file(&fixture.paths.root, &fixture.paths.root.join("hello.txt"))
+                .expect("hash hello");
+            assert_eq!(
+                hello_oid.as_inner(),
+                "ce013625030ba8dba906f756967f9e9ca394464a"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1647,6 +1672,43 @@ mod proptests {
                     fs::canonicalize(reported.trim()).expect("canonical reported"),
                     repo.canonicalize().expect("canonical repo")
                 );
+            }
+        }
+    }
+
+    mod hash_file {
+        #![expect(
+            clippy::expect_used,
+            reason = "hash_file and independent git hash-object must succeed"
+        )]
+        use super::super::hash_file;
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::plain_git;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn matches_independent_git_hash_object_and_distinguishes_edits(
+                body in "[a-z0-9]{0,20}",
+            ) {
+                let fixture = Fixture::create();
+                let path = fixture.paths.root.join("sample.txt");
+                fixture.write("sample.txt", body.as_bytes());
+                let actual = hash_file(&fixture.paths.root, &path).expect("hash_file");
+                let expected_out = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["hash-object", "--"])
+                    .arg(&path)
+                    .output()
+                    .expect("plain git hash-object");
+                prop_assert!(expected_out.status.success());
+                let expected = String::from_utf8(expected_out.stdout).expect("utf8");
+                prop_assert_eq!(actual.as_inner(), expected.trim());
+
+                fixture.write("sample.txt", format!("{body}!").as_bytes());
+                let altered = hash_file(&fixture.paths.root, &path).expect("hash altered");
+                prop_assert_ne!(altered, actual);
             }
         }
     }
