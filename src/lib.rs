@@ -781,6 +781,33 @@ mod tests {
             );
         }
     }
+
+    mod check_evidence {
+        mod closed {
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+
+            #[test]
+            fn closes_only_on_non_suite_proofs_or_double_kill() {
+                assert!(CheckEvidence::Proof.closed());
+                assert!(CheckEvidence::Structure.closed());
+                assert!(CheckEvidence::EquivalentByLint.closed());
+                assert!(!CheckEvidence::Open.closed());
+                assert!(
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed).closed()
+                );
+                assert!(
+                    !CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived).closed()
+                );
+                assert!(
+                    !CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed).closed()
+                );
+                assert!(
+                    !CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived)
+                        .closed()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -797,6 +824,51 @@ mod proptests {
             #[test]
             fn matches_colon_space_join_of_messages(parts in prop_vec("[a-z0-9 ]{0,12}", 1..6)) {
                 assert_eq!(format_error_chain(&build_chain(&parts)), parts.join(": "));
+            }
+        }
+    }
+
+    mod check_evidence {
+        mod closed {
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const ONE: usize = 1;
+            const FOUR: usize = 4;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(16))]
+                #[test]
+                fn agrees_with_closed_decision_table(repeats in ONE..=FOUR) {
+                    let cases = [
+                        (CheckEvidence::Proof, true),
+                        (CheckEvidence::Structure, true),
+                        (CheckEvidence::EquivalentByLint, true),
+                        (CheckEvidence::Open, false),
+                        (
+                            CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                            true,
+                        ),
+                        (
+                            CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                            false,
+                        ),
+                        (
+                            CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
+                            false,
+                        ),
+                        (
+                            CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived),
+                            false,
+                        ),
+                    ];
+                    for _ in 0..repeats {
+                        for (evidence, expected) in cases {
+                            prop_assert_eq!(evidence.closed(), expected);
+                        }
+                    }
+                }
             }
         }
     }
