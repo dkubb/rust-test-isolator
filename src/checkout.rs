@@ -1175,6 +1175,70 @@ mod tests {
             super::super::test_support::check_artifact("tracked input", b"");
         }
     }
+
+    mod git_command {
+        #![expect(
+            clippy::expect_used,
+            reason = "independent git init and git_command execution must succeed"
+        )]
+        use super::super::git_command;
+        use crate::test_support::plain_git;
+        use std::ffi::OsStr;
+
+        #[test]
+        fn strips_local_git_env_sets_flags_and_targets_supplied_root() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let init = plain_git()
+                .args(["init", "-q"])
+                .arg(dir.path())
+                .status()
+                .expect("plain git init");
+            assert!(init.success());
+
+            let mut cmd = git_command(dir.path());
+            let args: Vec<&OsStr> = cmd.get_args().collect();
+            assert_eq!(
+                args,
+                vec![
+                    OsStr::new("--no-replace-objects"),
+                    OsStr::new("-C"),
+                    dir.path().as_os_str(),
+                ]
+            );
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+            for cleared in [
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_CEILING_DIRECTORIES",
+                "GIT_CONFIG",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_IMPLICIT_WORK_TREE",
+                "GIT_GRAFT_FILE",
+                "GIT_INDEX_FILE",
+                "GIT_NO_REPLACE_OBJECTS",
+                "GIT_REPLACE_REF_BASE",
+                "GIT_PREFIX",
+                "GIT_SHALLOW_FILE",
+                "GIT_COMMON_DIR",
+            ] {
+                assert!(
+                    envs.contains(&(OsStr::new(cleared), None)),
+                    "expected {cleared} to be removed"
+                );
+            }
+            assert!(envs.contains(&(OsStr::new("GIT_OPTIONAL_LOCKS"), Some(OsStr::new("0")))));
+
+            let output = cmd
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .output()
+                .expect("run git_command");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"true\n");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1523,6 +1587,66 @@ mod proptests {
             #[test]
             fn accepts_only_the_captured_files_and_bytes(name in "source_[a-z ]{0,12}", bytes in vec(ANY,0..32)) {
                 super::super::test_support::check_artifact(&name,&bytes);
+            }
+        }
+    }
+
+    mod git_command {
+        #![expect(
+            clippy::expect_used,
+            reason = "independent git init and git_command execution must succeed"
+        )]
+        use super::super::git_command;
+        use crate::checkout::test_support::cases;
+        use crate::test_support::plain_git;
+        use proptest::prelude::*;
+        use std::ffi::OsStr;
+        use std::fs;
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn configures_flags_env_and_work_tree_for_generated_repo_dir(
+                repo_name in "repo_[a-z]{1,8}",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let repo = dir.path().join(&repo_name);
+                fs::create_dir_all(&repo).expect("mkdir repo");
+                let init = plain_git()
+                    .args(["init", "-q"])
+                    .arg(&repo)
+                    .status()
+                    .expect("plain git init");
+                prop_assert!(init.success());
+
+                let mut cmd = git_command(&repo);
+                let args: Vec<&OsStr> = cmd.get_args().collect();
+                prop_assert_eq!(
+                    args,
+                    vec![
+                        OsStr::new("--no-replace-objects"),
+                        OsStr::new("-C"),
+                        repo.as_os_str(),
+                    ]
+                );
+                let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+                prop_assert!(envs.contains(&(OsStr::new("GIT_DIR"), None)));
+                prop_assert!(envs.contains(&(OsStr::new("GIT_WORK_TREE"), None)));
+                prop_assert!(envs.contains(&(
+                    OsStr::new("GIT_OPTIONAL_LOCKS"),
+                    Some(OsStr::new("0")),
+                )));
+
+                let output = cmd
+                    .args(["rev-parse", "--show-toplevel"])
+                    .output()
+                    .expect("run git_command");
+                prop_assert!(output.status.success());
+                let reported = String::from_utf8(output.stdout).expect("utf8");
+                prop_assert_eq!(
+                    fs::canonicalize(reported.trim()).expect("canonical reported"),
+                    repo.canonicalize().expect("canonical repo")
+                );
             }
         }
     }
