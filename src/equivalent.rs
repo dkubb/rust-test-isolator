@@ -260,38 +260,7 @@ struct RawRule {
     dylint_library: Option<String>,
 }
 
-/// Common substitution identity fields shared by historical raw rules and validated active rules.
-struct ClaimRef<'rule> {
-    /// Reviewed source path.
-    file: &'rule SourcePath,
-    /// Mutant identifier.
-    id: &'rule MutantId,
-    /// Reviewed justification prose.
-    justification: &'rule str,
-    /// Original source fragment.
-    original: &'rule str,
-    /// Replacement source fragment.
-    replacement: &'rule str,
-    /// Original file Git blob OID.
-    source_blob: &'rule GitBlobId,
-    /// Original byte offset.
-    start: usize,
-}
-
 impl RawRule {
-    /// Borrow the substitution identity fields shared with validated active rules.
-    const fn claim(&self) -> ClaimRef<'_> {
-        ClaimRef {
-            file: &self.file,
-            id: &self.id,
-            justification: self.justification.as_str(),
-            original: self.original.as_str(),
-            replacement: self.replacement.as_str(),
-            source_blob: &self.source_blob,
-            start: self.start,
-        }
-    }
-
     /// Whether this historical raw rule matches every field of a validated active `Rule`.
     fn matches_rule(&self, rule: &Rule) -> bool {
         self.id == rule.id
@@ -387,21 +356,6 @@ struct Rule {
     justification: String,
     /// Validated Clippy or Dylint lint specification.
     lint: PolicyLint,
-}
-
-impl Rule {
-    /// Borrow the substitution identity fields shared with historical raw rules.
-    const fn claim(&self) -> ClaimRef<'_> {
-        ClaimRef {
-            file: &self.file,
-            id: &self.id,
-            justification: self.justification.as_str(),
-            original: self.original.as_str(),
-            replacement: self.replacement.as_str(),
-            source_blob: &self.source_blob,
-            start: self.start,
-        }
-    }
 }
 
 impl TryFrom<RawRule> for Rule {
@@ -952,7 +906,9 @@ pub fn changed_at(
     })
 }
 
-/// Parse historical `before` entries without rejecting malformed lint names being fixed or removed.
+/// Parse historical `before` entries without rejecting malformed lints or blank justifications
+/// that are being fixed or removed. Historical substitutions are still checked directly against
+/// the live candidate's valid substitution during replay binding.
 fn raw_policy_entries(text: Option<&str>) -> Result<BTreeMap<MutantId, RawRule>, EquivalentError> {
     let mut rules = BTreeMap::new();
     if let Some(document) = text {
@@ -980,41 +936,73 @@ fn active_policy_entries(text: Option<&str>) -> Result<BTreeMap<MutantId, Rule>,
     Ok(rules)
 }
 
-/// Bind a policy claim to its unique live substitution and verify its source blob and justification.
-fn bind_policy_claim(
-    claim: &ClaimRef<'_>,
+/// Look up the unique live candidate matching a reviewed mutant identifier.
+fn find_reviewed_candidate<'inventory>(
+    id: &MutantId,
+    inventory: &'inventory [super::mutation::Candidate],
+) -> Result<&'inventory super::mutation::Candidate, EquivalentError> {
+    let mut matches = inventory.iter().filter(|entry| &entry.id == id);
+    let entry = matches
+        .next()
+        .ok_or_else(|| EquivalentError::ReviewedMutantAbsent { id: id.clone() })?;
+    if matches.next().is_some() {
+        return Err(EquivalentError::AmbiguousReviewedMutant { id: id.clone() });
+    }
+    Ok(entry)
+}
+
+/// Bind a validated active policy rule to its unique live candidate and verify its source blob.
+fn bind_active_rule(
+    rule: &Rule,
     inventory: &[super::mutation::Candidate],
     matches_source: &impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
 ) -> Result<super::mutation::Candidate, EquivalentError> {
-    let mut matches = inventory.iter().filter(|entry| &entry.id == claim.id);
-    let entry = matches
-        .next()
-        .ok_or_else(|| EquivalentError::ReviewedMutantAbsent {
-            id: claim.id.clone(),
-        })?;
-    if matches.next().is_some() {
-        return Err(EquivalentError::AmbiguousReviewedMutant {
-            id: claim.id.clone(),
-        });
-    }
+    let entry = find_reviewed_candidate(&rule.id, inventory)?;
     let substitution = &entry.substitution;
-    if !(&entry.file == claim.file
-        && *substitution.span().start() == claim.start
-        && substitution.original() == claim.original
-        && substitution.replacement() == claim.replacement)
+    if !(entry.file == rule.file
+        && *substitution.span().start() == rule.start
+        && *substitution.original() == rule.original
+        && *substitution.replacement() == rule.replacement)
     {
         return Err(EquivalentError::ReviewedSubstitutionMismatch {
-            id: claim.id.clone(),
+            id: rule.id.clone(),
         });
     }
-    if !matches_source(entry, claim.source_blob)? {
+    if !matches_source(entry, &rule.source_blob)? {
         return Err(EquivalentError::StaleSourceBlob {
-            id: claim.id.clone(),
+            id: rule.id.clone(),
         });
     }
-    if claim.justification.trim().is_empty() {
+    if rule.justification.trim().is_empty() {
         return Err(EquivalentError::MissingJustification {
-            id: claim.id.clone(),
+            id: rule.id.clone(),
+        });
+    }
+    Ok(entry.clone())
+}
+
+/// Bind a historical `before` rule to its unique live candidate without rejecting malformed lints
+/// or blank justifications that are being fixed or removed. Substitutions must still match the
+/// live candidate's validated substitution verbatim.
+fn bind_historical_rule(
+    prior: &RawRule,
+    inventory: &[super::mutation::Candidate],
+    matches_source: &impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
+) -> Result<super::mutation::Candidate, EquivalentError> {
+    let entry = find_reviewed_candidate(&prior.id, inventory)?;
+    let substitution = &entry.substitution;
+    if !(entry.file == prior.file
+        && *substitution.span().start() == prior.start
+        && *substitution.original() == prior.original
+        && *substitution.replacement() == prior.replacement)
+    {
+        return Err(EquivalentError::ReviewedSubstitutionMismatch {
+            id: prior.id.clone(),
+        });
+    }
+    if !matches_source(entry, &prior.source_blob)? {
+        return Err(EquivalentError::StaleSourceBlob {
+            id: prior.id.clone(),
         });
     }
     Ok(entry.clone())
@@ -1039,16 +1027,16 @@ fn replay(
                 continue;
             }
             // A changed rationale/tool must still address the exact substitution reviewed previously.
-            bind_policy_claim(&prior.claim(), inventory, &matches_source)?;
+            bind_historical_rule(&prior, inventory, &matches_source)?;
         }
         cases.push(PolicyCase {
-            candidate: bind_policy_claim(&rule.claim(), inventory, &matches_source)?,
+            candidate: bind_active_rule(&rule, inventory, &matches_source)?,
             expects_lint: true,
         });
     }
-    for rule in old.into_values() {
+    for prior in old.into_values() {
         cases.push(PolicyCase {
-            candidate: bind_policy_claim(&rule.claim(), inventory, &matches_source)?,
+            candidate: bind_historical_rule(&prior, inventory, &matches_source)?,
             expects_lint: false,
         });
     }

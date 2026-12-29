@@ -424,7 +424,54 @@ mod changed {
             changed(trial.root(), None, Some(&duplicate), Some(&duplicate), live).is_err(),
             "duplicate policy ID must fail",
         )?;
+        // Malformed pre-existing `before` rules (blank justification or bad lint) can be fixed or removed.
+        for malformed_before in [
+            document.replace("approved fixture substitution", "   "),
+            document.replace("clippy::bool_comparison", "not_clippy"),
+        ] {
+            let fixed = changed(
+                trial.root(),
+                Some(&malformed_before),
+                Some(&document),
+                Some(&document),
+                live,
+            )?;
+            ensure(
+                matches!(fixed.as_slice(), [case] if case.expects_lint),
+                "fixing malformed before rule must produce a lint replay case",
+            )?;
+            let removed = changed(trial.root(), Some(&malformed_before), None, None, live)?;
+            ensure(
+                matches!(removed.as_slice(), [case] if !case.expects_lint),
+                "removing malformed before rule must produce a non-lint replay case",
+            )?;
+        }
         Ok(())
+    }
+
+    #[test]
+    fn rejects_active_replay_substitution_mismatch() -> TestResult {
+        let trial = Trial::new()?;
+        let document = fs::read_to_string(trial.root().join(".rti-equivalents.toml"))?;
+        let active_mismatch = document.replace("replacement='aXc'", "replacement='aYc'");
+        let live = from_ref(trial.candidate());
+
+        let result = changed(
+            trial.root(),
+            None,
+            Some(&active_mismatch),
+            Some(&active_mismatch),
+            live,
+        );
+
+        ensure(
+            matches!(
+                result,
+                Err(super::super::EquivalentError::ReviewedSubstitutionMismatch { id })
+                    if id.as_inner() == "M1"
+            ),
+            "active replay mismatch must fail with ReviewedSubstitutionMismatch for M1",
+        )
     }
 }
 
