@@ -1,5 +1,18 @@
 //! Validated Cargo workspace target identities and external test target sets.
 
+use verin::Predicate;
+
+/// Error returned when a Cargo package name violates Cargo's Unicode XID naming rules.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub enum BadPackageName {
+    /// Package name contained a character outside Unicode `XID_Continue`, `-`, or `_`.
+    #[error("package name contains an invalid character")]
+    InvalidChar,
+    /// Package name did not start with a Unicode `XID_Start` character or `_`.
+    #[error("package name must start with a letter or underscore")]
+    InvalidStart,
+}
+
 /// Closed set of external Cargo `[[test]]` target names recognized by RTI.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -70,6 +83,57 @@ impl ExternalTestTargets {
             Some(ExternalTestTarget::Unit)
         } else {
             None
+        }
+    }
+}
+
+/// Validated Cargo package name following Cargo's manifest naming rules (ASCII and Unicode XID).
+///
+/// No artificial byte or character upper bound is imposed because RTI must accept any valid
+/// Cargo manifest package name emitted by `cargo metadata`.
+#[verin::domain(non_empty, predicate(ValidPackageName), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PackageName(String);
+
+/// Pure predicate enforcing Cargo's package name rules (Unicode `XID_Start`/`_` first char,
+/// Unicode `XID_Continue`/`-` continuation chars).
+#[derive(Clone, Copy, Debug)]
+pub struct ValidPackageName;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidPackageName {
+    type Error = BadPackageName;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        use syn::ext::IdentExt as _;
+        use syn::parse::Parser as _;
+
+        let Some(first) = value.chars().next() else {
+            return Err(BadPackageName::InvalidStart);
+        };
+        let mut first_buf: [u8; 4] = [0; 4];
+        let first_str = first.encode_utf8(&mut first_buf);
+        if syn::Ident::parse_any.parse_str(first_str).is_err() {
+            return Err(BadPackageName::InvalidStart);
+        }
+        if value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '#' || ch == '/')
+        {
+            return Err(BadPackageName::InvalidChar);
+        }
+        let normalized = value.replace('-', "_");
+        if syn::Ident::parse_any
+            .parse_str(&normalized)
+            .is_ok_and(|ident| ident == normalized.as_str())
+        {
+            Ok(())
+        } else {
+            Err(BadPackageName::InvalidChar)
         }
     }
 }
@@ -183,6 +247,89 @@ mod tests {
                 let mut unit_only = ExternalTestTargets::default();
                 unit_only.insert(ExternalTestTarget::Unit);
                 assert_eq!(unit_only.unit(), Some(ExternalTestTarget::Unit));
+            }
+        }
+    }
+
+    mod valid_package_name {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "valid package name fixtures must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadPackageName, PackageName, PackageNameError, ValidPackageName,
+                    };
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    #[test]
+                    fn enforces_cargo_unicode_xid_package_naming_rules() {
+                        for valid in [
+                            "rust-test-isolator",
+                            "caf\u{e9}",
+                            "_",
+                            "fn",
+                            "a-",
+                            "q\u{0301}",
+                            "\u{03b1}\u{03b2}\u{03b3}",
+                            "pkg_1-2",
+                        ] {
+                            let pkg = PackageName::try_new(valid.to_owned())
+                                .expect("valid Cargo package name");
+                            assert_eq!(pkg.as_inner(), valid);
+                            assert_eq!(to_value(&pkg).expect("serialize"), json!(valid));
+                            let decoded: PackageName =
+                                from_value(json!(valid)).expect("deserialize");
+                            assert_eq!(decoded, pkg);
+                        }
+                        assert_eq!(
+                            ValidPackageName::check(""),
+                            Err(BadPackageName::InvalidStart)
+                        );
+                        assert_eq!(
+                            PackageName::try_new(String::new()),
+                            Err(PackageNameError::Empty)
+                        );
+                        let _empty_json = from_value::<PackageName>(json!(""))
+                            .expect_err("empty JSON package name");
+                        for bad_start in ["-foo", "1abc", "1 foo", "+foo", "\u{0301}a"] {
+                            assert_eq!(
+                                PackageName::try_new(bad_start.to_owned()),
+                                Err(PackageNameError::ValidPackageName(
+                                    BadPackageName::InvalidStart
+                                )),
+                                "{bad_start:?}"
+                            );
+                            let _err = from_value::<PackageName>(json!(bad_start))
+                                .expect_err("invalid start JSON package name");
+                        }
+                        for bad_char in [
+                            "a.b",
+                            "a+b",
+                            "a b",
+                            "a\nb",
+                            "a\tb",
+                            "a\0b",
+                            "a/b",
+                            "r#foo",
+                            "foo\u{200e}",
+                            "foo\u{200f}",
+                        ] {
+                            assert_eq!(
+                                PackageName::try_new(bad_char.to_owned()),
+                                Err(PackageNameError::ValidPackageName(
+                                    BadPackageName::InvalidChar
+                                )),
+                                "{bad_char:?}"
+                            );
+                            let _err = from_value::<PackageName>(json!(bad_char))
+                                .expect_err("invalid char JSON package name");
+                        }
+                    }
+                }
             }
         }
     }
@@ -300,6 +447,76 @@ mod proptests {
                         .contains(&ExternalTestTarget::Unit)
                         .then_some(ExternalTestTarget::Unit);
                     prop_assert_eq!(set.unit(), expected);
+                }
+            }
+        }
+    }
+
+    mod valid_package_name {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated valid package names must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadPackageName, PackageName, PackageNameError, ValidPackageName,
+                    };
+                    use proptest::prelude::*;
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                        #[test]
+                        fn round_trips_valid_names_and_rejects_empty_bad_start_and_bad_chars(
+                            raw in "[a-zA-Z_][a-zA-Z0-9_-]{0,12}",
+                            suffix in "[a-z]{1,6}",
+                        ) {
+                            let pkg = PackageName::try_new(raw.clone()).expect("valid package");
+                            prop_assert_eq!(pkg.as_inner(), &raw);
+                            prop_assert_eq!(to_value(&pkg).expect("serialize"), json!(raw));
+                            let decoded: PackageName = from_value(json!(raw)).expect("deserialize");
+                            prop_assert_eq!(decoded, pkg);
+
+                            let unicode = format!("caf\u{e9}-{suffix}");
+                            let uni_pkg = PackageName::try_new(unicode.clone()).expect("Unicode pkg");
+                            prop_assert_eq!(uni_pkg.as_inner(), &unicode);
+
+                            prop_assert_eq!(
+                                ValidPackageName::check(""),
+                                Err(BadPackageName::InvalidStart)
+                            );
+                            prop_assert!(from_value::<PackageName>(json!("")).is_err());
+                            for bad_start in [format!("-{suffix}"), format!("1 {suffix}")] {
+                                prop_assert_eq!(
+                                    PackageName::try_new(bad_start.clone()),
+                                    Err(PackageNameError::ValidPackageName(
+                                        BadPackageName::InvalidStart
+                                    ))
+                                );
+                                prop_assert!(from_value::<PackageName>(json!(bad_start)).is_err());
+                            }
+                            for bad_char in [
+                                format!("{raw} {suffix}"),
+                                format!("{raw}\0{suffix}"),
+                                format!("r#{suffix}"),
+                                format!("{raw}/{suffix}"),
+                                format!("{raw}.{suffix}"),
+                                format!("{raw}\u{200e}"),
+                                format!("{raw}\u{200f}"),
+                            ] {
+                                prop_assert_eq!(
+                                    PackageName::try_new(bad_char.clone()),
+                                    Err(PackageNameError::ValidPackageName(
+                                        BadPackageName::InvalidChar
+                                    ))
+                                );
+                                prop_assert!(from_value::<PackageName>(json!(bad_char)).is_err());
+                            }
+                        }
+                    }
                 }
             }
         }
