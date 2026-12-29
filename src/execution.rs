@@ -439,7 +439,14 @@ fn oracle_with(
             let scope =
                 json!({"package":package,"target":item.target_name,"kind":item.target_kind});
             journal.record("verification_started", id, &scope)?;
-            let checked = verify::target(&campaign, item, candidate.is_some(), verifier, output);
+            let checked = verify::target(
+                &campaign,
+                item,
+                candidate.is_some(),
+                verifier,
+                &journal,
+                output,
+            );
             let details =
                 json!({"scope":scope,"error":checked.as_ref().err().map(ToString::to_string)});
             journal.record("verification_finished", id, &details)?;

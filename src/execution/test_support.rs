@@ -659,19 +659,31 @@ pub(super) fn callback(name: &str) {
         );
     }
     let events = fs::read_to_string(folder.join("events.jsonl")).expect("observed journal");
-    let verification = events
+    let parsed_events: Vec<serde_json::Value> = events
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal event"))
+        .collect();
+    let verification: Vec<serde_json::Value> = parsed_events
+        .iter()
         .filter(|event| {
-            event["kind"]
-                .as_str()
-                .is_some_and(|kind| kind.starts_with("verification_"))
+            matches!(
+                event["kind"].as_str(),
+                Some("verification_started" | "verification_finished")
+            )
         })
-        .collect::<Vec<_>>();
+        .cloned()
+        .collect();
     let [mutant_start, mutant_end, original_start, original_end]: [serde_json::Value; 4] =
         verification
             .try_into()
-            .expect("expected two events per verifier invocation");
+            .expect("expected two lifecycle events per verifier invocation");
+    assert_eq!(
+        parsed_events
+            .iter()
+            .filter(|event| event["kind"] == "verification_attempt")
+            .count(),
+        2
+    );
     for (start, end, id) in [
         (mutant_start, mutant_end, Some("VM-proof")),
         (original_start, original_end, None),
