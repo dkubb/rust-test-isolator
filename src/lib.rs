@@ -8,6 +8,7 @@ pub mod artifacts;
 pub mod checkout;
 mod coverage;
 mod declaration;
+mod diagnostic_span;
 pub mod discovery;
 pub mod driver;
 pub mod equivalent;
@@ -457,27 +458,6 @@ verin::verus! {
         matches!(unit, UnitOutcome::Killed) && matches!(property, PropertyOutcome::Killed)
     }
 
-    /// Match a nonempty primary diagnostic to changed bytes or to the location of a deletion.
-    pub(crate) const fn diagnostic_overlaps(
-        diagnostic: DiagnosticSpan,
-        edit: EditRange,
-    ) -> (matches: bool)
-        ensures
-            matches == if edit.spec_start() == edit.spec_end() {
-                vstd::prelude::SpecOrd::spec_le(diagnostic.spec_lo(), edit.spec_start())
-                    && vstd::prelude::SpecOrd::spec_lt(edit.spec_start(), diagnostic.spec_hi())
-            } else {
-                vstd::prelude::SpecOrd::spec_lt(diagnostic.spec_lo(), edit.spec_end())
-                    && vstd::prelude::SpecOrd::spec_lt(edit.spec_start(), diagnostic.spec_hi())
-            },
-    {
-        let lo = *diagnostic.lo();
-        let hi = *diagnostic.hi();
-        let start = *edit.start();
-        let end = *edit.end();
-        start < hi && (lo < end || lo == start)
-    }
-
     /// Whether a nonempty mutation span fits entirely within a function.
     ///
     /// All offsets are measured in bytes from the start of the same source file.
@@ -715,55 +695,6 @@ mod format_error_chain_fixture {
 
 #[cfg(test)]
 mod tests {
-    mod diagnostic_overlaps {
-        #![expect(
-            clippy::expect_used,
-            reason = "fixed test spans satisfy ordering bounds"
-        )]
-        use super::super::{
-            DiagnosticSpan, DiagnosticSpanError, EditRange, EditRangeError, diagnostic_overlaps,
-        };
-
-        #[test]
-        fn rejects_invalid_spans_and_matches_overlap_and_point_deletion() {
-            assert_eq!(
-                DiagnosticSpan::try_new(5, 5),
-                Err(DiagnosticSpanError::EmptyOrInverted)
-            );
-            assert_eq!(
-                DiagnosticSpan::try_new(6, 5),
-                Err(DiagnosticSpanError::EmptyOrInverted)
-            );
-            assert_eq!(EditRange::try_new(6, 5), Err(EditRangeError::Inverted));
-
-            let diag = DiagnosticSpan::try_new(8, 10).expect("8 < 10");
-            assert!(diagnostic_overlaps(
-                diag,
-                EditRange::try_new(8, 8).expect("point deletion")
-            ));
-            assert!(diagnostic_overlaps(
-                diag,
-                EditRange::try_new(9, 9).expect("interior deletion")
-            ));
-            assert!(!diagnostic_overlaps(
-                diag,
-                EditRange::try_new(10, 10).expect("past-end deletion")
-            ));
-            assert!(!diagnostic_overlaps(
-                diag,
-                EditRange::try_new(6, 8).expect("adjacent left")
-            ));
-            assert!(!diagnostic_overlaps(
-                diag,
-                EditRange::try_new(10, 12).expect("adjacent right")
-            ));
-            assert!(diagnostic_overlaps(
-                diag,
-                EditRange::try_new(7, 9).expect("overlapping")
-            ));
-        }
-    }
-
     mod format_error_chain {
         use super::super::format_error_chain;
         use super::super::format_error_chain_fixture::build_chain;
