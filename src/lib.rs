@@ -900,6 +900,30 @@ mod tests {
             }
         }
     }
+
+    mod killed_by_both_suites {
+        use super::super::{PropertyOutcome, UnitOutcome, killed_by_both_suites};
+
+        #[test]
+        fn returns_true_only_when_both_suites_killed() {
+            assert!(killed_by_both_suites(
+                UnitOutcome::Killed,
+                PropertyOutcome::Killed
+            ));
+            assert!(!killed_by_both_suites(
+                UnitOutcome::Killed,
+                PropertyOutcome::Survived
+            ));
+            assert!(!killed_by_both_suites(
+                UnitOutcome::Survived,
+                PropertyOutcome::Killed
+            ));
+            assert!(!killed_by_both_suites(
+                UnitOutcome::Survived,
+                PropertyOutcome::Survived
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1098,6 +1122,33 @@ mod proptests {
                     let end = start.checked_add(len).expect("bounded");
                     let span = FunctionSpan::new(start, end).expect("valid function span");
                     prop_assert_eq!(span.range(), start..end);
+                }
+            }
+        }
+    }
+
+    mod killed_by_both_suites {
+        use super::super::{PropertyOutcome, UnitOutcome, killed_by_both_suites};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        const ONE: usize = 1;
+        const FOUR: usize = 4;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn equals_logical_conjunction_of_kills(repeats in ONE..=FOUR) {
+                let cases = [
+                    (UnitOutcome::Killed, PropertyOutcome::Killed, true),
+                    (UnitOutcome::Killed, PropertyOutcome::Survived, false),
+                    (UnitOutcome::Survived, PropertyOutcome::Killed, false),
+                    (UnitOutcome::Survived, PropertyOutcome::Survived, false),
+                ];
+                for _ in 0..repeats {
+                    for (unit, property, expected) in cases {
+                        prop_assert_eq!(killed_by_both_suites(unit, property), expected);
+                    }
                 }
             }
         }
