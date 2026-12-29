@@ -5,6 +5,78 @@
     reason = "module names bind test evidence to its public operation"
 )]
 
+mod rule {
+    mod try_from {
+        mod raw_rule {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated identifiers satisfy MutantId, SourcePath, and GitBlobId bounds"
+            )]
+            use crate::checkout::GitBlobId;
+            use crate::equivalent::{EquivalentError, RawRule, Rule};
+            use crate::mutation::MutantId;
+            use crate::workspace::SourcePath;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const ZERO: usize = 0;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn converts_valid_lint_segments_preserving_all_fields_and_rejects_unprefixed(
+                    id_raw in "[a-z][a-z0-9-]{0,8}",
+                    file_stem in "[a-z]{2,8}",
+                    start in ZERO..500,
+                    original in "[a-z]{1,8}",
+                    replacement in "[a-z]{1,8}",
+                    justification in "[a-z ]{1,16}",
+                    segment in "[a-z][a-z0-9_]{0,12}",
+                    lib_name in "[a-z][a-z0-9_]{0,8}",
+                ) {
+                    let file_rel = format!("src/{file_stem}.rs");
+                    let blob = "a".repeat(40);
+                    let make = |lint: String, dylint_library: Option<String>| RawRule {
+                        dylint_library,
+                        file: SourcePath::try_new(file_rel.clone()).expect("valid path"),
+                        id: MutantId::try_new(id_raw.clone()).expect("valid id"),
+                        justification: justification.clone(),
+                        lint,
+                        original: original.clone(),
+                        replacement: replacement.clone(),
+                        source_blob: GitBlobId::try_new(blob.clone()).expect("valid blob"),
+                        start,
+                    };
+
+                    let clippy_code = format!("clippy::{segment}");
+                    let clippy = Rule::try_from(make(clippy_code.clone(), None)).expect("clippy");
+                    prop_assert_eq!(clippy.id.as_inner(), &id_raw);
+                    prop_assert_eq!(clippy.file.as_inner(), &file_rel);
+                    prop_assert_eq!(clippy.source_blob.as_inner(), &blob);
+                    prop_assert_eq!(clippy.start, start);
+                    prop_assert_eq!(clippy.original.as_str(), original.as_str());
+                    prop_assert_eq!(clippy.replacement.as_str(), replacement.as_str());
+                    prop_assert_eq!(clippy.justification.as_str(), justification.as_str());
+                    prop_assert_eq!(clippy.lint.code(), clippy_code);
+                    prop_assert_eq!(clippy.lint.dylint_library(), None);
+
+                    let lib_path = format!("/opt/{lib_name}.so");
+                    let dylint =
+                        Rule::try_from(make(segment.clone(), Some(lib_path.clone()))).expect("dylint");
+                    prop_assert_eq!(dylint.lint.code(), segment.as_str());
+                    prop_assert_eq!(dylint.lint.dylint_library(), Some(lib_path.as_str()));
+
+                    let rejected = matches!(
+                        Rule::try_from(make(segment, None)),
+                        Err(EquivalentError::ExpectedClippyLint)
+                    );
+                    prop_assert!(rejected);
+                }
+            }
+        }
+    }
+}
+
 mod baseline {
     use super::super::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
