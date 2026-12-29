@@ -469,8 +469,14 @@ fn dependency_origin_matches(dependency_file: &Path, data: &str) -> bool {
 /// Collect every local workspace `compiler-artifact` (including build scripts, binaries, and dependencies).
 #[expect(
     clippy::question_mark_used,
-    clippy::single_call_fn,
     reason = "propagate incomplete Cargo artifact metadata from the shared artifacts module"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "propagate incomplete Cargo artifact metadata from the shared artifacts module"
+    )
 )]
 pub(crate) fn local_artifacts(
     root: &Path,
@@ -1438,6 +1444,226 @@ mod tests {
             ));
         }
     }
+
+    mod local_artifacts {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture manifests and artifact JSON records must initialize cleanly"
+        )]
+        use super::super::{ArtifactsError, local_artifacts};
+        use serde_json::json;
+        use std::fs;
+        use std::path::PathBuf;
+
+        #[test]
+        fn collects_local_artifacts_with_complete_fields_and_skips_unrelated_and_external() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            let outside = dir.path().join("other");
+            let deps_dir = root.join("target/debug/deps");
+            let debug_dir = root.join("target/debug");
+            fs::create_dir_all(&deps_dir).expect("deps");
+            fs::create_dir_all(&outside).expect("other");
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+            fs::write(outside.join("Cargo.toml"), "[package]\nname = \"other\"\n")
+                .expect("other manifest");
+            let canon_manifest = root.join("Cargo.toml").canonicalize().expect("canon");
+
+            let rlib = deps_dir.join("libdemo-deadbeef.rlib");
+            let rlib_dep = deps_dir.join("demo-deadbeef.d");
+            fs::write(&rlib_dep, format!("{}: src/lib.rs\n", rlib_dep.display())).expect("dep");
+
+            let missing_rlib = deps_dir.join("libabsent-cafe.rlib");
+            let missing_dep = deps_dir.join("absent-cafe.d");
+
+            let top_bin = debug_dir.join("demo");
+            let hashed_bin = deps_dir.join("demo-0123");
+            let hashed_bin_dep = deps_dir.join("demo-0123.d");
+            fs::write(&top_bin, b"binary-bytes").expect("top bin");
+            fs::write(&hashed_bin, b"binary-bytes").expect("hashed bin");
+            fs::write(
+                &hashed_bin_dep,
+                format!("{}: src/main.rs\n", hashed_bin_dep.display()),
+            )
+            .expect("hashed bin dep");
+
+            let records = vec![
+                json!({ "reason": "build-finished", "success": true }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "fresh": true,
+                    "filenames": [rlib],
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "fresh": false,
+                    "filenames": [missing_rlib],
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "fresh": false,
+                    "filenames": [top_bin],
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "manifest_path": outside.join("Cargo.toml"),
+                    "fresh": false,
+                    "filenames": [outside.join("target/debug/deps/libother-1234.rlib")],
+                }),
+            ];
+
+            let locals = local_artifacts(&root, &records).expect("local artifacts");
+            assert_eq!(locals.len(), 3);
+            let first = locals.first().expect("first local artifact");
+            assert!(first.fresh);
+            assert!(!first.depfile_missing);
+            assert_eq!(first.depfile, rlib_dep);
+            assert_eq!(first.rule_target, rlib_dep);
+            assert_eq!(first.filenames, vec![rlib]);
+            assert_eq!(first.extra_outputs, Vec::<PathBuf>::new());
+            assert_eq!(first.manifest_path, canon_manifest);
+
+            let second = locals.get(1).expect("second local artifact");
+            assert!(!second.fresh);
+            assert!(second.depfile_missing);
+            assert_eq!(second.depfile, missing_dep);
+            assert_eq!(second.rule_target, missing_dep);
+            assert_eq!(second.filenames, vec![missing_rlib]);
+            assert_eq!(second.extra_outputs, Vec::<PathBuf>::new());
+            assert_eq!(second.manifest_path, canon_manifest);
+
+            let third = locals.get(2).expect("third local artifact");
+            assert!(!third.fresh);
+            assert!(!third.depfile_missing);
+            assert_eq!(third.depfile, hashed_bin_dep);
+            assert_eq!(third.rule_target, hashed_bin_dep);
+            assert_eq!(third.filenames, vec![top_bin]);
+            assert_eq!(third.extra_outputs, vec![hashed_bin]);
+            assert_eq!(third.manifest_path, canon_manifest);
+        }
+
+        #[test]
+        fn rejects_invalid_or_incomplete_local_artifact_records() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            fs::create_dir_all(&root).expect("repo");
+            let manifest = root.join("Cargo.toml");
+            fs::write(&manifest, "[package]\nname = \"demo\"\n").expect("manifest");
+            let missing_root = dir.path().join("no_such_repo");
+            assert!(matches!(
+                local_artifacts(&missing_root, &[]).expect_err("missing root"),
+                ArtifactsError::CheckoutInvalid { path, source }
+                    if path == missing_root && !source.to_string().is_empty()
+            ));
+            assert!(matches!(
+                local_artifacts(&root, &[json!({ "reason": "compiler-artifact" })])
+                    .expect_err("missing manifest"),
+                ArtifactsError::ManifestPathMissing
+            ));
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": "Cargo.toml",
+                        "fresh": true,
+                        "filenames": [],
+                    })],
+                )
+                .expect_err("relative manifest"),
+                ArtifactsError::ManifestPathRelative { manifest: raw } if raw == "Cargo.toml"
+            ));
+            let nonexistent_manifest = root.join("missing/Cargo.toml");
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": nonexistent_manifest,
+                    })],
+                )
+                .expect_err("nonexistent manifest"),
+                ArtifactsError::ManifestResolve { manifest: seen, source }
+                    if seen == nonexistent_manifest.to_string_lossy()
+                        && !source.to_string().is_empty()
+            ));
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                    })],
+                )
+                .expect_err("missing fresh"),
+                ArtifactsError::ArtifactFreshnessMissing
+            ));
+        }
+
+        #[test]
+        fn rejects_missing_or_invalid_local_artifact_filenames() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("repo");
+            fs::create_dir_all(&root).expect("repo");
+            let manifest = root.join("Cargo.toml");
+            fs::write(&manifest, "[package]\nname = \"demo\"\n").expect("manifest");
+
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                    })],
+                )
+                .expect_err("missing filenames"),
+                ArtifactsError::ArtifactFilenamesMissing
+            ));
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": "not-an-array",
+                    })],
+                )
+                .expect_err("non-array filenames"),
+                ArtifactsError::LocalFilenamesMissing
+            ));
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": [root.join("target/debug/deps/libdemo-1.rlib"), false],
+                    })],
+                )
+                .expect_err("non-string filename entry"),
+                ArtifactsError::InvalidArtifactFilename
+            ));
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": [],
+                    })],
+                )
+                .expect_err("empty filenames"),
+                ArtifactsError::HashedOutputMissing
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1845,6 +2071,231 @@ mod proptests {
                         if seen == canon_empty && !source.to_string().is_empty()
                 );
                 prop_assert!(is_read);
+            }
+        }
+    }
+
+    mod local_artifacts {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated crate names form valid temporary artifact fixtures"
+        )]
+        use super::super::{ArtifactsError, local_artifacts};
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+        use std::fs;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(Config {
+                cases: 8,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                ..Config::default()
+            })]
+            #[test]
+            fn collects_local_artifacts_with_depfile_presence_and_companion_outputs(
+                crate_name in "pkg_[a-z]{1,6}",
+                hash in "[a-f0-9]{8}",
+                fresh in any::<bool>(),
+                rlib_dep_exists in any::<bool>(),
+                bin_dep_exists in any::<bool>(),
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                let outside = dir.path().join("outside");
+                let deps_dir = root.join("target/debug/deps");
+                let debug_dir = root.join("target/debug");
+                fs::create_dir_all(&deps_dir).expect("mkdir deps");
+                fs::create_dir_all(&outside).expect("mkdir outside");
+                fs::write(root.join("Cargo.toml"), "[package]\n").expect("manifest");
+                fs::write(outside.join("Cargo.toml"), "[package]\n").expect("outside manifest");
+                let canon_manifest = root.join("Cargo.toml").canonicalize().expect("canon");
+
+                let rlib = deps_dir.join(format!("lib{crate_name}-{hash}.rlib"));
+                let expected_dep = deps_dir.join(format!("{crate_name}-{hash}.d"));
+                if rlib_dep_exists {
+                    fs::write(&expected_dep, format!("{}: src/lib.rs\n", expected_dep.display()))
+                        .expect("write rlib depfile");
+                }
+                let bin_name = format!("cli_{crate_name}");
+                let top_bin = debug_dir.join(&bin_name);
+                let hashed_bin = deps_dir.join(format!("{bin_name}-{hash}"));
+                let hashed_dep = deps_dir.join(format!("{bin_name}-{hash}.d"));
+                fs::write(&top_bin, b"bin").expect("top bin");
+                fs::write(&hashed_bin, b"bin").expect("hashed bin");
+                if bin_dep_exists {
+                    fs::write(&hashed_dep, format!("{}: src/main.rs\n", hashed_dep.display()))
+                        .expect("write bin depfile");
+                }
+
+                let records = vec![
+                    json!({ "reason": "build-finished", "success": true }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "fresh": fresh,
+                        "filenames": [rlib],
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "fresh": false,
+                        "filenames": [top_bin],
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": outside.join("Cargo.toml"),
+                        "fresh": true,
+                        "filenames": [outside.join("target/debug/deps/libext-1.rlib")],
+                    }),
+                ];
+                let locals = local_artifacts(&root, &records).expect("locals");
+                prop_assert_eq!(locals.len(), 2);
+                let first = locals.first().expect("rlib artifact");
+                prop_assert_eq!(first.fresh, fresh);
+                prop_assert_eq!(first.depfile_missing, !rlib_dep_exists);
+                prop_assert_eq!(&first.depfile, &expected_dep);
+                prop_assert_eq!(&first.rule_target, &expected_dep);
+                prop_assert_eq!(&first.filenames, &vec![rlib]);
+                prop_assert_eq!(&first.extra_outputs, &Vec::<PathBuf>::new());
+                prop_assert_eq!(&first.manifest_path, &canon_manifest);
+
+                let second = locals.get(1).expect("bin artifact");
+                prop_assert!(!second.fresh);
+                prop_assert_eq!(second.depfile_missing, !bin_dep_exists);
+                prop_assert_eq!(&second.depfile, &hashed_dep);
+                prop_assert_eq!(&second.rule_target, &hashed_dep);
+                prop_assert_eq!(&second.filenames, &vec![top_bin]);
+                prop_assert_eq!(&second.extra_outputs, &vec![hashed_bin]);
+                prop_assert_eq!(&second.manifest_path, &canon_manifest);
+            }
+
+            #[test]
+            fn rejects_malformed_or_relative_manifest_records(
+                rel_manifest in "[a-z]{2,8}/Cargo\\.toml",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                fs::create_dir_all(&root).expect("mkdir");
+                let manifest = root.join("Cargo.toml");
+                fs::write(&manifest, "[package]\n").expect("manifest");
+                let rel_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": rel_manifest,
+                        "fresh": true,
+                        "filenames": [],
+                    })],
+                )
+                .expect_err("relative manifest rejected");
+                let is_rel = matches!(
+                    rel_err,
+                    ArtifactsError::ManifestPathRelative { manifest: seen } if seen == rel_manifest
+                );
+                prop_assert!(is_rel);
+                let missing_manifest_err =
+                    local_artifacts(&root, &[json!({ "reason": "compiler-artifact" })])
+                        .expect_err("missing manifest");
+                let is_missing_manifest =
+                    matches!(missing_manifest_err, ArtifactsError::ManifestPathMissing);
+                prop_assert!(is_missing_manifest);
+
+                let missing_fresh_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                    })],
+                )
+                .expect_err("missing fresh");
+                let is_missing_fresh =
+                    matches!(missing_fresh_err, ArtifactsError::ArtifactFreshnessMissing);
+                prop_assert!(is_missing_fresh);
+
+                let missing_filenames_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                    })],
+                )
+                .expect_err("missing filenames");
+                let is_missing_filenames = matches!(
+                    missing_filenames_err,
+                    ArtifactsError::ArtifactFilenamesMissing
+                );
+                prop_assert!(is_missing_filenames);
+
+                let bad_filenames_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": "bad",
+                    })],
+                )
+                .expect_err("non-array filenames");
+                let is_bad_filenames =
+                    matches!(bad_filenames_err, ArtifactsError::LocalFilenamesMissing);
+                prop_assert!(is_bad_filenames);
+
+                let non_str_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": [root.join("target/debug/deps/libdemo-1.rlib"), false],
+                    })],
+                )
+                .expect_err("non-string filename");
+                let is_non_str =
+                    matches!(non_str_err, ArtifactsError::InvalidArtifactFilename);
+                prop_assert!(is_non_str);
+
+                let missing_root = dir.path().join("no_such_repo");
+                let root_err = local_artifacts(&missing_root, &[]).expect_err("missing root");
+                let is_root = matches!(
+                    root_err,
+                    ArtifactsError::CheckoutInvalid { path, source }
+                        if path == missing_root && !source.to_string().is_empty()
+                );
+                prop_assert!(is_root);
+
+                let nonexistent_manifest = root.join("missing/Cargo.toml");
+                let resolve_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": nonexistent_manifest,
+                    })],
+                )
+                .expect_err("nonexistent manifest");
+                let is_resolve = matches!(
+                    resolve_err,
+                    ArtifactsError::ManifestResolve { manifest: seen, source }
+                        if seen == nonexistent_manifest.to_string_lossy()
+                            && !source.to_string().is_empty()
+                );
+                prop_assert!(is_resolve);
+
+                let empty_files_err = local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": manifest,
+                        "fresh": true,
+                        "filenames": [],
+                    })],
+                )
+                .expect_err("empty filenames");
+                let is_empty_files =
+                    matches!(empty_files_err, ArtifactsError::HashedOutputMissing);
+                prop_assert!(is_empty_files);
             }
         }
     }
