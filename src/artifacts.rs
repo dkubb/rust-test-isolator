@@ -1092,6 +1092,7 @@ mod tests {
             );
         }
     }
+
     /// Same-checkout, absent and foreign compiler dependencies.
     mod validate_cached_targets {
         #[test]
@@ -1099,6 +1100,7 @@ mod tests {
             super::super::test_support::cached_rules("library");
         }
     }
+
     /// Local paths preserve Cargo's current cache and a shared path partitions the checkouts.
     mod cargo_target {
         #[test]
@@ -1126,6 +1128,7 @@ mod proptests {
             }
         }
     }
+
     /// Generated path names give distinct owners of the shared Cargo cache.
     mod cargo_target {
         use proptest::test_runner::{Config, FileFailurePersistence};

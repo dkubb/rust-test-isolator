@@ -17,12 +17,14 @@ mod call_sites {
         }
     }
 }
+
 mod index {
     mod from_source {
         use crate::selection::test_support::cases;
         proptest::proptest! {
         #![proptest_config(cases())] #[test] fn checks_generated_names(name in "item_[a-z]{1,8}") { super::super::super::test_support::source_graph(&name); } }
     }
+
     mod parse {
         use crate::selection::test_support::cases;
         proptest::proptest! {

@@ -2133,6 +2133,7 @@ mod tests {
             }
         }
     }
+
     mod verify_with_options {
         #![expect(
             clippy::indexing_slicing,
@@ -2200,6 +2201,7 @@ mod tests {
             super::super::test_support::round3_regression_guards()
         }
     }
+
     mod verify {
         use super::super::test_support::TestResult;
         #[test]
@@ -2212,6 +2214,7 @@ mod tests {
             super::super::test_support::verify_runs_mutation_only()
         }
     }
+
     mod run {
         use super::super::test_support::{self, TestResult, ensure_ok};
         use super::super::{git_command, project_regression_paths, regression_paths};
@@ -2416,6 +2419,7 @@ mod tests {
             test_support::campaign("encode", u8::MAX, true)
         }
     }
+
     mod driver_error {
         #[test]
         #[expect(
@@ -2477,6 +2481,7 @@ mod proptests {
             }
         }
     }
+
     mod verify_with_options {
         #![expect(
             clippy::indexing_slicing,
@@ -2521,6 +2526,7 @@ mod proptests {
             }
         }
     }
+
     mod verify {
         use proptest::prelude::*;
         use proptest::test_runner::FileFailurePersistence;
@@ -2535,6 +2541,7 @@ mod proptests {
             }
         }
     }
+
     mod run {
         use super::super::{git_command, regression_paths, test_support};
         use proptest::prelude::*;

@@ -1484,6 +1484,7 @@ mod tests {
                 super::super::super::test_support::source_violation("unapproved write");
             }
         }
+
         /// Evidence for `start`.
         mod start {
             #![expect(
@@ -1549,6 +1550,7 @@ mod tests {
                     .expect("watch stays healthy after external symlink target write");
             }
         }
+
         /// Evidence for `capture_file`.
         mod capture_file {
             /// Exercise the fixed boundary values.
@@ -1557,6 +1559,7 @@ mod tests {
                 super::super::super::test_support::identity("file with spaces");
             }
         }
+
         /// Evidence for `bind_tree`.
         mod bind_tree {
             /// Exercise the fixed boundary values.
@@ -1565,6 +1568,7 @@ mod tests {
                 super::super::super::test_support::binding("file with spaces");
             }
         }
+
         /// Evidence for `confirm_write`.
         mod confirm_write {
             /// Exercise the fixed boundary values.
@@ -1573,6 +1577,7 @@ mod tests {
                 super::super::super::test_support::confirm_write_contract("file with spaces");
             }
         }
+
         /// Evidence for `boundary`.
         mod boundary {
             /// Exercise the fixed boundary values.
@@ -1601,6 +1606,7 @@ mod tests {
                 super::super::super::test_support::retry_marker(4, false);
             }
         }
+
         /// Evidence for `check`.
         mod check {
             #![expect(
@@ -1812,6 +1818,7 @@ mod proptests {
                 }
             }
         }
+
         /// Evidence for `start`.
         mod start {
             #![expect(
@@ -1865,6 +1872,7 @@ mod proptests {
                 }
             }
         }
+
         /// Evidence for `capture_file`.
         mod capture_file {
             use crate::checkout::test_support::cases;
@@ -1873,6 +1881,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::identity(&name); }
             }
         }
+
         /// Evidence for `bind_tree`.
         mod bind_tree {
             use crate::checkout::test_support::cases;
@@ -1881,6 +1890,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::binding(&name); }
             }
         }
+
         /// Evidence for `confirm_write`.
         mod confirm_write {
             use crate::checkout::test_support::cases;
@@ -1889,6 +1899,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::confirm_write_contract(&name); }
             }
         }
+
         /// Evidence for `boundary`.
         mod boundary {
             use crate::checkout::test_support::cases;
@@ -1906,6 +1917,7 @@ mod proptests {
             }
             }
         }
+
         /// Evidence for `check`.
         mod check {
             #![expect(

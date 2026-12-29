@@ -2014,6 +2014,7 @@ mod tests {
             );
         }
     }
+
     mod has_result {
         //! Libtest result matching accepts only closed `LibtestStatus` outcomes.
         use super::super::{LibtestStatus, has_result};
@@ -2033,6 +2034,7 @@ mod tests {
             assert!(!has_result(inline_panic, "a::panic", LibtestStatus::Failed));
         }
     }
+
     mod package_id {
         //! Resolve a single non-empty package identity via Cargo.
         #[test]
@@ -2040,6 +2042,7 @@ mod tests {
             super::super::test_support::package_id_contract("member");
         }
     }
+
     mod parse_optional_package_id {
         //! Validate optional Cargo artifact `package_id` JSON fields.
         use super::super::{
@@ -2082,6 +2085,7 @@ mod proptests {
             #[test] fn owner_names(owner in "[a-z][a-z0-9_]{0,8}"){super::super::test_support::scenario(&owner);}
         }
     }
+
     mod has_result {
         //! Libtest result matching holds across arbitrary valid test paths.
         use super::super::{LibtestStatus, has_result};
@@ -2100,6 +2104,7 @@ mod proptests {
             }
         }
     }
+
     mod package_id {
         //! Package identity resolution preserves arbitrary valid package names.
         proptest::proptest! {
@@ -2107,6 +2112,7 @@ mod proptests {
             #[test] fn forwards_selected_package_identity(package in "[a-z][a-z0-9_-]{0,8}"){super::super::test_support::package_id_contract(&package);}
         }
     }
+
     mod parse_optional_package_id {
         //! Optional Cargo artifact `package_id` parsing rejects non-strings and preserves valid IDs.
         use super::super::{

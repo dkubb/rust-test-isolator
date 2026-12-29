@@ -1203,12 +1203,14 @@ mod tests {
             ));
         }
     }
+
     mod named_function {
         #[test]
         fn resolves_exact_public_and_private_owners() {
             super::super::test_support::named("first");
         }
     }
+
     mod same_nominal_names {
         use super::super::same_nominal_names;
 
@@ -1225,18 +1227,21 @@ mod tests {
             );
         }
     }
+
     mod select_source {
         #[test]
         fn keeps_the_parent_child_and_working_sources_distinct() {
             super::super::test_support::historical_source("parser");
         }
     }
+
     mod resolve_edit_at {
         #[test]
         fn uses_captured_sibling_suites() {
             super::super::test_support::captured_edit("entry");
         }
     }
+
     mod resolve_edit {
         #[test]
         fn resolves_only_an_edit_entirely_inside_its_declared_function() {
@@ -1284,6 +1289,7 @@ mod tests {
             ));
         }
     }
+
     /// Scope derived from a requested before/after source comparison.
     mod changed_functions {
         #[test]
@@ -1454,6 +1460,7 @@ mod proptests {
             }
         }
     }
+
     mod named_function {
         use crate::selection::test_support::{cases, named};
         proptest::proptest! {
@@ -1462,6 +1469,7 @@ mod proptests {
             fn scopes_each_qualified_name(name in "owner_[a-z]{1,6}") { named(&name); }
         }
     }
+
     mod same_nominal_names {
         use super::super::{same_nominal_names, test_support::cases};
         use proptest::prop_assert_eq;
@@ -1478,6 +1486,7 @@ mod proptests {
             }
         }
     }
+
     mod select_source {
         use crate::selection::test_support::cases;
         proptest::proptest! {
@@ -1488,15 +1497,18 @@ mod proptests {
             }
         }
     }
+
     mod resolve_edit_at {
         use crate::selection::test_support::cases;
         proptest::proptest! { #![proptest_config(cases())] #[test] fn checks_each_captured_owner(name in "item_[a-z]{1,7}") { super::super::test_support::captured_edit(&name); } }
     }
+
     mod resolve_edit {
         use crate::selection::test_support::cases;
         proptest::proptest! {
         #![proptest_config(cases())] #[test] fn bounds_each_policy_edit_within_one_function(name in "item_[a-z]{1,6}"){ super::super::test_support::policy_edits(&name); } }
     }
+
     /// Owner, namespace and span properties across generated edits.
     mod changed_functions {
         use crate::selection::test_support::cases;

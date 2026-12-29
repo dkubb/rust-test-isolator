@@ -53,18 +53,21 @@ mod capture {
         super::super::test_support::receipt("parent_gate", "u16");
     }
 }
+
 mod expand_verus {
     #[test]
     fn forwards_the_compiler() {
         super::super::test_support::proxy("plain");
     }
 }
+
 mod qualify {
     #[test]
     fn enforces_closed_inventory_and_environment_gates() {
         super::super::test_support::qualify_contract("FreshType");
     }
 }
+
 mod nominal_error {
     #[test]
     #[expect(

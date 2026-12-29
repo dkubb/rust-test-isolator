@@ -863,6 +863,7 @@ mod tests {
             }
         }
     }
+
     /// Immutable endpoint readers.
     mod comparison {
         /// Exercise `changes` at its Git endpoints.
@@ -874,6 +875,7 @@ mod tests {
                 endpoints("owner");
             }
         }
+
         /// Exercise `before` at its Git endpoints.
         mod before {
             use crate::checkout::test_support::endpoints;
@@ -883,6 +885,7 @@ mod tests {
                 endpoints("owner");
             }
         }
+
         /// Exercise `after` at its Git endpoints.
         mod after {
             use crate::checkout::test_support::endpoints;
@@ -892,6 +895,7 @@ mod tests {
                 endpoints("owner");
             }
         }
+
         /// Exercise `working` at its Git endpoints.
         mod working {
             use crate::checkout::test_support::endpoints;
@@ -901,6 +905,7 @@ mod tests {
                 endpoints("owner");
             }
         }
+
         /// Exercise `left_endpoint` at its Git endpoints.
         mod left_endpoint {
             use crate::checkout::test_support::endpoints;
@@ -911,6 +916,7 @@ mod tests {
             }
         }
     }
+
     /// Evidence for `root`.
     mod root {
         /// Exercise the fixed boundary values.
@@ -919,6 +925,7 @@ mod tests {
             super::super::test_support::current_directory("file with spaces");
         }
     }
+
     /// Public owner of these scenarios.
     mod checkout {
         /// Exercise `comparison` at its Git endpoints.
@@ -930,12 +937,14 @@ mod tests {
                 endpoints("owner");
             }
         }
+
         mod working_file {
             #[test]
             fn retains_original_uncommitted_bytes() {
                 super::super::super::test_support::captured_file("model", b"captured\0bytes");
             }
         }
+
         mod working_blob {
             #[test]
             fn retains_captured_identity_and_bytes() {
@@ -943,6 +952,7 @@ mod tests {
                 captured_blob("model", b"captured\0bytes");
             }
         }
+
         /// Evidence for `capture`.
         mod capture {
             /// Exercise the fixed boundary values.
@@ -951,6 +961,7 @@ mod tests {
                 super::super::super::test_support::capture_paths("file with spaces");
             }
         }
+
         /// Evidence for `root`.
         mod root {
             /// Exercise the fixed boundary values.
@@ -959,6 +970,7 @@ mod tests {
                 super::super::super::test_support::anchored("file with spaces");
             }
         }
+
         /// Evidence for `tree`.
         mod tree {
             /// Exercise the fixed boundary values.
@@ -967,6 +979,7 @@ mod tests {
                 super::super::super::test_support::tree("file with spaces");
             }
         }
+
         /// Evidence for `compare`.
         mod compare {
             /// Exercise the fixed boundary values.
@@ -975,6 +988,7 @@ mod tests {
                 super::super::super::test_support::compare("file with spaces");
             }
         }
+
         /// Evidence for `check`.
         mod check {
             /// Exercise the fixed boundary values.
@@ -983,6 +997,7 @@ mod tests {
                 super::super::super::test_support::foreign("file with spaces");
             }
         }
+
         /// Evidence for `finish`.
         mod finish {
             /// Exercise the fixed boundary values.
@@ -991,6 +1006,7 @@ mod tests {
                 super::super::super::test_support::finish("file with spaces");
             }
         }
+
         /// Final attestation carries the origin of its diagnostic.
         mod finish_attested {
             #[test]
@@ -998,6 +1014,7 @@ mod tests {
                 super::super::super::test_support::attested("file with spaces");
             }
         }
+
         /// Evidence for `run`.
         mod run {
             /// Exercise the fixed boundary values.
@@ -1046,6 +1063,7 @@ mod proptests {
             }
         }
     }
+
     /// Immutable endpoint readers.
     mod comparison {
         /// Exercise `changes` at its Git endpoints.
@@ -1053,27 +1071,32 @@ mod proptests {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
+
         /// Exercise `before` at its Git endpoints.
         mod before {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
+
         /// Exercise `after` at its Git endpoints.
         mod after {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
+
         /// Exercise `working` at its Git endpoints.
         mod working {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
+
         /// Exercise `left_endpoint` at its Git endpoints.
         mod left_endpoint {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
     }
+
     /// Evidence for `root`.
     mod root {
         use crate::checkout::test_support::cases;
@@ -1082,6 +1105,7 @@ mod proptests {
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::current_directory(&name); }
         }
     }
+
     /// Public owner of these scenarios.
     mod checkout {
         /// Exercise `comparison` at its Git endpoints.
@@ -1089,6 +1113,7 @@ mod proptests {
             use crate::checkout::test_support::{cases, endpoints};
             proptest::proptest! {#![proptest_config(cases(2))] #[test] fn reads_the_pinned_source(name in "[a-k]{1,6}") {endpoints(&name);}}
         }
+
         mod working_file {
             use crate::checkout::test_support::{captured_file, cases};
             use proptest::{collection::vec, num::u8::ANY};
@@ -1100,6 +1125,7 @@ mod proptests {
                 }
             }
         }
+
         mod working_blob {
             use crate::checkout::test_support::{captured_blob, cases};
             use proptest::{collection::vec, num::u8::ANY};
@@ -1111,6 +1137,7 @@ mod proptests {
                 }
             }
         }
+
         /// Evidence for `capture`.
         mod capture {
             use crate::checkout::test_support::cases;
@@ -1119,6 +1146,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::capture_paths(&name); }
             }
         }
+
         /// Evidence for `root`.
         mod root {
             use crate::checkout::test_support::cases;
@@ -1127,6 +1155,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::anchored(&name); }
             }
         }
+
         /// Evidence for `tree`.
         mod tree {
             use crate::checkout::test_support::cases;
@@ -1135,6 +1164,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::tree(&name); }
             }
         }
+
         /// Evidence for `compare`.
         mod compare {
             use crate::checkout::test_support::cases;
@@ -1143,6 +1173,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::compare(&name); }
             }
         }
+
         /// Evidence for `check`.
         mod check {
             use crate::checkout::test_support::cases;
@@ -1151,6 +1182,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::foreign(&name); }
             }
         }
+
         /// Evidence for `finish`.
         mod finish {
             use crate::checkout::test_support::cases;
@@ -1159,6 +1191,7 @@ mod proptests {
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::finish(&name); }
             }
         }
+
         /// Preserve provenance across different source names and error text.
         mod finish_attested {
             use crate::checkout::test_support::cases;
@@ -1167,6 +1200,7 @@ mod proptests {
                 #[test] fn distinguishes_the_observation(name in "[a-k]{1,9}") { super::super::super::test_support::attested(&name); }
             }
         }
+
         /// Evidence for `run`.
         mod run {
             use crate::checkout::test_support::cases;

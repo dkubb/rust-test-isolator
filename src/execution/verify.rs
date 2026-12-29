@@ -731,6 +731,7 @@ mod tests {
             super::super::test_support::proxy(7);
         }
     }
+
     mod target {
         //! Minimum positive proof and source-attributed rejection.
         #[test]
@@ -739,6 +740,7 @@ mod tests {
         }
     }
 }
+
 #[cfg(test)]
 mod proptests {
     #![expect(
@@ -753,6 +755,7 @@ mod proptests {
             #[test] fn preserves_status(code in 0u8..126){super::super::test_support::proxy(code);}
         }
     }
+
     mod target {
         //! Any strictly positive verified count permits a clean oracle result.
         proptest::proptest! {
