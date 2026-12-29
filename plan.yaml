@@ -1,0 +1,8 @@
+tasks:
+- id: main
+  title: Baseline main branch before RTI follow-up roadmap
+  description: 'Verified pre-roadmap baseline on main with pinned Rust 1.100.1, Verus 0.2026.12.20.7c69201, and cargo-verus-mutants 443a8eeb before PR #76.'
+  status: completed
+  assignee: https://github.com/dkubb
+  git_head_revision: 57b97c343ef10f42e39a8bd225e80e937d6cfb85
+  evidence: 'Post-merge main commit 57b97c343ef10f42e39a8bd225e80e937d6cfb85: Upgrade documented Verus and cargo-verus-mutants tool pins in README.'
