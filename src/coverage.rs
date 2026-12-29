@@ -4964,7 +4964,9 @@ mod tests {
                 vec!["m::tests::r#type::leaf_a".to_owned()]
             );
         }
+    }
 
+    mod allowed_external_prefixes {
         #[test]
         #[expect(clippy::expect_used, reason = "valid test collision table")]
         fn allowed_external_prefixes_isolates_unit_and_property_collisions() {
