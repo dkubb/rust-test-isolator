@@ -5,6 +5,7 @@ extern crate alloc;
 use crate::selection::TestPrefix;
 use crate::workspace::{ExternalTestTarget, PackageName, SourcePath, TargetKind, TargetName};
 use crate::{EditSpan, SourceSubstitution, SourceSubstitutionError};
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 
 /// Mutation generator campaign supported by RTI.
@@ -90,6 +91,17 @@ pub enum CandidateError {
     },
 }
 
+/// Resolved allowed prefixes for an external `[[test]]` target.
+///
+/// The owning [`Challenge`] slot (`external_unit` or `external_property`) fixes the
+/// [`ExternalTestTarget`] so target-slot inversion is unrepresentable. An empty prefix
+/// set is valid and directs execution to fall back to the challenge's default suite prefixes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalSuiteScope {
+    /// Canonical deduplicated allowed prefixes for external `[[test]]` matching.
+    prefixes: BTreeSet<TestPrefix>,
+}
+
 /// A selected candidate and its independently attributable test scopes.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct Challenge {
@@ -118,6 +130,22 @@ pub struct Challenge {
     /// Whether the owning Cargo package enables Verus verification.
     #[serde(default)]
     pub verus_verified: bool,
+}
+
+impl ExternalSuiteScope {
+    /// Construct an external suite scope from its canonical deduplicated allowed prefixes.
+    #[must_use]
+    #[inline]
+    pub const fn new(prefixes: BTreeSet<TestPrefix>) -> Self {
+        Self { prefixes }
+    }
+
+    /// Canonical deduplicated allowed prefixes for matching tests in this external target.
+    #[must_use]
+    #[inline]
+    pub const fn prefixes(&self) -> &BTreeSet<TestPrefix> {
+        &self.prefixes
+    }
 }
 
 impl TryFrom<RawCandidate> for Candidate {
@@ -507,6 +535,57 @@ mod tests {
             }
         }
     }
+
+    mod external_suite_scope {
+        mod new {
+            #![expect(clippy::expect_used, reason = "fixture prefixes are valid literals")]
+            use super::super::super::ExternalSuiteScope;
+            use super::super::super::alloc::collections::BTreeSet;
+            use crate::selection::TestPrefix;
+
+            #[test]
+            fn constructs_empty_scope_for_default_fallback() {
+                let scope = ExternalSuiteScope::new(BTreeSet::new());
+
+                assert_eq!(scope.prefixes(), &BTreeSet::new());
+            }
+
+            #[test]
+            fn preserves_canonical_sorted_prefix_set() {
+                let first =
+                    TestPrefix::try_new(String::from("ops::is_pos::")).expect("valid prefix");
+                let second = TestPrefix::try_new(String::from("ops::tests::is_pos::"))
+                    .expect("valid prefix");
+                let prefixes = BTreeSet::from([second.clone(), first.clone()]);
+
+                let scope = ExternalSuiteScope::new(prefixes.clone());
+
+                assert_eq!(scope.prefixes(), &prefixes);
+                assert_eq!(
+                    scope.prefixes().iter().collect::<Vec<_>>(),
+                    [&first, &second]
+                );
+            }
+        }
+
+        mod prefixes {
+            #![expect(clippy::expect_used, reason = "fixture prefixes are valid literals")]
+            use super::super::super::ExternalSuiteScope;
+            use super::super::super::alloc::collections::BTreeSet;
+            use crate::selection::TestPrefix;
+
+            #[test]
+            fn exposes_deduplicated_prefixes_in_canonical_order() {
+                let alpha = TestPrefix::try_new(String::from("a::b::")).expect("valid prefix");
+                let gamma = TestPrefix::try_new(String::from("c::")).expect("valid prefix");
+                let scope = ExternalSuiteScope::new(BTreeSet::from([gamma.clone(), alpha.clone()]));
+
+                let observed: Vec<&TestPrefix> = scope.prefixes().iter().collect();
+
+                assert_eq!(observed, [&alpha, &gamma]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +830,54 @@ mod proptests {
                         };
                         prop_assert_eq!(encoded, raw_json);
                     }
+                }
+            }
+        }
+    }
+
+    mod external_suite_scope {
+        mod new {
+            use super::super::super::ExternalSuiteScope;
+            use super::super::super::alloc::collections::BTreeSet;
+            use crate::selection::TestPrefix;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn stores_exact_canonical_prefix_set(
+                    segments in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..6),
+                ) {
+                    let prefixes: BTreeSet<TestPrefix> = segments
+                        .iter()
+                        .filter_map(|seg| TestPrefix::try_new(format!("{seg}::")).ok())
+                        .collect();
+                    let scope = ExternalSuiteScope::new(prefixes.clone());
+                    prop_assert_eq!(scope.prefixes(), &prefixes);
+                }
+            }
+        }
+
+        mod prefixes {
+            use super::super::super::ExternalSuiteScope;
+            use super::super::super::alloc::collections::BTreeSet;
+            use crate::selection::TestPrefix;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn exposes_deduplicated_sorted_prefixes(
+                    segments in prop::collection::vec("seg_[a-z0-9_]{0,5}", 0..6),
+                ) {
+                    let prefixes: BTreeSet<TestPrefix> = segments
+                        .iter()
+                        .filter_map(|seg| TestPrefix::try_new(format!("{seg}::")).ok())
+                        .collect();
+                    let scope = ExternalSuiteScope::new(prefixes.clone());
+                    prop_assert_eq!(scope.prefixes(), &prefixes);
                 }
             }
         }
