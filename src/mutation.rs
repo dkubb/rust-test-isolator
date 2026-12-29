@@ -1,6 +1,6 @@
 //! Mutation identities and their source locations.
 
-use crate::workspace::{ExternalTestTarget, SourcePath, TargetKind};
+use crate::workspace::{ExternalTestTarget, PackageName, SourcePath, TargetKind};
 
 /// Mutation generator campaign supported by RTI.
 #[verin::closed_set]
@@ -39,7 +39,7 @@ pub struct Candidate {
     /// Bytes the runner expects to replace.
     pub original: String,
     /// Cargo workspace package containing the source.
-    pub package: String,
+    pub package: PackageName,
     /// Text inserted by the substitution.
     pub replacement: String,
     /// Inclusive byte offset in the original source.
@@ -148,7 +148,7 @@ mod test_support {
         clippy::expect_used,
         reason = "fixture IDs and campaigns are valid test literals"
     )]
-    use super::{Candidate, CandidateError, MutantId, MutationCampaign, SourcePath};
+    use super::{Candidate, CandidateError, MutantId, MutationCampaign, PackageName, SourcePath};
 
     #[derive(Debug, Eq, PartialEq, thiserror::Error)]
     pub(super) enum FixtureValidationError {
@@ -219,7 +219,7 @@ mod test_support {
             function: None,
             id,
             original: original.to_owned(),
-            package: "sample".into(),
+            package: PackageName::try_new("sample".to_owned()).expect("valid fixture package"),
             replacement: replacement.to_owned(),
             start,
         }

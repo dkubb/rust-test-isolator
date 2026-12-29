@@ -14,7 +14,7 @@ use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
 use super::alloc::collections::BTreeSet;
-use super::{ExternalTestTarget, ExternalTestTargets, WorkspaceError};
+use super::{ExternalTestTarget, ExternalTestTargets, PackageName, WorkspaceError};
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
 /// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
@@ -141,7 +141,7 @@ pub struct Target {
     /// Name of the library or binary target.
     pub name: String,
     /// Name accepted by Cargo's package selector.
-    pub package: String,
+    pub package: PackageName,
     /// Physical source and its child module directory.
     source: ModuleFile,
     /// File containing the production owners, for an external suite.
@@ -277,7 +277,7 @@ where
             for (source_file, owner) in modules {
                 if owner.is_none() {
                     found.insert(Target {
-                        package: field(package, "name")?.to_owned(),
+                        package: parse_package_name(package)?,
                         name: field(target, "name")?.to_owned(),
                         kind,
                         owner: None,
@@ -448,7 +448,7 @@ pub(super) fn source_targets_from(
             }
             for (source_file, owner) in modules {
                 found.insert(Target {
-                    package: field(package, "name")?.to_owned(),
+                    package: parse_package_name(package)?,
                     name: field(target, "name")?.to_owned(),
                     kind,
                     owner,
@@ -648,12 +648,12 @@ where
 )]
 pub(crate) fn external_test_targets(
     metadata: &Value,
-    package_name: &str,
+    package_name: &PackageName,
 ) -> Result<ExternalTestTargets, WorkspaceError> {
     let mut found = ExternalTestTargets::default();
     let Some(package) = workspace_member_packages(metadata)?
         .into_iter()
-        .find(|pkg| pkg.get("name").and_then(Value::as_str) == Some(package_name))
+        .find(|pkg| pkg.get("name").and_then(Value::as_str) == Some(package_name.as_inner()))
     else {
         return Ok(found);
     };
@@ -877,6 +877,15 @@ fn field<'record>(record: &'record Value, key: &str) -> Result<&'record str, Wor
         .ok_or_else(|| WorkspaceError::MissingMetadataField {
             key: key.to_owned(),
         })
+}
+
+/// Parse a Cargo package's `name` field into a validated [`PackageName`].
+fn parse_package_name(package: &Value) -> Result<PackageName, WorkspaceError> {
+    let raw = field(package, "name")?;
+    PackageName::try_new(raw.to_owned()).map_err(|source| WorkspaceError::InvalidPackageName {
+        source,
+        value: raw.to_owned(),
+    })
 }
 
 /// Search an external module while detecting recursive path declarations.

@@ -546,7 +546,7 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation, EquivalentErr
         String::from("--locked"),
         String::from("--message-format=json"),
         String::from("-p"),
-        item.candidate.package.clone(),
+        item.candidate.package.as_inner().to_owned(),
     ]);
     match item.target_kind {
         TargetKind::Lib
@@ -729,7 +729,7 @@ pub fn baseline(
             .get("package")
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str)
-            == Some(&item.candidate.package)
+            == Some(item.candidate.package.as_inner().as_str())
         {
             packages.push(
                 record["package_id"]

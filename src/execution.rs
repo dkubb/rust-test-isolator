@@ -338,7 +338,7 @@ fn auto_candidate<'campaign>(
         .iter()
         .filter(|item| {
             let candidate = &item.candidate;
-            candidate.package == package
+            candidate.package.as_inner() == package
                 && candidate.campaign == MutationCampaign::Rust
                 && path == candidate.file.as_path()
         })
@@ -417,7 +417,7 @@ fn oracle_with(
     let selected: Vec<_> = campaign
         .selected
         .iter()
-        .filter(|item| item.candidate.package == package)
+        .filter(|item| item.candidate.package.as_inner() == package)
         .collect();
     if selected.is_empty() {
         return Err(ExecutionError::UnknownPackage {

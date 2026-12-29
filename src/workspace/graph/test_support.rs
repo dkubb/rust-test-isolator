@@ -600,7 +600,7 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
     let target = root_target.first().expect("temporary workspace fixture");
     assert_eq!(
         (
-            target.package.as_str(),
+            target.package.as_inner().as_str(),
             target.name.as_str(),
             target.kind.as_str()
         ),

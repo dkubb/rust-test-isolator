@@ -69,10 +69,11 @@ pub(crate) fn output(code: i32, json: &Value) -> Output {
 
 /// Build the same Rust replacement for a generated function and byte range.
 pub(crate) fn challenge(name: &str) -> Challenge {
+    use crate::workspace::PackageName;
     Challenge {
         candidate: Candidate {
             id: MutantId::try_new(format!("VM-{name}")).expect("valid fixture mutant ID"),
-            package: "demo".into(),
+            package: PackageName::try_new("demo".to_owned()).expect("valid fixture package"),
             campaign: MutationCampaign::Rust,
             file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid fixture source path"),
             function: Some(name.into()),

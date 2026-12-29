@@ -31,7 +31,8 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    ExternalTestTargets, SourcePath, TargetKind, WorkspaceError, all_production_targets_at,
+    ExternalTestTargets, PackageName, SourcePath, TargetKind, WorkspaceError,
+    all_production_targets_at,
     graph::{
         external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
         normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
@@ -746,10 +747,10 @@ fn source<'source>(
 }
 
 /// Check whether a workspace member package enables Verus verification in Cargo metadata.
-fn package_verifies(project: &Value, package_name: &str) -> Result<bool, DriverError> {
+fn package_verifies(project: &Value, package_name: &PackageName) -> Result<bool, DriverError> {
     let package = workspace_member_packages(project)?
         .into_iter()
-        .find(|package| package["name"].as_str() == Some(package_name))
+        .find(|package| package["name"].as_str() == Some(package_name.as_inner()))
         .ok_or(DriverError::MissingVerusOwnerPackage)?;
     Ok(foundation::verifier_enabled(package)?)
 }
@@ -1204,7 +1205,7 @@ fn qualify_manifests(
             .and_then(|entry| entry["name"].as_str());
         let in_package: Vec<_> = owners
             .iter()
-            .filter(|owner| Some(owner.target.package.as_str()) == package)
+            .filter(|owner| Some(owner.target.package.as_inner().as_str()) == package)
             .filter_map(|owner| owner.function.file.strip_prefix(parent).ok())
             .collect();
         foundation::classify_manifest(
@@ -1225,7 +1226,7 @@ fn qualify_manifests(
 )]
 struct OwnerKey {
     /// Owning Cargo package name.
-    package: String,
+    package: PackageName,
     /// Owning Cargo target kind.
     target_kind: TargetKind,
     /// Owning Cargo target name.
@@ -1791,7 +1792,7 @@ fn nominal_check(
 /// Project every owner in `scope` to a `TargetItem` using pre-resolved external test targets.
 fn build_target_items<'scope>(
     scope: &'scope Scope,
-    external_by_package: &'scope BTreeMap<&'scope str, ExternalTestTargets>,
+    external_by_package: &'scope BTreeMap<&'scope PackageName, ExternalTestTargets>,
 ) -> Result<Vec<TargetItem<'scope>>, DriverError> {
     scope
         .owners
@@ -1803,14 +1804,14 @@ fn build_target_items<'scope>(
                 }
             })?;
             let external = (owner.target.kind != TargetKind::Bin)
-                .then(|| external_by_package.get(owner.target.package.as_str()))
+                .then(|| external_by_package.get(&owner.target.package))
                 .flatten();
             Ok(TargetItem {
                 external_prefixes: owner.function.external_prefixes.as_slice(),
                 external_targets: external.copied().unwrap_or_default(),
                 file: owner.function.file.as_path(),
                 identity: owner.function.identity.as_str(),
-                package: owner.target.package.as_str(),
+                package: &owner.target.package,
                 property_prefixes: owner.function.property_prefixes.as_slice(),
                 public: owner.function.public,
                 source: source.as_str(),
@@ -1827,11 +1828,12 @@ fn build_target_items<'scope>(
 fn package_external_tests<'scope>(
     project: &Value,
     scope: &'scope Scope,
-) -> Result<BTreeMap<&'scope str, ExternalTestTargets>, DriverError> {
-    let mut external_by_package: BTreeMap<&'scope str, ExternalTestTargets> = BTreeMap::new();
+) -> Result<BTreeMap<&'scope PackageName, ExternalTestTargets>, DriverError> {
+    let mut external_by_package: BTreeMap<&'scope PackageName, ExternalTestTargets> =
+        BTreeMap::new();
     for owner in &scope.owners {
         if owner.target.kind != TargetKind::Bin {
-            let pkg = owner.target.package.as_str();
+            let pkg = &owner.target.package;
             if let Entry::Vacant(entry) = external_by_package.entry(pkg) {
                 let targets = external_test_targets(project, pkg)?;
                 let _inserted = entry.insert(targets);
@@ -1845,7 +1847,7 @@ fn package_external_tests<'scope>(
 fn target_collisions_for_keys(
     checkout: &Checkout,
     project: &Value,
-    target_keys: &BTreeSet<(String, TargetKind, String)>,
+    target_keys: &BTreeSet<(PackageName, TargetKind, String)>,
     selected_files: &BTreeSet<PathBuf>,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
     if target_keys.is_empty() {
@@ -1881,7 +1883,7 @@ fn external_shorthand_collisions(
     project: &Value,
     scope: &Scope,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
-    let target_keys: BTreeSet<(String, TargetKind, String)> = scope
+    let target_keys: BTreeSet<(PackageName, TargetKind, String)> = scope
         .owners
         .iter()
         .map(|owner| {

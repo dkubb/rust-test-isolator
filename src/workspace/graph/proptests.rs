@@ -12,6 +12,7 @@ mod all_production_targets_at {
     )]
     use super::super::all_production_targets_at;
     use super::super::test_support::cases;
+    use crate::workspace::{BadPackageName, PackageNameError, WorkspaceError};
     use proptest::{prop_assert, prop_assert_eq};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -87,6 +88,24 @@ mod all_production_targets_at {
                 "packages": [{"id": "pkg", "name": "pkg", "targets": []}]
             });
             prop_assert!(all_production_targets_at(root, &malformed_member, &read).is_err());
+
+            let bad_pkg_name = format!("-{child}");
+            let bad_pkg = json!({
+                "workspace_members": ["bad"],
+                "packages": [{
+                    "id": "bad",
+                    "name": bad_pkg_name,
+                    "targets": [{"name": "ok", "kind": ["lib"], "src_path": root.join("src/lib.rs")}]
+                }]
+            });
+            let bad_pkg_rejected = matches!(
+                all_production_targets_at(root, &bad_pkg, &read),
+                Err(WorkspaceError::InvalidPackageName {
+                    value,
+                    source: PackageNameError::ValidPackageName(BadPackageName::InvalidStart),
+                }) if value == bad_pkg_name
+            );
+            prop_assert!(bad_pkg_rejected);
         }
     }
 }
@@ -303,7 +322,12 @@ mod target {
 
     mod ord {
         mod cmp {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture package names must construct cleanly"
+            )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use crate::workspace::PackageName;
             use proptest::prelude::*;
             use std::path::PathBuf;
 
@@ -327,7 +351,7 @@ mod target {
                     let make = |kind, module_seg: String, name, package, dir: String, own: Option<String>| Target {
                         kind,
                         name,
-                        package,
+                        package: PackageName::try_new(package).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from(format!("/{dir}")),
                             file: PathBuf::from(format!("/{dir}/f.rs")),
@@ -366,7 +390,12 @@ mod target {
 
     mod partial_ord {
         mod partial_cmp {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture package names must construct cleanly"
+            )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use crate::workspace::PackageName;
             use proptest::prelude::*;
             use std::path::PathBuf;
 
@@ -382,7 +411,7 @@ mod target {
                     let left = Target {
                         kind: TargetKind::Lib,
                         name: name_a,
-                        package: String::from("p"),
+                        package: PackageName::try_new(String::from("p")).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from("/p"),
                             file: PathBuf::from("/p/a.rs"),
@@ -393,7 +422,7 @@ mod target {
                     let right = Target {
                         kind: TargetKind::Lib,
                         name: name_b,
-                        package: String::from("p"),
+                        package: PackageName::try_new(String::from("p")).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from("/p"),
                             file: PathBuf::from("/p/b.rs"),
@@ -437,7 +466,7 @@ mod external_test_targets {
     )]
     use super::super::external_test_targets;
     use super::super::test_support::cases;
-    use crate::workspace::ExternalTestTarget;
+    use crate::workspace::{ExternalTestTarget, PackageName};
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -462,7 +491,8 @@ mod external_test_targets {
                 "workspace_members": [pkg],
                 "packages": [{"id": pkg, "name": pkg, "targets": targets}]
             });
-            let found = external_test_targets(&metadata, &pkg).expect("external targets");
+            let pkg_name = PackageName::try_new(pkg).expect("valid package name");
+            let found = external_test_targets(&metadata, &pkg_name).expect("external targets");
             prop_assert_eq!(found.unit(), has_unit.then_some(ExternalTestTarget::Unit));
             prop_assert_eq!(found.property(), has_property.then_some(ExternalTestTarget::Property));
             prop_assert_eq!(found.has_any(), has_unit || has_property);
