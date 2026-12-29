@@ -31,8 +31,8 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    ExternalTestTargets, PackageName, SourcePath, TargetKind, TargetName, WorkspaceError,
-    all_production_targets_at,
+    ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, TargetName,
+    WorkspaceError, all_production_targets_at,
     graph::{
         external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
         normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
@@ -1408,11 +1408,7 @@ fn challenges(
         };
         let expected = (&owner.target.package, function.file.as_path(), campaign);
         let mut found = false;
-        let collisions = shorthand_table.get(&(
-            owner.target.package.clone(),
-            owner.target.kind,
-            owner.target.name.clone(),
-        ));
+        let collisions = shorthand_table.get(&owner.target.key());
         for (candidate, _) in edits.iter().copied().filter(|&(candidate, edit)| {
             (
                 &candidate.package,
@@ -1547,11 +1543,7 @@ fn include_policy(
                 if !functions.contains(&description) {
                     functions.push(description);
                 }
-                let target_key = (
-                    owner.target.package.clone(),
-                    owner.target.kind,
-                    owner.target.name.clone(),
-                );
+                let target_key = owner.target.key();
                 if !shorthand_table.contains_key(&target_key) {
                     let selected_files = BTreeSet::from([owner.function.file.clone()]);
                     let target_keys = BTreeSet::from([target_key.clone()]);
@@ -1847,7 +1839,7 @@ fn package_external_tests<'scope>(
 fn target_collisions_for_keys(
     checkout: &Checkout,
     project: &Value,
-    target_keys: &BTreeSet<(PackageName, TargetKind, TargetName)>,
+    target_keys: &BTreeSet<TargetKey>,
     selected_files: &BTreeSet<PathBuf>,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
     if target_keys.is_empty() {
@@ -1861,9 +1853,7 @@ fn target_collisions_for_keys(
     })?;
     let relevant: Vec<_> = targets
         .into_iter()
-        .filter(|target| {
-            target_keys.contains(&(target.package.clone(), target.kind, target.name.clone()))
-        })
+        .filter(|target| target_keys.contains(&target.key()))
         .collect();
     Ok(selection::external_shorthand_table(
         root,
@@ -1883,16 +1873,10 @@ fn external_shorthand_collisions(
     project: &Value,
     scope: &Scope,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
-    let target_keys: BTreeSet<(PackageName, TargetKind, TargetName)> = scope
+    let target_keys: BTreeSet<TargetKey> = scope
         .owners
         .iter()
-        .map(|owner| {
-            (
-                owner.target.package.clone(),
-                owner.target.kind,
-                owner.target.name.clone(),
-            )
-        })
+        .map(|owner| owner.target.key())
         .collect();
     let selected_files: BTreeSet<PathBuf> = scope
         .owners
