@@ -233,7 +233,7 @@ pub(super) fn owner_provenance(name: &str) {
     assert_eq!(prod_target.source().directory(), root.join("test_support"));
     assert_eq!(prod_target.source().module(), ["test_support"]);
     assert_eq!(prod_target.module_dir(), root.join("test_support"));
-    assert_eq!(prod_target.module, ["test_support"]);
+    assert_eq!(prod_target.module(), ["test_support"]);
 
     fs::write(
         &lib,
@@ -311,7 +311,7 @@ pub(super) fn directory(name: &str) {
     )
     .expect("layout");
     let raw_owner = source_targets(&root, &raw, &meta).expect("raw module spelling");
-    assert_eq!(raw_owner.first().expect("raw owner").module, ["type"]);
+    assert_eq!(raw_owner.first().expect("raw owner").module(), ["type"]);
     let raw_mod_target = source_targets(&root, &raw_mod, &meta).expect("flat mod.rs target");
     assert_eq!(
         raw_mod_target
@@ -322,7 +322,7 @@ pub(super) fn directory(name: &str) {
     );
     let raw_leaf_target = source_targets(&root, &raw_mod_leaf, &meta).expect("raw mod child");
     assert_eq!(
-        raw_leaf_target.first().expect("raw leaf").module,
+        raw_leaf_target.first().expect("raw leaf").module(),
         ["mod", name]
     );
     assert!(source_targets(&root, &rejected_sibling, &meta).is_err());
@@ -348,7 +348,7 @@ pub(super) fn module_routing_controls(name: &str) {
     fs::write(root.join(format!("src/{name}.rs")), "").expect("cfg target");
     let cfg_targets = source_targets(&root, Path::new(&format!("src/{name}.rs")), &meta)
         .expect("identical cfg visibility owners");
-    assert_eq!(cfg_targets.first().expect("cfg target").module, [name]);
+    assert_eq!(cfg_targets.first().expect("cfg target").module(), [name]);
 
     // Mutually exclusive cfg declarations with different child directories remain ambiguous.
     fs::write(
@@ -372,7 +372,7 @@ pub(super) fn module_routing_controls(name: &str) {
     let plain_targets = source_targets(&root, Path::new(&format!("src/plain/{name}.rs")), &meta)
         .expect("plain inline target");
     assert_eq!(
-        plain_targets.first().expect("plain inline").module,
+        plain_targets.first().expect("plain inline").module(),
         ["plain", name]
     );
 
@@ -400,7 +400,7 @@ pub(super) fn module_routing_controls(name: &str) {
     let inline_targets = source_targets(&root, Path::new(&format!("src/custom/{name}.rs")), &meta)
         .expect("inline path target");
     assert_eq!(
-        inline_targets.first().expect("inline target").module,
+        inline_targets.first().expect("inline target").module(),
         ["outer", "inner", name]
     );
 
@@ -418,7 +418,7 @@ fn attribute_and_cycle_controls(root: &Path, lib: &Path, meta: &serde_json::Valu
     let raw_path_targets = source_targets(root, Path::new(&format!("src/custom/{name}.rs")), meta)
         .expect("raw path target");
     assert_eq!(
-        raw_path_targets.first().expect("raw path target").module,
+        raw_path_targets.first().expect("raw path target").module(),
         ["raw_leaf"]
     );
     fs::write(
@@ -430,7 +430,7 @@ fn attribute_and_cycle_controls(root: &Path, lib: &Path, meta: &serde_json::Valu
     .expect("boolean cfg_attr");
     let bool_targets = source_targets(root, Path::new(&format!("src/{name}.rs")), meta)
         .expect("boolean cfg_attr target");
-    assert_eq!(bool_targets.first().expect("bool target").module, [name]);
+    assert_eq!(bool_targets.first().expect("bool target").module(), [name]);
 
     for bad_cfg in [
         format!(r#"#[r#cfg_attr(true, r#path="custom/{name}.rs")] mod {name};"#),
@@ -488,17 +488,17 @@ pub(super) fn captured_target(name: &str) {
         })
     };
     let targets = source_targets_at(root, Path::new(&file), &meta, &read).expect("captured source");
-    assert_eq!(targets.first().expect("target").module, [name]);
+    assert_eq!(targets.first().expect("target").module(), [name]);
     let abs_targets =
         source_targets_at(root, &root.join(&file), &meta, &read).expect("absolute captured");
-    assert_eq!(abs_targets.first().expect("abs target").module, [name]);
+    assert_eq!(abs_targets.first().expect("abs target").module(), [name]);
     assert!(source_targets_at(root, Path::new("src/live.rs"), &meta, &read).is_err());
     let virtual_root = root.join("captured");
     let snapshot = metadata(&virtual_root.join("src/lib.rs"));
     let virtual_targets = source_targets_at(&virtual_root, Path::new(&file), &snapshot, &read)
         .expect("an absolute snapshot root needs no live checkout");
     assert_eq!(
-        virtual_targets.first().expect("captured target").module,
+        virtual_targets.first().expect("captured target").module(),
         [name]
     );
     let invalid_root = lib.join(name);
@@ -606,11 +606,11 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
         ),
         ("pkg", "pkg", "lib")
     );
-    assert_eq!(target.module, Vec::<String>::new());
+    assert_eq!(target.module(), Vec::<String>::new().as_slice());
     let child = resolve("src/child.rs").expect("path alias");
     assert_eq!(child.len(), 1);
     assert_eq!(
-        child.first().expect("temporary workspace fixture").module,
+        child.first().expect("temporary workspace fixture").module(),
         [owner]
     );
     assert_eq!(
@@ -618,7 +618,7 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
             .expect("temporary workspace fixture")
             .first()
             .expect("temporary workspace fixture")
-            .module,
+            .module(),
         ["sub", "deep"]
     );
     shared_source(root, &foreign_source, &metadata);

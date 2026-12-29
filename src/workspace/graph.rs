@@ -7,6 +7,7 @@ pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
 
+use core::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -125,10 +126,10 @@ pub enum TargetKind {
 }
 
 /// A Cargo target that includes the source file, with its crate-relative module path.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::arbitrary_source_item_ordering,
-    reason = "preserve derived ordering of existing Target fields"
+    reason = "keep Target public identity fields grouped ahead of private provenance"
 )]
 #[expect(
     clippy::partial_pub_fields,
@@ -137,8 +138,6 @@ pub enum TargetKind {
 pub struct Target {
     /// Cargo target kind.
     pub kind: TargetKind,
-    /// Lexical module path from this target's root.
-    pub module: Vec<String>,
     /// Name of the library or binary target.
     pub name: String,
     /// Name accepted by Cargo's package selector.
@@ -150,6 +149,13 @@ pub struct Target {
 }
 
 impl Target {
+    /// Lexical module path from this target's root.
+    #[must_use]
+    #[inline]
+    pub fn module(&self) -> &[String] {
+        self.source.module()
+    }
+
     /// Absolute directory in which this source declares ordinary child modules.
     #[must_use]
     #[inline]
@@ -167,6 +173,43 @@ impl Target {
     #[must_use]
     pub(crate) const fn source(&self) -> &ModuleFile {
         &self.source
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "Ord default max/min/clamp helpers delegate to cmp"
+)]
+impl Ord for Target {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        (
+            self.kind,
+            self.module(),
+            &self.name,
+            &self.package,
+            &self.source,
+            &self.owner,
+        )
+            .cmp(&(
+                other.kind,
+                other.module(),
+                &other.name,
+                &other.package,
+                &other.source,
+                &other.owner,
+            ))
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "PartialOrd default lt/le/gt/ge helpers delegate to partial_cmp"
+)]
+impl PartialOrd for Target {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -237,7 +280,6 @@ where
                         package: field(package, "name")?.to_owned(),
                         name: field(target, "name")?.to_owned(),
                         kind,
-                        module: source_file.module.clone(),
                         owner: None,
                         source: source_file,
                     });
@@ -409,7 +451,6 @@ pub(super) fn source_targets_from(
                     package: field(package, "name")?.to_owned(),
                     name: field(target, "name")?.to_owned(),
                     kind,
-                    module: source_file.module.clone(),
                     owner,
                     source: source_file,
                 });

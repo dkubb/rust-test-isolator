@@ -257,6 +257,17 @@ mod source_targets_from {
 }
 
 mod target {
+    mod module {
+        use super::super::super::test_support::cases;
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn delegates_to_source_module_path(name in "leaf_[a-z]{1,6}") {
+                super::super::super::test_support::owner_provenance(&name);
+            }
+        }
+    }
+
     mod module_dir {
         use super::super::super::test_support::cases;
         proptest::proptest! {
@@ -286,6 +297,112 @@ mod target {
             #[test]
             fn exposes_generated_target_provenance(name in "leaf_[a-z]{1,6}") {
                 super::super::super::test_support::owner_provenance(&name);
+            }
+        }
+    }
+
+    mod ord {
+        mod cmp {
+            use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+
+            proptest! {
+                #![proptest_config(super::super::super::super::test_support::cases())]
+                #[test]
+                fn matches_six_component_tuple_order_for_all_generated_targets(
+                    kind_a in any::<TargetKind>(),
+                    kind_b in any::<TargetKind>(),
+                    mod_a in "[a-c]",
+                    mod_b in "[a-c]",
+                    name_a in "[a-c]",
+                    name_b in "[a-c]",
+                    pkg_a in "[a-c]",
+                    pkg_b in "[a-c]",
+                    dir_a in "[a-c]",
+                    dir_b in "[a-c]",
+                    owner_a in prop::option::of("[a-c]"),
+                    owner_b in prop::option::of("[a-c]"),
+                ) {
+                    let make = |kind, module_seg: String, name, package, dir: String, own: Option<String>| Target {
+                        kind,
+                        name,
+                        package,
+                        source: ModuleFile {
+                            directory: PathBuf::from(format!("/{dir}")),
+                            file: PathBuf::from(format!("/{dir}/f.rs")),
+                            module: vec![module_seg],
+                        },
+                        owner: own.map(|label| ModuleFile {
+                            directory: PathBuf::from(format!("/o/{label}")),
+                            file: PathBuf::from(format!("/o/{label}/lib.rs")),
+                            module: vec![label],
+                        }),
+                    };
+                    let left = make(kind_a, mod_a, name_a, pkg_a, dir_a, owner_a);
+                    let right = make(kind_b, mod_b, name_b, pkg_b, dir_b, owner_b);
+                    let expected = (
+                        left.kind,
+                        left.module(),
+                        &left.name,
+                        &left.package,
+                        &left.source,
+                        &left.owner,
+                    )
+                        .cmp(&(
+                            right.kind,
+                            right.module(),
+                            &right.name,
+                            &right.package,
+                            &right.source,
+                            &right.owner,
+                        ));
+                    prop_assert_eq!(left.cmp(&right), expected);
+                    prop_assert_eq!(right.cmp(&left), expected.reverse());
+                }
+            }
+        }
+    }
+
+    mod partial_ord {
+        mod partial_cmp {
+            use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+
+            proptest! {
+                #![proptest_config(super::super::super::super::test_support::cases())]
+                #[test]
+                fn matches_total_cmp_for_generated_targets(
+                    mod_a in "[a-z]{1,4}",
+                    mod_b in "[a-z]{1,4}",
+                    name_a in "[a-z]{1,4}",
+                    name_b in "[a-z]{1,4}",
+                ) {
+                    let left = Target {
+                        kind: TargetKind::Lib,
+                        name: name_a,
+                        package: String::from("p"),
+                        source: ModuleFile {
+                            directory: PathBuf::from("/p"),
+                            file: PathBuf::from("/p/a.rs"),
+                            module: vec![mod_a],
+                        },
+                        owner: None,
+                    };
+                    let right = Target {
+                        kind: TargetKind::Lib,
+                        name: name_b,
+                        package: String::from("p"),
+                        source: ModuleFile {
+                            directory: PathBuf::from("/p"),
+                            file: PathBuf::from("/p/b.rs"),
+                            module: vec![mod_b],
+                        },
+                        owner: None,
+                    };
+                    prop_assert_eq!(left.partial_cmp(&right), Some(left.cmp(&right)));
+                }
             }
         }
     }

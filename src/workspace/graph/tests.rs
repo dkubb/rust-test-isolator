@@ -220,6 +220,13 @@ mod source_targets_from {
 }
 
 mod target {
+    mod module {
+        #[test]
+        fn delegates_to_source_module_path() {
+            super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+
     mod module_dir {
         #[test]
         fn roots_children_at_the_declared_source() {
@@ -238,6 +245,135 @@ mod target {
         #[test]
         fn exposes_read_only_target_provenance() {
             super::super::super::test_support::owner_provenance("leaf");
+        }
+    }
+
+    mod ord {
+        mod cmp {
+            use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use core::cmp::Ordering;
+            use std::path::PathBuf;
+
+            #[test]
+            fn matches_six_component_lexicographic_order_at_every_tie_break() {
+                let make = |kind, module: &str, name: &str, pkg: &str, dir: &str, owner| Target {
+                    kind,
+                    name: String::from(name),
+                    package: String::from(pkg),
+                    source: ModuleFile {
+                        directory: PathBuf::from(dir),
+                        file: PathBuf::from(format!("{dir}/f.rs")),
+                        module: vec![String::from(module)],
+                    },
+                    owner,
+                };
+                let owner_a = Some(ModuleFile {
+                    directory: PathBuf::from("/oa"),
+                    file: PathBuf::from("/oa/lib.rs"),
+                    module: vec![String::from("oa")],
+                });
+                let owner_b = Some(ModuleFile {
+                    directory: PathBuf::from("/ob"),
+                    file: PathBuf::from("/ob/lib.rs"),
+                    module: vec![String::from("ob")],
+                });
+
+                let pairs = [
+                    // 1. kind dominates all trailing fields
+                    (
+                        make(TargetKind::Bin, "z", "z", "z", "/z", owner_b.clone()),
+                        make(TargetKind::Lib, "a", "a", "a", "/a", None),
+                    ),
+                    // 2. module dominates name, package, source, owner
+                    (
+                        make(TargetKind::Lib, "a", "z", "z", "/z", owner_b.clone()),
+                        make(TargetKind::Lib, "b", "a", "a", "/a", None),
+                    ),
+                    // 3. name dominates package, source, owner
+                    (
+                        make(TargetKind::Lib, "m", "a", "z", "/z", owner_b.clone()),
+                        make(TargetKind::Lib, "m", "b", "a", "/a", None),
+                    ),
+                    // 4. package dominates source, owner
+                    (
+                        make(TargetKind::Lib, "m", "n", "a", "/z", owner_b.clone()),
+                        make(TargetKind::Lib, "m", "n", "b", "/a", None),
+                    ),
+                    // 5. source dominates owner
+                    (
+                        make(TargetKind::Lib, "m", "n", "p", "/a", owner_b.clone()),
+                        make(TargetKind::Lib, "m", "n", "p", "/b", None),
+                    ),
+                    // 6. owner breaks final ties (None < Some(a) < Some(b))
+                    (
+                        make(TargetKind::Lib, "m", "n", "p", "/s", None),
+                        make(TargetKind::Lib, "m", "n", "p", "/s", owner_a.clone()),
+                    ),
+                    (
+                        make(TargetKind::Lib, "m", "n", "p", "/s", owner_a),
+                        make(TargetKind::Lib, "m", "n", "p", "/s", owner_b),
+                    ),
+                ];
+
+                for (left, right) in &pairs {
+                    let expected = (
+                        left.kind,
+                        left.module(),
+                        &left.name,
+                        &left.package,
+                        &left.source,
+                        &left.owner,
+                    )
+                        .cmp(&(
+                            right.kind,
+                            right.module(),
+                            &right.name,
+                            &right.package,
+                            &right.source,
+                            &right.owner,
+                        ));
+                    assert_eq!(expected, Ordering::Less);
+                    assert_eq!(left.cmp(right), Ordering::Less);
+                    assert_eq!(right.cmp(left), Ordering::Greater);
+                    assert_eq!(left.cmp(left), Ordering::Equal);
+                }
+            }
+        }
+    }
+
+    mod partial_ord {
+        mod partial_cmp {
+            use super::super::super::super::{ModuleFile, Target, TargetKind};
+            use core::cmp::Ordering;
+            use std::path::PathBuf;
+
+            #[test]
+            fn agrees_with_total_target_ordering() {
+                let bin_target = Target {
+                    kind: TargetKind::Bin,
+                    name: String::from("z"),
+                    package: String::from("z"),
+                    source: ModuleFile {
+                        directory: PathBuf::from("/z"),
+                        file: PathBuf::from("/z/main.rs"),
+                        module: vec![String::from("z")],
+                    },
+                    owner: None,
+                };
+                let lib_target = Target {
+                    kind: TargetKind::Lib,
+                    name: String::from("a"),
+                    package: String::from("a"),
+                    source: ModuleFile {
+                        directory: PathBuf::from("/a"),
+                        file: PathBuf::from("/a/lib.rs"),
+                        module: Vec::new(),
+                    },
+                    owner: None,
+                };
+                assert_eq!(bin_target.partial_cmp(&lib_target), Some(Ordering::Less));
+                assert_eq!(lib_target.partial_cmp(&bin_target), Some(Ordering::Greater));
+            }
         }
     }
 }
