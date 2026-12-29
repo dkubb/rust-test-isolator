@@ -1603,6 +1603,213 @@ mod tests {
                 assert_eq!(cache.oid(), expected.as_str());
             }
         }
+
+        mod regular_input_blob {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and regular input validation must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, GitBlobId, TreeCache, capture};
+            use crate::checkout::test_support::Fixture;
+            use crate::test_support::plain_git;
+            use std::collections::HashSet;
+            use std::fs;
+            use std::io::{ErrorKind, Write as _};
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            use std::path::Path;
+            use std::process::Stdio;
+
+            #[test]
+            fn returns_exact_oid_when_bytes_and_mode_match() {
+                let fixture = Fixture::create();
+                fixture.write("src/data.txt", b"hello\n");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                let expected =
+                    GitBlobId::try_new(String::from("ce013625030ba8dba906f756967f9e9ca394464a"))
+                        .expect("valid oid");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                        .expect("matching blob"),
+                    Some(expected)
+                );
+            }
+
+            #[test]
+            fn returns_none_when_executable_mode_changes() {
+                let fixture = Fixture::create();
+                fixture.write("src/data.txt", b"hello\n");
+                let exec_path = fixture.paths.root.join("src/tool.sh");
+                fixture.write("src/tool.sh", b"hello\n");
+                fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755))
+                    .expect("chmod initial executable");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                let expected =
+                    GitBlobId::try_new(String::from("ce013625030ba8dba906f756967f9e9ca394464a"))
+                        .expect("valid oid");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/tool.sh"), &mut dirs)
+                        .expect("unchanged executable matches"),
+                    Some(expected)
+                );
+                fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o644))
+                    .expect("clear executable bit");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/tool.sh"), &mut dirs)
+                        .expect("cleared executable bit returns None"),
+                    None
+                );
+                let file_path = fixture.paths.root.join("src/data.txt");
+                fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755))
+                    .expect("chmod executable");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                        .expect("mode mismatch returns None"),
+                    None
+                );
+            }
+
+            #[test]
+            fn returns_none_when_replaced_with_symlink() {
+                let fixture = Fixture::create();
+                fixture.write("src/data.txt", b"hello\n");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                let file_path = fixture.paths.root.join("src/data.txt");
+                fixture.write("src/copy.txt", b"hello\n");
+                fs::remove_file(&file_path).expect("remove original");
+                symlink("copy.txt", &file_path).expect("replace with symlink");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                        .expect("symlink replacing regular file returns None"),
+                    None
+                );
+            }
+
+            #[test]
+            fn returns_none_when_parent_directory_is_symlinked() {
+                let fixture = Fixture::create();
+                fixture.write("src/sub/nested.txt", b"hello\n");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture nested");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                fixture.write("src/real_sub/nested.txt", b"hello\n");
+                fs::remove_dir_all(fixture.paths.root.join("src/sub")).expect("remove dir");
+                symlink("real_sub", fixture.paths.root.join("src/sub")).expect("symlink parent");
+                let mut dirs = HashSet::new();
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/sub/nested.txt"), &mut dirs)
+                        .expect("symlinked parent dir returns None"),
+                    None
+                );
+            }
+
+            #[test]
+            fn returns_none_when_file_bytes_change() {
+                let fixture = Fixture::create();
+                fixture.write("src/data.txt", b"hello\n");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                fixture.write("src/data.txt", b"modified\n");
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                        .expect("modified blob"),
+                    None
+                );
+            }
+
+            #[test]
+            fn returns_none_for_absent_or_symlink_captured_entries_and_errors_for_unknown_tree() {
+                let fixture = Fixture::create();
+                fixture.write("src/data.txt", b"hello\n");
+                symlink("data.txt", fixture.paths.root.join("src/link.txt")).expect("symlink");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/absent.txt"), &mut dirs)
+                        .expect("absent entry returns None"),
+                    None
+                );
+                assert_eq!(
+                    cache
+                        .regular_input_blob(&store, Path::new("src/link.txt"), &mut dirs)
+                        .expect("symlink entry returns None"),
+                    None
+                );
+                let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                let err = bad_cache
+                    .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                    .expect_err("non-existent tree oid must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                ));
+
+                fs::remove_file(fixture.paths.root.join("src/data.txt")).expect("remove captured");
+                let deleted_err = cache
+                    .regular_input_blob(&store, Path::new("src/data.txt"), &mut dirs)
+                    .expect_err("deleted captured file returns io NotFound");
+                assert!(matches!(
+                    deleted_err,
+                    CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+                ));
+            }
+
+            #[test]
+            fn errors_when_captured_regular_blob_object_is_missing() {
+                let fixture = Fixture::create();
+                fixture.write("dangling.txt", b"hello\n");
+                let missing_oid = "1".repeat(40);
+                let mut mktree = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["mktree", "--missing"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn mktree");
+                writeln!(
+                    mktree.stdin.take().expect("mktree stdin"),
+                    "100644 blob {missing_oid}\tdangling.txt"
+                )
+                .expect("write mktree entry");
+                let out = mktree.wait_with_output().expect("mktree output");
+                assert!(out.status.success());
+                let dangling_tree = String::from_utf8(out.stdout)
+                    .expect("utf8")
+                    .trim()
+                    .to_owned();
+                let cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                let store = BlobStore::default();
+                let mut dirs = HashSet::new();
+                let err = cache
+                    .regular_input_blob(&store, Path::new("dangling.txt"), &mut dirs)
+                    .expect_err("missing captured blob must fail store.read");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitBlobHeader { hash, header }
+                        if hash.as_inner() == &missing_oid && header.contains("missing")
+                ));
+            }
+        }
     }
 }
 
@@ -1903,6 +2110,241 @@ mod proptests {
                 fn returns_exact_bound_oid(oid in "[0-9a-f]{40}") {
                     let cache = TreeCache::new(Path::new("/repo"), oid.clone());
                     prop_assert_eq!(cache.oid(), oid.as_str());
+                }
+            }
+        }
+
+        mod regular_input_blob {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and regular input check must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, GitBlobId, TreeCache, capture};
+            use crate::checkout::test_support::{Fixture, cases};
+            use crate::test_support::plain_git;
+            use proptest::prelude::*;
+            use std::collections::HashSet;
+            use std::fs;
+            use std::io::{ErrorKind, Write as _};
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            use std::path::{Path, PathBuf};
+            use std::process::Stdio;
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn returns_exact_git_oid_when_unchanged(body in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from("src/input.txt");
+                    let full = fixture.paths.root.join(&rel);
+                    fixture.write("src/input.txt", body.as_bytes());
+                    let out = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["hash-object", "--"])
+                        .arg(&full)
+                        .output()
+                        .expect("plain git hash-object");
+                    prop_assert!(out.status.success());
+                    let expected = GitBlobId::try_new(
+                        String::from_utf8(out.stdout).expect("utf8").trim().to_owned(),
+                    )
+                    .expect("valid oid");
+
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &rel, &mut dirs).expect("unchanged"),
+                        Some(expected)
+                    );
+                }
+
+                #[test]
+                fn returns_none_when_executable_mode_changes(body in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from("src/input.txt");
+                    let full = fixture.paths.root.join(&rel);
+                    fixture.write("src/input.txt", body.as_bytes());
+                    let exec_rel = PathBuf::from("src/exec.sh");
+                    let exec_full = fixture.paths.root.join(&exec_rel);
+                    fixture.write("src/exec.sh", body.as_bytes());
+                    fs::set_permissions(&exec_full, fs::Permissions::from_mode(0o755))
+                        .expect("chmod initial executable");
+                    let out = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["hash-object", "--"])
+                        .arg(&exec_full)
+                        .output()
+                        .expect("plain git hash-object");
+                    prop_assert!(out.status.success());
+                    let expected = GitBlobId::try_new(
+                        String::from_utf8(out.stdout).expect("utf8").trim().to_owned(),
+                    )
+                    .expect("valid oid");
+
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &exec_rel, &mut dirs).expect("unchanged exec"),
+                        Some(expected)
+                    );
+                    fs::set_permissions(&exec_full, fs::Permissions::from_mode(0o644))
+                        .expect("clear executable bit");
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &exec_rel, &mut dirs).expect("cleared exec"),
+                        None
+                    );
+                    fs::set_permissions(&full, fs::Permissions::from_mode(0o755))
+                        .expect("chmod executable");
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &rel, &mut dirs).expect("mode changed"),
+                        None
+                    );
+                }
+
+                #[test]
+                fn returns_none_when_replaced_with_symlink(body in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from("src/input.txt");
+                    let full = fixture.paths.root.join(&rel);
+                    fixture.write("src/input.txt", body.as_bytes());
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    fixture.write("src/copy.txt", body.as_bytes());
+                    fs::remove_file(&full).expect("remove regular file");
+                    symlink("copy.txt", &full).expect("replace with symlink");
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &rel, &mut dirs).expect("symlinked"),
+                        None
+                    );
+                }
+
+                #[test]
+                fn returns_none_when_parent_dir_is_symlinked(body in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    fixture.write("src/sub/nested.txt", body.as_bytes());
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture nested");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    fixture.write("src/real_sub/nested.txt", body.as_bytes());
+                    fs::remove_dir_all(fixture.paths.root.join("src/sub")).expect("remove dir");
+                    symlink("real_sub", fixture.paths.root.join("src/sub")).expect("symlink dir");
+                    let mut dirs = HashSet::new();
+                    prop_assert_eq!(
+                        cache
+                            .regular_input_blob(&store, Path::new("src/sub/nested.txt"), &mut dirs)
+                            .expect("symlinked parent dir"),
+                        None
+                    );
+                }
+
+                #[test]
+                fn returns_none_after_byte_modification(body in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from("src/input.txt");
+                    fixture.write("src/input.txt", body.as_bytes());
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    fixture.write("src/input.txt", format!("{body}!").as_bytes());
+                    prop_assert_eq!(
+                        cache.regular_input_blob(&store, &rel, &mut dirs).expect("changed"),
+                        None
+                    );
+                }
+
+                #[test]
+                fn returns_none_for_absent_or_symlink_entries_and_errors_for_unknown_tree(
+                    stem in "[a-z]{2,8}",
+                ) {
+                    let fixture = Fixture::create();
+                    fixture.write("src/input.txt", b"data");
+                    let link_rel = PathBuf::from(format!("src/{stem}_link"));
+                    symlink("input.txt", fixture.paths.root.join(&link_rel)).expect("symlink");
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    prop_assert_eq!(
+                        cache
+                            .regular_input_blob(
+                                &store,
+                                &PathBuf::from(format!("src/{stem}_missing.txt")),
+                                &mut dirs,
+                            )
+                            .expect("absent"),
+                        None
+                    );
+                    prop_assert_eq!(
+                        cache
+                            .regular_input_blob(&store, &link_rel, &mut dirs)
+                            .expect("symlink"),
+                        None
+                    );
+                    let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                    let err = bad_cache
+                        .regular_input_blob(&store, Path::new("src/input.txt"), &mut dirs)
+                        .expect_err("unknown tree oid must fail");
+                    let matched = matches!(
+                        err,
+                        CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                    );
+                    prop_assert!(matched);
+
+                    fs::remove_file(fixture.paths.root.join("src/input.txt"))
+                        .expect("remove captured file");
+                    let deleted_err = cache
+                        .regular_input_blob(&store, Path::new("src/input.txt"), &mut dirs)
+                        .expect_err("deleted captured file returns io NotFound");
+                    let is_not_found = matches!(
+                        deleted_err,
+                        CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+                    );
+                    prop_assert!(is_not_found);
+                }
+
+                #[test]
+                fn errors_when_captured_regular_blob_object_is_missing(stem in "[a-z]{2,8}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from(format!("{stem}.txt"));
+                    fixture.write(&format!("{stem}.txt"), b"hello\n");
+                    let missing_oid = "1".repeat(40);
+                    let mut mktree = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["mktree", "--missing"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .expect("spawn mktree");
+                    writeln!(
+                        mktree.stdin.take().expect("mktree stdin"),
+                        "100644 blob {missing_oid}\t{stem}.txt"
+                    )
+                    .expect("write mktree entry");
+                    let out = mktree.wait_with_output().expect("mktree output");
+                    prop_assert!(out.status.success());
+                    let dangling_tree = String::from_utf8(out.stdout)
+                        .expect("utf8")
+                        .trim()
+                        .to_owned();
+                    let cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                    let store = BlobStore::default();
+                    let mut dirs = HashSet::new();
+                    let err = cache
+                        .regular_input_blob(&store, &rel, &mut dirs)
+                        .expect_err("missing captured blob must fail store.read");
+                    let is_header = matches!(
+                        err,
+                        CheckoutError::GitBlobHeader { hash, header }
+                            if hash.as_inner() == &missing_oid && header.contains("missing")
+                    );
+                    prop_assert!(is_header);
                 }
             }
         }
