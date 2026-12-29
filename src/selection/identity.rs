@@ -283,6 +283,58 @@ impl ClientPrefixes {
     }
 }
 
+/// Attributable test suites for one indexed function owner.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OwnerSuites {
+    /// Private helper covered indirectly through zero or more public clients in its module.
+    Private(Vec<ClientPrefixes>),
+    /// Public owner with its optional direct client prefix triple (`None` for proc-macro shims).
+    Public(Option<ClientPrefixes>),
+}
+
+impl OwnerSuites {
+    /// Borrow the slice of client prefix triples attributable to this owner.
+    #[inline]
+    #[must_use]
+    pub const fn clients(&self) -> &[ClientPrefixes] {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "matching borrowed enum yields slice references directly"
+        )]
+        match self {
+            Self::Private(clients) => clients.as_slice(),
+            Self::Public(client) => client.as_slice(),
+        }
+    }
+
+    /// Whether this owner is directly public (`true`) rather than a private helper (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn is_public(&self) -> bool {
+        matches!(*self, Self::Public(_))
+    }
+
+    /// Collect the canonical property-test prefixes attributable to this owner.
+    #[inline]
+    #[must_use]
+    pub fn property_prefixes(&self) -> Vec<TestPrefix> {
+        self.clients()
+            .iter()
+            .map(|client| client.property().clone())
+            .collect()
+    }
+
+    /// Collect the canonical unit-test prefixes attributable to this owner.
+    #[inline]
+    #[must_use]
+    pub fn unit_prefixes(&self) -> Vec<TestPrefix> {
+        self.clients()
+            .iter()
+            .map(|client| client.unit().clone())
+            .collect()
+    }
+}
+
 /// Completeness of one Cargo target's unselected source-file inventory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum InventoryCompleteness {
@@ -685,6 +737,90 @@ mod tests {
                 assert!(!InventoryCompleteness::Complete.is_incomplete());
                 assert!(InventoryCompleteness::IncompleteAll.is_incomplete());
                 assert!(InventoryCompleteness::from_modules(vec![vec![]]).is_incomplete());
+            }
+        }
+    }
+
+    mod owner_suites {
+        mod clients {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid client prefix fixtures must construct cleanly"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+            use core::slice::from_ref;
+
+            #[test]
+            fn returns_public_optional_slice_and_private_client_slice() {
+                let first = ClientPrefixes::from_contract(&["ops"], &["alpha"]).expect("first");
+                let second = ClientPrefixes::from_contract(&["ops"], &["beta"]).expect("second");
+
+                assert_eq!(OwnerSuites::Public(None).clients(), &[]);
+                assert_eq!(
+                    OwnerSuites::Public(Some(first.clone())).clients(),
+                    from_ref(&first)
+                );
+                assert_eq!(
+                    OwnerSuites::Private(vec![first.clone(), second.clone()]).clients(),
+                    &[first, second]
+                );
+            }
+        }
+
+        mod is_public {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid client prefix fixtures must construct cleanly"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+
+            #[test]
+            fn distinguishes_public_owners_from_private_helpers() {
+                let client = ClientPrefixes::from_contract(&["ops"], &["alpha"]).expect("client");
+                assert!(OwnerSuites::Public(None).is_public());
+                assert!(OwnerSuites::Public(Some(client.clone())).is_public());
+                assert!(!OwnerSuites::Private(Vec::new()).is_public());
+                assert!(!OwnerSuites::Private(vec![client]).is_public());
+            }
+        }
+
+        mod property_prefixes {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid client prefix fixtures must construct cleanly"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+
+            #[test]
+            fn collects_every_client_property_prefix_in_order() {
+                let first = ClientPrefixes::from_contract(&["ops"], &["alpha"]).expect("first");
+                let second = ClientPrefixes::from_contract(&["ops"], &["beta"]).expect("second");
+                let suites = OwnerSuites::Private(vec![first.clone(), second.clone()]);
+                assert_eq!(
+                    suites.property_prefixes(),
+                    vec![first.property().clone(), second.property().clone()]
+                );
+                assert_eq!(OwnerSuites::Public(None).property_prefixes(), Vec::new());
+            }
+        }
+
+        mod unit_prefixes {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid client prefix fixtures must construct cleanly"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+
+            #[test]
+            fn collects_every_client_unit_prefix_in_order() {
+                let first = ClientPrefixes::from_contract(&["ops"], &["alpha"]).expect("first");
+                let second = ClientPrefixes::from_contract(&["ops"], &["beta"]).expect("second");
+                let suites = OwnerSuites::Private(vec![first.clone(), second.clone()]);
+                assert_eq!(
+                    suites.unit_prefixes(),
+                    vec![first.unit().clone(), second.unit().clone()]
+                );
+                assert_eq!(OwnerSuites::Public(None).unit_prefixes(), Vec::new());
             }
         }
     }
@@ -1263,6 +1399,114 @@ mod proptests {
                 ) {
                     let state = InventoryCompleteness::from_modules(modules.clone());
                     prop_assert_eq!(state.is_incomplete(), !modules.is_empty());
+                }
+            }
+        }
+    }
+
+    mod owner_suites {
+        mod clients {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+            use core::slice::from_ref;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn exposes_all_private_clients_and_optional_public_client(
+                    names in vec("fn_[a-z]{1,5}", 1..4),
+                ) {
+                    let clients: Vec<ClientPrefixes> = names
+                        .iter()
+                        .map(|name| ClientPrefixes::from_contract(&["ops"], &[name.as_str()]).expect("client"))
+                        .collect();
+                    let private = OwnerSuites::Private(clients.clone());
+                    prop_assert_eq!(private.clients(), clients.as_slice());
+
+                    let first = clients.first().expect("non-empty").clone();
+                    let public = OwnerSuites::Public(Some(first.clone()));
+                    prop_assert_eq!(public.clients(), from_ref(&first));
+                    prop_assert_eq!(OwnerSuites::Public(None).clients(), &[]);
+                }
+            }
+        }
+
+        mod is_public {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn returns_true_for_public_and_false_for_private(name in "fn_[a-z]{1,5}") {
+                    let client =
+                        ClientPrefixes::from_contract(&["ops"], &[name.as_str()]).expect("client");
+                    prop_assert!(OwnerSuites::Public(Some(client.clone())).is_public());
+                    prop_assert!(OwnerSuites::Public(None).is_public());
+                    prop_assert!(!OwnerSuites::Private(vec![client]).is_public());
+                }
+            }
+        }
+
+        mod property_prefixes {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn projects_property_prefix_for_each_client(names in vec("fn_[a-z]{1,5}", 0..4)) {
+                    let clients: Vec<ClientPrefixes> = names
+                        .iter()
+                        .map(|name| ClientPrefixes::from_contract(&["ops"], &[name.as_str()]).expect("client"))
+                        .collect();
+                    let expected: Vec<_> = clients
+                        .iter()
+                        .map(|client| client.property().clone())
+                        .collect();
+                    let suites = OwnerSuites::Private(clients);
+                    prop_assert_eq!(suites.property_prefixes(), expected);
+                }
+            }
+        }
+
+        mod unit_prefixes {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build client prefixes"
+            )]
+            use super::super::super::{ClientPrefixes, OwnerSuites};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn projects_unit_prefix_for_each_client(names in vec("fn_[a-z]{1,5}", 0..4)) {
+                    let clients: Vec<ClientPrefixes> = names
+                        .iter()
+                        .map(|name| ClientPrefixes::from_contract(&["ops"], &[name.as_str()]).expect("client"))
+                        .collect();
+                    let expected: Vec<_> = clients
+                        .iter()
+                        .map(|client| client.unit().clone())
+                        .collect();
+                    let suites = OwnerSuites::Private(clients);
+                    prop_assert_eq!(suites.unit_prefixes(), expected);
                 }
             }
         }
