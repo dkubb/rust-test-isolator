@@ -1259,6 +1259,39 @@ mod tests {
             }
         }
     }
+
+    mod toggle_conflict {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::{CliError, ToggleConflict};
+
+                    #[test]
+                    fn renders_exact_toggle_conflict_group_for_each_variant() {
+                        let expected = [
+                            (ToggleConflict::Coverage, "--coverage / --no-coverage"),
+                            (
+                                ToggleConflict::FastCoverage,
+                                "--fast / --coverage / --no-coverage",
+                            ),
+                            (
+                                ToggleConflict::FastMutate,
+                                "--fast / --mutate / --no-mutate",
+                            ),
+                            (ToggleConflict::Mutate, "--mutate / --no-mutate"),
+                        ];
+                        for (conflict, spelling) in expected {
+                            assert_eq!(conflict.to_string(), spelling);
+                            assert_eq!(
+                                CliError::ConflictingToggle { conflict }.to_string(),
+                                format!("duplicate or conflicting {spelling}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1405,6 +1438,49 @@ mod proptests {
                                 prop_assert_eq!(
                                     CliError::DuplicateFlag { flag }.to_string(),
                                     format!("duplicate {expected}")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod toggle_conflict {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::{CliError, ToggleConflict, test_support::cases};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #![proptest_config(cases())]
+                        #[test]
+                        fn matches_expected_group_spelling_and_conflict_error(
+                            context in "[a-z]{1,8}",
+                        ) {
+                            let expected_conflicts = [
+                                (ToggleConflict::Coverage, "--coverage / --no-coverage"),
+                                (
+                                    ToggleConflict::FastCoverage,
+                                    "--fast / --coverage / --no-coverage",
+                                ),
+                                (
+                                    ToggleConflict::FastMutate,
+                                    "--fast / --mutate / --no-mutate",
+                                ),
+                                (ToggleConflict::Mutate, "--mutate / --no-mutate"),
+                            ];
+                            for (conflict, expected) in expected_conflicts {
+                                prop_assert_eq!(conflict.to_string(), expected);
+                                prop_assert_eq!(
+                                    format!("{context}:{conflict}"),
+                                    format!("{context}:{expected}")
+                                );
+                                prop_assert_eq!(
+                                    CliError::ConflictingToggle { conflict }.to_string(),
+                                    format!("duplicate or conflicting {expected}")
                                 );
                             }
                         }
