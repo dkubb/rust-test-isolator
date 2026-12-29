@@ -2185,6 +2185,39 @@ mod tests {
             }
         }
     }
+
+    mod nested_target_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and nested target discovery must succeed"
+        )]
+        use super::super::{CheckoutError, nested_target_dirs};
+        use crate::checkout::test_support::Fixture;
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::PathBuf;
+
+        #[test]
+        fn discovers_exact_nested_target_dirs_and_excludes_non_ignored_target_subtree() {
+            let fixture = Fixture::create();
+            fixture.write(".gitignore", b"");
+            fixture.write("Cargo.toml", b"[workspace]\n");
+            fixture.write("crates/sub/Cargo.toml", b"[package]\nname = \"sub\"\n");
+            fixture.write("target/tmp/Cargo.toml", b"[package]\nname = \"ignored\"\n");
+            let dirs = nested_target_dirs(&fixture.paths.root).expect("nested targets");
+            assert_eq!(dirs, BTreeSet::from([PathBuf::from("crates/sub/target")]));
+
+            let non_git = tempfile::tempdir().expect("non-git dir");
+            fs::write(non_git.path().join(".git"), b"gitdir: /nonexistent\n")
+                .expect("write invalid gitdir marker");
+            let err = nested_target_dirs(non_git.path()).expect_err("non-git dir must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::GitCommandFailed { command, stderr }
+                    if !command.is_empty() && !stderr.is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3090,6 +3123,46 @@ mod proptests {
                     );
                     prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
                 }
+            }
+        }
+    }
+
+    mod nested_target_dirs {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and nested target discovery must succeed"
+        )]
+        use super::super::{CheckoutError, nested_target_dirs};
+        use crate::checkout::test_support::{Fixture, cases};
+        use proptest::prelude::*;
+        use std::collections::BTreeSet;
+        use std::fs;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(cases(2))]
+            #[test]
+            fn returns_exact_nested_target_set_excluding_non_ignored_target_dir(
+                pkg in "[a-z]{2,8}",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write(".gitignore", b"");
+                fixture.write(&format!("pkgs/{pkg}/Cargo.toml"), b"[package]\n");
+                fixture.write(&format!("target/{pkg}/Cargo.toml"), b"[package]\n");
+                let dirs = nested_target_dirs(&fixture.paths.root).expect("nested");
+                let expected = BTreeSet::from([PathBuf::from(format!("pkgs/{pkg}/target"))]);
+                prop_assert_eq!(dirs, expected);
+
+                let non_git = tempfile::tempdir().expect("non-git dir");
+                fs::write(non_git.path().join(".git"), b"gitdir: /nonexistent\n")
+                    .expect("write invalid gitdir marker");
+                let err = nested_target_dirs(non_git.path()).expect_err("non-git dir must fail");
+                let is_cmd_err = matches!(
+                    err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if !command.is_empty() && !stderr.is_empty()
+                );
+                prop_assert!(is_cmd_err);
             }
         }
     }
