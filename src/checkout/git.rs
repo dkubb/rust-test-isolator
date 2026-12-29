@@ -913,10 +913,93 @@ mod test_support {
     )]
     use super::super::CheckoutError;
     use super::super::test_support::{Fixture, git};
-    use super::{BlobStore, GitTreeId, blob, capture, compare, root, same_input, validate_outputs};
+    use super::{
+        BlobStore, GitTreeId, blob, capture, compare, hash_objects_batch, root, same_input,
+        validate_outputs,
+    };
     use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
+
+    /// Subprocess probe invoked via `--exact --ignored` by truncated `hash_objects_batch` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_count_mismatch_from_truncated_git() {
+        use std::env;
+        let root = PathBuf::from(env::var_os("RTI_TEST_HASH_ROOT").expect("hash root"));
+        let first_path = root.join(env::var_os("RTI_TEST_HASH_A").expect("hash a"));
+        let second_path = root.join(env::var_os("RTI_TEST_HASH_B").expect("hash b"));
+        let err = hash_objects_batch(&root, &[first_path, second_path])
+            .expect_err("truncated git stdout must report count mismatch");
+        assert!(matches!(
+            err,
+            CheckoutError::GitHashBatchCountMismatch {
+                files: 2,
+                hashes: 1,
+            }
+        ));
+    }
+
+    /// Subprocess probe invoked via `--exact --ignored` by blank-row `hash_objects_batch` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_count_mismatch_from_blank_row_git() {
+        use std::env;
+        let root = PathBuf::from(env::var_os("RTI_TEST_HASH_ROOT").expect("hash root"));
+        let first_path = root.join(env::var_os("RTI_TEST_HASH_A").expect("hash a"));
+        let second_path = root.join(env::var_os("RTI_TEST_HASH_B").expect("hash b"));
+        let err = hash_objects_batch(&root, &[first_path, second_path])
+            .expect_err("blank row in equal-length git stdout must report count mismatch");
+        assert!(matches!(
+            err,
+            CheckoutError::GitHashBatchCountMismatch {
+                files: 2,
+                hashes: 2,
+            }
+        ));
+    }
+
+    /// Subprocess probe invoked via `--exact --ignored` by invalid-UTF-8 `hash_objects_batch` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_invalid_utf8_from_batch_git() {
+        use std::env;
+        let root = PathBuf::from(env::var_os("RTI_TEST_HASH_ROOT").expect("hash root"));
+        let first_path = root.join(env::var_os("RTI_TEST_HASH_A").expect("hash a"));
+        let second_path = root.join(env::var_os("RTI_TEST_HASH_B").expect("hash b"));
+        let err = hash_objects_batch(&root, &[first_path, second_path])
+            .expect_err("invalid utf-8 git stdout must fail");
+        assert!(matches!(err, CheckoutError::Utf8(_)));
+    }
+
+    /// Subprocess probe invoked via `--exact --ignored` by malformed-OID `hash_objects_batch` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_malformed_oid_from_batch_git() {
+        use std::env;
+        let root = PathBuf::from(env::var_os("RTI_TEST_HASH_ROOT").expect("hash root"));
+        let first_path = root.join(env::var_os("RTI_TEST_HASH_A").expect("hash a"));
+        let second_path = root.join(env::var_os("RTI_TEST_HASH_B").expect("hash b"));
+        let err = hash_objects_batch(&root, &[first_path, second_path])
+            .expect_err("malformed oid git stdout must fail");
+        assert!(matches!(err, CheckoutError::GitBlobId(_)));
+    }
+
+    /// Subprocess probe invoked via `--exact --ignored` by missing-`git` `hash_objects_batch` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_spawn_failure_when_git_missing() {
+        use std::env;
+        use std::io::ErrorKind;
+        let root = PathBuf::from(env::var_os("RTI_TEST_HASH_ROOT").expect("hash root"));
+        let first_path = root.join(env::var_os("RTI_TEST_HASH_A").expect("hash a"));
+        let err = hash_objects_batch(&root, &[first_path])
+            .expect_err("missing git executable must fail spawn with io NotFound");
+        assert!(matches!(
+            err,
+            CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+        ));
+    }
 
     /// Root discovery honors the supplied directory, keeping literal path bytes.
     pub(super) fn roots(name: &str) {
@@ -2218,6 +2301,206 @@ mod tests {
             ));
         }
     }
+
+    mod hash_objects_batch {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and batch blob hashing must succeed"
+        )]
+        use super::super::{CheckoutError, git, hash_objects_batch};
+        use crate::checkout::test_support::Fixture;
+        use crate::test_support::write_test_executable;
+        use std::env;
+        use std::process::Command;
+
+        const MISMATCH_PROBE: &str =
+            "checkout::git::test_support::assert_count_mismatch_from_truncated_git";
+        const BLANK_ROW_PROBE: &str =
+            "checkout::git::test_support::assert_count_mismatch_from_blank_row_git";
+        const UTF8_PROBE: &str = "checkout::git::test_support::assert_invalid_utf8_from_batch_git";
+        const MALFORMED_OID_PROBE: &str =
+            "checkout::git::test_support::assert_malformed_oid_from_batch_git";
+        const SPAWN_PROBE: &str =
+            "checkout::git::test_support::assert_spawn_failure_when_git_missing";
+
+        #[test]
+        fn returns_empty_vec_for_empty_slice() {
+            let fixture = Fixture::create();
+            assert_eq!(
+                hash_objects_batch(&fixture.paths.root, &[]).expect("empty"),
+                Vec::new()
+            );
+        }
+
+        #[test]
+        fn computes_exact_oids_for_plain_and_quoted_paths() {
+            let fixture = Fixture::create();
+            fixture.write("empty.txt", b"");
+            fixture.write("hello.txt", b"hello\n");
+            fixture.write("has\"quote.txt", b"hello\n");
+            let files = vec![
+                fixture.paths.root.join("empty.txt"),
+                fixture.paths.root.join("hello.txt"),
+            ];
+            let batch = hash_objects_batch(&fixture.paths.root, &files).expect("batch");
+            let oids: Vec<&str> = batch.iter().map(|oid| oid.as_inner().as_str()).collect();
+            assert_eq!(
+                oids,
+                vec![
+                    "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                    "ce013625030ba8dba906f756967f9e9ca394464a",
+                ]
+            );
+            let fallback = hash_objects_batch(
+                &fixture.paths.root,
+                &[fixture.paths.root.join("has\"quote.txt")],
+            )
+            .expect("quoted path fallback");
+            let fallback_oids: Vec<&str> =
+                fallback.iter().map(|oid| oid.as_inner().as_str()).collect();
+            assert_eq!(
+                fallback_oids,
+                vec!["ce013625030ba8dba906f756967f9e9ca394464a"]
+            );
+        }
+
+        #[test]
+        fn fails_via_stdin_paths_for_missing_plain_path() {
+            let fixture = Fixture::create();
+            let plain_err = hash_objects_batch(
+                &fixture.paths.root,
+                &[fixture.paths.root.join("missing.txt")],
+            )
+            .expect_err("missing plain path fails via stdin-paths");
+            assert!(matches!(
+                plain_err,
+                CheckoutError::GitHashBatchFailed { stderr } if !stderr.is_empty()
+            ));
+        }
+
+        #[test]
+        fn falls_back_to_single_hash_object_for_special_missing_paths() {
+            let fixture = Fixture::create();
+            for special in ["miss\n.txt", "miss\r.txt", "miss\".txt", "miss\\.txt"] {
+                let target = fixture.paths.root.join(special);
+                let expected_cmd = format!(
+                    "{:?}",
+                    git(&fixture.paths.root)
+                        .args(["hash-object", "--"])
+                        .arg(&target)
+                );
+                let err = hash_objects_batch(&fixture.paths.root, &[target])
+                    .expect_err("missing special path falls back to single git hash-object");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if command == expected_cmd && !stderr.is_empty()
+                ));
+            }
+        }
+
+        #[test]
+        fn reports_count_mismatch_when_git_returns_fewer_hashes() {
+            let exe = env::current_exe().expect("test binary");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fake_git = dir.path().join("git");
+            write_test_executable(
+                &fake_git,
+                "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n'\n",
+            )
+            .expect("write fake git");
+            let out = Command::new(&exe)
+                .args(["--exact", MISMATCH_PROBE, "--ignored"])
+                .env("PATH", dir.path())
+                .env("RTI_TEST_HASH_ROOT", dir.path())
+                .env("RTI_TEST_HASH_A", "first.txt")
+                .env("RTI_TEST_HASH_B", "second.txt")
+                .output()
+                .expect("run count mismatch probe");
+            assert!(
+                out.status.success(),
+                "mismatch probe failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn reports_count_mismatch_when_git_returns_blank_row_of_equal_length() {
+            let exe = env::current_exe().expect("test binary");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fake_git = dir.path().join("git");
+            write_test_executable(
+                &fake_git,
+                "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n\\n'\n",
+            )
+            .expect("write fake git");
+            let out = Command::new(&exe)
+                .args(["--exact", BLANK_ROW_PROBE, "--ignored"])
+                .env("PATH", dir.path())
+                .env("RTI_TEST_HASH_ROOT", dir.path())
+                .env("RTI_TEST_HASH_A", "first.txt")
+                .env("RTI_TEST_HASH_B", "second.txt")
+                .output()
+                .expect("run blank row probe");
+            assert!(
+                out.status.success(),
+                "blank row probe failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn rejects_invalid_utf8_and_malformed_oid_in_exact_count_batch_output() {
+            let exe = env::current_exe().expect("test binary");
+            for (probe, script) in [
+                (
+                    UTF8_PROBE,
+                    "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n\\377\\n'\n",
+                ),
+                (
+                    MALFORMED_OID_PROBE,
+                    "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\nnot-a-valid-oid\\n'\n",
+                ),
+            ] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                write_test_executable(&dir.path().join("git"), script).expect("write fake git");
+                let out = Command::new(&exe)
+                    .args(["--exact", probe, "--ignored"])
+                    .env("PATH", dir.path())
+                    .env("RTI_TEST_HASH_ROOT", dir.path())
+                    .env("RTI_TEST_HASH_A", "first.txt")
+                    .env("RTI_TEST_HASH_B", "second.txt")
+                    .output()
+                    .expect("run batch error probe");
+                assert!(
+                    out.status.success(),
+                    "{probe} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+        }
+
+        #[test]
+        fn reports_io_not_found_when_git_binary_is_absent() {
+            let empty_path = tempfile::tempdir().expect("empty path dir");
+            let out = Command::new(env::current_exe().expect("test binary"))
+                .args(["--exact", SPAWN_PROBE, "--ignored"])
+                .env("PATH", empty_path.path())
+                .env("RTI_TEST_HASH_ROOT", empty_path.path())
+                .env("RTI_TEST_HASH_A", "first.txt")
+                .output()
+                .expect("run missing git probe");
+            assert!(
+                out.status.success(),
+                "missing git probe failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3163,6 +3446,208 @@ mod proptests {
                         if !command.is_empty() && !stderr.is_empty()
                 );
                 prop_assert!(is_cmd_err);
+            }
+        }
+    }
+
+    mod hash_objects_batch {
+        #![expect(
+            clippy::expect_used,
+            reason = "git fixture setup and batch hashing must succeed"
+        )]
+        use super::super::{CheckoutError, git, hash_objects_batch};
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::{plain_git, write_test_executable};
+        use proptest::prelude::*;
+        use std::env;
+        use std::process::Command;
+
+        const MISMATCH_PROBE: &str =
+            "checkout::git::test_support::assert_count_mismatch_from_truncated_git";
+        const BLANK_ROW_PROBE: &str =
+            "checkout::git::test_support::assert_count_mismatch_from_blank_row_git";
+        const UTF8_PROBE: &str = "checkout::git::test_support::assert_invalid_utf8_from_batch_git";
+        const MALFORMED_OID_PROBE: &str =
+            "checkout::git::test_support::assert_malformed_oid_from_batch_git";
+        const SPAWN_PROBE: &str =
+            "checkout::git::test_support::assert_spawn_failure_when_git_missing";
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn agrees_with_independent_git_hash_object(
+                first in "[a-z0-9]{0,16}",
+                second in "[a-z0-9]{0,16}",
+            ) {
+                let fixture = Fixture::create();
+                prop_assert_eq!(
+                    hash_objects_batch(&fixture.paths.root, &[]).expect("empty batch"),
+                    Vec::new()
+                );
+                let first_path = fixture.paths.root.join("first.txt");
+                let second_path = fixture.paths.root.join("second.txt");
+                fixture.write("first.txt", first.as_bytes());
+                fixture.write("second.txt", second.as_bytes());
+                let batch = hash_objects_batch(
+                    &fixture.paths.root,
+                    &[first_path.clone(), second_path.clone()],
+                )
+                .expect("batch");
+                let mut expected = Vec::new();
+                for path in [&first_path, &second_path] {
+                    let out = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["hash-object", "--"])
+                        .arg(path)
+                        .output()
+                        .expect("plain git hash-object");
+                    prop_assert!(out.status.success());
+                    expected.push(String::from_utf8(out.stdout).expect("utf8").trim().to_owned());
+                }
+                let actual: Vec<String> =
+                    batch.into_iter().map(|oid| oid.as_inner().to_owned()).collect();
+                prop_assert_eq!(actual, expected);
+
+                let missing_plain = hash_objects_batch(
+                    &fixture.paths.root,
+                    &[fixture.paths.root.join(format!("missing_{first}.txt"))],
+                )
+                .expect_err("missing plain path uses stdin-paths");
+                let is_batch_err = matches!(
+                    missing_plain,
+                    CheckoutError::GitHashBatchFailed { stderr } if !stderr.is_empty()
+                );
+                prop_assert!(is_batch_err);
+
+                for ch in ['\n', '\r', '"', '\\'] {
+                    let special = fixture.paths.root.join(format!("missing_{first}{ch}.txt"));
+                    let expected_cmd = format!(
+                        "{:?}",
+                        git(&fixture.paths.root)
+                            .args(["hash-object", "--"])
+                            .arg(&special)
+                    );
+                    let err = hash_objects_batch(&fixture.paths.root, &[special])
+                        .expect_err("missing special path uses single fallback");
+                    let is_single_err = matches!(
+                        err,
+                        CheckoutError::GitCommandFailed { command, stderr }
+                            if command == expected_cmd && !stderr.is_empty()
+                    );
+                    prop_assert!(is_single_err);
+                }
+            }
+
+            #[test]
+            fn reports_count_mismatch_for_generated_paths_when_git_truncates_output(
+                first_name in "a_[a-z]{1,6}\\.txt",
+                second_name in "b_[a-z]{1,6}\\.txt",
+            ) {
+                let exe = env::current_exe().expect("test binary");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let fake_git = dir.path().join("git");
+                write_test_executable(
+                    &fake_git,
+                    "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n'\n",
+                )
+                .expect("write fake git");
+                let out = Command::new(&exe)
+                    .args(["--exact", MISMATCH_PROBE, "--ignored"])
+                    .env("PATH", dir.path())
+                    .env("RTI_TEST_HASH_ROOT", dir.path())
+                    .env("RTI_TEST_HASH_A", &first_name)
+                    .env("RTI_TEST_HASH_B", &second_name)
+                    .output()
+                    .expect("run count mismatch probe");
+                prop_assert!(
+                    out.status.success(),
+                    "mismatch probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+
+            #[test]
+            fn reports_count_mismatch_for_generated_paths_when_git_emits_blank_row(
+                first_name in "a_[a-z]{1,6}\\.txt",
+                second_name in "b_[a-z]{1,6}\\.txt",
+            ) {
+                let exe = env::current_exe().expect("test binary");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let fake_git = dir.path().join("git");
+                write_test_executable(
+                    &fake_git,
+                    "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n\\n'\n",
+                )
+                .expect("write fake git");
+                let out = Command::new(&exe)
+                    .args(["--exact", BLANK_ROW_PROBE, "--ignored"])
+                    .env("PATH", dir.path())
+                    .env("RTI_TEST_HASH_ROOT", dir.path())
+                    .env("RTI_TEST_HASH_A", &first_name)
+                    .env("RTI_TEST_HASH_B", &second_name)
+                    .output()
+                    .expect("run blank row probe");
+                prop_assert!(
+                    out.status.success(),
+                    "blank row probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+
+            #[test]
+            fn rejects_invalid_utf8_and_malformed_oid_for_generated_paths(
+                first_name in "a_[a-z]{1,6}\\.txt",
+                second_name in "b_[a-z]{1,6}\\.txt",
+            ) {
+                let exe = env::current_exe().expect("test binary");
+                for (probe, script) in [
+                    (
+                        UTF8_PROBE,
+                        "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\n\\377\\n'\n",
+                    ),
+                    (
+                        MALFORMED_OID_PROBE,
+                        "#!/bin/sh\nwhile IFS= read -r _line; do :; done\nprintf 'ce013625030ba8dba906f756967f9e9ca394464a\\nnot-a-valid-oid\\n'\n",
+                    ),
+                ] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    write_test_executable(&dir.path().join("git"), script)
+                        .expect("write fake git");
+                    let out = Command::new(&exe)
+                        .args(["--exact", probe, "--ignored"])
+                        .env("PATH", dir.path())
+                        .env("RTI_TEST_HASH_ROOT", dir.path())
+                        .env("RTI_TEST_HASH_A", &first_name)
+                        .env("RTI_TEST_HASH_B", &second_name)
+                        .output()
+                        .expect("run batch error probe");
+                    prop_assert!(
+                        out.status.success(),
+                        "{probe} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+                }
+            }
+
+            #[test]
+            fn reports_io_not_found_when_git_binary_is_absent(name in "a_[a-z]{1,6}\\.txt") {
+                let empty_path = tempfile::tempdir().expect("empty path dir");
+                let out = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", SPAWN_PROBE, "--ignored"])
+                    .env("PATH", empty_path.path())
+                    .env("RTI_TEST_HASH_ROOT", empty_path.path())
+                    .env("RTI_TEST_HASH_A", &name)
+                    .output()
+                    .expect("run missing git probe");
+                prop_assert!(
+                    out.status.success(),
+                    "missing git probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
             }
         }
     }
