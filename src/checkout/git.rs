@@ -1580,6 +1580,29 @@ mod tests {
                 assert!(cache.entries.get().is_none());
             }
         }
+
+        mod oid {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture capture and blob read must succeed"
+            )]
+            use super::super::super::{BlobStore, TreeCache, capture};
+            use crate::checkout::test_support::Fixture;
+            use std::path::Path;
+
+            #[test]
+            fn returns_immutable_bound_oid_before_and_after_indexing() {
+                let fixture = Fixture::create();
+                fixture.write("src/x.txt", b"x");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let expected = tree.as_inner().to_owned();
+                let cache = TreeCache::new(&fixture.paths.root, expected.clone());
+                assert_eq!(cache.oid(), expected.as_str());
+                let store = BlobStore::default();
+                let _bytes = cache.blob(&store, Path::new("src/x.txt")).expect("blob");
+                assert_eq!(cache.oid(), expected.as_str());
+            }
+        }
     }
 }
 
@@ -1864,6 +1887,22 @@ mod proptests {
                     prop_assert_eq!(cache.root, root.as_path());
                     prop_assert_eq!(cache.oid.as_str(), oid.as_str());
                     prop_assert!(cache.entries.get().is_none());
+                }
+            }
+        }
+
+        mod oid {
+            use super::super::super::TreeCache;
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+            use std::path::Path;
+
+            proptest! {
+                #![proptest_config(cases(16))]
+                #[test]
+                fn returns_exact_bound_oid(oid in "[0-9a-f]{40}") {
+                    let cache = TreeCache::new(Path::new("/repo"), oid.clone());
+                    prop_assert_eq!(cache.oid(), oid.as_str());
                 }
             }
         }
