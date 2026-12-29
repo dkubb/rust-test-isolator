@@ -634,7 +634,7 @@ verin::verus! {
             clippy::option_if_let_else,
             reason = "Verus proof block requires an explicit match arm on Result"
         )]
-        pub(crate) fn record(self, covered: bool) -> (result: Self)
+        fn record(self, covered: bool) -> (result: Self)
             ensures
                 vstd::prelude::SpecOrd::spec_le(result.spec_missed(), result.spec_total()),
                 result.spec_total() == if self.spec_total() == usize::MAX {
