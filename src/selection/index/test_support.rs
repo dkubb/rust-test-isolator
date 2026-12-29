@@ -9,6 +9,17 @@
 use super::Index;
 use crate::selection::SelectionError;
 
+/// Extract the validated unit-test prefix string for one indexed function identity.
+fn unit_prefix_of(index: &Index, identity: &str) -> String {
+    index
+        .functions
+        .get(identity)
+        .expect("indexed function")
+        .prefix("tests")
+        .expect("unit prefix")
+        .into_inner()
+}
+
 /// Exercise canonical, imported, opaque and shadowed spellings through the real selector.
 pub(super) fn macro_paths(prefix: &str) {
     for (bindings, name, expected) in [
@@ -42,12 +53,15 @@ pub(super) fn prefixes(scope: &str) {
     );
     let function = index.functions.values().next().expect("one method");
     assert_eq!(
-        function.prefix("tests"),
-        format!("{scope}::tests::holder::fetch::")
+        function.prefix("tests").expect("unit prefix").as_inner(),
+        &format!("{scope}::tests::holder::fetch::")
     );
     assert_eq!(
-        function.prefix("proptests"),
-        format!("{scope}::proptests::holder::fetch::")
+        function
+            .prefix("proptests")
+            .expect("property prefix")
+            .as_inner(),
+        &format!("{scope}::proptests::holder::fetch::")
     );
 }
 
@@ -106,8 +120,8 @@ pub(super) fn index_contract(scope: &str, owner: &str, snake: &str, value: u16) 
             .any(|key| key.as_inner().contains(&format!("<{owner} as From")))
     );
     assert_eq!(
-        method.prefix("tests"),
-        format!("inner::tests::{snake}::from::{scope}::error::")
+        method.prefix("tests").expect("unit prefix").as_inner(),
+        &format!("inner::tests::{snake}::from::{scope}::error::")
     );
     assert!(index.declarations.contains("uncategorized"));
     assert!(index.declarations.contains("lemma"));
@@ -499,18 +513,15 @@ fn trait_and_proof_owners(owner: &str) {
             .values()
             .next()
             .expect("visitor")
-            .prefix("tests"),
+            .prefix("tests")
+            .expect("unit prefix")
+            .as_inner(),
         "tests::state::visit::visit_item::"
     );
-    let verb = "impl OtherTrait for HTTPServer {fn handle(){}}";
+    let verb = Index::parse(&[], "impl OtherTrait for HTTPServer {fn handle(){}}")
+        .expect("declared function in the fixture");
     assert_eq!(
-        Index::parse(&[], verb)
-            .expect("declared function in the fixture")
-            .functions
-            .values()
-            .next()
-            .expect("declared function in the fixture")
-            .prefix("tests"),
+        unit_prefix_of(&verb, "<HTTPServer as OtherTrait>::handle"),
         "tests::http_server::other_trait::handle::"
     );
     let ghost = Index::parse(
@@ -550,27 +561,18 @@ fn reference_impl_owners(owner: &str) {
             .contains_key(format!("<& mut {owner} < T > as DescribeOpaque>::describe").as_str())
     );
     assert_eq!(
-        borrowed
-            .functions
-            .get("<[T ; N] as DeserializeLabeled>::deserialize_labeled")
-            .expect("array impl")
-            .prefix("tests"),
+        unit_prefix_of(
+            &borrowed,
+            "<[T ; N] as DeserializeLabeled>::deserialize_labeled"
+        ),
         "tests::array::deserialize_labeled::"
     );
     assert_eq!(
-        borrowed
-            .functions
-            .get("<[T] as SliceTrait>::inspect")
-            .expect("slice impl")
-            .prefix("tests"),
+        unit_prefix_of(&borrowed, "<[T] as SliceTrait>::inspect"),
         "tests::slice::slice_trait::inspect::"
     );
     assert_eq!(
-        borrowed
-            .functions
-            .get("<() as UnitTrait>::unit_op")
-            .expect("unit impl")
-            .prefix("tests"),
+        unit_prefix_of(&borrowed, "<() as UnitTrait>::unit_op"),
         "tests::unit::unit_trait::unit_op::"
     );
     assert_eq!(
@@ -586,17 +588,21 @@ fn reference_impl_owners(owner: &str) {
     assert!(
         borrowed
             .functions
-            .get(format!("<{owner} < T > as core :: ops :: Index < () >>::index").as_str(),)
+            .get(format!("<{owner} < T > as core :: ops :: Index < () >>::index").as_str())
             .expect("unit trait carrier")
             .prefix("tests")
+            .expect("unit prefix")
+            .as_inner()
             .ends_with("::core::ops::index::unit::")
     );
     assert!(
         borrowed
             .functions
-            .get(format!("<{owner} as syn :: visit_mut :: VisitMut>::visit_expr_mut").as_str(),)
+            .get(format!("<{owner} as syn :: visit_mut :: VisitMut>::visit_expr_mut").as_str())
             .expect("deduplicated trait module path")
             .prefix("tests")
+            .expect("unit prefix")
+            .as_inner()
             .ends_with("::syn::visit_mut::visit_expr_mut::")
     );
     let qualified_err = Index::parse(
@@ -632,43 +638,29 @@ fn impl_owners_and_wrappers(owner: &str) {
     );
     let specialized = Index::parse(&[], &specialized_source).expect("specialized impls");
     assert_eq!(
-        specialized
-            .functions
-            .get(format!("{owner} < K , V >::generic").as_str())
-            .expect("generic impl")
-            .prefix("tests"),
+        unit_prefix_of(&specialized, &format!("{owner} < K , V >::generic")),
         format!("tests::{}::generic::", super::snake(owner))
     );
     assert_eq!(
-        specialized
-            .functions
-            .get("<AllMap < (LenEntries < N > , AllKeys < KR > , AllValues < VR >) > as ArbitraryRule < BTreeMap < K , V > >>::arbitrary_strategy")
-            .expect("3-tuple specialization")
-            .prefix("tests"),
+        unit_prefix_of(
+            &specialized,
+            "<AllMap < (LenEntries < N > , AllKeys < KR > , AllValues < VR >) > as ArbitraryRule < BTreeMap < K , V > >>::arbitrary_strategy",
+        ),
         "tests::all_map::len_entries::all_keys::all_values::arbitrary_rule::arbitrary_strategy::b_tree_map::"
     );
     assert_eq!(
-        specialized
-            .functions
-            .get("<AllMap < (LenEntries < N > , AllKeys < KR >) > as ArbitraryRule < BTreeMap < K , V > >>::arbitrary_strategy")
-            .expect("2-tuple specialization")
-            .prefix("tests"),
+        unit_prefix_of(
+            &specialized,
+            "<AllMap < (LenEntries < N > , AllKeys < KR >) > as ArbitraryRule < BTreeMap < K , V > >>::arbitrary_strategy",
+        ),
         "tests::all_map::len_entries::all_keys::arbitrary_rule::arbitrary_strategy::b_tree_map::"
     );
     assert_eq!(
-        specialized
-            .functions
-            .get("Boxed < & [& str] >::slice")
-            .expect("slice specialization")
-            .prefix("tests"),
+        unit_prefix_of(&specialized, "Boxed < & [& str] >::slice"),
         "tests::boxed::str::slice::"
     );
     assert_eq!(
-        specialized
-            .functions
-            .get("Boxed < Option < u8 > >::nested")
-            .expect("nested specialization")
-            .prefix("tests"),
+        unit_prefix_of(&specialized, "Boxed < Option < u8 > >::nested"),
         "tests::boxed::option::u8::nested::"
     );
     let edited = specialized_source.replace("{ 1 }", "{ 2 }");
@@ -705,29 +697,25 @@ fn keyword_and_wrapper_rules(owner: &str) {
     .expect("keyword-prefixed trait paths");
     let snake_owner = super::snake(owner);
     assert_eq!(
-        keywords
-            .functions
-            .get(
-                format!("<{owner} < P > as crate :: boundary :: proptest :: ArbitraryRule < S >>::arbitrary_strategy").as_str(),
-            )
-            .expect("crate-prefixed trait")
-            .prefix("tests"),
-        format!("tests::{snake_owner}::boundary::proptest::arbitrary_rule::arbitrary_strategy::s::")
+        unit_prefix_of(
+            &keywords,
+            &format!(
+                "<{owner} < P > as crate :: boundary :: proptest :: ArbitraryRule < S >>::arbitrary_strategy"
+            ),
+        ),
+        format!(
+            "tests::{snake_owner}::boundary::proptest::arbitrary_rule::arbitrary_strategy::s::"
+        )
     );
     assert_eq!(
-        keywords
-            .functions
-            .get(format!("<{owner} as super :: Rule>::check").as_str())
-            .expect("super-prefixed trait")
-            .prefix("tests"),
+        unit_prefix_of(&keywords, &format!("<{owner} as super :: Rule>::check")),
         format!("tests::{snake_owner}::rule::check::")
     );
     assert_eq!(
-        keywords
-            .functions
-            .get(format!("<{owner} as self :: LocalRule>::verify").as_str())
-            .expect("self-prefixed trait")
-            .prefix("tests"),
+        unit_prefix_of(
+            &keywords,
+            &format!("<{owner} as self :: LocalRule>::verify"),
+        ),
         format!("tests::{snake_owner}::local_rule::verify::")
     );
 
