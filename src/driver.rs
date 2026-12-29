@@ -28,7 +28,7 @@ use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
 use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
-use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
+use crate::mutation::{Candidate, Challenge, ExternalSuiteScope, MutantId, MutationCampaign};
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, FunctionIdentity, SelectionError, SuiteKey, Target};
 use crate::workspace::{
@@ -271,7 +271,7 @@ enum DriverError {
         file: SourcePath,
         /// Mutant identifier.
         id: MutantId,
-        /// Validated non-empty byte span advertised by the mutation candidate.
+        /// Validated byte span advertised by the mutation candidate.
         span: EditSpan,
     },
     /// Diff selection yielded neither production functions, declarations, nor skipped files.
@@ -1475,36 +1475,32 @@ impl Owner {
         collisions: Option<&selection::TargetExternalCollisions>,
     ) -> Result<Challenge, DriverError> {
         let is_lib = self.target.kind != TargetKind::Bin;
-        let mut external_unit_prefixes = Vec::new();
-        let mut external_property_prefixes = Vec::new();
+        let mut external_unit_prefixes = BTreeSet::new();
+        let mut external_property_prefixes = BTreeSet::new();
         for client in self.function.suites.clients() {
-            for prefix in coverage::allowed_external_prefixes(
+            external_unit_prefixes.extend(coverage::allowed_external_prefixes(
                 client.unit(),
                 client.external_shorthand(),
                 collisions,
                 SuiteClass::Unit,
-            )? {
-                if !external_unit_prefixes.contains(&prefix) {
-                    external_unit_prefixes.push(prefix);
-                }
-            }
-            for prefix in coverage::allowed_external_prefixes(
+            )?);
+            external_property_prefixes.extend(coverage::allowed_external_prefixes(
                 client.property(),
                 client.external_shorthand(),
                 collisions,
                 SuiteClass::Property,
-            )? {
-                if !external_property_prefixes.contains(&prefix) {
-                    external_property_prefixes.push(prefix);
-                }
-            }
+            )?);
         }
         Ok(Challenge {
             candidate: candidate.clone(),
-            external_property_prefixes,
-            external_property_target: is_lib.then(|| external.property()).flatten(),
-            external_unit_prefixes,
-            external_unit_target: is_lib.then(|| external.unit()).flatten(),
+            external_property: is_lib
+                .then(|| external.property())
+                .flatten()
+                .map(|_| ExternalSuiteScope::new(external_property_prefixes)),
+            external_unit: is_lib
+                .then(|| external.unit())
+                .flatten()
+                .map(|_| ExternalSuiteScope::new(external_unit_prefixes)),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
             unit_prefixes: self.function.suites.unit_prefixes(),
