@@ -588,6 +588,59 @@ pub(crate) fn introduced_nominals(
     )?)
 }
 
+/// Compute colliding canonical prefixes and shorthands for one target's indexed public owners.
+fn build_target_collisions(
+    owners: Vec<(String, String, String, String)>,
+    incomplete_mods: Vec<Vec<String>>,
+) -> TargetExternalCollisions {
+    let mut unit_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut prop_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut all_canonicals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut unit_canonicals: BTreeSet<String> = BTreeSet::new();
+    let mut prop_canonicals: BTreeSet<String> = BTreeSet::new();
+    for (identity, unit_canon, prop_canon, shorthand) in owners {
+        unit_canonicals.insert(unit_canon.clone());
+        prop_canonicals.insert(prop_canon.clone());
+        all_canonicals
+            .entry(unit_canon)
+            .or_default()
+            .insert(identity.clone());
+        all_canonicals
+            .entry(prop_canon)
+            .or_default()
+            .insert(identity.clone());
+        unit_shorthands
+            .entry(shorthand.clone())
+            .or_default()
+            .insert(identity.clone());
+        prop_shorthands
+            .entry(shorthand)
+            .or_default()
+            .insert(identity);
+    }
+    let mut collisions = TargetExternalCollisions {
+        incomplete: !incomplete_mods.is_empty(),
+        incomplete_modules: incomplete_mods,
+        ..TargetExternalCollisions::default()
+    };
+    for (canon, ids) in &all_canonicals {
+        if ids.len() > 1 {
+            collisions.ambiguous_canonicals.insert(canon.clone());
+        }
+    }
+    for (shorthand, ids) in unit_shorthands {
+        if ids.len() > 1 || unit_canonicals.contains(&shorthand) {
+            collisions.unit.insert(shorthand);
+        }
+    }
+    for (shorthand, ids) in prop_shorthands {
+        if ids.len() > 1 || prop_canonicals.contains(&shorthand) {
+            collisions.property.insert(shorthand);
+        }
+    }
+    collisions
+}
+
 /// Collect per-target external test shorthands and canonical prefix ambiguities in `tests/unit`
 /// or `tests/property` using distinct public owner identities.
 ///
@@ -644,53 +697,8 @@ pub(crate) fn external_shorthand_table(
     }
     let mut table: ExternalShorthandTable = BTreeMap::new();
     for (key, owners) in by_target {
-        let mut unit_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut prop_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut all_canonicals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut unit_canonicals: BTreeSet<String> = BTreeSet::new();
-        let mut prop_canonicals: BTreeSet<String> = BTreeSet::new();
-        for (identity, unit_canon, prop_canon, shorthand) in owners {
-            unit_canonicals.insert(unit_canon.clone());
-            prop_canonicals.insert(prop_canon.clone());
-            all_canonicals
-                .entry(unit_canon)
-                .or_default()
-                .insert(identity.clone());
-            all_canonicals
-                .entry(prop_canon)
-                .or_default()
-                .insert(identity.clone());
-            unit_shorthands
-                .entry(shorthand.clone())
-                .or_default()
-                .insert(identity.clone());
-            prop_shorthands
-                .entry(shorthand)
-                .or_default()
-                .insert(identity);
-        }
         let incomplete_mods = incomplete_targets.remove(&key).unwrap_or_default();
-        let mut collisions = TargetExternalCollisions {
-            incomplete: !incomplete_mods.is_empty(),
-            incomplete_modules: incomplete_mods,
-            ..TargetExternalCollisions::default()
-        };
-        for (canon, ids) in &all_canonicals {
-            if ids.len() > 1 {
-                collisions.ambiguous_canonicals.insert(canon.clone());
-            }
-        }
-        for (shorthand, ids) in unit_shorthands {
-            if ids.len() > 1 || unit_canonicals.contains(&shorthand) {
-                collisions.unit.insert(shorthand);
-            }
-        }
-        for (shorthand, ids) in prop_shorthands {
-            if ids.len() > 1 || prop_canonicals.contains(&shorthand) {
-                collisions.property.insert(shorthand);
-            }
-        }
-        table.insert(key, collisions);
+        table.insert(key, build_target_collisions(owners, incomplete_mods));
     }
     for (key, incomplete_mods) in incomplete_targets {
         let entry = table.entry(key).or_default();
