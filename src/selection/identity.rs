@@ -91,6 +91,82 @@ impl TestName {
     }
 }
 
+/// Error returned when a canonical test prefix lacks trailing `::` or contains an invalid segment.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub enum BadPrefixPath {
+    /// Prefix contained an empty, raw (`r#`), wildcard (`_`), or malformed Rust identifier segment.
+    #[error("invalid Rust test prefix segment")]
+    InvalidSegment,
+    /// Prefix did not end with the canonical `::` module separator.
+    #[error("test prefix must end with `::`")]
+    MissingTrailingColons,
+}
+
+/// Pure predicate confirming a canonical non-raw `::`-terminated Rust test prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidPrefixPath;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidPrefixPath {
+    type Error = BadPrefixPath;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        let Some(body) = value.strip_suffix("::") else {
+            return Err(BadPrefixPath::MissingTrailingColons);
+        };
+        if is_valid_prefix_body(body) {
+            Ok(())
+        } else {
+            Err(BadPrefixPath::InvalidSegment)
+        }
+    }
+}
+
+/// Canonical non-raw Rust test module prefix terminated by `::`.
+///
+/// No artificial byte or character upper bound is imposed because canonical test prefixes track
+/// arbitrarily nested Rust module and impl-owner paths.
+#[verin::domain(non_empty, predicate(ValidPrefixPath), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TestPrefix(String);
+
+impl TestPrefix {
+    /// Construct a canonical test prefix from individually validated non-raw path segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestPrefixError::Empty`] if `segments` is empty, or
+    /// [`TestPrefixError::ValidPrefixPath`] if any segment is empty, contains `::`, uses `r#`,
+    /// or is not an exact Rust identifier.
+    #[inline]
+    pub fn from_segments<S>(segments: &[S]) -> Result<Self, TestPrefixError>
+    where
+        S: AsRef<str>,
+    {
+        let parts: Vec<&str> = segments.iter().map(AsRef::as_ref).collect();
+        if parts.is_empty() {
+            return Err(TestPrefixError::Empty);
+        }
+        if parts.iter().any(|segment| segment.contains("::")) {
+            return Err(TestPrefixError::ValidPrefixPath(
+                BadPrefixPath::InvalidSegment,
+            ));
+        }
+        Self::try_new(format!("{}::", parts.join("::")))
+    }
+
+    /// Return the canonical prefix with its trailing `::` removed.
+    #[inline]
+    #[must_use]
+    pub fn without_trailing_colons(&self) -> &str {
+        self.as_inner().trim_end_matches("::")
+    }
+}
+
 /// Completeness of one Cargo target's unselected source-file inventory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum InventoryCompleteness {
@@ -138,6 +214,16 @@ impl InventoryCompleteness {
     pub const fn is_incomplete(&self) -> bool {
         !matches!(*self, Self::Complete)
     }
+}
+
+/// Confirm a canonical prefix body (without trailing `::`) has valid non-raw identifier segments.
+fn is_valid_prefix_body(body: &str) -> bool {
+    !body.is_empty() && body.split("::").all(is_valid_prefix_segment)
+}
+
+/// Confirm one canonical prefix segment is a valid non-raw Rust identifier.
+fn is_valid_prefix_segment(segment: &str) -> bool {
+    !segment.starts_with("r#") && is_valid_test_segment(segment)
 }
 
 /// Confirm a libtest terse name is a valid `::`-separated Rust identifier path.
@@ -338,6 +424,138 @@ mod tests {
                 );
                 let top = TestName::try_new(String::from("leaf")).expect("top-level leaf");
                 assert_eq!(top.normalized_parent(), None);
+            }
+        }
+    }
+
+    mod test_prefix {
+        mod from_segments {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid segment lists must build canonical test prefixes"
+            )]
+            use super::super::super::{BadPrefixPath, TestPrefix, TestPrefixError};
+
+            #[test]
+            fn validates_segments_individually_and_joins_with_trailing_colons() {
+                let built = TestPrefix::from_segments(&["ops", "tests", "caf\u{e9}"])
+                    .expect("valid segments");
+                assert_eq!(built.as_inner(), "ops::tests::caf\u{e9}::");
+                assert_eq!(
+                    TestPrefix::from_segments::<&str>(&[]),
+                    Err(TestPrefixError::Empty)
+                );
+                for invalid in [
+                    &["a::b"][..],
+                    &["tests", "a::b"][..],
+                    &["r#type"][..],
+                    &["_"][..],
+                    &[""][..],
+                    &[" a"][..],
+                    &["1bad"][..],
+                ] {
+                    assert_eq!(
+                        TestPrefix::from_segments(invalid),
+                        Err(TestPrefixError::ValidPrefixPath(
+                            BadPrefixPath::InvalidSegment
+                        )),
+                        "{invalid:?}"
+                    );
+                }
+            }
+        }
+
+        mod without_trailing_colons {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid test prefix fixtures must construct cleanly"
+            )]
+            use super::super::super::TestPrefix;
+
+            #[test]
+            fn strips_terminal_separator_from_canonical_prefix() {
+                let prefix = TestPrefix::from_segments(&["ops", "tests", "entry"])
+                    .expect("valid test prefix");
+                assert_eq!(prefix.without_trailing_colons(), "ops::tests::entry");
+            }
+        }
+    }
+
+    mod valid_prefix_path {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "valid canonical test prefixes must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadPrefixPath, TestPrefix, TestPrefixError, ValidPrefixPath,
+                    };
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    #[test]
+                    fn enforces_non_raw_identifier_segments_with_trailing_colons() {
+                        for valid in [
+                            "tests::",
+                            "f::try::",
+                            "ops::tests::entry::",
+                            "caf\u{e9}::proptests::gr\u{f6}\u{df}e::",
+                        ] {
+                            assert_eq!(ValidPrefixPath::check(valid), Ok(()), "{valid}");
+                            let parsed =
+                                TestPrefix::try_new(valid.to_owned()).expect("valid test prefix");
+                            assert_eq!(parsed.as_inner(), valid);
+                            assert_eq!(to_value(&parsed).expect("serialize"), json!(valid));
+                            let decoded: TestPrefix =
+                                from_value(json!(valid)).expect("deserialize");
+                            assert_eq!(decoded, parsed);
+                        }
+                        assert_eq!(
+                            TestPrefix::try_new(String::new()),
+                            Err(TestPrefixError::Empty)
+                        );
+                        assert_eq!(
+                            ValidPrefixPath::check(""),
+                            Err(BadPrefixPath::MissingTrailingColons)
+                        );
+                        for missing_colons in ["tests", "ops::tests::entry", "tests:"] {
+                            assert_eq!(
+                                TestPrefix::try_new(missing_colons.to_owned()),
+                                Err(TestPrefixError::ValidPrefixPath(
+                                    BadPrefixPath::MissingTrailingColons
+                                )),
+                                "{missing_colons:?}"
+                            );
+                            let _err = from_value::<TestPrefix>(json!(missing_colons))
+                                .expect_err("invalid JSON prefix");
+                        }
+                        for invalid_segment in [
+                            "::",
+                            "::a::",
+                            "a::::b::",
+                            "_::",
+                            "tests::_::",
+                            "tests::r#type::",
+                            " a::",
+                            "a ::b::",
+                            "a /*c*/::",
+                            "\u{feff}a::",
+                            "tests::1bad::",
+                        ] {
+                            assert_eq!(
+                                TestPrefix::try_new(invalid_segment.to_owned()),
+                                Err(TestPrefixError::ValidPrefixPath(
+                                    BadPrefixPath::InvalidSegment
+                                )),
+                                "{invalid_segment:?}"
+                            );
+                            let _err = from_value::<TestPrefix>(json!(invalid_segment))
+                                .expect_err("invalid JSON prefix segment");
+                        }
+                    }
+                }
             }
         }
     }
@@ -605,6 +823,122 @@ mod proptests {
                     );
                     let name = TestName::try_new(raw).expect("valid test name");
                     prop_assert_eq!(name.normalized_parent(), Some(parents.join("::")));
+                }
+            }
+        }
+    }
+
+    mod test_prefix {
+        mod from_segments {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build canonical test prefixes"
+            )]
+            use super::super::super::{BadPrefixPath, TestPrefix, TestPrefixError};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn joins_valid_segments_and_rejects_empty_embedded_colons_or_raw_segments(
+                    segments in vec("seg_[a-z]{1,5}", 1..4),
+                ) {
+                    let built = TestPrefix::from_segments(&segments).expect("valid segments");
+                    prop_assert_eq!(built.as_inner(), &format!("{}::", segments.join("::")));
+                    prop_assert_eq!(
+                        TestPrefix::from_segments::<&str>(&[]),
+                        Err(TestPrefixError::Empty)
+                    );
+                    let first = segments.first().expect("non-empty segments");
+                    let embedded = format!("{first}::extra");
+                    prop_assert_eq!(
+                        TestPrefix::from_segments(&[embedded.as_str()]),
+                        Err(TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment))
+                    );
+                    let raw = format!("r#{first}");
+                    prop_assert_eq!(
+                        TestPrefix::from_segments(&[raw.as_str()]),
+                        Err(TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment))
+                    );
+                }
+            }
+        }
+
+        mod without_trailing_colons {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must build canonical test prefixes"
+            )]
+            use super::super::super::TestPrefix;
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn recovers_exact_joined_segments_without_trailing_separator(
+                    segments in vec("seg_[a-z]{1,5}", 1..4),
+                ) {
+                    let prefix = TestPrefix::from_segments(&segments).expect("valid prefix");
+                    prop_assert_eq!(prefix.without_trailing_colons(), segments.join("::"));
+                }
+            }
+        }
+    }
+
+    mod valid_prefix_path {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated canonical test prefixes must round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadPrefixPath, TestPrefix, TestPrefixError, ValidPrefixPath,
+                    };
+                    use proptest::collection::vec;
+                    use proptest::prelude::*;
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                        #[test]
+                        fn round_trips_valid_prefixes_and_rejects_missing_colons_bare_or_raw(
+                            segments in vec("id_[a-z]{1,5}", 1..4),
+                        ) {
+                            let body = segments.join("::");
+                            let valid = format!("{body}::");
+                            prop_assert_eq!(ValidPrefixPath::check(&valid), Ok(()));
+                            let parsed = TestPrefix::try_new(valid.clone()).expect("valid prefix");
+                            prop_assert_eq!(parsed.as_inner(), &valid);
+                            prop_assert_eq!(to_value(&parsed).expect("serialize"), json!(valid));
+                            let decoded: TestPrefix = from_value(json!(valid)).expect("deserialize");
+                            prop_assert_eq!(decoded, parsed);
+
+                            prop_assert_eq!(
+                                TestPrefix::try_new(body.clone()),
+                                Err(TestPrefixError::ValidPrefixPath(
+                                    BadPrefixPath::MissingTrailingColons
+                                ))
+                            );
+                            prop_assert!(from_value::<TestPrefix>(json!(body)).is_err());
+                            prop_assert_eq!(
+                                ValidPrefixPath::check("::"),
+                                Err(BadPrefixPath::InvalidSegment)
+                            );
+                            prop_assert!(from_value::<TestPrefix>(json!("::")).is_err());
+                            prop_assert!(from_value::<TestPrefix>(json!("")).is_err());
+                            let raw_prefix = format!("r#{valid}");
+                            prop_assert_eq!(
+                                TestPrefix::try_new(raw_prefix.clone()),
+                                Err(TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment))
+                            );
+                            prop_assert!(from_value::<TestPrefix>(json!(raw_prefix)).is_err());
+                        }
+                    }
                 }
             }
         }
