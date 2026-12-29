@@ -1433,6 +1433,41 @@ mod tests {
             }
         }
     }
+
+    mod blob_store {
+        mod close {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and blob lookup must succeed"
+            )]
+            use super::super::super::{BlobStore, TreeCache, capture};
+            use crate::checkout::test_support::Fixture;
+            use std::path::Path;
+
+            #[test]
+            fn closes_batch_process_while_preserving_cached_blobs() {
+                let fixture = Fixture::create();
+                fixture.write("src/note.txt", b"hello-blob");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                assert_eq!(
+                    cache.blob(&store, Path::new("src/note.txt")).expect("read"),
+                    Some(b"hello-blob".to_vec())
+                );
+                assert!(store.batch.borrow().is_some());
+                store.close();
+                assert!(store.batch.borrow().is_none());
+                assert_eq!(
+                    cache
+                        .blob(&store, Path::new("src/note.txt"))
+                        .expect("cached read after close"),
+                    Some(b"hello-blob".to_vec())
+                );
+                assert!(store.batch.borrow().is_none());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1545,6 +1580,43 @@ mod proptests {
                     prop_assert_eq!(test_kill_process(pid), Ok(()));
                     drop(reader);
                     prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+                }
+            }
+        }
+    }
+
+    mod blob_store {
+        mod close {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and blob store lookup must succeed"
+            )]
+            use super::super::super::{BlobStore, TreeCache, capture};
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+            use std::path::Path;
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn clears_batch_handle_and_keeps_cached_bytes(payload in "[a-z0-9]{1,16}") {
+                    let fixture = Fixture::create();
+                    fixture.write("src/p.txt", payload.as_bytes());
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    prop_assert_eq!(
+                        cache.blob(&store, Path::new("src/p.txt")).expect("read"),
+                        Some(payload.as_bytes().to_vec())
+                    );
+                    prop_assert!(store.batch.borrow().is_some());
+                    store.close();
+                    prop_assert!(store.batch.borrow().is_none());
+                    prop_assert_eq!(
+                        cache.blob(&store, Path::new("src/p.txt")).expect("cached"),
+                        Some(payload.into_bytes())
+                    );
+                    prop_assert!(store.batch.borrow().is_none());
                 }
             }
         }
