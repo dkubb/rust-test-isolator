@@ -183,9 +183,6 @@ pub enum ExecutionError {
     /// Spawned test subprocess lacked a piped stdout handle.
     #[error("missing child stdout pipe")]
     MissingChildStdoutPipe,
-    /// Cached external test baseline was unexpectedly absent after insertion.
-    #[error("missing cached external test baseline")]
-    MissingExternalBaseline,
     /// Proxied `cargo-verus` invocation omitted its inner Cargo subcommand argument.
     #[error("missing inner Cargo command")]
     MissingInnerCargoCommand,
