@@ -64,3 +64,15 @@ tasks:
   git_head_revision: 6dfba657355a940c6f880990ec14a15258b99673
   gh_pull_request: dkubb/rust-test-isolator#79
   evidence: 'Rebase-merged PR #79 onto main as post-merge commits 9c713fa7..6dfba657 (14 atomic commits); passed ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, and parallel workspace tests.'
+- id: WAVEA-PR80
+  title: 'Step 4 Wave A: fix latent coverage/policy bugs and wire existing verin types'
+  description: Close latent primitive-obsession bugs (coverage::Metrics AxisCoverage/FunctionHit, OUT_DIR mtime sentinel Option<u128> -> Option<BuildScriptStamp>, PolicyLint replay validation, LibtestStatus, LineSpan, CollapsedSymbol, DiagnosticSpan/EditRange, SuiteFailure) and propagate GitBlobId, EditSpan, SuiteClass, and PackageId.
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - BASE-PR79
+  git_branch: dkubb/refactor/wave-a-domain-types
+  git_base_revision: 6dfba657355a940c6f880990ec14a15258b99673
+  git_head_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
+  gh_pull_request: dkubb/rust-test-isolator#80
+  evidence: 'Rebase-merged PR #80 onto main as post-merge commits 6dfba657..0ed31577 (14 atomic commits); passed ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, and workspace tests.'
