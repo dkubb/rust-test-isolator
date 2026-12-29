@@ -216,7 +216,7 @@ fn verus_command(
         .env("RTI_ORIGINAL_CARGO", cargo)
         .env_remove("RTI_VERUS_PHYSICAL_DIAGNOSTICS")
         .env("RTI_VERUS_CARGO_PROXY", item.target_kind.as_str())
-        .env("RTI_VERUS_TARGET_NAME", &item.target_name)
+        .env("RTI_VERUS_TARGET_NAME", item.target_name.as_inner())
         .env("CARGO_TERM_COLOR", "never")
         .env("RTI_VERUS_WIDTH", "90")
         .env("RTI_VERUS_REFRESH", marker);
@@ -444,7 +444,7 @@ mod test_support {
     /// Bind proof evidence to the selected package and library target.
     fn proof_challenge() -> Challenge {
         use crate::mutation::{MutantId, MutationCampaign};
-        use crate::workspace::{PackageName, SourcePath};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
         Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
@@ -462,7 +462,7 @@ mod test_support {
             external_unit_prefixes: Vec::new(),
             external_unit_target: None,
             target_kind: super::TargetKind::Lib,
-            target_name: "subject".into(),
+            target_name: TargetName::try_new("subject".to_owned()).expect("fixture target"),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),
             verus_verified: true,

@@ -69,7 +69,7 @@ pub(crate) fn output(code: i32, json: &Value) -> Output {
 
 /// Build the same Rust replacement for a generated function and byte range.
 pub(crate) fn challenge(name: &str) -> Challenge {
-    use crate::workspace::PackageName;
+    use crate::workspace::{PackageName, TargetName};
     Challenge {
         candidate: Candidate {
             id: MutantId::try_new(format!("VM-{name}")).expect("valid fixture mutant ID"),
@@ -86,7 +86,7 @@ pub(crate) fn challenge(name: &str) -> Challenge {
         external_property_target: None,
         external_unit_prefixes: Vec::new(),
         external_unit_target: None,
-        target_name: "demo".into(),
+        target_name: TargetName::try_new("demo".to_owned()).expect("valid fixture target"),
         target_kind: TargetKind::Lib,
         unit_prefixes: Vec::new(),
         property_prefixes: Vec::new(),

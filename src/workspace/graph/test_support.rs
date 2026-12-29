@@ -601,7 +601,7 @@ pub(in crate::workspace) fn target_graph(owner: &str) {
     assert_eq!(
         (
             target.package.as_inner().as_str(),
-            target.name.as_str(),
+            target.name.as_inner().as_str(),
             target.kind.as_str()
         ),
         ("pkg", "pkg", "lib")
@@ -677,13 +677,13 @@ pub(in crate::workspace) fn target_eligibility_controls(feature: &str) {
     let router = source_targets(root, Path::new("src/router.rs"), &metadata)
         .expect("inactive fuzz target must not poison unrelated lib file");
     assert_eq!(router.len(), 1);
-    assert_eq!(router.first().expect("lib").name, "pkg");
+    assert_eq!(router.first().expect("lib").name.as_inner(), "pkg");
 
     // 2. Shared file included by an inactive feature-gated bin must not cause false ambiguity.
     let shared = source_targets(root, Path::new("src/wire_input_invariants.rs"), &metadata)
         .expect("inactive fuzz target must not cause false ambiguity");
     assert_eq!(shared.len(), 1);
-    assert_eq!(shared.first().expect("lib").name, "pkg");
+    assert_eq!(shared.first().expect("lib").name.as_inner(), "pkg");
 
     // 3. Querying the inactive feature-gated target root itself must fail closed clearly,
     //    while an undeclared orphan file must not be misattributed to an inactive target.
@@ -706,7 +706,7 @@ pub(in crate::workspace) fn target_eligibility_controls(feature: &str) {
     let enabled = source_targets(root, Path::new("src/bin/enabled_cli.rs"), &metadata)
         .expect("default-enabled required-features target");
     assert_eq!(enabled.len(), 1);
-    assert_eq!(enabled.first().expect("cli").name, "enabled-cli");
+    assert_eq!(enabled.first().expect("cli").name.as_inner(), "enabled-cli");
     let weak_err = source_targets(root, Path::new("src/bin/weak_only.rs"), &metadata)
         .expect_err("weak feature syntax must not enable required-features");
     assert!(matches!(

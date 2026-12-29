@@ -26,7 +26,9 @@ use crate::execution::{
     parse_optional_package_id, result_body,
 };
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
-use crate::workspace::{ExternalTestTarget, ExternalTestTargets, PackageName, TargetKind};
+use crate::workspace::{
+    ExternalTestTarget, ExternalTestTargets, PackageName, TargetKind, TargetName,
+};
 use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -468,7 +470,7 @@ pub(crate) struct TargetItem<'item> {
     /// Cargo target kind.
     pub target_kind: TargetKind,
     /// Cargo target name.
-    pub target_name: &'item str,
+    pub target_name: &'item TargetName,
     /// Unit test prefixes immediately above test leaf names.
     pub unit_prefixes: &'item [String],
 }
@@ -2067,7 +2069,7 @@ enum BinarySpec<'spec> {
     /// Standalone external `[[test]]` binary (`unit` or `property`).
     ExternalTest(ExternalTestTarget),
     /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
-    Production(TargetKind, &'spec str),
+    Production(TargetKind, &'spec TargetName),
 }
 
 /// Execute one `cargo test --no-run --locked` build pinned to `effective_target` and return JSON records.
@@ -2110,12 +2112,12 @@ fn run_cargo_test_build(
             (test_name, "test")
         }
         BinarySpec::Production(TargetKind::Bin, name) => {
-            command.args(["--bin", name]);
-            (name, TargetKind::Bin.as_str())
+            command.args(["--bin", name.as_inner()]);
+            (name.as_inner().as_str(), TargetKind::Bin.as_str())
         }
         BinarySpec::Production(kind, name) => {
             command.arg("--lib");
-            (name, kind.as_str())
+            (name.as_inner().as_str(), kind.as_str())
         }
     };
     let output = checkout.run(&mut command, &[])?;
@@ -3143,7 +3145,7 @@ struct ClientKey {
     /// Owning Cargo target kind.
     target_kind: TargetKind,
     /// Owning Cargo target name.
-    target_name: String,
+    target_name: TargetName,
     /// Canonical absolute source file path.
     file: PathBuf,
     /// Canonical unit test prefix.
@@ -3395,7 +3397,7 @@ fn collect_client_jobs(
             let key = ClientKey {
                 package: item.package.clone(),
                 target_kind: item.target_kind,
-                target_name: item.target_name.to_owned(),
+                target_name: item.target_name.clone(),
                 file: abs_file,
                 unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
                 property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
@@ -3419,7 +3421,7 @@ fn collect_client_jobs(
                 let key = ClientKey {
                     package: item.package.clone(),
                     target_kind: item.target_kind,
-                    target_name: item.target_name.to_owned(),
+                    target_name: item.target_name.clone(),
                     file: abs_file.clone(),
                     unit_prefix: unit_prefix.clone(),
                     property_prefix: prop_prefix.clone(),
@@ -3480,7 +3482,7 @@ fn populate_client_cache(
                             };
                             let key = &job.key;
                             let package = &key.package;
-                            let target = key.target_name.as_str();
+                            let target = &key.target_name;
                             let bin_key = BinaryKey {
                                 package,
                                 spec: BinarySpec::Production(key.target_kind, target),
@@ -3590,7 +3592,7 @@ fn measure_public_item(
     let key = ClientKey {
         package: item.package.clone(),
         target_kind: item.target_kind,
-        target_name: item.target_name.to_owned(),
+        target_name: item.target_name.clone(),
         file: abs_file,
         unit_prefix: unit_prefix.to_owned(),
         property_prefix: prop_prefix.to_owned(),
@@ -3679,7 +3681,7 @@ fn measure_private_item(
         let key = ClientKey {
             package: item.package.clone(),
             target_kind: item.target_kind,
-            target_name: item.target_name.to_owned(),
+            target_name: item.target_name.clone(),
             file: abs_file.clone(),
             unit_prefix: unit_prefix.clone(),
             property_prefix: prop_prefix.clone(),
@@ -3790,7 +3792,7 @@ pub(crate) fn run(
         let key = ClientKey {
             package: item.package.clone(),
             target_kind: item.target_kind,
-            target_name: item.target_name.to_owned(),
+            target_name: item.target_name.clone(),
             file: root.join(item.file),
             unit_prefix: item.unit_prefixes.first().cloned().unwrap_or_default(),
             property_prefix: item.property_prefixes.first().cloned().unwrap_or_default(),
@@ -3909,7 +3911,7 @@ fn item_external_collisions(
     base: &ExternalShorthandTable,
 ) -> ExternalShorthandTable {
     type TargetOwnerEntries<'item> = BTreeMap<
-        (PackageName, TargetKind, String),
+        (PackageName, TargetKind, TargetName),
         Vec<(&'item str, &'item str, &'item str, &'item str)>,
     >;
 
@@ -3922,7 +3924,7 @@ fn item_external_collisions(
         let target_key = (
             item.package.clone(),
             item.target_kind,
-            item.target_name.to_owned(),
+            item.target_name.clone(),
         );
         let list = by_target.entry(target_key).or_default();
         for (idx, (unit, prop)) in item
@@ -4280,7 +4282,7 @@ pub(crate) fn run_tests(
                 })?;
             let target_name = match key.spec {
                 BinarySpec::ExternalTest(target) => target.cargo_test_name(),
-                BinarySpec::Production(_, name) => name,
+                BinarySpec::Production(_, name) => name.as_inner().as_str(),
             };
             for batch in batch_test_names(tests)? {
                 let mut command = Command::new(&binary.path);
@@ -4527,6 +4529,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let ext_uncovered = vec!["uncovered::".to_owned()];
 
         let pkg = super::PackageName::try_new("cov_fixture".to_owned()).expect("pkg");
+        let tgt = super::TargetName::try_new("cov_fixture".to_owned()).expect("tgt");
         let items = vec![
             TargetItem {
                 external_prefixes: &ext_covered,
@@ -4539,7 +4542,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 source: &source,
                 span: FunctionSpan::new(covered_start, covered_end).unwrap(),
                 target_kind: TargetKind::Lib,
-                target_name: "cov_fixture",
+                target_name: &tgt,
                 unit_prefixes: &unit_prefixes,
             },
             TargetItem {
@@ -4553,7 +4556,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 source: &source,
                 span: FunctionSpan::new(uncovered_start, uncovered_end).unwrap(),
                 target_kind: TargetKind::Lib,
-                target_name: "cov_fixture",
+                target_name: &tgt,
                 unit_prefixes: &missing_unit,
             },
             TargetItem {
@@ -4567,7 +4570,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 source: &source,
                 span: FunctionSpan::new(helper_start, helper_end).unwrap(),
                 target_kind: TargetKind::Lib,
-                target_name: "cov_fixture",
+                target_name: &tgt,
                 unit_prefixes: &unit_prefixes,
             },
         ];
@@ -4652,6 +4655,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         external_targets.insert(ExternalTestTarget::Unit);
         external_targets.insert(ExternalTestTarget::Property);
         let pkg = super::PackageName::try_new("ext_cov".to_owned()).expect("pkg");
+        let tgt = super::TargetName::try_new("ext_cov".to_owned()).expect("tgt");
         let items = vec![TargetItem {
             external_prefixes: &ext_prefixes,
             external_targets,
@@ -4663,7 +4667,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             source: ops_source,
             span: FunctionSpan::new(0, ops_source.len()).unwrap(),
             target_kind: TargetKind::Lib,
-            target_name: "ext_cov",
+            target_name: &tgt,
             unit_prefixes: &unit_prefixes,
         }];
 
@@ -4756,6 +4760,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let no_ext: Vec<String> = Vec::new();
         let span = FunctionSpan::new(0, lib_source.len()).unwrap();
         let pkg = super::PackageName::try_new("agg_cov".to_owned()).expect("pkg");
+        let tgt = super::TargetName::try_new("agg_cov".to_owned()).expect("tgt");
         let make = |identity, public, unit_prefixes, property_prefixes| TargetItem {
             external_prefixes: &no_ext,
             external_targets: ExternalTestTargets::default(),
@@ -4767,7 +4772,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             source: &lib_source,
             span,
             target_kind: TargetKind::Lib,
-            target_name: "agg_cov",
+            target_name: &tgt,
             unit_prefixes,
         };
 
@@ -5188,6 +5193,7 @@ mod tests {
 
             let empty_prefixes: Vec<String> = Vec::new();
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
+            let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
@@ -5199,7 +5205,7 @@ mod tests {
                 source: "pub fn is_sha1(&self) -> bool { true }",
                 span: FunctionSpan::new(0, 38).expect("valid span"),
                 target_kind: TargetKind::Lib,
-                target_name: "symbiote_babl",
+                target_name: &tgt,
                 unit_prefixes: &empty_prefixes,
             };
             let missed_empty = Metrics::unobserved();
@@ -5249,6 +5255,7 @@ mod tests {
             assert_eq!(zero_collapsed.len(), 1);
             let empty_prefixes: Vec<String> = Vec::new();
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
+            let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
@@ -5260,7 +5267,7 @@ mod tests {
                 source: "pub fn is_sha1(&self) -> bool { true }",
                 span: FunctionSpan::new(0, 38).expect("valid span"),
                 target_kind: TargetKind::Lib,
-                target_name: "symbiote_babl",
+                target_name: &tgt,
                 unit_prefixes: &empty_prefixes,
             };
             let target_lines = LineSpan::try_new(229, 236).expect("229..=236");

@@ -86,12 +86,12 @@ pub(in crate::workspace) fn live_path_controls(name: &str) {
     // Live and snapshot both resolve a valid Cargo sibling lib target with `..` in src_path.
     let live =
         source_targets(&root, Path::new("crates/shared/lib.rs"), &meta).expect("live sibling lib");
-    assert_eq!(live.first().expect("live target").name, "m");
+    assert_eq!(live.first().expect("live target").name.as_inner(), "m");
     let snap = source_targets_at(&root, Path::new("crates/shared/lib.rs"), &meta, &|rel| {
         Ok((rel == Path::new("crates/shared/lib.rs")).then(Vec::new))
     })
     .expect("snapshot sibling lib");
-    assert_eq!(snap.first().expect("snap target").name, "m");
+    assert_eq!(snap.first().expect("snap target").name.as_inner(), "m");
 
     // Live accepts real nested directory parent steps; snapshot explicitly refuses `..`.
     let live_parent = source_targets(
@@ -100,7 +100,14 @@ pub(in crate::workspace) fn live_path_controls(name: &str) {
         &meta,
     )
     .expect("live parent step");
-    assert_eq!(live_parent.first().expect("live parent target").name, "m");
+    assert_eq!(
+        live_parent
+            .first()
+            .expect("live parent target")
+            .name
+            .as_inner(),
+        "m"
+    );
     assert!(source_targets(&root, Path::new("crates/missing/lib.rs"), &meta).is_err());
     assert!(matches!(
         source_targets_at(
@@ -168,12 +175,12 @@ fn unix_live_path_controls(root: &Path, meta: &serde_json::Value) {
     symlink(root, &alias).expect("checkout alias");
     let alias_path = alias.join("crates/shared/lib.rs");
     let alias_live = source_targets(&alias, &alias_path, meta).expect("live alias");
-    assert_eq!(alias_live.first().expect("alias live").name, "m");
+    assert_eq!(alias_live.first().expect("alias live").name.as_inner(), "m");
     let alias_snap = source_targets_at(&alias, &alias_path, meta, &|rel| {
         Ok((rel == Path::new("crates/shared/lib.rs")).then(Vec::new))
     })
     .expect("snapshot alias");
-    assert_eq!(alias_snap.first().expect("alias snap").name, "m");
+    assert_eq!(alias_snap.first().expect("alias snap").name.as_inner(), "m");
 
     let linked_file = root.join("crates/shared/alias.rs");
     symlink("lib.rs", &linked_file).expect("symlinked source file");

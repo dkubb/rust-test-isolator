@@ -5,7 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
-use crate::workspace::{ExternalTestTarget, TargetKind};
+use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use core::num::NonZeroU64;
@@ -55,7 +55,7 @@ enum BuildTarget<'target> {
     /// Standalone external `[[test]]` binary (`unit` or `property`).
     ExternalTest(ExternalTestTarget),
     /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
-    Production(TargetKind, &'target str),
+    Production(TargetKind, &'target TargetName),
 }
 
 /// Attributable failure cause recorded when a mutant test suite kills a mutant.
@@ -342,12 +342,12 @@ fn prepare_build_command<'target>(
             (test_name, "test")
         }
         BuildTarget::Production(TargetKind::Bin, name) => {
-            command.args(["--bin", name]);
-            (name, TargetKind::Bin.as_str())
+            command.args(["--bin", name.as_inner()]);
+            (name.as_inner().as_str(), TargetKind::Bin.as_str())
         }
         BuildTarget::Production(kind, name) => {
             command.arg("--lib");
-            (name, kind.as_str())
+            (name.as_inner().as_str(), kind.as_str())
         }
     };
     if !matches!(mode, Mode::StrictOriginal) {
@@ -1253,7 +1253,7 @@ mod test_support {
     use crate::execution::{Candidate, Observation};
     use crate::mutation::{MutantId, MutationCampaign};
     use crate::test_support::write_test_executable;
-    use crate::workspace::PackageName;
+    use crate::workspace::{PackageName, TargetName};
     use std::process::Command;
 
     /// The fixture libtest follows Cargo's arguments and emits rows typical of libtest.
@@ -1368,7 +1368,7 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
             external_property_target: None,
             external_unit_prefixes: Vec::new(),
             external_unit_target: None,
-            target_name: "chosen".into(),
+            target_name: TargetName::try_new("chosen".to_owned()).expect("valid fixture target"),
             target_kind: super::TargetKind::Cdylib,
             unit_prefixes: vec![format!("tests::{owner}::")],
             property_prefixes: vec![format!("proptests::{owner}::")],
@@ -1869,7 +1869,7 @@ cat artifacts
             external_unit_prefixes: vec!["ops::tests::is_pos::".into(), "ops::is_pos::".into()],
             external_unit_target: Some(super::ExternalTestTarget::Unit),
             target_kind: super::TargetKind::Lib,
-            target_name: "ext_mut".into(),
+            target_name: TargetName::try_new("ext_mut".to_owned()).expect("valid fixture target"),
             unit_prefixes: vec!["ops::tests::is_pos::".into()],
             property_prefixes: vec!["ops::proptests::is_pos::".into()],
             verus_verified: false,

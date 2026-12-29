@@ -12,7 +12,9 @@ mod all_production_targets_at {
     )]
     use super::super::all_production_targets_at;
     use super::super::test_support::cases;
-    use crate::workspace::{BadPackageName, PackageNameError, WorkspaceError};
+    use crate::workspace::{
+        BadPackageName, BadTargetName, PackageNameError, TargetNameError, WorkspaceError,
+    };
     use proptest::{prop_assert, prop_assert_eq};
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -106,6 +108,24 @@ mod all_production_targets_at {
                 }) if value == bad_pkg_name
             );
             prop_assert!(bad_pkg_rejected);
+
+            let bad_tgt_name = format!("{child}\nbin");
+            let bad_tgt = json!({
+                "workspace_members": ["pkg"],
+                "packages": [{
+                    "id": "pkg",
+                    "name": "pkg",
+                    "targets": [{"name": bad_tgt_name, "kind": ["lib"], "src_path": root.join("src/lib.rs")}]
+                }]
+            });
+            let bad_tgt_rejected = matches!(
+                all_production_targets_at(root, &bad_tgt, &read),
+                Err(WorkspaceError::InvalidTargetName {
+                    value,
+                    source: TargetNameError::ValidTargetName(BadTargetName),
+                }) if value == bad_tgt_name
+            );
+            prop_assert!(bad_tgt_rejected);
         }
     }
 }
@@ -327,7 +347,7 @@ mod target {
                 reason = "valid fixture package names must construct cleanly"
             )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
-            use crate::workspace::PackageName;
+            use crate::workspace::{PackageName, TargetName};
             use proptest::prelude::*;
             use std::path::PathBuf;
 
@@ -350,7 +370,7 @@ mod target {
                 ) {
                     let make = |kind, module_seg: String, name, package, dir: String, own: Option<String>| Target {
                         kind,
-                        name,
+                        name: TargetName::try_new(name).expect("target"),
                         package: PackageName::try_new(package).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from(format!("/{dir}")),
@@ -395,7 +415,7 @@ mod target {
                 reason = "valid fixture package names must construct cleanly"
             )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
-            use crate::workspace::PackageName;
+            use crate::workspace::{PackageName, TargetName};
             use proptest::prelude::*;
             use std::path::PathBuf;
 
@@ -410,7 +430,7 @@ mod target {
                 ) {
                     let left = Target {
                         kind: TargetKind::Lib,
-                        name: name_a,
+                        name: TargetName::try_new(name_a).expect("target"),
                         package: PackageName::try_new(String::from("p")).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from("/p"),
@@ -421,7 +441,7 @@ mod target {
                     };
                     let right = Target {
                         kind: TargetKind::Lib,
-                        name: name_b,
+                        name: TargetName::try_new(name_b).expect("target"),
                         package: PackageName::try_new(String::from("p")).expect("pkg"),
                         source: ModuleFile {
                             directory: PathBuf::from("/p"),
