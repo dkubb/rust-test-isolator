@@ -173,10 +173,12 @@ tasks:
 - id: WAVEB-BOUNDARY-DECODE
   title: 'Step 4 Wave B: decode Candidate/Rule/Challenge at boundaries and finish verin reuse'
   description: 'Push parsing to wire boundaries and finish direct reuse of existing verin/verus! types: boundary-decode mutation::Candidate (src/mutation.rs) and equivalent::Rule (src/equivalent.rs) into validated SourceSubstitution and NonBlankText, tighten mutation::Challenge with ExternalSuiteScope, and propagate GitTreeId, MutantId, SourcePath, and EditSpan without stripping to raw String/&str/PathBuf/Range<usize> across src/events.rs, src/selection.rs, src/coverage.rs, src/execution.rs, src/checkout/campaign.rs, and src/driver.rs. Acceptance: zero #[non_exhaustive], replay/CLI/JSON compatibility preserved, atomic commits, and all repo verification gates pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-DOMAIN-TYPES
+  git_branch: dkubb/refactor/wave-b-boundary-decode
+  evidence: 'Rebased and merged PR #89 (67764695..1746651c, 16 atomic commits) onto main after Round 3 convergence (Opus LGTM, Fresh Neon LGTM, Sol 0 P0/P1); hosted CI run 52632705932 passed 4/4 (348 Verus verified + live_verus_soundness, 1141 lib + 16 bin tests, 100% 4-axis isolated coverage and 0 survivors across 13+ owners).'
 - id: WAVEB-MODE-SCOPE
   title: 'Step 4 Wave B: compress mode/scope state space and prune dead features'
   description: 'Compress loosely coupled mode/scope booleans and Option combinations into closed sum types and validated models across workspace modules (including src/driver.rs, src/cli.rs, src/execution.rs, src/discovery.rs, src/checkout.rs, src/checkout/campaign.rs, src/coverage.rs, src/artifacts.rs, src/foundation.rs, and src/workspace/graph.rs): ExecutionMode, OutputMode, OraclePhase/OracleRequest, RunnerAction, LifecyclePhase, GitFileMode, FileIdentity, FenceMode, TimeoutBudget (enforcing 0 < idle <= hard), DiffContent, CargoTargetDirs, DepfileState, ParentShadow, FileSelection, ResidualEntry, VerificationSummary, and SourceLocation. Prune dead features, unused parameters (such as unused tuple slots in src/foundation.rs classify_* helpers), and unreachable states uncovered during compression. Acceptance: zero dead or unreachable states in refactored surfaces, CLI/JSON contracts preserved or explicitly approved, atomic commits, and all repo verification gates pass.'
