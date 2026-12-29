@@ -4420,6 +4420,23 @@ mod test_support {
     use std::path::Path;
     use tempfile::TempDir;
 
+    /// Subprocess probe executed via `--exact --ignored` by `package_cargo_env` tests.
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_unset_cargo_defaults_to_cargo() {
+        use crate::coverage::package_cargo_env;
+        use std::env;
+        use std::path::PathBuf;
+        let pkg = env::var("RTI_TEST_PKG_NAME").expect("pkg name");
+        let dir = PathBuf::from(format!("/repo/{pkg}"));
+        let manifest = dir.join("Cargo.toml");
+        let vars = package_cargo_env(None, &pkg, &manifest, &dir);
+        assert_eq!(
+            vars.first(),
+            Some(&(String::from("CARGO"), String::from("cargo")))
+        );
+    }
+
     /// Build a synthetic LLVM JSON coverage payload exercising regions, branches, lines, and noise.
     pub(super) fn sample_export(
         file: &str,
@@ -6867,6 +6884,262 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
         }
     }
+
+    mod package_cargo_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "CARGO env var and temporary manifest fixtures must be available"
+        )]
+        use super::super::package_cargo_env;
+        use serde_json::json;
+        use std::env;
+        use std::fs;
+        use std::path::Path;
+
+        #[test]
+        fn matches_exact_package_among_same_name_entries_by_manifest_path() {
+            let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+            let manifest = Path::new("/repo/crates/demo/Cargo.toml");
+            let pkg_dir = Path::new("/repo/crates/demo");
+            let project = json!({
+                "packages": [
+                    {
+                        "name": "demo",
+                        "manifest_path": "/repo/crates/shadow/Cargo.toml",
+                        "version": "9.9.9",
+                        "authors": ["Wrong"],
+                        "description": "wrong",
+                        "homepage": "https://wrong.example",
+                        "repository": "https://wrong.example/repo",
+                        "license": "GPL-3.0",
+                        "license_file": "WRONG_LICENSE",
+                        "readme": "WRONG.md",
+                        "rust_version": "1.70.0",
+                    },
+                    {
+                        "name": "demo",
+                        "manifest_path": "/repo/crates/demo/Cargo.toml",
+                        "version": "1.2.3-rc.1",
+                        "authors": ["Alice", "Bob"],
+                        "description": "demo crate",
+                        "homepage": "https://demo.example",
+                        "repository": "https://demo.example/repo",
+                        "license": "MIT",
+                        "license_file": "LICENSE",
+                        "readme": "README.md",
+                        "rust_version": "1.100.1",
+                    }
+                ]
+            });
+            let vars = package_cargo_env(Some(&project), "demo", manifest, pkg_dir);
+            let expected: Vec<(String, String)> = [
+                ("CARGO", cargo_bin.as_str()),
+                ("CARGO_MANIFEST_DIR", "/repo/crates/demo"),
+                ("CARGO_MANIFEST_PATH", "/repo/crates/demo/Cargo.toml"),
+                ("CARGO_PKG_NAME", "demo"),
+                ("CARGO_PKG_VERSION", "1.2.3-rc.1"),
+                ("CARGO_PKG_VERSION_MAJOR", "1"),
+                ("CARGO_PKG_VERSION_MINOR", "2"),
+                ("CARGO_PKG_VERSION_PATCH", "3"),
+                ("CARGO_PKG_VERSION_PRE", "rc.1"),
+                ("CARGO_PKG_AUTHORS", "Alice:Bob"),
+                ("CARGO_PKG_DESCRIPTION", "demo crate"),
+                ("CARGO_PKG_HOMEPAGE", "https://demo.example"),
+                ("CARGO_PKG_REPOSITORY", "https://demo.example/repo"),
+                ("CARGO_PKG_LICENSE", "MIT"),
+                ("CARGO_PKG_LICENSE_FILE", "LICENSE"),
+                ("CARGO_PKG_README", "README.md"),
+                ("CARGO_PKG_RUST_VERSION", "1.100.1"),
+            ]
+            .into_iter()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+            assert_eq!(vars, expected);
+        }
+
+        #[test]
+        fn falls_back_to_matching_package_name_when_manifest_path_differs() {
+            let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+            let manifest = Path::new("/alt/demo/Cargo.toml");
+            let pkg_dir = Path::new("/alt/demo");
+            let project = json!({
+                "packages": [
+                    {
+                        "name": "other",
+                        "manifest_path": "/repo/other/Cargo.toml",
+                        "version": "9.0.0",
+                        "license": "Apache-2.0",
+                    },
+                    {
+                        "name": "demo",
+                        "manifest_path": "/repo/demo/Cargo.toml",
+                        "version": "2.4.6",
+                        "license": "MIT",
+                    }
+                ]
+            });
+            let vars = package_cargo_env(Some(&project), "demo", manifest, pkg_dir);
+            let expected: Vec<(String, String)> = [
+                ("CARGO", cargo_bin.as_str()),
+                ("CARGO_MANIFEST_DIR", "/alt/demo"),
+                ("CARGO_MANIFEST_PATH", "/alt/demo/Cargo.toml"),
+                ("CARGO_PKG_NAME", "demo"),
+                ("CARGO_PKG_VERSION", "2.4.6"),
+                ("CARGO_PKG_VERSION_MAJOR", "2"),
+                ("CARGO_PKG_VERSION_MINOR", "4"),
+                ("CARGO_PKG_VERSION_PATCH", "6"),
+                ("CARGO_PKG_VERSION_PRE", ""),
+                ("CARGO_PKG_DESCRIPTION", ""),
+                ("CARGO_PKG_HOMEPAGE", ""),
+                ("CARGO_PKG_REPOSITORY", ""),
+                ("CARGO_PKG_LICENSE", "MIT"),
+                ("CARGO_PKG_LICENSE_FILE", ""),
+                ("CARGO_PKG_README", ""),
+                ("CARGO_PKG_RUST_VERSION", ""),
+            ]
+            .into_iter()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+            assert_eq!(vars, expected);
+        }
+
+        #[test]
+        fn falls_back_to_manifest_file_when_project_metadata_is_none() {
+            let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manifest = dir.path().join("Cargo.toml");
+            fs::write(
+                &manifest,
+                concat!(
+                    "[package]\n",
+                    "name = \"demo\"\n",
+                    "version = \"3.5.7\"\n",
+                    "authors = [\"Ada\"]\n",
+                    "license = \"MIT\"\n",
+                ),
+            )
+            .expect("write Cargo.toml");
+            let vars = package_cargo_env(None, "demo", &manifest, dir.path());
+            let expected: Vec<(String, String)> = [
+                ("CARGO", cargo_bin.as_str()),
+                ("CARGO_MANIFEST_DIR", &dir.path().to_string_lossy()),
+                ("CARGO_MANIFEST_PATH", &manifest.to_string_lossy()),
+                ("CARGO_PKG_NAME", "demo"),
+                ("CARGO_PKG_VERSION", "3.5.7"),
+                ("CARGO_PKG_VERSION_MAJOR", "3"),
+                ("CARGO_PKG_VERSION_MINOR", "5"),
+                ("CARGO_PKG_VERSION_PATCH", "7"),
+                ("CARGO_PKG_VERSION_PRE", ""),
+                ("CARGO_PKG_AUTHORS", "Ada"),
+                ("CARGO_PKG_DESCRIPTION", ""),
+                ("CARGO_PKG_HOMEPAGE", ""),
+                ("CARGO_PKG_REPOSITORY", ""),
+                ("CARGO_PKG_LICENSE", "MIT"),
+                ("CARGO_PKG_LICENSE_FILE", ""),
+                ("CARGO_PKG_README", ""),
+                ("CARGO_PKG_RUST_VERSION", ""),
+            ]
+            .into_iter()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+            assert_eq!(vars, expected);
+        }
+
+        #[test]
+        fn falls_back_to_manifest_file_when_metadata_has_no_matching_package() {
+            let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manifest = dir.path().join("Cargo.toml");
+            fs::write(
+                &manifest,
+                "[package]\nname = \"demo\"\nversion = \"4.1.0\"\nlicense = \"Apache-2.0\"\n",
+            )
+            .expect("write Cargo.toml");
+            let project = json!({
+                "packages": [{
+                    "name": "unrelated",
+                    "manifest_path": "/repo/unrelated/Cargo.toml",
+                    "version": "9.9.9",
+                    "license": "WRONG",
+                }]
+            });
+            let vars = package_cargo_env(Some(&project), "demo", &manifest, dir.path());
+            let expected: Vec<(String, String)> = [
+                ("CARGO", cargo_bin.as_str()),
+                ("CARGO_MANIFEST_DIR", &dir.path().to_string_lossy()),
+                ("CARGO_MANIFEST_PATH", &manifest.to_string_lossy()),
+                ("CARGO_PKG_NAME", "demo"),
+                ("CARGO_PKG_VERSION", "4.1.0"),
+                ("CARGO_PKG_VERSION_MAJOR", "4"),
+                ("CARGO_PKG_VERSION_MINOR", "1"),
+                ("CARGO_PKG_VERSION_PATCH", "0"),
+                ("CARGO_PKG_VERSION_PRE", ""),
+                ("CARGO_PKG_DESCRIPTION", ""),
+                ("CARGO_PKG_HOMEPAGE", ""),
+                ("CARGO_PKG_REPOSITORY", ""),
+                ("CARGO_PKG_LICENSE", "Apache-2.0"),
+                ("CARGO_PKG_LICENSE_FILE", ""),
+                ("CARGO_PKG_README", ""),
+                ("CARGO_PKG_RUST_VERSION", ""),
+            ]
+            .into_iter()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+            assert_eq!(vars, expected);
+        }
+
+        #[test]
+        fn omits_version_vars_when_matched_package_has_no_version() {
+            let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+            let manifest = Path::new("/repo/noversion/Cargo.toml");
+            let pkg_dir = Path::new("/repo/noversion");
+            let project = json!({
+                "packages": [{
+                    "name": "noversion",
+                    "manifest_path": "/repo/noversion/Cargo.toml",
+                    "license": "MIT",
+                }]
+            });
+            let vars = package_cargo_env(Some(&project), "noversion", manifest, pkg_dir);
+            let expected: Vec<(String, String)> = [
+                ("CARGO", cargo_bin.as_str()),
+                ("CARGO_MANIFEST_DIR", "/repo/noversion"),
+                ("CARGO_MANIFEST_PATH", "/repo/noversion/Cargo.toml"),
+                ("CARGO_PKG_NAME", "noversion"),
+                ("CARGO_PKG_DESCRIPTION", ""),
+                ("CARGO_PKG_HOMEPAGE", ""),
+                ("CARGO_PKG_REPOSITORY", ""),
+                ("CARGO_PKG_LICENSE", "MIT"),
+                ("CARGO_PKG_LICENSE_FILE", ""),
+                ("CARGO_PKG_README", ""),
+                ("CARGO_PKG_RUST_VERSION", ""),
+            ]
+            .into_iter()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+            assert_eq!(vars, expected);
+        }
+
+        #[test]
+        fn defaults_cargo_env_to_cargo_when_unset() {
+            use std::process::Command;
+
+            const PROBE: &str = "coverage::test_support::assert_unset_cargo_defaults_to_cargo";
+
+            let out = Command::new(env::current_exe().expect("test binary"))
+                .args(["--exact", PROBE, "--ignored"])
+                .env_remove("CARGO")
+                .env("RTI_TEST_PKG_NAME", "noversion")
+                .output()
+                .expect("run unset CARGO probe");
+            assert!(
+                out.status.success(),
+                "unset CARGO probe failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7599,6 +7872,230 @@ mod proptests {
                         bare_linked.canonicalize().expect("canonical bare linked"),
                     ]
                 );
+            }
+        }
+    }
+
+    mod package_cargo_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "CARGO env var and temporary manifest fixtures must be available"
+        )]
+        use super::super::package_cargo_env;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+        use std::env;
+        use std::fs;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn selects_matching_manifest_among_same_name_packages_with_authors(
+                pkg in "[a-z]{2,8}",
+                major in 0u8..20u8,
+                minor in 0u8..20u8,
+                patch in 0u8..20u8,
+                author_a in "[A-Z][a-z]{2,8}",
+                author_b in "[A-Z][a-z]{2,8}",
+                license in "[A-Z]{2,6}",
+            ) {
+                let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+                let dir = PathBuf::from(format!("/repo/{pkg}"));
+                let manifest = dir.join("Cargo.toml");
+                let version = format!("{major}.{minor}.{patch}");
+                let project = json!({
+                    "packages": [
+                        {
+                            "name": pkg,
+                            "manifest_path": format!("/repo/shadow_{pkg}/Cargo.toml"),
+                            "version": "99.99.99",
+                            "authors": ["Wrong"],
+                            "license": "WRONG",
+                        },
+                        {
+                            "name": pkg,
+                            "manifest_path": manifest,
+                            "version": version,
+                            "authors": [author_a, author_b],
+                            "license": license,
+                        }
+                    ]
+                });
+                let vars = package_cargo_env(Some(&project), &pkg, &manifest, &dir);
+                let expected = vec![
+                    (String::from("CARGO"), cargo_bin),
+                    (String::from("CARGO_MANIFEST_DIR"), dir.to_string_lossy().into_owned()),
+                    (String::from("CARGO_MANIFEST_PATH"), manifest.to_string_lossy().into_owned()),
+                    (String::from("CARGO_PKG_NAME"), pkg),
+                    (String::from("CARGO_PKG_VERSION"), version),
+                    (String::from("CARGO_PKG_VERSION_MAJOR"), major.to_string()),
+                    (String::from("CARGO_PKG_VERSION_MINOR"), minor.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PATCH"), patch.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PRE"), String::new()),
+                    (String::from("CARGO_PKG_AUTHORS"), format!("{author_a}:{author_b}")),
+                    (String::from("CARGO_PKG_DESCRIPTION"), String::new()),
+                    (String::from("CARGO_PKG_HOMEPAGE"), String::new()),
+                    (String::from("CARGO_PKG_REPOSITORY"), String::new()),
+                    (String::from("CARGO_PKG_LICENSE"), license),
+                    (String::from("CARGO_PKG_LICENSE_FILE"), String::new()),
+                    (String::from("CARGO_PKG_README"), String::new()),
+                    (String::from("CARGO_PKG_RUST_VERSION"), String::new()),
+                ];
+                prop_assert_eq!(vars, expected);
+            }
+
+            #[test]
+            fn falls_back_to_matching_package_name_when_manifest_path_differs(
+                pkg in "[a-z]{2,8}",
+                major in 0u8..20u8,
+                minor in 0u8..20u8,
+                patch in 0u8..20u8,
+                license in "[A-Z]{2,6}",
+            ) {
+                let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+                let alt_dir = PathBuf::from(format!("/alt/{pkg}"));
+                let alt_manifest = alt_dir.join("Cargo.toml");
+                let version = format!("{major}.{minor}.{patch}");
+                let project = json!({
+                    "packages": [
+                        {
+                            "name": format!("{pkg}_other"),
+                            "manifest_path": format!("/repo/{pkg}_other/Cargo.toml"),
+                            "version": "99.99.99",
+                            "license": "WRONG",
+                        },
+                        {
+                            "name": pkg,
+                            "manifest_path": format!("/repo/{pkg}/Cargo.toml"),
+                            "version": version,
+                            "license": license,
+                        }
+                    ]
+                });
+                let vars = package_cargo_env(Some(&project), &pkg, &alt_manifest, &alt_dir);
+                let expected = vec![
+                    (String::from("CARGO"), cargo_bin),
+                    (String::from("CARGO_MANIFEST_DIR"), alt_dir.to_string_lossy().into_owned()),
+                    (String::from("CARGO_MANIFEST_PATH"), alt_manifest.to_string_lossy().into_owned()),
+                    (String::from("CARGO_PKG_NAME"), pkg),
+                    (String::from("CARGO_PKG_VERSION"), version),
+                    (String::from("CARGO_PKG_VERSION_MAJOR"), major.to_string()),
+                    (String::from("CARGO_PKG_VERSION_MINOR"), minor.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PATCH"), patch.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PRE"), String::new()),
+                    (String::from("CARGO_PKG_DESCRIPTION"), String::new()),
+                    (String::from("CARGO_PKG_HOMEPAGE"), String::new()),
+                    (String::from("CARGO_PKG_REPOSITORY"), String::new()),
+                    (String::from("CARGO_PKG_LICENSE"), license),
+                    (String::from("CARGO_PKG_LICENSE_FILE"), String::new()),
+                    (String::from("CARGO_PKG_README"), String::new()),
+                    (String::from("CARGO_PKG_RUST_VERSION"), String::new()),
+                ];
+                prop_assert_eq!(vars, expected);
+            }
+
+            #[test]
+            fn reads_manifest_when_project_is_none_or_unmatched(
+                pkg in "[a-z]{2,8}",
+                major in 0u8..20u8,
+                minor in 0u8..20u8,
+                patch in 0u8..20u8,
+                license in "[A-Z]{2,6}",
+            ) {
+                let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let manifest = dir.path().join("Cargo.toml");
+                let version = format!("{major}.{minor}.{patch}");
+                fs::write(
+                    &manifest,
+                    format!("[package]\nname = \"{pkg}\"\nversion = \"{version}\"\nlicense = \"{license}\"\n"),
+                )
+                .expect("write Cargo.toml");
+                let unmatched = json!({
+                    "packages": [{
+                        "name": format!("{pkg}_other"),
+                        "manifest_path": "/repo/other/Cargo.toml",
+                        "version": "99.99.99",
+                        "license": "WRONG",
+                    }]
+                });
+                let expected = vec![
+                    (String::from("CARGO"), cargo_bin),
+                    (String::from("CARGO_MANIFEST_DIR"), dir.path().to_string_lossy().into_owned()),
+                    (String::from("CARGO_MANIFEST_PATH"), manifest.to_string_lossy().into_owned()),
+                    (String::from("CARGO_PKG_NAME"), pkg.clone()),
+                    (String::from("CARGO_PKG_VERSION"), version),
+                    (String::from("CARGO_PKG_VERSION_MAJOR"), major.to_string()),
+                    (String::from("CARGO_PKG_VERSION_MINOR"), minor.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PATCH"), patch.to_string()),
+                    (String::from("CARGO_PKG_VERSION_PRE"), String::new()),
+                    (String::from("CARGO_PKG_DESCRIPTION"), String::new()),
+                    (String::from("CARGO_PKG_HOMEPAGE"), String::new()),
+                    (String::from("CARGO_PKG_REPOSITORY"), String::new()),
+                    (String::from("CARGO_PKG_LICENSE"), license),
+                    (String::from("CARGO_PKG_LICENSE_FILE"), String::new()),
+                    (String::from("CARGO_PKG_README"), String::new()),
+                    (String::from("CARGO_PKG_RUST_VERSION"), String::new()),
+                ];
+                prop_assert_eq!(&package_cargo_env(None, &pkg, &manifest, dir.path()), &expected);
+                prop_assert_eq!(
+                    &package_cargo_env(Some(&unmatched), &pkg, &manifest, dir.path()),
+                    &expected
+                );
+            }
+
+            #[test]
+            fn omits_version_vars_when_matched_package_has_no_version(
+                pkg in "[a-z]{2,8}",
+                license in "[A-Z]{2,6}",
+            ) {
+                let cargo_bin = env::var("CARGO").expect("CARGO must be set by cargo test");
+                let dir = PathBuf::from(format!("/repo/{pkg}"));
+                let manifest = dir.join("Cargo.toml");
+                let project = json!({
+                    "packages": [{
+                        "name": pkg,
+                        "manifest_path": manifest,
+                        "license": license,
+                    }]
+                });
+                let vars = package_cargo_env(Some(&project), &pkg, &manifest, &dir);
+                let expected = vec![
+                    (String::from("CARGO"), cargo_bin),
+                    (String::from("CARGO_MANIFEST_DIR"), dir.to_string_lossy().into_owned()),
+                    (String::from("CARGO_MANIFEST_PATH"), manifest.to_string_lossy().into_owned()),
+                    (String::from("CARGO_PKG_NAME"), pkg),
+                    (String::from("CARGO_PKG_DESCRIPTION"), String::new()),
+                    (String::from("CARGO_PKG_HOMEPAGE"), String::new()),
+                    (String::from("CARGO_PKG_REPOSITORY"), String::new()),
+                    (String::from("CARGO_PKG_LICENSE"), license),
+                    (String::from("CARGO_PKG_LICENSE_FILE"), String::new()),
+                    (String::from("CARGO_PKG_README"), String::new()),
+                    (String::from("CARGO_PKG_RUST_VERSION"), String::new()),
+                ];
+                prop_assert_eq!(vars, expected);
+            }
+
+            #[test]
+            fn defaults_cargo_env_to_cargo_when_unset(pkg in "[a-z]{2,8}") {
+                use std::process::Command;
+
+                const PROBE: &str = "coverage::test_support::assert_unset_cargo_defaults_to_cargo";
+
+                let out = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", PROBE, "--ignored"])
+                    .env_remove("CARGO")
+                    .env("RTI_TEST_PKG_NAME", &pkg)
+                    .output()
+                    .expect("run unset CARGO probe");
+                prop_assert!(
+                    out.status.success(),
+                    "unset CARGO probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
             }
         }
     }
