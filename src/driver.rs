@@ -1274,36 +1274,27 @@ impl Owner {
         let is_lib = self.target.kind != TargetKind::Bin;
         let mut external_unit_prefixes = Vec::new();
         let mut external_property_prefixes = Vec::new();
-        for (idx, (unit_prefix, prop_prefix)) in self
-            .function
-            .unit_prefixes
-            .iter()
-            .zip(self.function.property_prefixes.iter())
-            .enumerate()
-        {
-            let shorthand = self
-                .function
-                .external_prefixes
-                .get(idx)
-                .map_or("", String::as_str);
+        for client in self.function.suites.clients() {
             for prefix in coverage::allowed_external_prefixes(
-                unit_prefix,
-                shorthand,
+                client.unit(),
+                client.external_shorthand(),
                 collisions,
                 SuiteClass::Unit,
             )? {
-                if !external_unit_prefixes.contains(&prefix) {
-                    external_unit_prefixes.push(prefix);
+                let raw = prefix.into_inner();
+                if !external_unit_prefixes.contains(&raw) {
+                    external_unit_prefixes.push(raw);
                 }
             }
             for prefix in coverage::allowed_external_prefixes(
-                prop_prefix,
-                shorthand,
+                client.property(),
+                client.external_shorthand(),
                 collisions,
                 SuiteClass::Property,
             )? {
-                if !external_property_prefixes.contains(&prefix) {
-                    external_property_prefixes.push(prefix);
+                let raw = prefix.into_inner();
+                if !external_property_prefixes.contains(&raw) {
+                    external_property_prefixes.push(raw);
                 }
             }
         }
@@ -1315,8 +1306,20 @@ impl Owner {
             external_unit_target: is_lib.then(|| external.unit()).flatten(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
-            unit_prefixes: self.function.unit_prefixes.clone(),
-            property_prefixes: self.function.property_prefixes.clone(),
+            unit_prefixes: self
+                .function
+                .suites
+                .unit_prefixes()
+                .into_iter()
+                .map(selection::TestPrefix::into_inner)
+                .collect(),
+            property_prefixes: self
+                .function
+                .suites
+                .property_prefixes()
+                .into_iter()
+                .map(selection::TestPrefix::into_inner)
+                .collect(),
             verus_verified,
         })
     }
@@ -1326,7 +1329,7 @@ impl Owner {
         json!({
             "function":self.function.identity, "name":self.function.name,
             "file":self.function.file, "package":self.target.package, "target":self.target.name,
-            "unit_prefixes":self.function.unit_prefixes,"property_prefixes":self.function.property_prefixes
+            "unit_prefixes":self.function.suites.unit_prefixes(),"property_prefixes":self.function.suites.property_prefixes()
         })
     }
 }
@@ -1793,18 +1796,15 @@ fn build_target_items<'scope>(
                 .then(|| external_by_package.get(&owner.target.package))
                 .flatten();
             Ok(TargetItem {
-                external_prefixes: owner.function.external_prefixes.as_slice(),
                 external_targets: external.copied().unwrap_or_default(),
                 file: owner.function.file.as_path(),
                 identity: &owner.function.identity,
                 package: &owner.target.package,
-                property_prefixes: owner.function.property_prefixes.as_slice(),
-                public: owner.function.public,
                 source: source.as_str(),
                 span: owner.function.span,
+                suites: &owner.function.suites,
                 target_kind: owner.target.kind,
                 target_name: &owner.target.name,
-                unit_prefixes: owner.function.unit_prefixes.as_slice(),
             })
         })
         .collect::<Result<Vec<_>, DriverError>>()
