@@ -59,7 +59,7 @@ fn main() -> cli::Invocation {
                 checkout::root().map_err(|err| format_error_chain(&err))
             };
             driver::verify_with_options(
-                request,
+                &request,
                 options,
                 root,
                 &driver::Verification {

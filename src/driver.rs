@@ -433,7 +433,7 @@ impl Default for Options {
 #[inline]
 #[must_use]
 pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
-    verify(Request::Diff(reference), root, tools)
+    verify(&Request::Diff(reference), root, tools)
 }
 
 /// Verify a Git comparison or named function using mutation-only compatibility options.
@@ -442,7 +442,7 @@ pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verif
 /// test-only mode, call [`verify_with_options`] directly.
 #[inline]
 #[must_use]
-pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
+pub fn verify(request: &Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
     verify_with_options(
         request,
         Options {
@@ -461,10 +461,11 @@ pub fn verify(request: Request<'_>, root: Result<PathBuf, String>, tools: &Verif
 #[must_use]
 #[expect(
     clippy::indexing_slicing,
-    reason = "access named keys on a report object created by this run"
+    clippy::pattern_type_mismatch,
+    reason = "access named keys on a report object created by this run and borrow request selectors"
 )]
 pub fn verify_with_options(
-    request: Request<'_>,
+    request: &Request<'_>,
     options: Options,
     root: Result<PathBuf, String>,
     tools: &Verification,
@@ -661,7 +662,7 @@ fn project_regression_paths(
 /// Bind the complete run and its final report to the captured tree.
 fn foreground(
     root: &Path,
-    request: Request<'_>,
+    request: &Request<'_>,
     options: Options,
     tools: &Verification,
     report: &mut Value,
@@ -1982,7 +1983,8 @@ fn run_mutations(
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::indexing_slicing,
-    reason = "access named keys on a report object created by this run"
+    clippy::pattern_type_mismatch,
+    reason = "access named keys on a report object created by this run and borrow request selectors"
 )]
 #[expect(
     clippy::too_many_arguments,
@@ -1991,7 +1993,7 @@ fn run_mutations(
 fn assess(
     checkout: &Checkout,
     project: &Value,
-    request: Request<'_>,
+    request: &Request<'_>,
     options: Options,
     dir: &Path,
     journal: &Journal,
@@ -2003,7 +2005,7 @@ fn assess(
     let (scope, changes, parent) = match request {
         Request::AllFunctions => (all_functions_scope(checkout, project)?, [].as_slice(), None),
         Request::Diff(reference) => {
-            comparison = checkout.comparison(reference)?;
+            comparison = checkout.comparison(*reference)?;
             (
                 scope(root, &comparison, project)?,
                 comparison.changes(),
@@ -2432,7 +2434,7 @@ mod tests {
                 evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
             };
             let all_rep = verify_with_options(
-                Request::AllFunctions,
+                &Request::AllFunctions,
                 Options {
                     coverage: true,
                     fail_fast: false,
@@ -2446,7 +2448,7 @@ mod tests {
             assert_eq!(all_rep["scope_request"]["kind"], "all-functions");
 
             let diff_rep = verify_with_options(
-                Request::Diff(Some("HEAD")),
+                &Request::Diff(Some("HEAD")),
                 Options::default(),
                 Err("missing repo".to_owned()),
                 &tools,
@@ -2454,7 +2456,7 @@ mod tests {
             assert_eq!(diff_rep["selection"], "HEAD");
 
             let fn_rep = verify_with_options(
-                Request::Function {
+                &Request::Function {
                     file: "src/lib.rs",
                     identity: "demo",
                 },
@@ -4608,12 +4610,12 @@ mod proptests {
                     jobs: None,
                     mutate,
                 };
-                let all_rep = verify_with_options(Request::AllFunctions, opts, Err("no repo".to_owned()), &tools);
+                let all_rep = verify_with_options(&Request::AllFunctions, opts, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&all_rep["scope_request"]["kind"], "all-functions");
-                let diff_rep = verify_with_options(Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
+                let diff_rep = verify_with_options(&Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&diff_rep["selection"], name.as_str());
                 let fn_rep = verify_with_options(
-                    Request::Function { file: "src/lib.rs", identity: &name },
+                    &Request::Function { file: "src/lib.rs", identity: &name },
                     opts,
                     Err("no repo".to_owned()),
                     &tools,
