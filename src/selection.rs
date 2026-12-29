@@ -32,7 +32,7 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
 };
-use core::{error::Error, fmt, num::NonZeroUsize, ops::Range, str::Utf8Error};
+use core::{error::Error, fmt, num::NonZeroUsize, str::Utf8Error};
 use std::{
     io,
     path::{Path, PathBuf, StripPrefixError},
@@ -1116,24 +1116,17 @@ pub(crate) fn named_function(
 ///
 /// # Errors
 ///
-/// Rejects empty, out-of-file or cross-function edits and ambiguous or non-production owners.
+/// Rejects out-of-file or cross-function edits and ambiguous or non-production owners.
 #[inline]
 pub fn resolve_edit(
     root: &Path,
     path: &Path,
     target: &Target,
     working: &str,
-    span: Range<usize>,
+    span: EditSpan,
 ) -> Result<Function, SelectionError> {
     let (canonical, relative) = regular_relative_path(root, path)?;
-    let Some(edit_span) = EditSpan::new(span.start, span.end) else {
-        return Err(SelectionError::InvalidEditSpan {
-            end: span.end,
-            path: relative,
-            start: span.start,
-        });
-    };
-    resolve_edit_at(&canonical, &relative, target, working, edit_span, &|file| {
+    resolve_edit_at(&canonical, &relative, target, working, span, &|file| {
         external::working_file(&canonical, &relative, working, file)
     })
 }
@@ -1545,8 +1538,8 @@ mod tests {
 
         #[test]
         #[expect(clippy::expect_used, reason = "deterministic temp crate fixture")]
-        fn reports_normalized_relative_path_on_empty_edit_span() {
-            use super::super::{SelectionError, resolve_edit, source_targets};
+        fn reports_normalized_relative_path_on_out_of_bounds_edit_span() {
+            use super::super::{EditSpan, SelectionError, resolve_edit, source_targets};
             use serde_json::json;
             use std::fs;
             use std::path::Path;
@@ -1572,15 +1565,16 @@ mod tests {
             let targets =
                 source_targets(root, Path::new("src/lib.rs"), &metadata).expect("targets");
             let target = targets.first().expect("lib target");
-            let err = resolve_edit(root, Path::new("./src/lib.rs"), target, src, 4..4)
-                .expect_err("empty edit must fail");
+            let oob = EditSpan::new(src.len(), usize::MAX).expect("nonempty out-of-bounds span");
+            let err = resolve_edit(root, Path::new("./src/lib.rs"), target, src, oob)
+                .expect_err("out-of-bounds edit must fail");
             assert!(matches!(
                 err,
                 SelectionError::InvalidEditSpan {
-                    end: 4,
+                    end: usize::MAX,
                     path,
-                    start: 4,
-                } if path == Path::new("src/lib.rs")
+                    start,
+                } if start == src.len() && path == Path::new("src/lib.rs")
             ));
         }
     }
@@ -4057,8 +4051,8 @@ mod test_support {
         let test = test_targets.first().expect("one test target");
         let location = source.find(name).expect("function identifier");
         let end = location.checked_add(name.len()).expect("bounded fixture");
-        let function =
-            resolve_edit(root, file, prod, &source, location..end).expect("contained edit");
+        let edit_span = crate::EditSpan::new(location, end).expect("nonempty edit span");
+        let function = resolve_edit(root, file, prod, &source, edit_span).expect("contained edit");
         assert_eq!(function.name, name);
         fs::create_dir_all(root.join("src/nested")).expect("alternate spelling");
         fs::write(root.join(file), "pub fn later() {}").expect("later working source");
@@ -4067,21 +4061,26 @@ mod test_support {
             "src/nested/../lib.rs".into(),
             "./src/lib.rs".into(),
         ] {
-            let owner = resolve_edit(root, &alternate, prod, &source, location..end)
+            let owner = resolve_edit(root, &alternate, prod, &source, edit_span)
                 .expect("original supplied source");
             assert_eq!(owner, function);
         }
-        assert!(resolve_edit(root, file, prod, &source, location..location).is_err());
-        assert!(resolve_edit(root, file, prod, &source, source.len()..usize::MAX).is_err());
-        assert!(resolve_edit(root, file, prod, &source, location..source.len()).is_err());
-        assert!(resolve_edit(root, test_file, prod, &source, location..end).is_err());
-        assert!(resolve_edit(root, test_file, test, &tests, 1..4).is_err());
+        assert!(crate::EditSpan::new(location, location).is_none());
+        let oob = crate::EditSpan::new(source.len(), usize::MAX).expect("out-of-bounds edit span");
+        let cross = crate::EditSpan::new(location, source.len()).expect("cross-function edit span");
+        let test_span = crate::EditSpan::new(1, 4).expect("nonempty test span");
+        assert!(resolve_edit(root, file, prod, &source, oob).is_err());
+        assert!(resolve_edit(root, file, prod, &source, cross).is_err());
+        assert!(resolve_edit(root, test_file, prod, &source, edit_span).is_err());
+        assert!(resolve_edit(root, test_file, test, &tests, test_span).is_err());
         let fixture = format!("pub fn {name}() -> bool {{ true }}");
         fs::write(root.join(test_file), &fixture).expect("external fixture helper");
         let offset = fixture.find("true").expect("fixture expression");
         let fixture_end = offset.checked_add(4).expect("bounded fixture expression");
+        let fixture_span =
+            crate::EditSpan::new(offset, fixture_end).expect("nonempty fixture edit span");
         assert!(matches!(
-            resolve_edit(root, test_file, test, &fixture, offset..fixture_end)
+            resolve_edit(root, test_file, test, &fixture, fixture_span)
                 .expect_err("a test fixture helper cannot own an equivalent policy"),
             super::SelectionError::InvalidEditSpan {
                 end: found_end,
@@ -4089,22 +4088,13 @@ mod test_support {
                 start: found_start,
             } if path == test_file && found_start == offset && found_end == fixture_end
         ));
-        assert!(
-            resolve_edit(
-                root,
-                Path::new("../outside.rs"),
-                prod,
-                &source,
-                location..end
-            )
-            .is_err()
-        );
+        assert!(resolve_edit(root, Path::new("../outside.rs"), prod, &source, edit_span).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
             let alias = Path::new("src/alias.rs");
             symlink(root.join(file), root.join(alias)).expect("source symlink");
-            assert!(resolve_edit(root, alias, prod, &source, location..end).is_err());
+            assert!(resolve_edit(root, alias, prod, &source, edit_span).is_err());
         }
     }
 
