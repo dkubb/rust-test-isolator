@@ -4915,6 +4915,66 @@ mod tests {
             );
         }
     }
+
+    mod attribution_failure {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "fixed valid mutant IDs construct attribution failure fixtures"
+                    )]
+                    use crate::driver::{AttributionFailure, fmt_attribution_failures};
+                    use crate::mutation::MutantId;
+
+                    #[test]
+                    fn renders_every_attribution_failure_variant() {
+                        let first = MutantId::try_new("m-1".to_owned()).expect("valid id");
+                        let second = MutantId::try_new("m-2".to_owned()).expect("valid id");
+                        let cases = [
+                            (
+                                AttributionFailure::Duplicate(first.clone()),
+                                "duplicate mutation result m-1",
+                            ),
+                            (
+                                AttributionFailure::Missing(vec![first.clone(), second.clone()]),
+                                "missing mutation results for [m-1, m-2]",
+                            ),
+                            (
+                                AttributionFailure::PolicyContradictedByTest(first.clone()),
+                                "new equivalence policy for m-1 is contradicted by a test failure",
+                            ),
+                            (
+                                AttributionFailure::PolicyLintMissing(vec![
+                                    first.clone(),
+                                    second.clone(),
+                                ]),
+                                "new equivalence policy for m-1, m-2 did not produce its named lint",
+                            ),
+                            (
+                                AttributionFailure::PolicyRejectedBeforeTests(first),
+                                "new equivalence policy for m-1 cannot be verified because the mutant was rejected before tests",
+                            ),
+                            (
+                                AttributionFailure::Unexpected(second),
+                                "unexpected mutation result m-2",
+                            ),
+                        ];
+                        for item in &cases {
+                            assert_eq!(item.0.to_string(), item.1);
+                        }
+                        let expected_joined = cases
+                            .iter()
+                            .map(|&(_, expected)| expected)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let failures: Vec<_> = cases.into_iter().map(|(item, _)| item).collect();
+                        assert_eq!(fmt_attribution_failures(&failures), expected_joined);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7155,6 +7215,84 @@ mod proptests {
                     .as_deref()
                     .is_some_and(|out| out.contains(&owner) && !out.contains(&orphan));
                 prop_assert!(ok, "expected orphan stripped under production tests module");
+            }
+        }
+    }
+
+    mod attribution_failure {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated non-empty ASCII strings are valid mutant identifiers"
+                    )]
+                    use crate::driver::{AttributionFailure, fmt_attribution_failures};
+                    use crate::mutation::MutantId;
+                    use proptest::prelude::*;
+                    use proptest::test_runner::FileFailurePersistence;
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig { cases: 16, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                        #[test]
+                        fn embeds_every_mutant_id_in_rendered_diagnostic(
+                            first_raw in "[a-z][a-z0-9-]{0,10}",
+                            second_raw in "[a-z][a-z0-9-]{0,10}",
+                        ) {
+                            let first = MutantId::try_new(first_raw.clone()).expect("valid id");
+                            let second = MutantId::try_new(second_raw.clone()).expect("valid id");
+                            let dup = AttributionFailure::Duplicate(first.clone());
+                            let missing =
+                                AttributionFailure::Missing(vec![first.clone(), second.clone()]);
+                            let contradicted =
+                                AttributionFailure::PolicyContradictedByTest(first.clone());
+                            let lint_missing = AttributionFailure::PolicyLintMissing(vec![
+                                first.clone(),
+                                second.clone(),
+                            ]);
+                            let rejected = AttributionFailure::PolicyRejectedBeforeTests(first);
+                            let unexpected = AttributionFailure::Unexpected(second);
+
+                            prop_assert_eq!(
+                                dup.to_string(),
+                                format!("duplicate mutation result {first_raw}")
+                            );
+                            prop_assert_eq!(
+                                missing.to_string(),
+                                format!("missing mutation results for [{first_raw}, {second_raw}]")
+                            );
+                            prop_assert_eq!(
+                                contradicted.to_string(),
+                                format!(
+                                    "new equivalence policy for {first_raw} is contradicted by a test failure"
+                                )
+                            );
+                            prop_assert_eq!(
+                                lint_missing.to_string(),
+                                format!(
+                                    "new equivalence policy for {first_raw}, {second_raw} did not produce its named lint"
+                                )
+                            );
+                            prop_assert_eq!(
+                                rejected.to_string(),
+                                format!(
+                                    "new equivalence policy for {first_raw} cannot be verified because the mutant was rejected before tests"
+                                )
+                            );
+                            prop_assert_eq!(
+                                unexpected.to_string(),
+                                format!("unexpected mutation result {second_raw}")
+                            );
+                            let joined = fmt_attribution_failures(&[dup, unexpected]);
+                            prop_assert_eq!(
+                                joined,
+                                format!(
+                                    "duplicate mutation result {first_raw}; unexpected mutation result {second_raw}"
+                                )
+                            );
+                        }
+                    }
+                }
             }
         }
     }
