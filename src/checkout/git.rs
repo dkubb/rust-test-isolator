@@ -1468,6 +1468,105 @@ mod tests {
             }
         }
     }
+
+    mod tree_cache {
+        mod blob {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and tree blob reads must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, TreeCache, capture};
+            use crate::checkout::test_support::Fixture;
+            use crate::test_support::plain_git;
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
+            use std::process::Stdio;
+
+            #[test]
+            fn returns_regular_file_bytes_none_for_missing_and_error_for_symlink() {
+                let fixture = Fixture::create();
+                fixture.write("src/a.rs", b"pub fn a() {}\n");
+                symlink("a.rs", fixture.paths.root.join("src/link.rs")).expect("symlink");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                assert_eq!(
+                    cache.blob(&store, Path::new("src/a.rs")).expect("a.rs"),
+                    Some(b"pub fn a() {}\n".to_vec())
+                );
+                assert_eq!(
+                    cache
+                        .blob(&store, Path::new("src/missing.rs"))
+                        .expect("missing"),
+                    None
+                );
+                let err = cache
+                    .blob(&store, Path::new("src/link.rs"))
+                    .expect_err("symlink rejected");
+                assert!(matches!(
+                    err,
+                    CheckoutError::UnsupportedGitObject { path, oid }
+                        if path == Path::new("src/link.rs") && oid == *tree.as_inner()
+                ));
+            }
+
+            #[test]
+            fn rejects_invalid_relative_paths_and_unknown_tree_oid() {
+                let fixture = Fixture::create();
+                fixture.write("src/a.rs", b"pub fn a() {}\n");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                for invalid in [Path::new(""), Path::new("../escape.rs")] {
+                    let err = cache
+                        .blob(&store, invalid)
+                        .expect_err("invalid relative path must fail");
+                    assert!(matches!(
+                        err,
+                        CheckoutError::ExpectedRelativeFile { path } if path == invalid
+                    ));
+                }
+                let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                let err = bad_cache
+                    .blob(&store, Path::new("src/a.rs"))
+                    .expect_err("non-existent tree oid must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                ));
+
+                let missing_oid = "1".repeat(40);
+                let mut mktree = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["mktree", "--missing"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn mktree");
+                writeln!(
+                    mktree.stdin.take().expect("mktree stdin"),
+                    "100644 blob {missing_oid}\tmissing.txt"
+                )
+                .expect("write mktree entry");
+                let out = mktree.wait_with_output().expect("mktree output");
+                assert!(out.status.success());
+                let dangling_tree = String::from_utf8(out.stdout)
+                    .expect("utf8")
+                    .trim()
+                    .to_owned();
+                let dangling_cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                let blob_err = dangling_cache
+                    .blob(&store, Path::new("missing.txt"))
+                    .expect_err("missing blob object must fail store.read");
+                assert!(matches!(
+                    blob_err,
+                    CheckoutError::GitBlobHeader { hash, header }
+                        if hash.as_inner() == &missing_oid && header.contains("missing")
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1617,6 +1716,118 @@ mod proptests {
                         Some(payload.into_bytes())
                     );
                     prop_assert!(store.batch.borrow().is_none());
+                }
+            }
+        }
+    }
+
+    mod tree_cache {
+        mod blob {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and TreeCache::blob must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, TreeCache, capture};
+            use crate::checkout::test_support::{Fixture, cases};
+            use crate::test_support::plain_git;
+            use proptest::prelude::*;
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+            use std::process::Stdio;
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn reads_exact_captured_bytes_and_rejects_symlinks(
+                    stem in "[a-z]{2,8}",
+                    body in "[a-z0-9]{0,20}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from(format!("src/{stem}.txt"));
+                    let link_rel = PathBuf::from(format!("src/{stem}_link"));
+                    fixture.write(&format!("src/{stem}.txt"), body.as_bytes());
+                    symlink(format!("{stem}.txt"), fixture.paths.root.join(&link_rel))
+                        .expect("symlink");
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    prop_assert_eq!(cache.blob(&store, &rel).expect("blob"), Some(body.into_bytes()));
+                    prop_assert_eq!(
+                        cache
+                            .blob(&store, &PathBuf::from(format!("src/{stem}_absent.txt")))
+                            .expect("absent"),
+                        None
+                    );
+                    let err = cache.blob(&store, &link_rel).expect_err("symlink rejected");
+                    let matched = matches!(
+                        err,
+                        CheckoutError::UnsupportedGitObject { path, oid }
+                            if path == link_rel && oid == *tree.as_inner()
+                    );
+                    prop_assert!(matched);
+                }
+
+                #[test]
+                fn rejects_invalid_relative_paths_and_unknown_tree_oid(
+                    stem in "[a-z]{2,8}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from(format!("src/{stem}.txt"));
+                    fixture.write(&format!("src/{stem}.txt"), b"ok");
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let escaped = PathBuf::from(format!("../{stem}.txt"));
+                    for invalid in [PathBuf::new(), escaped] {
+                        let err = cache
+                            .blob(&store, &invalid)
+                            .expect_err("invalid path must fail");
+                        let matched = matches!(
+                            err,
+                            CheckoutError::ExpectedRelativeFile { path } if path == invalid
+                        );
+                        prop_assert!(matched);
+                    }
+                    let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                    let err = bad_cache
+                        .blob(&store, &rel)
+                        .expect_err("unknown tree oid must fail");
+                    let matched = matches!(
+                        err,
+                        CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                    );
+                    prop_assert!(matched);
+
+                    let missing_oid = "1".repeat(40);
+                    let mut mktree = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["mktree", "--missing"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .expect("spawn mktree");
+                    writeln!(
+                        mktree.stdin.take().expect("mktree stdin"),
+                        "100644 blob {missing_oid}\t{stem}_missing.txt"
+                    )
+                    .expect("write mktree entry");
+                    let out = mktree.wait_with_output().expect("mktree output");
+                    prop_assert!(out.status.success());
+                    let dangling_tree = String::from_utf8(out.stdout)
+                        .expect("utf8")
+                        .trim()
+                        .to_owned();
+                    let dangling_cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                    let blob_err = dangling_cache
+                        .blob(&store, &PathBuf::from(format!("{stem}_missing.txt")))
+                        .expect_err("missing blob object must fail store.read");
+                    let is_header_err = matches!(
+                        blob_err,
+                        CheckoutError::GitBlobHeader { hash, header }
+                        if hash.as_inner() == &missing_oid && header.contains("missing")
+                    );
+                    prop_assert!(is_header_err);
                 }
             }
         }
