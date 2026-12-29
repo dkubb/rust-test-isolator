@@ -11,7 +11,9 @@ mod all_production_targets_at {
         reason = "fixture Cargo metadata and virtual sources must resolve"
     )]
     use super::super::all_production_targets_at;
-    use crate::workspace::{BadPackageName, PackageNameError, WorkspaceError};
+    use crate::workspace::{
+        BadPackageName, BadTargetName, PackageNameError, TargetNameError, WorkspaceError,
+    };
     use serde_json::json;
     use std::path::Path;
 
@@ -137,6 +139,24 @@ mod all_production_targets_at {
                 value,
                 source: PackageNameError::ValidPackageName(BadPackageName::InvalidStart),
             } if value == "-foo"
+        ));
+
+        let bad_tgt = json!({
+            "workspace_members": ["plain"],
+            "packages": [{
+                "id": "plain",
+                "name": "plain",
+                "targets": [{"name": "bad\ntarget", "kind": ["lib"], "src_path": root.join("plain/src/lib.rs")}]
+            }]
+        });
+        let bad_tgt_err =
+            all_production_targets_at(root, &bad_tgt, &mixed_read).expect_err("bad target name");
+        assert!(matches!(
+            bad_tgt_err,
+            WorkspaceError::InvalidTargetName {
+                value,
+                source: TargetNameError::ValidTargetName(BadTargetName),
+            } if value == "bad\ntarget"
         ));
     }
 }
@@ -307,7 +327,7 @@ mod target {
                 reason = "valid fixture package names must construct cleanly"
             )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
-            use crate::workspace::PackageName;
+            use crate::workspace::{PackageName, TargetName};
             use core::cmp::Ordering;
             use std::path::PathBuf;
 
@@ -315,7 +335,7 @@ mod target {
             fn matches_six_component_lexicographic_order_at_every_tie_break() {
                 let make = |kind, module: &str, name: &str, pkg: &str, dir: &str, owner| Target {
                     kind,
-                    name: String::from(name),
+                    name: TargetName::try_new(String::from(name)).expect("target"),
                     package: PackageName::try_new(String::from(pkg)).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from(dir),
@@ -405,7 +425,7 @@ mod target {
                 reason = "valid fixture package names must construct cleanly"
             )]
             use super::super::super::super::{ModuleFile, Target, TargetKind};
-            use crate::workspace::PackageName;
+            use crate::workspace::{PackageName, TargetName};
             use core::cmp::Ordering;
             use std::path::PathBuf;
 
@@ -413,7 +433,7 @@ mod target {
             fn agrees_with_total_target_ordering() {
                 let bin_target = Target {
                     kind: TargetKind::Bin,
-                    name: String::from("z"),
+                    name: TargetName::try_new(String::from("z")).expect("target"),
                     package: PackageName::try_new(String::from("z")).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from("/z"),
@@ -424,7 +444,7 @@ mod target {
                 };
                 let lib_target = Target {
                     kind: TargetKind::Lib,
-                    name: String::from("a"),
+                    name: TargetName::try_new(String::from("a")).expect("target"),
                     package: PackageName::try_new(String::from("a")).expect("pkg"),
                     source: ModuleFile {
                         directory: PathBuf::from("/a"),

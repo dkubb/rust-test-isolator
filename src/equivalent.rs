@@ -555,7 +555,10 @@ fn invocation(rule: &Rule, item: &Challenge) -> Result<Invocation, EquivalentErr
         | TargetKind::Staticlib
         | TargetKind::Cdylib
         | TargetKind::Dylib => args.push(String::from("--lib")),
-        TargetKind::Bin => args.extend([String::from("--bin"), item.target_name.clone()]),
+        TargetKind::Bin => args.extend([
+            String::from("--bin"),
+            item.target_name.as_inner().to_owned(),
+        ]),
     }
     let dylint_flags = match &rule.lint {
         PolicyLint::Dylint(_, segment) => {
@@ -664,7 +667,7 @@ fn run(
     reason = "JSON field lookup returns null for absent fields"
 )]
 fn selected_target(record: &Value, item: &Challenge) -> bool {
-    record["target"]["name"] == item.target_name
+    record["target"]["name"] == item.target_name.as_inner().as_str()
         && record["target"]["kind"]
             .as_array()
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == item.target_kind.as_str()))

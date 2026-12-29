@@ -14,7 +14,7 @@ use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
 use super::alloc::collections::BTreeSet;
-use super::{ExternalTestTarget, ExternalTestTargets, PackageName, WorkspaceError};
+use super::{ExternalTestTarget, ExternalTestTargets, PackageName, TargetName, WorkspaceError};
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
 /// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
@@ -139,7 +139,7 @@ pub struct Target {
     /// Cargo target kind.
     pub kind: TargetKind,
     /// Name of the library or binary target.
-    pub name: String,
+    pub name: TargetName,
     /// Name accepted by Cargo's package selector.
     pub package: PackageName,
     /// Physical source and its child module directory.
@@ -278,7 +278,7 @@ where
                 if owner.is_none() {
                     found.insert(Target {
                         package: parse_package_name(package)?,
-                        name: field(target, "name")?.to_owned(),
+                        name: parse_target_name(target)?,
                         kind,
                         owner: None,
                         source: source_file,
@@ -449,7 +449,7 @@ pub(super) fn source_targets_from(
             for (source_file, owner) in modules {
                 found.insert(Target {
                     package: parse_package_name(package)?,
-                    name: field(target, "name")?.to_owned(),
+                    name: parse_target_name(target)?,
                     kind,
                     owner,
                     source: source_file,
@@ -883,6 +883,15 @@ fn field<'record>(record: &'record Value, key: &str) -> Result<&'record str, Wor
 fn parse_package_name(package: &Value) -> Result<PackageName, WorkspaceError> {
     let raw = field(package, "name")?;
     PackageName::try_new(raw.to_owned()).map_err(|source| WorkspaceError::InvalidPackageName {
+        source,
+        value: raw.to_owned(),
+    })
+}
+
+/// Parse a Cargo target's `name` field into a validated [`TargetName`].
+fn parse_target_name(target: &Value) -> Result<TargetName, WorkspaceError> {
+    let raw = field(target, "name")?;
+    TargetName::try_new(raw.to_owned()).map_err(|source| WorkspaceError::InvalidTargetName {
         source,
         value: raw.to_owned(),
     })

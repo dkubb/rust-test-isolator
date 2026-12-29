@@ -1,6 +1,6 @@
 //! Mutation identities and their source locations.
 
-use crate::workspace::{ExternalTestTarget, PackageName, SourcePath, TargetKind};
+use crate::workspace::{ExternalTestTarget, PackageName, SourcePath, TargetKind, TargetName};
 
 /// Mutation generator campaign supported by RTI.
 #[verin::closed_set]
@@ -89,7 +89,7 @@ pub struct Challenge {
     /// Cargo target kind supplied by selection.
     pub target_kind: TargetKind,
     /// Compiled Cargo target owning the changed code.
-    pub target_name: String,
+    pub target_name: TargetName,
     /// Fully qualified unit test module prefixes.
     pub unit_prefixes: Vec<String>,
     /// Whether the owning Cargo package enables Verus verification.

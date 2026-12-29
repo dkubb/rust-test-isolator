@@ -31,7 +31,7 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    ExternalTestTargets, PackageName, SourcePath, TargetKind, WorkspaceError,
+    ExternalTestTargets, PackageName, SourcePath, TargetKind, TargetName, WorkspaceError,
     all_production_targets_at,
     graph::{
         external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
@@ -1230,7 +1230,7 @@ struct OwnerKey {
     /// Owning Cargo target kind.
     target_kind: TargetKind,
     /// Owning Cargo target name.
-    target_name: String,
+    target_name: TargetName,
     /// Workspace-relative source file.
     file: PathBuf,
     /// Source-level qualified function identity.
@@ -1817,7 +1817,7 @@ fn build_target_items<'scope>(
                 source: source.as_str(),
                 span: owner.function.span,
                 target_kind: owner.target.kind,
-                target_name: owner.target.name.as_str(),
+                target_name: &owner.target.name,
                 unit_prefixes: owner.function.unit_prefixes.as_slice(),
             })
         })
@@ -1847,7 +1847,7 @@ fn package_external_tests<'scope>(
 fn target_collisions_for_keys(
     checkout: &Checkout,
     project: &Value,
-    target_keys: &BTreeSet<(PackageName, TargetKind, String)>,
+    target_keys: &BTreeSet<(PackageName, TargetKind, TargetName)>,
     selected_files: &BTreeSet<PathBuf>,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
     if target_keys.is_empty() {
@@ -1883,7 +1883,7 @@ fn external_shorthand_collisions(
     project: &Value,
     scope: &Scope,
 ) -> Result<selection::ExternalShorthandTable, DriverError> {
-    let target_keys: BTreeSet<(PackageName, TargetKind, String)> = scope
+    let target_keys: BTreeSet<(PackageName, TargetKind, TargetName)> = scope
         .owners
         .iter()
         .map(|owner| {

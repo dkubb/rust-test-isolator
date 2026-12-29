@@ -89,6 +89,15 @@ pub enum WorkspaceError {
         /// Rejected package name value.
         value: String,
     },
+    /// Cargo metadata contained an invalid target name.
+    #[error("invalid Cargo target name {value:?}")]
+    InvalidTargetName {
+        /// Underlying [`TargetNameError`] explaining the violation.
+        #[source]
+        source: TargetNameError,
+        /// Rejected target name value.
+        value: String,
+    },
     /// Filesystem I/O failure while resolving workspace paths or reading sources.
     #[error(transparent)]
     Io(#[from] io::Error),

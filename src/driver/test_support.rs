@@ -175,7 +175,7 @@ fn evaluate(
     };
     if !(item.candidate.id.as_inner() == "selected"
         && item.target_kind == TargetKind::Lib
-        && item.target_name == "trial")
+        && item.target_name.as_inner() == "trial")
     {
         return Err(ExecutionError::Io(io::Error::other(
             "unexpected selected target",

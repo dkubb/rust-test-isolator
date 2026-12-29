@@ -111,7 +111,7 @@ pub(super) fn type_rejection(
             return Ok(None);
         };
         let same_target = record.pointer("/target/name").and_then(Value::as_str)
-            == Some(item.target_name.as_str())
+            == Some(item.target_name.as_inner().as_str())
             && record
                 .pointer("/target/kind")
                 .and_then(Value::as_array)
@@ -170,7 +170,7 @@ mod test_support {
     use super::{PackageId, Path, Value, json, type_rejection};
     use crate::execution::{Candidate, Challenge};
     use crate::mutation::{MutantId, MutationCampaign};
-    use crate::workspace::{PackageName, SourcePath, TargetKind};
+    use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
     use core::slice;
     use std::{fs, io};
 
@@ -298,7 +298,7 @@ mod test_support {
             external_unit_prefixes: Vec::new(),
             external_unit_target: None,
             target_kind: TargetKind::Lib,
-            target_name: "member".into(),
+            target_name: TargetName::try_new("member".to_owned()).expect("fixture target"),
             unit_prefixes: Vec::new(),
             property_prefixes: Vec::new(),
             verus_verified: false,
