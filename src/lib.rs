@@ -832,6 +832,29 @@ mod tests {
             ));
         }
     }
+
+    mod edit_span {
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixed strictly ordered bounds construct a valid EditSpan"
+            )]
+            use crate::EditSpan;
+
+            #[test]
+            fn accepts_strictly_ordered_bounds() {
+                let span = EditSpan::new(2, 9).expect("valid edit span");
+                assert_eq!((*span.start(), *span.end()), (2, 9));
+            }
+
+            #[test]
+            fn rejects_empty_and_inverted_bounds() {
+                assert_eq!(EditSpan::new(0, 0), None);
+                assert_eq!(EditSpan::new(5, 5), None);
+                assert_eq!(EditSpan::new(6, 5), None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -923,6 +946,37 @@ mod proptests {
                 let func = FunctionSpan::new(f_start, f_end).expect("valid function span");
                 let edit = EditSpan::new(e_start, e_end).expect("valid edit span");
                 prop_assert_eq!(contains_edit(func, edit), f_start <= e_start && e_end <= f_end);
+            }
+        }
+    }
+
+    mod edit_span {
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "bounded proptest lengths construct valid ordered spans"
+            )]
+            use crate::EditSpan;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const ZERO: usize = 0;
+            const ONE: usize = 1;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn accepts_strictly_ordered_bounds(start in ZERO..1000, len in ONE..500) {
+                    let end = start.checked_add(len).expect("bounded");
+                    let span = EditSpan::new(start, end).expect("strictly ordered span");
+                    prop_assert_eq!((*span.start(), *span.end()), (start, end));
+                }
+
+                #[test]
+                fn rejects_empty_and_inverted_bounds(end in ZERO..1000, delta in ZERO..500) {
+                    let start = end.checked_add(delta).expect("bounded");
+                    prop_assert_eq!(EditSpan::new(start, end), None);
+                }
             }
         }
     }
