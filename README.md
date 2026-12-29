@@ -10,6 +10,7 @@ rti --json HEAD
 rti --json main..feature
 rti --json main..
 rti --function src/parser.rs parser::Parser::parse
+rti --coverage --function src/foo.rs foo::a --function src/foo.rs foo::b --function src/bar.rs bar::c
 rti --coverage --all-functions --jobs 4 --fail-fast
 ```
 
