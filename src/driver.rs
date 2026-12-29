@@ -31,11 +31,10 @@ use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCa
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, SelectionError, Target};
 use crate::workspace::{
-    SourcePath, TargetKind, WorkspaceError, all_production_targets_at,
+    ExternalTestTargets, SourcePath, TargetKind, WorkspaceError, all_production_targets_at,
     graph::{
-        ExternalTestTargets, external_test_targets, is_non_workspace_manifest,
-        non_production_rust_reason, normalize_relative, testable_target_sources,
-        workspace_member_packages, workspace_relative,
+        external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
+        normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
     },
 };
 use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};

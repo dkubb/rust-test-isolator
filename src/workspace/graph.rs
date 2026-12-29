@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use verus_syn::{Expr, Item, Lit, Meta, Token, parse::ParseStream, punctuated::Punctuated};
 
-use super::WorkspaceError;
 use super::alloc::collections::BTreeSet;
+use super::{ExternalTestTargets, WorkspaceError};
 use crate::{foundation::is_verus_wrapper, parser::parse_file};
 
 /// Three-valued evaluation of a `#[cfg(...)]` predicate against the host compilation target.
@@ -60,19 +60,6 @@ enum TargetEligibility {
     Testable,
     /// Active under default features, but disables unit tests (`test = false`).
     TestsDisabled,
-}
-
-/// Optional external `[[test]]` unit and property targets declared by a library package.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "shared across driver, coverage, and mutation harness modules"
-)]
-pub(crate) struct ExternalTestTargets {
-    /// Active `[[test]]` target named `"property"` (for example `tests/property.rs`).
-    pub property: Option<String>,
-    /// Active `[[test]]` target named `"unit"` (for example `tests/unit.rs`).
-    pub unit: Option<String>,
 }
 
 /// Physical source and its logical module path from a particular target root.
