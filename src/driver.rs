@@ -1550,7 +1550,7 @@ fn include_policy(
                     shorthand_table.extend(extra);
                 }
                 let fallback_incomplete = selection::TargetExternalCollisions {
-                    incomplete: true,
+                    completeness: selection::InventoryCompleteness::IncompleteAll,
                     ..selection::TargetExternalCollisions::default()
                 };
                 let collisions = shorthand_table

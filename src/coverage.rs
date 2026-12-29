@@ -3171,7 +3171,7 @@ pub(crate) fn allowed_external_prefixes(
                 canonical: canonical.to_owned(),
             });
         }
-        for module in &entry.incomplete_modules {
+        for module in entry.completeness.failed_modules() {
             let tail = if module.is_empty() {
                 Some(canonical)
             } else {
@@ -3188,7 +3188,7 @@ pub(crate) fn allowed_external_prefixes(
     }
     let mut prefixes = vec![canonical.to_owned()];
     let blocked = collisions.is_some_and(|entry| {
-        entry.incomplete
+        entry.completeness.is_incomplete()
             || match suite {
                 SuiteClass::Unit => entry.unit.contains(shorthand),
                 SuiteClass::Property => entry.property.contains(shorthand),
@@ -4983,13 +4983,13 @@ mod tests {
     }
 
     mod allowed_external_prefixes {
+        use super::super::{CoverageError, allowed_external_prefixes};
+        use crate::SuiteClass;
+        use crate::selection::{InventoryCompleteness, TargetExternalCollisions};
+
         #[test]
         #[expect(clippy::expect_used, reason = "valid test collision table")]
-        fn allowed_external_prefixes_isolates_unit_and_property_collisions() {
-            use super::super::allowed_external_prefixes;
-            use crate::SuiteClass;
-            use crate::selection::TargetExternalCollisions;
-
+        fn isolates_unit_property_and_ambiguous_collisions() {
             let mut collisions = TargetExternalCollisions::default();
             collisions.unit.insert(String::from("m::f::"));
             let unit_prefixes = allowed_external_prefixes(
@@ -5011,6 +5011,100 @@ mod tests {
                 prop_prefixes,
                 vec![String::from("m::proptests::f::"), String::from("m::f::")]
             );
+            assert_eq!(
+                allowed_external_prefixes("m::tests::f::", "m::f::", None, SuiteClass::Unit)
+                    .expect("no collision table admits shorthand"),
+                vec![String::from("m::tests::f::"), String::from("m::f::")]
+            );
+
+            // Ambiguous canonical prefix fails closed immediately.
+            let mut ambiguous = TargetExternalCollisions::default();
+            ambiguous
+                .ambiguous_canonicals
+                .insert(String::from("m::tests::f::"));
+            assert!(matches!(
+                allowed_external_prefixes(
+                    "m::tests::f::",
+                    "m::f::",
+                    Some(&ambiguous),
+                    SuiteClass::Unit,
+                ),
+                Err(CoverageError::AmbiguousTestPrefix { canonical })
+                    if canonical == "m::tests::f::"
+            ));
+        }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "valid test collision table")]
+        fn enforces_constructive_inventory_completeness() {
+            // IncompleteAll disables external shorthands while permitting canonical prefixes.
+            let incomplete_all = TargetExternalCollisions {
+                completeness: InventoryCompleteness::IncompleteAll,
+                ..TargetExternalCollisions::default()
+            };
+            assert_eq!(
+                allowed_external_prefixes(
+                    "m::tests::f::",
+                    "m::f::",
+                    Some(&incomplete_all),
+                    SuiteClass::Unit,
+                )
+                .expect("canonical survives IncompleteAll"),
+                vec![String::from("m::tests::f::")]
+            );
+
+            // Failed crate-root module (`[]`) rejects root `tests::` and `proptests::` prefixes,
+            // while allowing non-root canonicals with shorthands disabled.
+            let root_failed = TargetExternalCollisions {
+                completeness: InventoryCompleteness::from_modules(vec![Vec::new()]),
+                ..TargetExternalCollisions::default()
+            };
+            assert!(matches!(
+                allowed_external_prefixes(
+                    "tests::f::",
+                    "f::",
+                    Some(&root_failed),
+                    SuiteClass::Unit,
+                ),
+                Err(CoverageError::UnverifiablePrefixUniqueness { canonical })
+                    if canonical == "tests::f::"
+            ));
+            assert!(matches!(
+                allowed_external_prefixes(
+                    "proptests::f::",
+                    "f::",
+                    Some(&root_failed),
+                    SuiteClass::Property,
+                ),
+                Err(CoverageError::UnverifiablePrefixUniqueness { canonical })
+                    if canonical == "proptests::f::"
+            ));
+            assert_eq!(
+                allowed_external_prefixes(
+                    "other::tests::f::",
+                    "other::f::",
+                    Some(&root_failed),
+                    SuiteClass::Unit,
+                )
+                .expect("non-root canonical allowed"),
+                vec![String::from("other::tests::f::")]
+            );
+
+            // Failed submodule (`["ops"]`) rejects both `ops::tests::` and `ops::proptests::`.
+            let mod_failed = TargetExternalCollisions {
+                completeness: InventoryCompleteness::from_modules(vec![vec![String::from("ops")]]),
+                ..TargetExternalCollisions::default()
+            };
+            assert!(matches!(
+                allowed_external_prefixes(
+                    "ops::proptests::f::",
+                    "ops::f::",
+                    Some(&mod_failed),
+                    SuiteClass::Property,
+                ),
+                Err(CoverageError::UnverifiablePrefixUniqueness { canonical })
+                    if canonical == "ops::proptests::f::"
+            ));
         }
     }
 
@@ -6290,6 +6384,133 @@ mod proptests {
                     assert_eq!(value["branches"]["total"], bt);
                     assert_eq!(value["branches"]["missed"], bm);
                 }
+            }
+        }
+    }
+
+    mod allowed_external_prefixes {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated collision scenarios verify exact prefix outcomes"
+        )]
+        use super::super::{CoverageError, allowed_external_prefixes};
+        use crate::SuiteClass;
+        use crate::selection::{InventoryCompleteness, TargetExternalCollisions};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(32))]
+            #[test]
+            fn complete_inventory_admits_uncolliding_shorthand(
+                module in "mod_[a-z]{1,5}",
+                owner in "fn_[a-z]{1,5}",
+                suite in any::<SuiteClass>(),
+            ) {
+                let suite_mod = match suite {
+                    SuiteClass::Unit => "tests",
+                    SuiteClass::Property => "proptests",
+                };
+                let canonical = format!("{module}::{suite_mod}::{owner}::");
+                let shorthand = format!("{module}::{owner}::");
+                let collisions = TargetExternalCollisions::default();
+                let out = allowed_external_prefixes(
+                    &canonical,
+                    &shorthand,
+                    Some(&collisions),
+                    suite,
+                )
+                .expect("complete inventory");
+                prop_assert_eq!(out, vec![canonical.clone(), shorthand.clone()]);
+                let without_table =
+                    allowed_external_prefixes(&canonical, &shorthand, None, suite)
+                        .expect("no table");
+                prop_assert_eq!(without_table, vec![canonical.clone(), shorthand.clone()]);
+
+                let mut ambiguous = TargetExternalCollisions::default();
+                ambiguous.ambiguous_canonicals.insert(canonical.clone());
+                let amb_err = allowed_external_prefixes(
+                    &canonical,
+                    &shorthand,
+                    Some(&ambiguous),
+                    suite,
+                )
+                .expect_err("ambiguous canonical must fail");
+                let is_ambiguous = matches!(
+                    amb_err,
+                    CoverageError::AmbiguousTestPrefix { canonical: seen }
+                        if seen == canonical
+                );
+                prop_assert!(is_ambiguous);
+            }
+
+            #[test]
+            fn incomplete_all_disables_shorthand_without_rejecting_canonical(
+                module in "mod_[a-z]{1,5}",
+                owner in "fn_[a-z]{1,5}",
+                suite in any::<SuiteClass>(),
+            ) {
+                let suite_mod = match suite {
+                    SuiteClass::Unit => "tests",
+                    SuiteClass::Property => "proptests",
+                };
+                let canonical = format!("{module}::{suite_mod}::{owner}::");
+                let shorthand = format!("{module}::{owner}::");
+                let collisions = TargetExternalCollisions {
+                    completeness: InventoryCompleteness::IncompleteAll,
+                    ..TargetExternalCollisions::default()
+                };
+                let out = allowed_external_prefixes(
+                    &canonical,
+                    &shorthand,
+                    Some(&collisions),
+                    suite,
+                )
+                .expect("IncompleteAll preserves canonical");
+                prop_assert_eq!(out, vec![canonical]);
+            }
+
+            #[test]
+            fn incomplete_modules_rejects_failed_module_and_disables_other_shorthands(
+                failed in "fail_[a-z]{1,5}",
+                other in "ok_[a-z]{1,5}",
+                owner in "fn_[a-z]{1,5}",
+                suite in any::<SuiteClass>(),
+            ) {
+                let suite_mod = match suite {
+                    SuiteClass::Unit => "tests",
+                    SuiteClass::Property => "proptests",
+                };
+                let collisions = TargetExternalCollisions {
+                    completeness: InventoryCompleteness::from_modules(vec![vec![failed.clone()]]),
+                    ..TargetExternalCollisions::default()
+                };
+                let failed_canonical = format!("{failed}::{suite_mod}::{owner}::");
+                let failed_shorthand = format!("{failed}::{owner}::");
+                let err = allowed_external_prefixes(
+                    &failed_canonical,
+                    &failed_shorthand,
+                    Some(&collisions),
+                    suite,
+                )
+                .expect_err("failed module canonical must be unverifiable");
+                let unverifiable = matches!(
+                    err,
+                    CoverageError::UnverifiablePrefixUniqueness { canonical }
+                        if canonical == failed_canonical
+                );
+                prop_assert!(unverifiable);
+
+                let other_canonical = format!("{other}::{suite_mod}::{owner}::");
+                let other_shorthand = format!("{other}::{owner}::");
+                let out = allowed_external_prefixes(
+                    &other_canonical,
+                    &other_shorthand,
+                    Some(&collisions),
+                    suite,
+                )
+                .expect("disjoint module canonical allowed");
+                prop_assert_eq!(out, vec![other_canonical]);
             }
         }
     }

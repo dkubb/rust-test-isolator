@@ -383,10 +383,8 @@ pub struct Function {
 pub(crate) struct TargetExternalCollisions {
     /// Canonical test prefixes shared by multiple distinct public owners across unit or property suites.
     pub ambiguous_canonicals: BTreeSet<String>,
-    /// Whether an unselected source file in this target failed to index, disabling all shorthands.
-    pub incomplete: bool,
-    /// Lexical module paths of unselected source files in this target that failed to index.
-    pub incomplete_modules: Vec<Vec<String>>,
+    /// Constructive completeness of this target's unselected source-file inventory.
+    pub completeness: InventoryCompleteness,
     /// Shorthands disallowed in the external `property` target (shared by multiple owners or matching another owner's canonical prefix).
     pub property: BTreeSet<String>,
     /// Shorthands disallowed in the external `unit` target (shared by multiple owners or matching another owner's canonical prefix).
@@ -636,8 +634,7 @@ fn build_target_collisions(
             .insert(identity);
     }
     let mut collisions = TargetExternalCollisions {
-        incomplete: !incomplete_mods.is_empty(),
-        incomplete_modules: incomplete_mods,
+        completeness: InventoryCompleteness::from_modules(incomplete_mods),
         ..TargetExternalCollisions::default()
     };
     for (canon, ids) in &all_canonicals {
@@ -717,9 +714,13 @@ pub(crate) fn external_shorthand_table(
         table.insert(key, build_target_collisions(owners, incomplete_mods));
     }
     for (key, incomplete_mods) in incomplete_targets {
-        let entry = table.entry(key).or_default();
-        entry.incomplete = true;
-        entry.incomplete_modules.extend(incomplete_mods);
+        table.insert(
+            key,
+            TargetExternalCollisions {
+                completeness: InventoryCompleteness::from_modules(incomplete_mods),
+                ..TargetExternalCollisions::default()
+            },
+        );
     }
     Ok(table)
 }
