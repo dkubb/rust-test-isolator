@@ -1810,6 +1810,113 @@ mod tests {
                 ));
             }
         }
+
+        mod symlink_input_matches {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and symlink validation must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, TreeCache, capture};
+            use crate::checkout::test_support::Fixture;
+            use crate::test_support::plain_git;
+            use std::fs;
+            use std::io::{ErrorKind, Write as _};
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
+            use std::process::Stdio;
+
+            #[test]
+            fn matches_captured_symlink_target_and_rejects_retargeted_link() {
+                let fixture = Fixture::create();
+                fixture.write("src/target.txt", b"body");
+                let link_path = fixture.paths.root.join("src/link.txt");
+                symlink("target.txt", &link_path).expect("create symlink");
+                let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                let store = BlobStore::default();
+                assert!(
+                    cache
+                        .symlink_input_matches(&store, Path::new("src/link.txt"))
+                        .expect("matching symlink")
+                );
+                assert!(
+                    !cache
+                        .symlink_input_matches(&store, Path::new("src/target.txt"))
+                        .expect("regular file is not symlink")
+                );
+                fs::remove_file(&link_path).expect("remove old link");
+                symlink("other.txt", &link_path).expect("retarget symlink");
+                assert!(
+                    !cache
+                        .symlink_input_matches(&store, Path::new("src/link.txt"))
+                        .expect("retargeted symlink")
+                );
+                fs::remove_file(&link_path).expect("remove retargeted link");
+                fs::write(&link_path, b"target.txt").expect("replace symlink with regular file");
+                assert!(
+                    !cache
+                        .symlink_input_matches(&store, Path::new("src/link.txt"))
+                        .expect("regular file replacing symlink")
+                );
+                fs::remove_file(&link_path).expect("remove replaced symlink path");
+                let missing_err = cache
+                    .symlink_input_matches(&store, Path::new("src/link.txt"))
+                    .expect_err("deleted captured symlink returns io NotFound");
+                assert!(matches!(
+                    missing_err,
+                    CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+                ));
+            }
+
+            #[test]
+            fn errors_for_non_existent_tree_oid() {
+                let fixture = Fixture::create();
+                let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                let store = BlobStore::default();
+                let err = bad_cache
+                    .symlink_input_matches(&store, Path::new("src/link.txt"))
+                    .expect_err("non-existent tree oid must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                ));
+            }
+
+            #[test]
+            fn errors_when_captured_symlink_blob_object_is_missing() {
+                let fixture = Fixture::create();
+                symlink("target.txt", fixture.paths.root.join("dangling_link")).expect("symlink");
+                let missing_oid = "1".repeat(40);
+                let mut mktree = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["mktree", "--missing"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn mktree");
+                writeln!(
+                    mktree.stdin.take().expect("mktree stdin"),
+                    "120000 blob {missing_oid}\tdangling_link"
+                )
+                .expect("write mktree entry");
+                let out = mktree.wait_with_output().expect("mktree output");
+                assert!(out.status.success());
+                let dangling_tree = String::from_utf8(out.stdout)
+                    .expect("utf8")
+                    .trim()
+                    .to_owned();
+                let cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                let store = BlobStore::default();
+                let err = cache
+                    .symlink_input_matches(&store, Path::new("dangling_link"))
+                    .expect_err("missing symlink blob must fail store.read");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitBlobHeader { hash, header }
+                        if hash.as_inner() == &missing_oid && header.contains("missing")
+                ));
+            }
+        }
     }
 }
 
@@ -2339,6 +2446,117 @@ mod proptests {
                     let err = cache
                         .regular_input_blob(&store, &rel, &mut dirs)
                         .expect_err("missing captured blob must fail store.read");
+                    let is_header = matches!(
+                        err,
+                        CheckoutError::GitBlobHeader { hash, header }
+                            if hash.as_inner() == &missing_oid && header.contains("missing")
+                    );
+                    prop_assert!(is_header);
+                }
+            }
+        }
+
+        mod symlink_input_matches {
+            #![expect(
+                clippy::expect_used,
+                reason = "git fixture setup and symlink check must succeed"
+            )]
+            use super::super::super::{BlobStore, CheckoutError, TreeCache, capture};
+            use crate::checkout::test_support::{Fixture, cases};
+            use crate::test_support::plain_git;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::io::{ErrorKind, Write as _};
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+            use std::process::Stdio;
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn matches_captured_target_and_rejects_retarget(target in "[a-z]{2,8}\\.txt") {
+                    let fixture = Fixture::create();
+                    fixture.write(&format!("src/{target}"), b"body");
+                    let link_path = fixture.paths.root.join("src/sym");
+                    symlink(&target, &link_path).expect("symlink");
+                    let tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                    let cache = TreeCache::new(&fixture.paths.root, tree.as_inner().to_owned());
+                    let store = BlobStore::default();
+                    let sym_rel = PathBuf::from("src/sym");
+                    let reg_rel = PathBuf::from(format!("src/{target}"));
+                    prop_assert!(cache.symlink_input_matches(&store, &sym_rel).expect("match"));
+                    prop_assert!(!cache.symlink_input_matches(&store, &reg_rel).expect("regular"));
+
+                    fs::remove_file(&link_path).expect("remove old link");
+                    symlink(format!("alt_{target}"), &link_path).expect("retarget");
+                    prop_assert!(
+                        !cache.symlink_input_matches(&store, &sym_rel).expect("retargeted")
+                    );
+
+                    fs::remove_file(&link_path).expect("remove retargeted link");
+                    fs::write(&link_path, target.as_bytes())
+                        .expect("replace symlink with regular file");
+                    prop_assert!(
+                        !cache
+                            .symlink_input_matches(&store, &sym_rel)
+                            .expect("regular file replacing symlink")
+                    );
+
+                    fs::remove_file(&link_path).expect("remove replaced symlink path");
+                    let missing_err = cache
+                        .symlink_input_matches(&store, &sym_rel)
+                        .expect_err("deleted captured symlink returns io NotFound");
+                    let is_not_found = matches!(
+                        missing_err,
+                        CheckoutError::Io(io_err) if io_err.kind() == ErrorKind::NotFound
+                    );
+                    prop_assert!(is_not_found);
+                }
+
+                #[test]
+                fn errors_for_non_existent_tree_oid(stem in "[a-z]{2,8}") {
+                    let fixture = Fixture::create();
+                    let bad_cache = TreeCache::new(&fixture.paths.root, "0".repeat(40));
+                    let store = BlobStore::default();
+                    let err = bad_cache
+                        .symlink_input_matches(&store, &PathBuf::from(format!("src/{stem}")))
+                        .expect_err("unknown tree oid must fail");
+                    let matched = matches!(
+                        err,
+                        CheckoutError::GitCommandFailed { command, stderr } if !command.is_empty() && !stderr.is_empty()
+                    );
+                    prop_assert!(matched);
+                }
+
+                #[test]
+                fn errors_when_captured_symlink_blob_object_is_missing(stem in "[a-z]{2,8}") {
+                    let fixture = Fixture::create();
+                    let rel = PathBuf::from(format!("{stem}_link"));
+                    symlink("target.txt", fixture.paths.root.join(&rel)).expect("symlink");
+                    let missing_oid = "1".repeat(40);
+                    let mut mktree = plain_git()
+                        .current_dir(&fixture.paths.root)
+                        .args(["mktree", "--missing"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .expect("spawn mktree");
+                    writeln!(
+                        mktree.stdin.take().expect("mktree stdin"),
+                        "120000 blob {missing_oid}\t{stem}_link"
+                    )
+                    .expect("write mktree entry");
+                    let out = mktree.wait_with_output().expect("mktree output");
+                    prop_assert!(out.status.success());
+                    let dangling_tree = String::from_utf8(out.stdout)
+                        .expect("utf8")
+                        .trim()
+                        .to_owned();
+                    let cache = TreeCache::new(&fixture.paths.root, dangling_tree);
+                    let store = BlobStore::default();
+                    let err = cache
+                        .symlink_input_matches(&store, &rel)
+                        .expect_err("missing symlink blob must fail store.read");
                     let is_header = matches!(
                         err,
                         CheckoutError::GitBlobHeader { hash, header }
