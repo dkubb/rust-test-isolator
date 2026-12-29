@@ -718,7 +718,7 @@ impl Metrics {
     }
 
     /// Whether the function missed execution with zero mapped lines and regions.
-    pub(crate) const fn is_unobserved_empty(self) -> bool {
+    const fn is_unobserved_empty(self) -> bool {
         !self.function.is_hit() && *self.lines.total() == 0 && *self.regions.total() == 0
     }
 
