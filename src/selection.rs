@@ -2265,6 +2265,22 @@ mod tests {
 
     /// Formatting, source preservation, and `{:#}` chain rendering for `SelectionError`.
     mod selection_error {
+        mod source_read {
+            use crate::selection::SelectionError;
+            use std::io;
+
+            #[test]
+            fn wraps_snapshot_error_preserving_display_and_downcast() {
+                let err = SelectionError::source_read(io::Error::other("blob unreadable"));
+                assert_eq!(err.to_string(), "blob unreadable");
+                assert!(matches!(
+                    err,
+                    SelectionError::SourceRead(inner)
+                        if inner.downcast_ref::<io::Error>().is_some()
+                ));
+            }
+        }
+
         use super::super::{ParseError, SelectionError};
         use core::error::Error as _;
         use proc_macro2::Span;
@@ -3146,6 +3162,28 @@ mod proptests {
                     .is_some_and(|item| matches!(item, Item::Mod(module) if is_excluded_item(&module.attrs)));
                 prop_assert!(!active_excluded);
                 prop_assert!(gated_excluded);
+            }
+        }
+    }
+
+    mod selection_error {
+        mod source_read {
+            use crate::selection::{SelectionError, test_support::cases};
+            use proptest::prelude::*;
+            use std::io;
+
+            proptest! {
+                #![proptest_config(cases())]
+                #[test]
+                fn preserves_arbitrary_error_messages(message in "[a-z0-9 _:-]{1,32}") {
+                    let err = SelectionError::source_read(io::Error::other(message.clone()));
+                    prop_assert_eq!(err.to_string(), message);
+                    prop_assert!(matches!(
+                        err,
+                        SelectionError::SourceRead(inner)
+                            if inner.downcast_ref::<io::Error>().is_some()
+                    ));
+                }
             }
         }
     }
