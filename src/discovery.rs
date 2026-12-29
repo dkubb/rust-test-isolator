@@ -615,6 +615,33 @@ mod tests {
             Ok(())
         }
     }
+
+    mod custom_campaign_key {
+        //! Wire key formatting for unsupported custom campaign tables.
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::discovery::{CustomCampaignKey, DiscoveryError};
+
+                    #[test]
+                    fn renders_exact_toml_table_keys() {
+                        for (key, expected) in [
+                            (CustomCampaignKey::ManualMutant, "manual_mutant"),
+                            (CustomCampaignKey::OperatorOracles, "operator_oracles"),
+                        ] {
+                            assert_eq!(key.to_string(), expected);
+                            assert_eq!(
+                                DiscoveryError::CustomCampaignAdapter { key }.to_string(),
+                                format!(
+                                    "custom {expected} campaigns need an explicit RTI evidence adapter"
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -732,6 +759,46 @@ mod proptests {
                     let error=inventory(&stub).err().map(|error| error.to_string());
                     proptest::prop_assert_eq!(error,
                         Some(format!("invalid byte span {left}..{right} for {}",malformed.id)));
+                }
+            }
+        }
+    }
+
+    mod custom_campaign_key {
+        //! Properties of wire key formatting for unsupported custom campaign tables.
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::discovery::{
+                        CustomCampaignKey, DiscoveryError, test_support::cases,
+                    };
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #![proptest_config(cases(8))]
+                        #[test]
+                        fn matches_expected_toml_table_key_and_error(
+                            context in "[a-z]{1,8}",
+                        ) {
+                            let expected_keys = [
+                                (CustomCampaignKey::ManualMutant, "manual_mutant"),
+                                (CustomCampaignKey::OperatorOracles, "operator_oracles"),
+                            ];
+                            for (key, expected) in expected_keys {
+                                prop_assert_eq!(key.to_string(), expected);
+                                prop_assert_eq!(
+                                    format!("{context}:{key}"),
+                                    format!("{context}:{expected}")
+                                );
+                                prop_assert_eq!(
+                                    DiscoveryError::CustomCampaignAdapter { key }.to_string(),
+                                    format!(
+                                        "custom {expected} campaigns need an explicit RTI evidence adapter"
+                                    )
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
