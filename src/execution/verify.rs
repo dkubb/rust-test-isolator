@@ -511,7 +511,7 @@ fn initial_scope(
     if let Some(reason) = resolved.fallback_reason() {
         journal.record(
             "verification_scope_fallback",
-            Some(item.candidate.id.as_inner()),
+            Some(&item.candidate.id),
             &json!({"reason": reason}),
         )?;
     }
@@ -530,7 +530,7 @@ fn record_scope_fallback(
 ) -> Result<(), ExecutionError> {
     journal.record(
         "verification_scope_fallback",
-        Some(item.candidate.id.as_inner()),
+        Some(&item.candidate.id),
         &json!({
             "from": from.as_json(),
             "to": to.as_json(),
@@ -573,7 +573,7 @@ pub(super) fn target(
         let threads = plan::verus_num_threads(scope.is_single_function(), host_parallelism, jobs);
         journal.record(
             "verification_attempt",
-            mutant.then_some(item.candidate.id.as_inner().as_str()),
+            mutant.then_some(&item.candidate.id),
             &json!({
                 "attempt": attempt,
                 "scope": scope.as_json(),

@@ -11,6 +11,7 @@
 
 use crate::Journal;
 use crate::checkout::GitTreeId;
+use crate::mutation::MutantId;
 use core::fmt::Write as _;
 use serde_json::{Value, json};
 use std::fs;
@@ -44,6 +45,15 @@ pub(super) fn tree_id(label: &str) -> GitTreeId {
     GitTreeId::try_new(hex).expect("canonical 40-hex fixture tree ID")
 }
 
+/// Construct a valid fixture [`MutantId`] from an ASCII alphanumeric/hyphen literal.
+#[expect(
+    clippy::expect_used,
+    reason = "fixture mutant identifiers are valid ASCII alphanumeric/hyphen literals"
+)]
+pub(super) fn mutant_id(id: &str) -> MutantId {
+    MutantId::try_new(id.to_owned()).expect("valid fixture mutant ID")
+}
+
 impl Run {
     /// Starts a fresh journal.
     pub(super) fn new(tree: &str) -> io::Result<Self> {
@@ -56,7 +66,7 @@ impl Run {
     pub(super) fn reject_and_inject(
         &self,
         kind: &str,
-        mutant: Option<&str>,
+        mutant: Option<&MutantId>,
         details: &Value,
     ) -> io::Result<()> {
         let mut rows = self.rows()?;
@@ -106,9 +116,11 @@ impl Run {
 
     /// Supplies the receipts that a real supervisor and mutation runner each emit.
     pub(super) fn attest(&self, result: &Value) -> io::Result<()> {
-        let id = result["id"].as_str();
-        self.log.record("restored", id, &Value::Null)?;
-        self.log.record("mutant_verdict", id, result)
+        let id = result["id"]
+            .as_str()
+            .and_then(|raw| MutantId::try_new(raw.to_owned()).ok());
+        self.log.record("restored", id.as_ref(), &Value::Null)?;
+        self.log.record("mutant_verdict", id.as_ref(), result)
     }
 }
 

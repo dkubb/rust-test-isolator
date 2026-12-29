@@ -20,6 +20,7 @@ extern crate alloc;
 
 use crate::Journal;
 use crate::checkout::GitTreeId;
+use crate::mutation::MutantId;
 use alloc::string::String;
 use core::fmt::{self, Debug, Formatter};
 use serde::Serialize;
@@ -72,7 +73,7 @@ struct Entry {
     /// Activity reported by the caller or a built-in lifecycle event.
     kind: String,
     /// Mutation ID for an activity scoped to a single mutation.
-    mutant: Option<String>,
+    mutant: Option<MutantId>,
     /// Recorded inputs, observations or terminal results.
     details: Value,
 }
@@ -164,7 +165,7 @@ struct Report<'run> {
     /// Public fields to preserve, including optional diagnostics and tool metadata.
     fields: &'run serde_json::Map<String, Value>,
     /// Unique mutant IDs paired with their complete public rows in execution order.
-    mutants: Vec<(&'run str, &'run Value)>,
+    mutants: Vec<(MutantId, &'run Value)>,
     /// Checks that must match the earlier foundation receipt.
     foundation_checks: &'run [Value],
     /// Aggregate test-only summary that must match the earlier `tests_executed` receipt.
@@ -173,9 +174,9 @@ struct Report<'run> {
 
 /// A mutation verdict recorded by the runtime.
 #[derive(serde::Deserialize)]
-struct Observation<'run> {
+struct Observation {
     /// Runner-assigned identity in this working tree.
-    id: &'run str,
+    id: MutantId,
     /// Proof, test or lint evidence supporting this conclusion.
     evidence: crate::CheckEvidence,
     /// Public result cross-checked against the verified decision rule.
@@ -203,7 +204,7 @@ struct Receipts {
         clippy::absolute_paths,
         reason = "the map is private to the receipt fold"
     )]
-    mutants: alloc::collections::BTreeMap<String, Option<Value>>,
+    mutants: alloc::collections::BTreeMap<MutantId, Option<Value>>,
     /// Independent checks on declaration-only changes.
     foundation: Option<Value>,
     /// Diagnostic from an observed source change that superseded this run.
@@ -216,7 +217,7 @@ impl Receipts {
     /// Advance a mutation from restored to observed, preserving unique identities.
     fn observe(&mut self, entry: Entry) -> io::Result<()> {
         if entry.kind != START {
-            check_activity(&entry.kind, entry.mutant.as_deref(), &entry.details)?;
+            check_activity(&entry.kind, entry.mutant.as_ref(), &entry.details)?;
         }
         match entry.kind.as_str() {
             "restored" => {
@@ -284,7 +285,9 @@ impl Receipts {
             (false, None) => {}
             _ => return Err(invalid("report disagrees with source supersession receipt")),
         }
-        for &(id, row) in &report.mutants {
+        for entry in &report.mutants {
+            let id = &entry.0;
+            let row = entry.1;
             let observed = self
                 .mutants
                 .remove(id)
@@ -346,19 +349,17 @@ fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
 
 /// Validate each recognized receipt before publishing it or admitting it during replay.
 /// Other nonblank activity names carry telemetry and confer no evidence.
-fn check_activity(kind: &str, mutant: Option<&str>, details: &Value) -> io::Result<()> {
+fn check_activity(kind: &str, mutant: Option<&MutantId>, details: &Value) -> io::Result<()> {
     use serde::Deserialize as _;
 
     if kind.trim().is_empty() || matches!(kind, START | "mutant_result" | "run_finished") {
         return Err(invalid("invalid activity name"));
     }
-    if mutant.is_some_and(|id| id.trim().is_empty()) {
-        return Err(invalid("empty mutation identity"));
-    }
     match kind {
         "restored" | "mutant_verdict" if mutant.is_none() => Err(invalid("missing mutant ID")),
         "mutant_verdict" => {
-            if details.get("id").and_then(Value::as_str) != mutant {
+            if details.get("id").and_then(Value::as_str) != mutant.map(|id| id.as_inner().as_str())
+            {
                 return Err(invalid("mismatched oracle verdict"));
             }
             let supplied = details
@@ -622,7 +623,7 @@ impl Journal {
     ///
     /// # Errors
     /// Returns an error for reserved event names, completed runs or persistence failures.
-    pub fn record(&self, kind: &str, mutant: Option<&str>, details: &Value) -> io::Result<()> {
+    pub fn record(&self, kind: &str, mutant: Option<&MutantId>, details: &Value) -> io::Result<()> {
         check_activity(kind, mutant, details)?;
         let (mut file, sequence) = self.writer()?;
         self.append(&mut file, sequence, kind, mutant, details)
@@ -639,8 +640,14 @@ impl Journal {
         let (mut file, mut sequence) = self.writer()?;
         self.check_receipts(&mut file, Some(&checked))?;
         let mut projection = Vec::new();
-        for &(id, mutant) in &checked.mutants {
-            self.append(&mut projection, sequence, "mutant_result", Some(id), mutant)?;
+        for entry in &checked.mutants {
+            self.append(
+                &mut projection,
+                sequence,
+                "mutant_result",
+                Some(&entry.0),
+                entry.1,
+            )?;
             sequence = next(sequence)?;
         }
         let mut summary = checked.fields.clone();
@@ -670,13 +677,7 @@ impl Journal {
         let valid_activity = match (first, entry.kind.as_str()) {
             (true, START) => entry.mutant.is_none() && entry.details.is_null(),
             (true, _) | (_, START | "") => false,
-            (_, _) => {
-                !entry.kind.trim().is_empty()
-                    && entry
-                        .mutant
-                        .as_deref()
-                        .is_none_or(|id| !id.trim().is_empty())
-            }
+            (_, _) => !entry.kind.trim().is_empty(),
         };
         if first == (entry.sequence == 0)
             && entry.run == self.identity.run
@@ -718,10 +719,11 @@ impl Journal {
                 "mutant_result" => {
                     let id = entry
                         .mutant
-                        .as_deref()
+                        .as_ref()
                         .ok_or_else(|| invalid("result missing mutant ID"))?;
                     if proposed.is_some()
-                        || entry.details.get("id").and_then(Value::as_str) != Some(id)
+                        || entry.details.get("id").and_then(Value::as_str)
+                            != Some(id.as_inner().as_str())
                     {
                         return Err(invalid("unexpected or mismatched projected mutant"));
                     }
@@ -770,7 +772,7 @@ impl Journal {
         clippy::single_call_fn,
         reason = "keeps report mutant row validation distinct from summary checks"
     )]
-    fn check_mutant_rows(rows: &[Value]) -> io::Result<(Vec<(&str, &Value)>, bool)> {
+    fn check_mutant_rows(rows: &[Value]) -> io::Result<(Vec<(MutantId, &Value)>, bool)> {
         use alloc::collections::BTreeSet;
         use serde::Deserialize as _;
 
@@ -779,7 +781,7 @@ impl Journal {
         let mut has_open = false;
         for row in rows {
             let mutant = Observation::deserialize(row)?;
-            if mutant.id.trim().is_empty() || !seen.insert(mutant.id) {
+            if !seen.insert(mutant.id.clone()) {
                 return Err(invalid("missing or duplicated mutation identity"));
             }
             if mutant.closed != mutant.evidence.closed() {
@@ -940,7 +942,7 @@ impl Journal {
         file: &mut impl io::Write,
         sequence: u64,
         kind: &str,
-        mutant: Option<&str>,
+        mutant: Option<&MutantId>,
         details: &Value,
     ) -> io::Result<()> {
         let elapsed = SystemTime::now()
@@ -952,7 +954,7 @@ impl Journal {
             run: self.identity.run.clone(),
             working_tree: self.identity.working_tree.clone(),
             kind: kind.to_owned(),
-            mutant: mutant.map(str::to_owned),
+            mutant: mutant.cloned(),
             details: details.clone(),
         };
         let mut bytes = serde_json::to_vec(&entry)?;

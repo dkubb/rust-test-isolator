@@ -234,7 +234,7 @@ fn validate_report(
             Ok(observation) => {
                 journal.record(
                     "mutant_verdict",
-                    Some(id.as_inner()),
+                    Some(id),
                     &serde_json::to_value(&observation)?,
                 )?;
                 observations.push(observation);
@@ -438,7 +438,7 @@ fn oracle_with(
         });
     }
     let journal = Journal::open(context, &campaign.tree)?;
-    let id = candidate.map(|item| item.candidate.id.as_inner().as_str());
+    let id = candidate.map(|item| &item.candidate.id);
     journal.record("oracle_started", id, &json!({"package":package}))?;
     let mut targets = BTreeSet::new();
     for item in candidate

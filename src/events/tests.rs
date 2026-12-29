@@ -54,7 +54,7 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant, report, tree_id};
+    use super::super::test_support::{Run, mutant, mutant_id, report, tree_id};
     use crate::Journal;
     use serde_json::{Value, json};
     use std::io;
@@ -255,7 +255,8 @@ mod journal {
             ] {
                 let mut row = json!({"id":"M","evidence":evidence,"detail":"observed"});
                 row[key] = value;
-                let received = run.log.record("mutant_verdict", Some("M"), &row);
+                let mid = mutant_id("M");
+                let received = run.log.record("mutant_verdict", Some(&mid), &row);
                 assert_eq!(received.is_ok(), valid);
             }
             Ok(())
@@ -287,7 +288,8 @@ mod journal {
                 let closed = value.closed();
                 let proposed = mutant("M", wire.clone(), closed);
                 let run = Run::new("tree")?;
-                run.log.record("mutant_verdict", Some("M"), &proposed)?;
+                let mid = mutant_id("M");
+                run.log.record("mutant_verdict", Some(&mid), &proposed)?;
                 let rows = run.rows()?;
                 let receipt = rows.last().unwrap();
                 assert_eq!(receipt["kind"], "mutant_verdict");
@@ -313,13 +315,17 @@ mod journal {
             let run = Run::new("tree")?;
             let checks = json!(["cargo fmt", "cargo clippy"]);
             let diagnostic = json!("saved src/lib.rs");
+            let mid = mutant_id("M");
             for (kind, details) in [
                 ("foundation_passed", &checks),
                 ("source_superseded", &diagnostic),
             ] {
                 let before = run.rows()?;
                 assert_eq!(
-                    run.log.record(kind, Some("M"), details).unwrap_err().kind(),
+                    run.log
+                        .record(kind, Some(&mid), details)
+                        .unwrap_err()
+                        .kind(),
                     io::ErrorKind::InvalidData
                 );
                 assert_eq!(run.rows()?, before);
@@ -343,7 +349,7 @@ mod journal {
             assert_eq!(run.rows()?, before);
             let mut proof = mutant("M", json!("proof"), true);
             proof["detail"] = json!("Verus rejected the postcondition");
-            run.log.record("mutant_verdict", Some("M"), &proof)?;
+            run.log.record("mutant_verdict", Some(&mid), &proof)?;
             assert_eq!(run.rows()?.last().unwrap()["details"], proof);
             Ok(())
         }
@@ -352,7 +358,8 @@ mod journal {
         fn refuses_damaged_headers_and_discontinuous_tail_pairs_without_appending() -> io::Result<()>
         {
             let run = Run::new("tree")?;
-            run.log.record("first", Some("M"), &json!("a"))?;
+            let mid = mutant_id("M");
+            run.log.record("first", Some(&mid), &json!("a"))?;
             run.log.record("last", None, &json!(["b"]))?;
             let rows = run.rows()?;
             let mut cases = vec![
@@ -401,7 +408,8 @@ mod journal {
         #[test]
         fn appends_across_each_backwards_read_boundary() -> io::Result<()> {
             let run = Run::new("tree")?;
-            run.log.record("chunk", Some("M"), &json!(""))?;
+            let mid = mutant_id("M");
+            run.log.record("chunk", Some(&mid), &json!(""))?;
             let rows = run.rows()?;
             for bytes in [511, 512, 513, 1024, 1025] {
                 let mut prefix = rows.clone();
@@ -427,6 +435,7 @@ mod journal {
         #[test]
         fn accepts_the_compiler_diagnostic_array_for_a_structural_kill() -> io::Result<()> {
             let run = Run::new("source")?;
+            let mid = mutant_id("M");
             let diagnostics = json!([{"code":"E0277", "message":"the trait bound is not satisfied", "spans":[{"is_primary":true}]}]);
             let mut row = mutant("M", json!("structure"), true);
             for malformed in [
@@ -438,7 +447,7 @@ mod journal {
                 row["detail"] = malformed;
                 assert_eq!(
                     run.log
-                        .record("mutant_verdict", Some("M"), &row)
+                        .record("mutant_verdict", Some(&mid), &row)
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -448,7 +457,7 @@ mod journal {
             row["detail"] = json!({});
             assert_eq!(
                 run.log
-                    .record("mutant_verdict", Some("M"), &row)
+                    .record("mutant_verdict", Some(&mid), &row)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -462,7 +471,7 @@ mod journal {
                 assert_eq!(
                     original
                         .log
-                        .record("mutant_verdict", Some("M"), &bad)
+                        .record("mutant_verdict", Some(&mid), &bad)
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -475,7 +484,7 @@ mod journal {
             row["evidence"] = json!("proof");
             assert_eq!(
                 run.log
-                    .record("mutant_verdict", Some("M"), &row)
+                    .record("mutant_verdict", Some(&mid), &row)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -492,11 +501,11 @@ mod journal {
         fn preserves_the_stream_when_a_header_or_activity_is_invalid() -> io::Result<()> {
             let run = Run::new("tree")?;
             let header = run.rows()?;
+            let mid = mutant_id("M");
             for (kind, id, details) in [
-                ("operation", Some("  "), Value::Null),
                 ("  ", None, Value::Null),
                 ("restored", None, json!(12)),
-                ("source_superseded", Some("M"), json!("edit")),
+                ("source_superseded", Some(&mid), json!("edit")),
                 ("source_superseded", None, json!(" ")),
                 (
                     "mutant_verdict",
@@ -505,17 +514,17 @@ mod journal {
                 ),
                 (
                     "mutant_verdict",
-                    Some("M"),
+                    Some(&mid),
                     json!({"id":"M","detail":null,"evidence":"proof"}),
                 ),
                 (
                     "mutant_verdict",
-                    Some("M"),
+                    Some(&mid),
                     json!({"id":"M","detail":"   ","evidence":"proof"}),
                 ),
                 (
                     "mutant_verdict",
-                    Some("M"),
+                    Some(&mid),
                     json!({"id":"M","detail":"x","evidence":"inven ted"}),
                 ),
             ] {
@@ -524,7 +533,6 @@ mod journal {
                     io::ErrorKind::InvalidData
                 );
             }
-            assert!(run.log.record("operation", Some(""), &Value::Null).is_err());
             assert_eq!(run.rows()?, header);
             run.log.record("operation", None, &Value::Null)?;
             let activities = run.rows()?;
@@ -536,6 +544,7 @@ mod journal {
                 (&activities, "kind", json!("run_started")),
                 (&activities, "kind", json!("")),
                 (&activities, "mutant", json!("")),
+                (&activities, "mutant", json!("  ")),
             ] {
                 let mut damaged = source.clone();
                 damaged.last_mut().unwrap()[key] = value;
@@ -548,6 +557,7 @@ mod journal {
         #[test]
         fn appends_without_interleaving_and_rejects_closed_writers() -> io::Result<()> {
             let run = Run::new("tree")?;
+            let mid = mutant_id("m");
             for reserved in ["", "run_started", "mutant_result", "run_finished"] {
                 assert!(run.log.record(reserved, None, &Value::Null).is_err());
             }
@@ -555,7 +565,8 @@ mod journal {
                 let workers = (0..4)
                     .map(|index| {
                         let log = run.log.clone();
-                        scope.spawn(move || log.record("worker", Some("m"), &json!(index)))
+                        let mutant_ref = mid.clone();
+                        scope.spawn(move || log.record("worker", Some(&mutant_ref), &json!(index)))
                     })
                     .collect::<Vec<_>>();
                 for worker in workers {
@@ -772,12 +783,13 @@ mod journal {
         #[test]
         fn a_public_row_cannot_supply_missing_oracle_evidence() -> io::Result<()> {
             let result = mutant("M", json!("proof"), true);
+            let mid = mutant_id("M");
             for field in ["evidence", "detail"] {
                 let run = Run::new("source")?;
                 let mut raw = result.clone();
                 raw.as_object_mut().unwrap().remove(field);
-                run.log.record("restored", Some("M"), &Value::Null)?;
-                run.reject_and_inject("mutant_verdict", Some("M"), &raw)?;
+                run.log.record("restored", Some(&mid), &Value::Null)?;
+                run.reject_and_inject("mutant_verdict", Some(&mid), &raw)?;
                 let before = run.rows()?;
                 assert!(
                     run.log
@@ -818,7 +830,8 @@ mod journal {
                 let checks = json!(["cargo check"]);
                 let mut proposed = report("source", "passed", json!([]));
                 proposed["foundation_checks"] = checks.clone();
-                let scope = if duplicate { None } else { Some("m") };
+                let mid = mutant_id("m");
+                let scope = (!duplicate).then_some(&mid);
                 if duplicate {
                     run.log.record("foundation_passed", None, &checks)?;
                     run.log.record("foundation_passed", None, &checks)?;
@@ -878,7 +891,9 @@ mod journal {
             let result = mutant("m", json!("proof"), true);
             let duplicate = Run::new("source")?;
             duplicate.attest(&result)?;
-            duplicate.log.record("restored", Some("m"), &Value::Null)?;
+            duplicate
+                .log
+                .record("restored", Some(&mutant_id("m")), &Value::Null)?;
             assert!(
                 duplicate
                     .log
@@ -894,7 +909,7 @@ mod journal {
             let run = Run::new("source")?;
             let proof = mutant("m", json!("proof"), true);
             run.attest(&proof)?;
-            run.log.record("activity", Some("m"), &proof)?;
+            run.log.record("activity", Some(&mutant_id("m")), &proof)?;
             run.log.record("other", None, &Value::Null)?;
             let report = report("source", "passed", json!([proof]));
             let rows = run.rows()?;
@@ -929,6 +944,8 @@ mod journal {
         }
         #[test]
         fn confirms_prior_oracle_and_restoration_receipts() -> io::Result<()> {
+            let mid = mutant_id("m");
+            let other = mutant_id("other");
             let proof = mutant("m", json!("proof"), true);
             let valid = report("tree", "passed", json!([proof]));
             for stage in [
@@ -941,12 +958,12 @@ mod journal {
             ] {
                 let run = Run::new("tree")?;
                 match stage {
-                    "no-restore" => run.log.record("mutant_verdict", Some("m"), &proof)?,
+                    "no-restore" => run.log.record("mutant_verdict", Some(&mid), &proof)?,
                     "wrong-id" => {
-                        run.log.record("restored", Some("m"), &Value::Null)?;
+                        run.log.record("restored", Some(&mid), &Value::Null)?;
                         run.reject_and_inject(
                             "mutant_verdict",
-                            Some("m"),
+                            Some(&mid),
                             &mutant("other", json!("proof"), true),
                         )?;
                     }
@@ -957,7 +974,7 @@ mod journal {
                     }
                     "extra-restore" => {
                         run.attest(&proof)?;
-                        run.log.record("restored", Some("other"), &Value::Null)?;
+                        run.log.record("restored", Some(&other), &Value::Null)?;
                     }
                     "extra-verdict" => {
                         run.attest(&proof)?;
@@ -1019,15 +1036,15 @@ mod journal {
             fs::remove_file(missing.dir.path().join("events.jsonl"))?;
             let mut terminal = report("source", "incomplete", json!([]));
             let row = mutant("M", json!("proof"), true);
-            for invalid in [
-                json!([mutant(" ", json!("proof"), true)]),
-                json!([row, row]),
-            ] {
-                terminal["mutants"] = invalid;
-                let error = missing.log.finish(&terminal).unwrap_err();
-                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-                assert_eq!(error.to_string(), "missing or duplicated mutation identity");
-            }
+            terminal["mutants"] = json!([mutant(" ", json!("proof"), true)]);
+            assert_eq!(
+                missing.log.finish(&terminal).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            terminal["mutants"] = json!([row, row]);
+            let error = missing.log.finish(&terminal).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "missing or duplicated mutation identity");
             terminal["mutants"] = json!([]);
             for name in [Value::Null, json!(1), json!(" ")] {
                 terminal["foundation_checks"] = json!([name]);
@@ -1313,7 +1330,7 @@ mod journal {
         fn reconstructs_terminal_evidence_and_rejects_damaged_streams() -> io::Result<()> {
             let run = Run::new("a")?;
             run.log
-                .record("checked", Some("m"), &json!("x".repeat(1025)))?;
+                .record("checked", Some(&mutant_id("m")), &json!("x".repeat(1025)))?;
             assert_eq!(Journal::replay(run.dir.path())?, None);
             let result = report("a", "passed", json!([mutant("m", json!("proof"), true)]));
             run.attest(&mutant("m", json!("proof"), true))?;

@@ -46,9 +46,10 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant, report, tree_id};
+    use super::super::test_support::{Run, mutant, mutant_id, report, tree_id};
     use crate::Journal;
     use crate::checkout::GitTreeId;
+    use crate::mutation::MutantId;
     use proptest::prelude::*;
     use proptest::test_runner::FileFailurePersistence;
     use serde_json::{Value, json};
@@ -188,7 +189,8 @@ mod journal {
                 row["outcome"] = json!("suites");
                 let (key, kill) = if publish_unit { ("unit", unit) } else { ("property", property) };
                 row[key] = json!(name(kill ^ corrupt));
-                prop_assert_eq!(run.log.record("mutant_verdict",Some("M"),&row).is_ok(), !corrupt);
+                let mid = mutant_id("M");
+                prop_assert_eq!(run.log.record("mutant_verdict",Some(&mid),&row).is_ok(), !corrupt);
             }
 
             #[test]
@@ -212,7 +214,8 @@ mod journal {
                 let closed = unit_killed && property_killed;
                 let proposed = mutant("M", expected.clone(), closed);
                 let run = Run::new("tree")?;
-                run.log.record("mutant_verdict", Some("M"), &proposed)?;
+                let mid = mutant_id("M");
+                run.log.record("mutant_verdict", Some(&mid), &proposed)?;
                 let rows = run.rows()?;
                 let receipt = rows.last().unwrap();
                 prop_assert_eq!(&receipt["kind"], "mutant_verdict");
@@ -231,13 +234,14 @@ mod journal {
                 let run = Run::new("tree")?;
                 let checks = json!(names);
                 let diagnostic = json!(reason);
+                let mid = mutant_id("M");
                 for (kind, details) in [("foundation_passed", &checks), ("source_superseded", &diagnostic)] {
                     run.log.record(kind, None, details)?;
                     let before = run.rows()?;
                     prop_assert_eq!(&before.last().unwrap()["details"], details);
                     prop_assert_eq!(&before.last().unwrap()["kind"], kind);
                     prop_assert_eq!(&before.last().unwrap()["mutant"], &Value::Null);
-                    prop_assert_eq!(run.log.record(kind, Some("M"), details).unwrap_err().kind(), ErrorKind::InvalidData);
+                    prop_assert_eq!(run.log.record(kind, Some(&mid), details).unwrap_err().kind(), ErrorKind::InvalidData);
                     prop_assert_eq!(run.rows()?, before);
                 }
                 let mut malformed = names;
@@ -249,7 +253,7 @@ mod journal {
                 prop_assert_eq!(run.rows()?, before);
                 let mut proof = mutant("M", json!("proof"), true);
                 proof["detail"] = diagnostic;
-                run.log.record("mutant_verdict", Some("M"), &proof)?;
+                run.log.record("mutant_verdict", Some(&mid), &proof)?;
                 let recorded = run.rows()?;
                 prop_assert_eq!(&recorded.last().unwrap()["details"], &proof);
             }
@@ -259,14 +263,15 @@ mod journal {
             #![proptest_config(config())]
             #[test]
             fn preserves_each_compiler_diagnostic_in_a_structural_verdict(
-                id in "[A-Z]{1,16}", codes in prop::collection::vec(any::<u16>(), 1..5),
+                id in any::<MutantId>(), codes in prop::collection::vec(any::<u16>(), 1..5),
             ) {
                 use std::io::ErrorKind;
-                let run=Run::new(&id)?;
+                let id_str = id.as_inner().as_str();
+                let run=Run::new(id_str)?;
                 let diagnostics=codes.iter().map(|code| json!({"code":format!("E{code:04}"),"spans":[]})).collect::<Vec<_>>();
-                let mut row=mutant(&id,json!("structure"),true);
-                let positive=Run::new(&id)?;
-                let mut proof=mutant(&id,json!("proof"),true);
+                let mut row=mutant(id_str,json!("structure"),true);
+                let positive=Run::new(id_str)?;
+                let mut proof=mutant(id_str,json!("proof"),true);
                 proof["detail"]=json!({"verus":&codes});
                 for claim in [json!(false),json!(null),json!(codes)] {
                     proof["closed"]=claim;
@@ -274,14 +279,14 @@ mod journal {
                 }
                 proof["closed"]=json!(true);
                 positive.attest(&proof)?;
-                let verified=report(&id,"passed",json!([proof]));
+                let verified=report(id_str,"passed",json!([proof]));
                 positive.log.finish(&verified)?;
                 prop_assert_eq!(Journal::replay(positive.dir.path())?,Some(verified));
-                prop_assert_eq!(run.log.record("restored",None,&json!({"path":&id})).unwrap_err().kind(),ErrorKind::InvalidData);
+                prop_assert_eq!(run.log.record("restored",None,&json!({"path":id_str})).unwrap_err().kind(),ErrorKind::InvalidData);
                 for detail in [Value::Null, json!("  "), json!({})] {
                     prop_assert_eq!(run.log.record("source_superseded",None,&detail).unwrap_err().kind(),ErrorKind::InvalidData);
                 }
-                for invalid in [json!([]), json!([{}]), json!([&id])] {
+                for invalid in [json!([]), json!([{}]), json!([id_str])] {
                     row["detail"]=invalid;
                     prop_assert_eq!(run.log.record("mutant_verdict",Some(&id),&row).unwrap_err().kind(),ErrorKind::InvalidData);
                 }
@@ -294,7 +299,7 @@ mod journal {
                 prop_assert_eq!(run.log.record("mutant_verdict",Some(&id),&row).unwrap_err().kind(),ErrorKind::InvalidData);
                 row["evidence"]=json!("structure");
                 run.attest(&row)?;
-                let terminal=report(&id,"passed",json!([row]));
+                let terminal=report(id_str,"passed",json!([row]));
                 run.log.finish(&terminal)?;
                 prop_assert_eq!(Journal::replay(run.dir.path())?,Some(terminal));
             }
@@ -302,10 +307,9 @@ mod journal {
         proptest! {
             #![proptest_config(config())]
             #[test]
-            fn detects_corruption_at_each_run_boundary(bytes in usize::MIN..1026, ordinal in any::<u64>(), text in ".{1,32}", flag in any::<bool>()) {
+            fn detects_corruption_at_each_run_boundary(bytes in usize::MIN..1026, ordinal in any::<u64>(), id in any::<MutantId>(), text in ".{1,32}", flag in any::<bool>()) {
                 use std::io::ErrorKind;
-                let id=format!("M{text}");
-                let run=Run::new(&id)?;
+                let run=Run::new(id.as_inner())?;
                 let payload=if flag { json!({"detail":text}) } else {json!([null,flag,bytes])};
                 run.log.record("run_finishes",Some(&id),&payload)?;
                 run.log.record("unchanged",None,&json!("x".repeat(bytes)))?;
@@ -336,17 +340,17 @@ mod journal {
             ) {
                 use std::io::ErrorKind;
                 let activity = format!("activity.{name}");
+                let mid = mutant_id(&name);
                 let run = Run::new(&name)?;
                 let header = run.rows()?;
                 for blank in ["", " ", "\t"] {
-                    prop_assert_eq!(run.log.record(&activity,Some(blank),&json!(payload)).unwrap_err().kind(),ErrorKind::InvalidData);
                     prop_assert_eq!(run.log.record(blank,None,&json!(payload)).unwrap_err().kind(),ErrorKind::InvalidData);
                     let raw=json!({"id":&name,"detail":blank,"evidence":"proof"});
-                    prop_assert_eq!(run.log.record("mutant_verdict",Some(&name),&raw).unwrap_err().kind(),ErrorKind::InvalidData);
+                    prop_assert_eq!(run.log.record("mutant_verdict",Some(&mid),&raw).unwrap_err().kind(),ErrorKind::InvalidData);
                 }
                 for malformed in [json!(null),json!(payload),json!({}),json!([])] {
                     let raw=json!({"id":&name,"detail":malformed,"evidence":"proof"});
-                    prop_assert_eq!(run.log.record("mutant_verdict",Some(&name),&raw).unwrap_err().kind(),ErrorKind::InvalidData);
+                    prop_assert_eq!(run.log.record("mutant_verdict",Some(&mid),&raw).unwrap_err().kind(),ErrorKind::InvalidData);
                 }
                 prop_assert_eq!(&run.rows()?, &header);
                 run.log.record(&activity, None, &json!(payload))?;
@@ -358,6 +362,7 @@ mod journal {
                     (&activities, "kind", json!("run_started")),
                     (&activities, "kind", json!("")),
                     (&activities, "mutant", json!("")),
+                    (&activities, "mutant", json!(" ")),
                 ] {
                     let mut altered = source.clone();
                     altered.last_mut().unwrap()[key] = invalid;
@@ -372,7 +377,8 @@ mod journal {
             #[test]
             fn arbitrary_payloads_preserve_order_and_run_identity(payloads in prop::collection::vec(".{0,32}", 1..8)) {
                 let run = Run::new("tree")?;
-                for text in &payloads { run.log.record("check",Some("id"), &json!(text.repeat(32)))?; }
+                let id = mutant_id("id");
+                for text in &payloads { run.log.record("check",Some(&id), &json!(text.repeat(32)))?; }
                 let rows = run.rows()?;
                 prop_assert_eq!(rows.len(), payloads.len()+1);
                 for (index,(row,text)) in rows.iter().skip(1).zip(&payloads).enumerate() {
@@ -498,12 +504,12 @@ mod journal {
                 fs::remove_file(run.dir.path().join("events.jsonl"))?;
                 let mut terminal=report(&name,"incomplete",json!([]));
                 let row=mutant(&name,json!("proof"),true);
-                for invalid in [json!([mutant(&" ".repeat(name.len()),json!("proof"),true)]),json!([row,row])] {
-                    terminal["mutants"]=invalid;
-                    let error=run.log.finish(&terminal).unwrap_err();
-                    prop_assert_eq!(error.kind(),ErrorKind::InvalidData);
-                    prop_assert_eq!(error.to_string(),"missing or duplicated mutation identity");
-                }
+                terminal["mutants"]=json!([mutant(&" ".repeat(name.len()),json!("proof"),true)]);
+                prop_assert_eq!(run.log.finish(&terminal).unwrap_err().kind(),ErrorKind::InvalidData);
+                terminal["mutants"]=json!([row,row]);
+                let error=run.log.finish(&terminal).unwrap_err();
+                prop_assert_eq!(error.kind(),ErrorKind::InvalidData);
+                prop_assert_eq!(error.to_string(),"missing or duplicated mutation identity");
                 terminal["mutants"]=json!([]);
                 for invalid in [json!([&name,n]),json!([" ",&name]),json!([null])] {
                     terminal["foundation_checks"]=invalid;
@@ -519,6 +525,7 @@ mod journal {
             fn binds_run_and_oracle_receipts_to_their_precise_scope(
                 id in "[a-z]{1,32}", number in any::<i64>(), flag in any::<bool>(),
             ) {
+                let mid = mutant_id(&id);
                 let checks = json!([&id]);
                 for invalid in [json!([null]),json!([number]),json!([flag]),json!([" "]),json!([])] {
                     let run = Run::new(&id)?;
@@ -534,7 +541,7 @@ mod journal {
                 }
                 for duplicate in [true,false] {
                     let run=Run::new(&id)?;
-                    let scope=if duplicate { None } else { Some(id.as_str()) };
+                    let scope=(!duplicate).then_some(&mid);
                     if duplicate {
                         run.log.record("foundation_passed",None,&checks)?;
                         run.log.record("foundation_passed",None,&checks)?;
@@ -566,8 +573,8 @@ mod journal {
                 for key in ["evidence", "detail"] {
                     let missing=Run::new(&id)?;
                     let mut raw=result.clone(); raw.as_object_mut().unwrap().remove(key);
-                    missing.log.record("restored",Some(&id),&Value::Null)?;
-                    missing.reject_and_inject("mutant_verdict",Some(&id),&raw)?;
+                    missing.log.record("restored",Some(&mid),&Value::Null)?;
+                    missing.reject_and_inject("mutant_verdict",Some(&mid),&raw)?;
                     prop_assert!(missing.log.finish(&report(&id,"passed",json!([result]))).is_err());
                 }
                 let mut raw=result.clone();raw["extra"]=json!(number);
@@ -575,7 +582,7 @@ mod journal {
                 prop_assert!(observed.log.finish(&report(&id,"passed",json!([result]))).is_err());
                 let twice=Run::new(&id)?;
                 twice.attest(&result)?;
-                twice.log.record("restored",Some(&id),&Value::Null)?;
+                twice.log.record("restored",Some(&mid),&Value::Null)?;
                 prop_assert!(twice.log.finish(&report(&id,"incomplete",json!([result]))).is_err());
             }
         }
@@ -585,10 +592,11 @@ mod journal {
             #[test]
             fn refuses_interior_projection_and_concatenated_records(id in "[a-z]{1,32}", detail in any::<i64>()) {
                 use std::{fs,io::ErrorKind};
+                let mid = mutant_id(&id);
                 let run = Run::new(&id)?;
                 let proof = mutant(&id, json!("proof"), true);
                 run.attest(&proof)?;
-                run.log.record("operation", Some(&id), &proof)?;
+                run.log.record("operation", Some(&mid), &proof)?;
                 run.log.record("last", None, &json!(detail))?;
                 let proposal = report(&id, "passed", json!([proof]));
                 let rows = run.rows()?;
@@ -657,16 +665,18 @@ mod journal {
                 prop_assert!(foundation.log.finish(&foundation_report).is_err());
                 foundation.log.record("foundation_passed",None,&json!([id]))?;
                 foundation.log.finish(&foundation_report)?;
+                let mid = mutant_id(&id);
+                let other_id = mutant_id("other-id");
                 for (restore, label, right_detail) in [(false,true,true),(true,false,true),(true,true,false)] {
                     let trial = Run::new("source")?;
                     let mut observed = proof.clone();
-                    if restore { trial.log.record("restored",Some(&id),&Value::Null)?; }
+                    if restore { trial.log.record("restored",Some(&mid),&Value::Null)?; }
                     if !label { observed["id"] = json!("other-id"); }
                     if !right_detail { observed["detail"] = json!("other-detail"); }
                     if label {
-                        trial.log.record("mutant_verdict",Some(&id),&observed)?;
+                        trial.log.record("mutant_verdict",Some(&mid),&observed)?;
                     } else {
-                        trial.reject_and_inject("mutant_verdict",Some(&id),&observed)?;
+                        trial.reject_and_inject("mutant_verdict",Some(&mid),&observed)?;
                     }
                     prop_assert!(trial.log.finish(&reported).is_err());
                 }
@@ -674,7 +684,7 @@ mod journal {
                     let trial = Run::new("source")?;
                     trial.attest(&proof)?;
                     if completed_verdict { trial.attest(&mutant("other-id",json!("proof"),true))?; }
-                    else { trial.log.record("restored", Some("other-id"), &Value::Null)?; }
+                    else { trial.log.record("restored", Some(&other_id), &Value::Null)?; }
                     prop_assert!(trial.log.finish(&reported).is_err());
                     let mut partial = report("source","incomplete",json!([proof]));
                     if completed_verdict {
@@ -737,7 +747,8 @@ mod journal {
                 use std::io::ErrorKind;
                 let run = Run::new(&tree)?;
                 let proof = mutant("p",json!("proof"),true);
-                run.log.record("verified", Some("p"), &json!(payload))?;
+                let pid = mutant_id("p");
+                run.log.record("verified", Some(&pid), &json!(payload))?;
                 run.attest(&proof)?;
                 let terminal = report(&tree,"passed",json!([proof]));
                 run.log.finish(&terminal)?;

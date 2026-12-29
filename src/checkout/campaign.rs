@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use super::CheckoutFailure;
 use super::{Checkout, CheckoutError, Edit, RecoveryOutcome, git};
+use crate::mutation::MutantId;
 
 /// Install the process-local cancellation hook before starting the watcher.
 pub(super) fn arm_interrupts() -> Result<&'static AtomicBool, CheckoutError> {
@@ -458,7 +459,7 @@ struct Campaign<'source> {
     /// Source snapshot and live filesystem event stream.
     checkout: &'source Checkout,
     /// Selected mutations whose preparation has yet to be acknowledged.
-    pending: BTreeMap<&'source str, &'source Edit>,
+    pending: BTreeMap<&'source MutantId, &'source Edit>,
     /// Single mutation authorized to occupy the live checkout.
     active: Option<Active<'source>>,
     /// Optional journal shared with the native execution results.
@@ -476,7 +477,7 @@ enum SuperviseOutcome {
 
 impl Campaign<'_> {
     /// Validate one transition before acknowledging it to the runner.
-    fn observe(&mut self, phase: &str, id: &str) -> Result<(), CheckoutError> {
+    fn observe(&mut self, phase: &str, id: &MutantId) -> Result<(), CheckoutError> {
         self.checkout
             .watch
             .boundary(self.active.as_ref().map(Active::access))?;
@@ -485,7 +486,7 @@ impl Campaign<'_> {
                 let edit = self
                     .pending
                     .remove(id)
-                    .ok_or_else(|| CheckoutError::UnexpectedMutantId { id: id.to_owned() })?;
+                    .ok_or_else(|| CheckoutError::UnexpectedMutantId { id: id.clone() })?;
                 self.active = Some(prepared(self.checkout, edit)?);
                 edit.path.as_path()
             }
@@ -493,9 +494,9 @@ impl Campaign<'_> {
                 let active = self
                     .active
                     .as_mut()
-                    .filter(|active| active.edit.id.as_inner() == id)
+                    .filter(|active| &active.edit.id == id)
                     .ok_or_else(|| CheckoutError::UnexpectedLifecyclePhase {
-                        id: id.to_owned(),
+                        id: id.clone(),
                         phase: phase.to_owned(),
                     })?;
                 let file = active.edit.path.as_path();
@@ -505,14 +506,14 @@ impl Campaign<'_> {
                     "restored" => Milestone::Restored,
                     _ => {
                         return Err(CheckoutError::OutOfOrderLifecycle {
-                            id: id.to_owned(),
+                            id: id.clone(),
                             phase: phase.to_owned(),
                         });
                     }
                 };
                 let (expected, next) = active.phase.advance(milestone).ok_or_else(|| {
                     CheckoutError::OutOfOrderLifecycle {
-                        id: id.to_owned(),
+                        id: id.clone(),
                         phase: phase.to_owned(),
                     }
                 })?;
@@ -564,7 +565,14 @@ impl Campaign<'_> {
                 }
             }
         }
-        let [phase, id]: [String; 2] = serde_json::from_slice(&message)?;
+        let (phase, id): (String, MutantId) = match serde_json::from_slice(&message) {
+            Ok(parsed) => parsed,
+            Err(source) => {
+                let err = CheckoutError::from(source);
+                let _sent = stream.write_all(crate::format_error_chain(&err).as_bytes());
+                return Err(err);
+            }
+        };
         match self.observe(&phase, &id) {
             Ok(()) => Ok(stream.write_all(b"ok")?),
             Err(err) => {
@@ -865,8 +873,7 @@ fn run_inner(
         .transpose()?;
     let mut pending = BTreeMap::new();
     for edit in edits {
-        if checkout.paths.optional(edit.path.as_path())
-            || pending.insert(edit.id.as_inner().as_str(), edit).is_some()
+        if checkout.paths.optional(edit.path.as_path()) || pending.insert(&edit.id, edit).is_some()
         {
             return Err(CheckoutError::InvalidOrDuplicateMutation {
                 id: edit.id.clone(),
@@ -1320,9 +1327,30 @@ pub(super) mod test_support {
             let refused = campaign.serve(connection).expect_err("unlisted mutation");
             assert!(matches!(
                 refused,
-                super::CheckoutError::UnexpectedMutantId { id } if id == name
+                super::CheckoutError::UnexpectedMutantId { id } if id.as_inner() == name
             ));
             writer.join().expect("fragment writer");
+        });
+        let (bad_conn, mut bad_peer) = UnixStream::pair().expect("malformed mutant ID request");
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                bad_peer
+                    .write_all(br#"["prepare","bad id"]"#)
+                    .expect("send invalid mutant ID");
+                bad_peer
+                    .shutdown(Shutdown::Write)
+                    .expect("complete invalid request");
+                let mut reply = String::new();
+                let _bytes = bad_peer.read_to_string(&mut reply).expect("read reply");
+                reply
+            });
+            let rejected = campaign
+                .serve(bad_conn)
+                .expect_err("malformed mutant ID must fail");
+            assert!(matches!(rejected, super::CheckoutError::Json(_)));
+            let reply = client.join().expect("malformed ID client");
+            assert!(!reply.is_empty(), "supervisor must send decode error reply");
+            assert_eq!(reply, crate::format_error_chain(&rejected));
         });
         // The listening socket is a real file descriptor whose read fails independently of readiness.
         let file = listener.try_clone().expect("listener copy");
@@ -1886,9 +1914,11 @@ pub(super) mod test_support {
             ) if record.ends_with("in-place-original.json") => match (scenario, inner.as_ref()) {
                 ("before-prepare", CheckoutError::UnexpectedLifecyclePhase { id, .. })
                 | ("duplicate" | "wrong-order", CheckoutError::OutOfOrderLifecycle { id, .. }) => {
-                    id == name
+                    id.as_inner() == name
                 }
-                ("wrong-id", CheckoutError::UnexpectedMutantId { id }) => id == "unlisted",
+                ("wrong-id", CheckoutError::UnexpectedMutantId { id }) => {
+                    id.as_inner() == "unlisted"
+                }
                 ("omit-write", CheckoutError::IncompleteSourceBytes { detail }) => {
                     detail.contains("applied bytes differ")
                 }

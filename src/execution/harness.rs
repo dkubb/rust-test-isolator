@@ -5,6 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
+use crate::mutation::MutantId;
 use crate::selection::{TestName, TestNameError, TestPrefix};
 use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
@@ -275,7 +276,7 @@ pub(super) fn package_id(
 fn run_build(
     command: &mut Command,
     journal: &Journal,
-    id: Option<&str>,
+    id: Option<&MutantId>,
 ) -> Result<(Output, Vec<Value>), ExecutionError> {
     let args = command
         .get_args()
@@ -489,7 +490,7 @@ fn build_mutant(
         target,
         Mode::TestMutant,
     );
-    let id = Some(item.candidate.id.as_inner().as_str());
+    let id = Some(&item.candidate.id);
     let (output, records) = run_build(&mut command, journal, id)?;
     if !output.status.success() {
         let failure = || ExecutionError::TestBuildFailed {
@@ -892,7 +893,7 @@ fn resolve_mutant_suite(
 /// Run unit and property suites concurrently for one mutant and return both outcomes.
 fn run_mutant_suites(
     campaign: &Campaign,
-    id: &str,
+    id: &MutantId,
     unit_binary: &Binary,
     prop_binary: &Binary,
     scope: &Names,
@@ -936,7 +937,7 @@ fn check_mutant(
     item: &Challenge,
     journal: &Journal,
 ) -> Result<(), ExecutionError> {
-    let id = item.candidate.id.as_inner().as_str();
+    let id = &item.candidate.id;
     let prod_target = BuildTarget::Production(item.target_kind, &item.target_name);
     let result = build_mutant(&campaign.root, cargo, item, prod_target, journal)?;
     let binary = match result {
