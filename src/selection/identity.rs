@@ -167,6 +167,33 @@ impl TestPrefix {
     }
 }
 
+/// External integration-test shorthand prefix without an inserted `tests` or `proptests` segment.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ExternalShorthand(TestPrefix);
+
+impl ExternalShorthand {
+    /// Borrow the underlying canonical [`TestPrefix`].
+    #[inline]
+    #[must_use]
+    pub const fn as_test_prefix(&self) -> &TestPrefix {
+        &self.0
+    }
+
+    /// Construct a validated external shorthand prefix from individual non-raw path segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestPrefixError`] if `segments` is empty or any segment is not a valid non-raw
+    /// Rust identifier.
+    #[inline]
+    pub fn from_segments<S>(segments: &[S]) -> Result<Self, TestPrefixError>
+    where
+        S: AsRef<str>,
+    {
+        TestPrefix::from_segments(segments).map(Self)
+    }
+}
+
 /// Completeness of one Cargo target's unselected source-file inventory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum InventoryCompleteness {
@@ -330,6 +357,56 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    mod external_shorthand {
+        mod as_test_prefix {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid external shorthand fixtures must construct cleanly"
+            )]
+            use super::super::super::{ExternalShorthand, TestPrefix};
+
+            #[test]
+            fn borrows_underlying_canonical_test_prefix() {
+                let shorthand = ExternalShorthand::from_segments(&["ops", "entry"])
+                    .expect("valid external shorthand");
+                let expected = TestPrefix::from_segments(&["ops", "entry"]).expect("valid prefix");
+                assert_eq!(shorthand.as_test_prefix(), &expected);
+            }
+        }
+
+        mod from_segments {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid external shorthand fixtures must construct cleanly"
+            )]
+            use super::super::super::{BadPrefixPath, ExternalShorthand, TestPrefixError};
+
+            #[test]
+            fn constructs_validated_shorthand_and_rejects_invalid_segments() {
+                let shorthand = ExternalShorthand::from_segments(&["ops", "caf\u{e9}"])
+                    .expect("valid shorthand");
+                assert_eq!(shorthand.as_test_prefix().as_inner(), "ops::caf\u{e9}::");
+
+                assert_eq!(
+                    ExternalShorthand::from_segments::<&str>(&[]),
+                    Err(TestPrefixError::Empty)
+                );
+                assert_eq!(
+                    ExternalShorthand::from_segments(&["ops::entry"]),
+                    Err(TestPrefixError::ValidPrefixPath(
+                        BadPrefixPath::InvalidSegment
+                    ))
+                );
+                assert_eq!(
+                    ExternalShorthand::from_segments(&["r#type"]),
+                    Err(TestPrefixError::ValidPrefixPath(
+                        BadPrefixPath::InvalidSegment
+                    ))
+                );
             }
         }
     }
@@ -703,6 +780,62 @@ mod proptests {
                             prop_assert!(from_value::<FunctionIdentity>(json!("")).is_err());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod external_shorthand {
+        mod as_test_prefix {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must construct external shorthands"
+            )]
+            use super::super::super::{ExternalShorthand, TestPrefix};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn matches_test_prefix_built_from_the_same_segments(
+                    segments in vec("seg_[a-z]{1,5}", 1..4),
+                ) {
+                    let shorthand = ExternalShorthand::from_segments(&segments).expect("valid shorthand");
+                    let prefix = TestPrefix::from_segments(&segments).expect("valid prefix");
+                    prop_assert_eq!(shorthand.as_test_prefix(), &prefix);
+                }
+            }
+        }
+
+        mod from_segments {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid segments must construct shorthands cleanly"
+            )]
+            use super::super::super::{BadPrefixPath, ExternalShorthand, TestPrefixError};
+            use proptest::collection::vec;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn constructs_valid_shorthands_and_rejects_empty_or_invalid_segments(
+                    segments in vec("seg_[a-z]{1,5}", 1..4),
+                ) {
+                    let shorthand = ExternalShorthand::from_segments(&segments).expect("valid shorthand");
+                    let expected = format!("{}::", segments.join("::"));
+                    prop_assert_eq!(shorthand.as_test_prefix().as_inner(), &expected);
+
+                    prop_assert_eq!(
+                        ExternalShorthand::from_segments::<&str>(&[]),
+                        Err(TestPrefixError::Empty)
+                    );
+                    let first = segments.first().expect("non-empty segments");
+                    prop_assert_eq!(
+                        ExternalShorthand::from_segments(&[format!("{first}::extra")]),
+                        Err(TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment))
+                    );
                 }
             }
         }
