@@ -1,0 +1,110 @@
+id: no-in-process-test-executable
+valid:
+  - |
+    fn uses_helper(path: &Path) {
+        crate::test_support::write_test_executable(path, "#!/bin/sh\n").expect("script");
+    }
+  - |
+    fn sets_non_executable_mode(path: &Path) {
+        fs::write(path, "data").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+  - |
+    fn sets_sticky_non_executable_mode(path: &Path) {
+        fs::write(path, "data").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o1644)).expect("chmod");
+    }
+  - |
+    fn sets_regular_file_mode_bits(path: &Path) {
+        fs::write(path, "data").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o100644)).expect("chmod");
+    }
+  - |
+    fn clears_execute_bits_via_bitmask(path: &Path) {
+        fs::write(path, "data").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755 & !0o111)).expect("chmod");
+    }
+  - |
+    fn clears_execute_bits_from_nested_permissions(path: &Path) {
+        fs::write(path, "data").expect("write");
+        fs::set_permissions(
+            path,
+            fs::Permissions::from_mode(fs::Permissions::from_mode(0o755).mode() & !0o111),
+        )
+        .expect("chmod");
+    }
+  - |
+    fn writes_a_and_chmods_b(a: &Path, b: &Path) {
+        fs::write(a, "data").expect("write");
+        fs::set_permissions(b, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+  - |
+    fn toggles_existing_file_mode(path: &Path) {
+        let target = path.join("file");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+invalid:
+  - |
+    fn in_process_exec_700(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+  - |
+    fn in_process_exec_755(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+  - |
+    fn in_process_exec_500(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o500)).unwrap();
+    }
+  - |
+    fn in_process_exec_underscore(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o7_55)).expect("chmod");
+    }
+  - |
+    fn in_process_exec_trailing_underscore(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700_)).expect("chmod");
+    }
+  - |
+    fn in_process_exec_u32_suffix(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700u32)).expect("chmod");
+    }
+  - |
+    fn in_process_exec_multi_underscore_u32(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700___u32)).expect("chmod");
+    }
+  - |
+    fn in_process_exec_sticky_755(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o1755)).expect("chmod");
+    }
+  - |
+    fn comment_and_statement_separated(path: &Path) {
+        fs::write(path, "#!/bin/sh\n").expect("write");
+        // mark script executable after logging
+        let _ready = true;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+  - |
+    fn intervening_same_path_call(path: &Path, backup: &Path) -> io::Result<()> {
+        fs::write(path, "#!/bin/sh\n")?;
+        fs::copy(path, backup)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+  - |
+    fn let_bound_write_and_chmod(path: &Path) {
+        let _w = fs::write(path, "#!/bin/sh\n").expect("write");
+        let _p = fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+    }
+  - |
+    fn tail_expression_set_permissions(path: &Path) -> io::Result<()> {
+        fs::write(path, "#!/bin/sh\n")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
