@@ -271,7 +271,7 @@ fn verus_command(spec: &CommandSpec<'_>) -> Result<Command, ExecutionError> {
         command.arg("--message-format=json");
     }
     command
-        .args(["--", "--log-dir"])
+        .args(["--", "--multiple-errors", "0", "--log-dir"])
         .arg(spec.marker)
         .env("CARGO", env::current_exe()?)
         .env("RTI_ORIGINAL_CARGO", spec.cargo)
@@ -784,7 +784,7 @@ verification results:: 0 verified, 1 errors",
         executable(
             program,
             &format!(
-                "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
+                "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0'*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0'*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
             ),
         );
         let outcome = target(campaign, item, true, program, &mut Vec::new())
@@ -929,7 +929,7 @@ verification results:: 0 verified, 1 errors",
                 executable(
                     &program,
                     &format!(
-                        "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\nmarker=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--log-dir' ]; then marker=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ntest -d \"$marker\" || exit 120\nprintf %s \"$marker\" > marker\nprintf '%s\\n' '{summary}'\nprintf '%s\\n' '{diagnostic}' >&2\nexit {code}"
+                        "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\ncase \"$*\" in *'-- --multiple-errors 0 --log-dir '*) ;; *) exit 119 ;; esac\nmarker=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--log-dir' ]; then marker=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ntest -d \"$marker\" || exit 120\nprintf %s \"$marker\" > marker\nprintf '%s\\n' '{summary}'\nprintf '%s\\n' '{diagnostic}' >&2\nexit {code}"
                     ),
                 );
                 let mut output = Vec::new();
