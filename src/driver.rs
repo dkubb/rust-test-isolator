@@ -1281,9 +1281,8 @@ impl Owner {
                 collisions,
                 SuiteClass::Unit,
             )? {
-                let raw = prefix.into_inner();
-                if !external_unit_prefixes.contains(&raw) {
-                    external_unit_prefixes.push(raw);
+                if !external_unit_prefixes.contains(&prefix) {
+                    external_unit_prefixes.push(prefix);
                 }
             }
             for prefix in coverage::allowed_external_prefixes(
@@ -1292,9 +1291,8 @@ impl Owner {
                 collisions,
                 SuiteClass::Property,
             )? {
-                let raw = prefix.into_inner();
-                if !external_property_prefixes.contains(&raw) {
-                    external_property_prefixes.push(raw);
+                if !external_property_prefixes.contains(&prefix) {
+                    external_property_prefixes.push(prefix);
                 }
             }
         }
@@ -1306,20 +1304,8 @@ impl Owner {
             external_unit_target: is_lib.then(|| external.unit()).flatten(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
-            unit_prefixes: self
-                .function
-                .suites
-                .unit_prefixes()
-                .into_iter()
-                .map(selection::TestPrefix::into_inner)
-                .collect(),
-            property_prefixes: self
-                .function
-                .suites
-                .property_prefixes()
-                .into_iter()
-                .map(selection::TestPrefix::into_inner)
-                .collect(),
+            unit_prefixes: self.function.suites.unit_prefixes(),
+            property_prefixes: self.function.suites.property_prefixes(),
             verus_verified,
         })
     }

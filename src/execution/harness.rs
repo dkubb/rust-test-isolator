@@ -5,7 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
-use crate::selection::{TestName, TestNameError};
+use crate::selection::{TestName, TestNameError, TestPrefix};
 use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
@@ -578,13 +578,13 @@ fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
 }
 
 /// Match exact leaf test names under any prefix in `prefixes`.
-fn matching_names(list: &BTreeSet<TestName>, prefixes: &[String]) -> BTreeSet<TestName> {
+fn matching_names(list: &BTreeSet<TestName>, prefixes: &[TestPrefix]) -> BTreeSet<TestName> {
     list.iter()
         .filter(|name| {
             name.normalized_parent().is_some_and(|parent| {
                 prefixes
                     .iter()
-                    .any(|prefix| prefix.trim_end_matches("::") == parent)
+                    .any(|prefix| prefix.without_trailing_colons() == parent)
             })
         })
         .cloned()
@@ -1099,8 +1099,8 @@ fn resolve_baseline_suite(
     item: &Challenge,
     prod_strict: &BTreeSet<TestName>,
     prod_capped: &BTreeSet<TestName>,
-    prefixes: &[String],
-    external_prefixes: &[String],
+    prefixes: &[TestPrefix],
+    external_prefixes: &[TestPrefix],
     external_target: Option<ExternalTestTarget>,
     externals: &mut BTreeMap<ExternalTestTarget, ExternalBaseline>,
     prod_all: &mut BTreeSet<TestName>,
@@ -1251,6 +1251,7 @@ mod test_support {
     use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
     use crate::execution::{Candidate, Observation};
     use crate::mutation::{MutantId, MutationCampaign};
+    use crate::selection::TestPrefix;
     use crate::test_support::write_test_executable;
     use crate::workspace::{PackageName, TargetName};
     use std::process::Command;
@@ -1369,8 +1370,12 @@ echo "test result: ok. $count passed; 0 failed; 0 ignored;"
             external_unit_target: None,
             target_name: TargetName::try_new("chosen".to_owned()).expect("valid fixture target"),
             target_kind: super::TargetKind::Cdylib,
-            unit_prefixes: vec![format!("tests::{owner}::")],
-            property_prefixes: vec![format!("proptests::{owner}::")],
+            unit_prefixes: vec![
+                TestPrefix::try_new(format!("tests::{owner}::")).expect("unit prefix"),
+            ],
+            property_prefixes: vec![
+                TestPrefix::try_new(format!("proptests::{owner}::")).expect("property prefix"),
+            ],
             verus_verified: false,
         };
         let program = root.join("cargo");
@@ -1868,16 +1873,23 @@ cat artifacts
                 replacement: "true".into(),
             },
             external_property_prefixes: vec![
-                "ops::proptests::is_pos::".into(),
-                "ops::is_pos::".into(),
+                TestPrefix::try_new(String::from("ops::proptests::is_pos::")).expect("prefix"),
+                TestPrefix::try_new(String::from("ops::is_pos::")).expect("prefix"),
             ],
             external_property_target: Some(super::ExternalTestTarget::Property),
-            external_unit_prefixes: vec!["ops::tests::is_pos::".into(), "ops::is_pos::".into()],
+            external_unit_prefixes: vec![
+                TestPrefix::try_new(String::from("ops::tests::is_pos::")).expect("prefix"),
+                TestPrefix::try_new(String::from("ops::is_pos::")).expect("prefix"),
+            ],
             external_unit_target: Some(super::ExternalTestTarget::Unit),
             target_kind: super::TargetKind::Lib,
             target_name: TargetName::try_new("ext_mut".to_owned()).expect("valid fixture target"),
-            unit_prefixes: vec!["ops::tests::is_pos::".into()],
-            property_prefixes: vec!["ops::proptests::is_pos::".into()],
+            unit_prefixes: vec![
+                TestPrefix::try_new(String::from("ops::tests::is_pos::")).expect("prefix"),
+            ],
+            property_prefixes: vec![
+                TestPrefix::try_new(String::from("ops::proptests::is_pos::")).expect("prefix"),
+            ],
             verus_verified: false,
         };
         let out = root.join("run-ext");
