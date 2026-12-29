@@ -675,7 +675,7 @@ pub(crate) fn external_shorthand_table(
                 incomplete_targets
                     .entry(key)
                     .or_default()
-                    .push(target.module.clone());
+                    .push(target.module().to_vec());
                 continue;
             }
         };
