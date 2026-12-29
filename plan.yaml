@@ -117,3 +117,10 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-DOMAIN-TYPES
+- id: WAVEB-MODE-SCOPE
+  title: 'Step 4 Wave B: compress mode/scope state space and prune dead features'
+  description: 'Compress loosely coupled mode/scope booleans and Option combinations into closed sum types and validated models across workspace modules (including src/driver.rs, src/cli.rs, src/execution.rs, src/discovery.rs, src/checkout.rs, src/checkout/campaign.rs, src/coverage.rs, src/artifacts.rs, src/foundation.rs, and src/workspace/graph.rs): ExecutionMode, OutputMode, OraclePhase/OracleRequest, RunnerAction, LifecyclePhase, GitFileMode, FileIdentity, FenceMode, TimeoutBudget (enforcing 0 < idle <= hard), DiffContent, CargoTargetDirs, DepfileState, ParentShadow, FileSelection, ResidualEntry, VerificationSummary, and SourceLocation. Prune dead features, unused parameters (such as unused tuple slots in src/foundation.rs classify_* helpers), and unreachable states uncovered during compression. Acceptance: zero dead or unreachable states in refactored surfaces, CLI/JSON contracts preserved or explicitly approved, atomic commits, and all repo verification gates pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEB-DOMAIN-TYPES
