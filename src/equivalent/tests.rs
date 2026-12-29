@@ -5,6 +5,94 @@
     reason = "module names bind test evidence to its public operation"
 )]
 
+mod rule {
+    mod try_from {
+        mod raw_rule {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixed valid identifiers construct RawRule conversion fixtures"
+            )]
+            use crate::checkout::GitBlobId;
+            use crate::equivalent::{EquivalentError, RawRule, Rule};
+            use crate::mutation::MutantId;
+            use crate::workspace::SourcePath;
+
+            fn sample_raw(lint: &str, dylint_library: Option<&str>) -> RawRule {
+                RawRule {
+                    dylint_library: dylint_library.map(str::to_owned),
+                    file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                    id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                    justification: String::from("equivalent logic"),
+                    lint: lint.to_owned(),
+                    original: String::from("a == true"),
+                    replacement: String::from("a"),
+                    source_blob: GitBlobId::try_new("a".repeat(40)).expect("valid blob"),
+                    start: 10,
+                }
+            }
+
+            #[test]
+            fn converts_valid_clippy_rule_preserving_every_field() {
+                let rule =
+                    Rule::try_from(sample_raw("clippy::bool_comparison", None)).expect("clippy ok");
+                assert_eq!(rule.id.as_inner(), "m-1");
+                assert_eq!(rule.file.as_inner(), "src/lib.rs");
+                assert_eq!(rule.source_blob.as_inner(), &"a".repeat(40));
+                assert_eq!(rule.start, 10);
+                assert_eq!(rule.original, "a == true");
+                assert_eq!(rule.replacement, "a");
+                assert_eq!(rule.justification, "equivalent logic");
+                assert_eq!(rule.lint.code(), "clippy::bool_comparison");
+                assert_eq!(rule.lint.dylint_library(), None);
+            }
+
+            #[test]
+            fn converts_valid_dylint_rule_preserving_every_field() {
+                let rule = Rule::try_from(sample_raw("custom_lint", Some("/opt/libcustom.so")))
+                    .expect("dylint ok");
+                assert_eq!(rule.id.as_inner(), "m-1");
+                assert_eq!(rule.file.as_inner(), "src/lib.rs");
+                assert_eq!(rule.source_blob.as_inner(), &"a".repeat(40));
+                assert_eq!(rule.start, 10);
+                assert_eq!(rule.original, "a == true");
+                assert_eq!(rule.replacement, "a");
+                assert_eq!(rule.justification, "equivalent logic");
+                assert_eq!(rule.lint.code(), "custom_lint");
+                assert_eq!(rule.lint.dylint_library(), Some("/opt/libcustom.so"));
+            }
+
+            #[test]
+            fn rejects_unprefixed_clippy_lint() {
+                assert!(matches!(
+                    Rule::try_from(sample_raw("bool_comparison", None)),
+                    Err(EquivalentError::ExpectedClippyLint)
+                ));
+            }
+
+            #[test]
+            fn rejects_invalid_lint_segment() {
+                assert!(matches!(
+                    Rule::try_from(sample_raw("clippy::BadLint", None)),
+                    Err(EquivalentError::InvalidPolicyLintName { source })
+                        if !source.to_string().is_empty()
+                ));
+            }
+
+            #[test]
+            fn rejects_blank_or_nul_dylint_library() {
+                assert!(matches!(
+                    Rule::try_from(sample_raw("custom_lint", Some("   "))),
+                    Err(EquivalentError::InvalidDylintLibrary)
+                ));
+                assert!(matches!(
+                    Rule::try_from(sample_raw("custom_lint", Some("/opt/a\0b.so"))),
+                    Err(EquivalentError::InvalidDylintLibrary)
+                ));
+            }
+        }
+    }
+}
+
 mod baseline {
     use super::super::test_support::{TestResult, Trial, ensure};
     use core::slice::from_ref;
