@@ -1408,6 +1408,92 @@ mod tests {
             ));
         }
     }
+
+    mod validate_checkout_symlink {
+        #![expect(
+            clippy::expect_used,
+            reason = "captured checkout symlink validation fixture must succeed"
+        )]
+        use super::super::{CheckoutError, git, validate_checkout_symlink};
+        use crate::checkout::test_support::Fixture;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn returns_relative_path_and_target_for_captured_symlink() {
+            let fixture = Fixture::create();
+            fixture.write("src/real.txt", b"real");
+            let link = fixture.paths.root.join("src/alias.txt");
+            symlink("real.txt", &link).expect("symlink");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let (rel, target) =
+                validate_checkout_symlink(&fixture.paths.root, &tree, &link).expect("valid");
+            assert_eq!(rel, "src/alias.txt");
+            assert_eq!(target, "real.txt");
+        }
+
+        #[test]
+        fn rejects_retargeted_symlink_with_uncaptured_symlink_error() {
+            let fixture = Fixture::create();
+            fixture.write("src/real.txt", b"real");
+            fixture.write("src/other.txt", b"other");
+            let link = fixture.paths.root.join("src/alias.txt");
+            symlink("real.txt", &link).expect("symlink");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            fs::remove_file(&link).expect("remove old link");
+            symlink("other.txt", &link).expect("retarget link");
+            let err = validate_checkout_symlink(&fixture.paths.root, &tree, &link)
+                .expect_err("retargeted symlink rejected");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputUncapturedSymlink { path } if path == link
+            ));
+        }
+
+        #[test]
+        fn accepts_captured_dangling_symlink_and_rejects_uncaptured_second_hop() {
+            let fixture = Fixture::create();
+            fixture.write("src/final.txt", b"ok");
+            let dangling = fixture.paths.root.join("src/dangling.txt");
+            symlink("missing.txt", &dangling).expect("dangling symlink");
+            let hop_a = fixture.paths.root.join("src/hop_a.txt");
+            let hop_b = fixture.paths.root.join("src/hop_b.txt");
+            symlink("hop_b.txt", &hop_a).expect("hop a");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+
+            let (rel, target) = validate_checkout_symlink(&fixture.paths.root, &tree, &dangling)
+                .expect("captured dangling symlink accepted");
+            assert_eq!(rel, "src/dangling.txt");
+            assert_eq!(target, "missing.txt");
+
+            symlink("final.txt", &hop_b).expect("uncaptured hop b");
+            let err = validate_checkout_symlink(&fixture.paths.root, &tree, &hop_a)
+                .expect_err("uncaptured second hop rejected");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputUncapturedSymlink { path } if path == hop_b
+            ));
+        }
+
+        #[test]
+        fn rejects_symlink_outside_checkout() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let external = tempfile::tempdir().expect("external dir");
+            let target = external.path().join("real.txt");
+            fs::write(&target, b"real").expect("write real");
+            let outside_link = external.path().join("alias.txt");
+            symlink("real.txt", &outside_link).expect("symlink outside");
+            let err = validate_checkout_symlink(&fixture.paths.root, &tree, &outside_link)
+                .expect_err("outside symlink must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputSymlinkOutsideCheckout { path, source }
+                    if path == outside_link && !source.to_string().is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2021,6 +2107,102 @@ mod proptests {
                         if !command.is_empty() && !stderr.is_empty()
                 );
                 prop_assert!(is_git_err);
+            }
+        }
+    }
+
+    mod validate_checkout_symlink {
+        #![expect(
+            clippy::expect_used,
+            reason = "captured symlink validation fixture must succeed"
+        )]
+        use super::super::{CheckoutError, git, validate_checkout_symlink};
+        use crate::checkout::test_support::{Fixture, cases};
+        use proptest::prelude::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        proptest! {
+            #![proptest_config(cases(2))]
+            #[test]
+            fn accepts_captured_symlink_and_rejects_retargeted_symlink(
+                link_name in "[a-z]{2,8}",
+                target_name in "[a-z]{2,8}\\.txt",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write(&format!("src/{target_name}"), b"data");
+                let other_name = format!("alt_{target_name}");
+                fixture.write(&format!("src/{other_name}"), b"other");
+                let link_rel = format!("src/{link_name}");
+                let link_full = fixture.paths.root.join(&link_rel);
+                symlink(&target_name, &link_full).expect("symlink");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let (rel, target) =
+                    validate_checkout_symlink(&fixture.paths.root, &tree, &link_full)
+                        .expect("valid symlink");
+                prop_assert_eq!(rel, link_rel);
+                prop_assert_eq!(target, target_name);
+
+                fs::remove_file(&link_full).expect("remove old link");
+                symlink(&other_name, &link_full).expect("retarget");
+                let err = validate_checkout_symlink(&fixture.paths.root, &tree, &link_full)
+                    .expect_err("retargeted symlink must fail");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputUncapturedSymlink { path } if path == link_full
+                );
+                prop_assert!(rejected);
+            }
+
+            #[test]
+            fn accepts_captured_dangling_symlink_and_rejects_uncaptured_second_hop(
+                link_name in "[a-z]{2,8}",
+                missing_name in "miss_[a-z]{2,6}\\.txt",
+            ) {
+                let fixture = Fixture::create();
+                fixture.write("src/final.txt", b"ok");
+                let dangling_rel = format!("src/d_{link_name}");
+                let dangling = fixture.paths.root.join(&dangling_rel);
+                symlink(&missing_name, &dangling).expect("dangling symlink");
+                let hop_a = fixture.paths.root.join(format!("src/a_{link_name}"));
+                let hop_b = fixture.paths.root.join(format!("src/b_{link_name}"));
+                symlink(format!("b_{link_name}"), &hop_a).expect("hop a");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+
+                let (rel, target) =
+                    validate_checkout_symlink(&fixture.paths.root, &tree, &dangling)
+                        .expect("captured dangling symlink accepted");
+                prop_assert_eq!(rel, dangling_rel);
+                prop_assert_eq!(target, missing_name);
+
+                symlink("final.txt", &hop_b).expect("uncaptured hop b");
+                let err = validate_checkout_symlink(&fixture.paths.root, &tree, &hop_a)
+                    .expect_err("uncaptured second hop rejected");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputUncapturedSymlink { path } if path == hop_b
+                );
+                prop_assert!(rejected);
+            }
+
+            #[test]
+            fn rejects_symlink_outside_checkout(stem in "[a-z]{2,8}") {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let external = tempfile::tempdir().expect("external dir");
+                let real = external.path().join(format!("{stem}.txt"));
+                fs::write(&real, b"real").expect("write real");
+                let outside_link = external.path().join(format!("link_{stem}.txt"));
+                symlink(format!("{stem}.txt"), &outside_link).expect("symlink outside");
+                let err = validate_checkout_symlink(&fixture.paths.root, &tree, &outside_link)
+                    .expect_err("outside symlink must fail");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputSymlinkOutsideCheckout { path, source }
+                        if path == outside_link && !source.to_string().is_empty()
+                );
+                prop_assert!(rejected);
             }
         }
     }
