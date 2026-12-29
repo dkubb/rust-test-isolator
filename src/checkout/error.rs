@@ -708,4 +708,87 @@ mod tests {
             "campaign failed; inspect target/verus-mutants/in-place-original.json if present before continuing"
         );
     }
+
+    mod checkout_error {
+        mod is_recoverable {
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use std::io;
+
+            #[test]
+            fn returns_true_only_for_recoverable_supervision_variants() {
+                assert!(
+                    CheckoutError::Failure(CheckoutFailure::Superseded(String::from("edit")))
+                        .is_recoverable()
+                );
+                assert!(CheckoutError::Interrupted.is_recoverable());
+                assert!(CheckoutError::WatchBoundaryDeadlineOverflow.is_recoverable());
+                assert!(CheckoutError::WatchBoundaryNoMarker { phase: "check" }.is_recoverable());
+                assert!(CheckoutError::WatchBoundaryBacklogExceeded.is_recoverable());
+                assert!(CheckoutError::WatchBoundaryDisconnected.is_recoverable());
+
+                assert!(
+                    !CheckoutError::Failure(CheckoutFailure::Incomplete(String::from("latched")))
+                        .is_recoverable()
+                );
+                assert!(!CheckoutError::WatchDisconnected.is_recoverable());
+                assert!(
+                    !CheckoutError::ProcessCleanupFailed {
+                        cleanup: Box::new(CheckoutError::Io(io::Error::other("reap"))),
+                        err: Box::new(CheckoutError::Interrupted),
+                    }
+                    .is_recoverable()
+                );
+                assert!(!CheckoutError::Io(io::Error::other("io")).is_recoverable());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod checkout_error {
+        mod is_recoverable {
+            use crate::checkout::{CheckoutError, CheckoutFailure, test_support::cases};
+            use proptest::prelude::*;
+            use std::io;
+
+            proptest! {
+                #![proptest_config(cases(16))]
+                #[test]
+                fn distinguishes_all_recoverable_variants_from_non_recoverable_errors(
+                    detail in "[a-z0-9 :_-]{1,24}",
+                ) {
+                    let recoverable = [
+                        CheckoutError::Failure(CheckoutFailure::Superseded(detail.clone())),
+                        CheckoutError::Interrupted,
+                        CheckoutError::WatchBoundaryDeadlineOverflow,
+                        CheckoutError::WatchBoundaryNoMarker {
+                            phase: "source check",
+                        },
+                        CheckoutError::WatchBoundaryBacklogExceeded,
+                        CheckoutError::WatchBoundaryDisconnected,
+                    ];
+                    for err in &recoverable {
+                        prop_assert!(err.is_recoverable(), "expected recoverable: {err}");
+                    }
+                    let non_recoverable = [
+                        CheckoutError::Failure(CheckoutFailure::Incomplete(detail.clone())),
+                        CheckoutError::IncompleteSourceBytes {
+                            detail: detail.clone(),
+                        },
+                        CheckoutError::WatchDisconnected,
+                        CheckoutError::WatchBacklogExceeded,
+                        CheckoutError::ProcessCleanupFailed {
+                            cleanup: Box::new(CheckoutError::Io(io::Error::other(detail.clone()))),
+                            err: Box::new(CheckoutError::Interrupted),
+                        },
+                        CheckoutError::Io(io::Error::other(detail)),
+                    ];
+                    for err in &non_recoverable {
+                        prop_assert!(!err.is_recoverable(), "expected non-recoverable: {err}");
+                    }
+                }
+            }
+        }
+    }
 }
