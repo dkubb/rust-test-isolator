@@ -22,10 +22,10 @@
 
 extern crate alloc;
 
-use crate::SourceSubstitution;
 use crate::checkout::{CheckoutError, GitBlobId, GitBlobIdError};
 use crate::mutation::{CandidateError, Challenge, MutantId, build_substitution};
 use crate::workspace::{SourcePath, TargetKind};
+use crate::{NonBlankText, SourceSubstitution};
 use alloc::collections::BTreeMap;
 use alloc::string::FromUtf8Error;
 use core::str::{self, Utf8Error};
@@ -190,10 +190,10 @@ pub enum EquivalentError {
         /// Inclusive start byte offset advertised in policy.
         start: usize,
     },
-    /// Policy entry's substitution fields or justification did not match the candidate.
-    #[error("stale or unjustified equivalence claim for {id}")]
-    StaleOrUnjustifiedClaim {
-        /// Mutant identifier with a stale or unjustified claim.
+    /// Policy entry's file or substitution no longer matched the live candidate.
+    #[error("stale equivalence claim for {id}")]
+    StaleClaim {
+        /// Mutant identifier with a stale claim.
         id: MutantId,
     },
     /// Live file bytes or Git blob OID disagreed with the policy's `source_blob`.
@@ -280,7 +280,7 @@ impl RawRule {
             && self.start == *rule.substitution.span().start()
             && self.original == *rule.substitution.original()
             && self.replacement == *rule.substitution.replacement()
-            && self.justification == rule.justification
+            && self.justification == *rule.justification.as_inner()
             && self.lint == rule.lint.code()
             && self.dylint_library.as_deref() == rule.lint.dylint_library()
     }
@@ -359,8 +359,8 @@ struct Rule {
     source_blob: GitBlobId,
     /// Validated non-empty, non-trivial substitution at the policy's edit span.
     substitution: SourceSubstitution,
-    /// Reviewed argument that all valid inputs have equivalent behavior.
-    justification: String,
+    /// Reviewed non-blank argument that all valid inputs have equivalent behavior.
+    justification: NonBlankText,
     /// Validated Clippy or Dylint lint specification.
     lint: PolicyLint,
 }
@@ -370,6 +370,8 @@ impl TryFrom<RawRule> for Rule {
 
     fn try_from(raw: RawRule) -> Result<Self, Self::Error> {
         let lint = PolicyLint::parse(raw.lint, raw.dylint_library)?;
+        let justification = NonBlankText::try_new(raw.justification)
+            .map_err(|_err| EquivalentError::MissingJustification { id: raw.id.clone() })?;
         let Some(end) = raw.start.checked_add(raw.original.len()) else {
             return Err(EquivalentError::SpanOverflow {
                 id: raw.id,
@@ -384,7 +386,7 @@ impl TryFrom<RawRule> for Rule {
             file: raw.file,
             source_blob: raw.source_blob,
             substitution,
-            justification: raw.justification,
+            justification,
             lint,
         })
     }
@@ -472,11 +474,8 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>, EquivalentError
             id: candidate.id.clone(),
         });
     }
-    if !(rule.file == candidate.file
-        && rule.substitution == *candidate.substitution
-        && !rule.justification.trim().is_empty())
-    {
-        return Err(EquivalentError::StaleOrUnjustifiedClaim {
+    if !(rule.file == candidate.file && rule.substitution == *candidate.substitution) {
+        return Err(EquivalentError::StaleClaim {
             id: candidate.id.clone(),
         });
     }
@@ -976,11 +975,6 @@ fn bind_active_rule(
     }
     if !matches_source(entry, &rule.source_blob)? {
         return Err(EquivalentError::StaleSourceBlob {
-            id: rule.id.clone(),
-        });
-    }
-    if rule.justification.trim().is_empty() {
-        return Err(EquivalentError::MissingJustification {
             id: rule.id.clone(),
         });
     }
