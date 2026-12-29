@@ -268,16 +268,14 @@ enum DriverError {
         path: PathBuf,
     },
     /// Mutation candidate's original fragment disagreed with the captured file bytes.
-    #[error("mutation {id} disagrees with captured bytes {start}..{end} of {file}")]
+    #[error("mutation {id} disagrees with captured bytes {}..{} of {file}", span.start(), span.end())]
     MutationBytesMismatch {
-        /// Exclusive end byte offset.
-        end: usize,
         /// Workspace-relative source path.
         file: SourcePath,
         /// Mutant identifier.
         id: MutantId,
-        /// Inclusive start byte offset.
-        start: usize,
+        /// Validated non-empty byte span advertised by the mutation candidate.
+        span: EditSpan,
     },
     /// Diff selection yielded neither production functions, declarations, nor skipped files.
     #[error("no selected functions or declarations")]
@@ -1569,14 +1567,13 @@ fn challenges(
         .map(|candidate| {
             let span = candidate.validate()?;
             if let Some(working) = working_files.get(candidate.file.as_path())
-                && working.and_then(|bytes| bytes.get(candidate.start..candidate.end))
+                && working.and_then(|bytes| bytes.get(span.range()))
                     != Some(candidate.original.as_bytes())
             {
                 return Err(DriverError::MutationBytesMismatch {
-                    end: candidate.end,
                     file: candidate.file.clone(),
                     id: candidate.id.clone(),
-                    start: candidate.start,
+                    span,
                 });
             }
             Ok((candidate, span))
