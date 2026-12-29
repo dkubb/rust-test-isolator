@@ -1,7 +1,7 @@
 //! Index executable definitions, named suites and declaration-only projections.
 
-use super::SelectionError;
 use super::alloc::collections::{BTreeMap, BTreeSet};
+use super::{FunctionIdentity, SelectionError};
 use crate::FunctionSpan;
 use crate::foundation::is_verus_wrapper;
 use crate::parser::parse_file;
@@ -66,7 +66,7 @@ pub(super) struct Index {
     /// Parseable source remaining after executable and suite removal.
     pub(super) declarations: String,
     /// Executable definitions keyed by qualified identity.
-    pub(super) functions: BTreeMap<String, Definition>,
+    pub(super) functions: BTreeMap<FunctionIdentity, Definition>,
     /// Existing suite modules, including empty ones, and their direct content.
     pub(super) suites: BTreeMap<SuiteKey, String>,
 }
@@ -436,17 +436,23 @@ impl Index {
         let mut path = module.to_vec();
         path.extend(owner.map(Owner::identity));
         path.push(name.clone());
-        let identity = path.join("::");
+        let raw_identity = path.join("::");
+        let identity = FunctionIdentity::try_new(raw_identity.clone()).map_err(|err| {
+            SelectionError::InvalidFunctionIdentity {
+                identity: raw_identity.clone(),
+                source: err,
+            }
+        })?;
         let range = span.byte_range();
         let function_span = FunctionSpan::new(range.start, range.end).ok_or_else(|| {
             SelectionError::InvalidSourceRange {
-                identity: identity.clone(),
+                identity: raw_identity.clone(),
             }
         })?;
         let raw = source
             .get(range)
             .ok_or_else(|| SelectionError::InvalidSourceRange {
-                identity: identity.clone(),
+                identity: raw_identity.clone(),
             })?;
         let text = syntax.to_string();
         let (uses_macro, uses_location_macro) = if text.contains('!') {
@@ -488,8 +494,10 @@ impl Index {
                 || owner.is_some_and(|associated| associated.trait_path.is_some()),
             verus,
         };
-        if self.functions.insert(identity.clone(), value).is_some() {
-            return Err(SelectionError::AmbiguousSourceDeclaration { identity });
+        if self.functions.insert(identity, value).is_some() {
+            return Err(SelectionError::AmbiguousSourceDeclaration {
+                identity: raw_identity,
+            });
         }
         Ok(())
     }

@@ -29,7 +29,7 @@ use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCampaign};
 use crate::nominal::NominalError;
-use crate::selection::{self, Function, SelectionError, Target};
+use crate::selection::{self, Function, FunctionIdentity, SelectionError, Target};
 use crate::workspace::{
     ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind, WorkspaceError,
     all_production_targets_at,
@@ -1230,7 +1230,7 @@ struct OwnerKey {
     /// Workspace-relative source file.
     file: PathBuf,
     /// Source-level qualified function identity.
-    identity: String,
+    identity: FunctionIdentity,
 }
 
 /// Bind test-only and production edits to the same working declaration.
@@ -1248,7 +1248,7 @@ fn add_owner(
         Entry::Occupied(entry) => {
             if entry.get().function != function {
                 return Err(DriverError::InconsistentScope {
-                    identity: function.identity,
+                    identity: function.identity.as_inner().to_owned(),
                 });
             }
         }
@@ -1336,7 +1336,7 @@ struct Planned {
     /// Mutation and the executable test scopes.
     challenge: Challenge,
     /// Production function that owns this mutation.
-    function: String,
+    function: FunctionIdentity,
     /// A newly asserted equivalence must reproduce its specific lint.
     requires_lint: bool,
 }
@@ -1796,7 +1796,7 @@ fn build_target_items<'scope>(
                 external_prefixes: owner.function.external_prefixes.as_slice(),
                 external_targets: external.copied().unwrap_or_default(),
                 file: owner.function.file.as_path(),
-                identity: owner.function.identity.as_str(),
+                identity: &owner.function.identity,
                 package: &owner.target.package,
                 property_prefixes: owner.function.property_prefixes.as_slice(),
                 public: owner.function.public,
@@ -2201,6 +2201,7 @@ mod tests {
         )]
         fn orders_bin_targets_ahead_of_lib_targets_regardless_of_file_path() {
             use super::super::OwnerKey;
+            use crate::selection::FunctionIdentity;
             use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
             use std::path::PathBuf;
 
@@ -2212,7 +2213,7 @@ mod tests {
                     TargetName::try_new(String::from("demo")).expect("bin"),
                 ),
                 file: PathBuf::from("src/main.rs"),
-                identity: String::from("run"),
+                identity: FunctionIdentity::try_new(String::from("run")).expect("id"),
             };
             let lib_key = OwnerKey {
                 target: TargetKey::new(
@@ -2221,7 +2222,7 @@ mod tests {
                     TargetName::try_new(String::from("demo")).expect("lib"),
                 ),
                 file: PathBuf::from("src/lib.rs"),
-                identity: String::from("alpha"),
+                identity: FunctionIdentity::try_new(String::from("alpha")).expect("id"),
             };
             assert!(bin_key < lib_key);
         }

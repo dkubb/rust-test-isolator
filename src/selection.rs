@@ -144,6 +144,15 @@ pub enum SelectionError {
         /// Inclusive byte offset.
         start: usize,
     },
+    /// Indexed function declaration produced an invalid source-level function identity.
+    #[error("invalid function identity {identity:?}")]
+    InvalidFunctionIdentity {
+        /// Raw identity string rejected by [`FunctionIdentity::try_new`].
+        identity: String,
+        /// Underlying [`FunctionIdentityError`] explaining the violation.
+        #[source]
+        source: FunctionIdentityError,
+    },
     /// Shifting a function span past a BOM or shebang overflowed `usize`.
     #[error("invalid function span")]
     InvalidFunctionSpan,
@@ -353,7 +362,7 @@ pub struct Function {
     /// Workspace-relative source file.
     pub file: PathBuf,
     /// Source-level qualified name, including any impl owner.
-    pub identity: String,
+    pub identity: FunctionIdentity,
     /// Local function or method identifier reported by mutation discovery.
     pub name: String,
     /// Prefixes immediately above the selected property test names.
@@ -404,36 +413,39 @@ pub struct Selection {
 /// Precomputed per-module public owners and O(M log M) ambiguity index for one parsed file.
 struct ModuleOwners<'index> {
     /// Function identities whose test contract collides with another owner in the same module.
-    ambiguous: BTreeSet<&'index str>,
+    ambiguous: BTreeSet<&'index FunctionIdentity>,
     /// Public non-proc-macro owners grouped by module path.
-    public_by_module: BTreeMap<&'index [String], Vec<(&'index str, &'index Definition)>>,
+    public_by_module:
+        BTreeMap<&'index [String], Vec<(&'index FunctionIdentity, &'index Definition)>>,
 }
 
 impl<'index> ModuleOwners<'index> {
     /// Precompute per-module public owners and prefix-collision ambiguities once per `Index`.
     fn from_index(current: &'index Index) -> Self {
-        let mut by_module: BTreeMap<&'index [String], Vec<(&'index str, &'index Definition)>> =
-            BTreeMap::new();
+        let mut by_module: BTreeMap<
+            &'index [String],
+            Vec<(&'index FunctionIdentity, &'index Definition)>,
+        > = BTreeMap::new();
         let mut public_by_module: BTreeMap<
             &'index [String],
-            Vec<(&'index str, &'index Definition)>,
+            Vec<(&'index FunctionIdentity, &'index Definition)>,
         > = BTreeMap::new();
         for (id, def) in &current.functions {
             by_module
                 .entry(def.module.as_slice())
                 .or_default()
-                .push((id.as_str(), def));
+                .push((id, def));
             if def.public && !def.proc_macro {
                 public_by_module
                     .entry(def.module.as_slice())
                     .or_default()
-                    .push((id.as_str(), def));
+                    .push((id, def));
             }
         }
         let mut ambiguous = BTreeSet::new();
         for entries in by_module.values() {
             let mut exact_counts: BTreeMap<&[String], usize> = BTreeMap::new();
-            let mut public_entries: Vec<(&[String], &'index str)> = Vec::new();
+            let mut public_entries: Vec<(&[String], &'index FunctionIdentity)> = Vec::new();
             for &(id, def) in entries {
                 let count = exact_counts.entry(def.contract.as_slice()).or_insert(0);
                 *count = count.wrapping_add(1);
@@ -452,7 +464,7 @@ impl<'index> ModuleOwners<'index> {
                 }
             }
             public_entries.sort_unstable();
-            let mut stack: Vec<(&[String], &'index str)> = Vec::new();
+            let mut stack: Vec<(&[String], &'index FunctionIdentity)> = Vec::new();
             for (contract, id) in public_entries {
                 while let Some(&(top_contract, _)) = stack.last() {
                     if contract.starts_with(top_contract) {
@@ -467,7 +479,8 @@ impl<'index> ModuleOwners<'index> {
                 stack.push((contract, id));
             }
         }
-        let mut by_canonical_prefix: BTreeMap<String, BTreeSet<&'index str>> = BTreeMap::new();
+        let mut by_canonical_prefix: BTreeMap<String, BTreeSet<&'index FunctionIdentity>> =
+            BTreeMap::new();
         for (id, def) in &current.functions {
             if !def.public || def.proc_macro {
                 continue;
@@ -475,11 +488,11 @@ impl<'index> ModuleOwners<'index> {
             by_canonical_prefix
                 .entry(def.prefix("tests"))
                 .or_default()
-                .insert(id.as_str());
+                .insert(id);
             by_canonical_prefix
                 .entry(def.prefix("proptests"))
                 .or_default()
-                .insert(id.as_str());
+                .insert(id);
         }
         for ids in by_canonical_prefix.values() {
             if ids.len() > 1 {
@@ -593,12 +606,12 @@ pub(crate) fn introduced_nominals(
 
 /// Compute colliding canonical prefixes and shorthands for one target's indexed public owners.
 fn build_target_collisions(
-    owners: Vec<(String, String, String, String)>,
+    owners: Vec<(FunctionIdentity, String, String, String)>,
     incomplete_mods: Vec<Vec<String>>,
 ) -> TargetExternalCollisions {
-    let mut unit_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut prop_shorthands: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut all_canonicals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut unit_shorthands: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
+    let mut prop_shorthands: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
+    let mut all_canonicals: BTreeMap<String, BTreeSet<FunctionIdentity>> = BTreeMap::new();
     let mut unit_canonicals: BTreeSet<String> = BTreeSet::new();
     let mut prop_canonicals: BTreeSet<String> = BTreeSet::new();
     for (identity, unit_canon, prop_canon, shorthand) in owners {
@@ -655,7 +668,7 @@ pub(crate) fn external_shorthand_table(
     selected_files: &BTreeSet<PathBuf>,
     working: &impl Fn(&Path) -> Result<Option<Vec<u8>>, SelectionError>,
 ) -> Result<ExternalShorthandTable, SelectionError> {
-    type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(String, String, String, String)>>;
+    type TargetOwnerEntries = BTreeMap<TargetKey, Vec<(FunctionIdentity, String, String, String)>>;
 
     let mut by_target: TargetOwnerEntries = BTreeMap::new();
     let mut incomplete_targets: BTreeMap<TargetKey, Vec<Vec<String>>> = BTreeMap::new();
@@ -820,14 +833,16 @@ pub(crate) fn named_function(
         });
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
-    if let Some(function) = index.functions.get(identity) {
-        return resolve(&relative, identity, function, &index);
+    if let Ok(exact_key) = FunctionIdentity::try_new(identity.to_owned())
+        && let Some(function) = index.functions.get(&exact_key)
+    {
+        return resolve(&relative, &exact_key, function, &index);
     }
     let normalized_query = normalize_identity(identity);
     let normalized_matches: Vec<_> = index
         .functions
         .iter()
-        .filter(|&(key, _)| normalize_identity(key) == normalized_query)
+        .filter(|&(key, _)| normalize_identity(key.as_inner()) == normalized_query)
         .collect();
     match normalized_matches.as_slice() {
         [(key, function)] => return resolve(&relative, key, function, &index),
@@ -835,7 +850,7 @@ pub(crate) fn named_function(
         many => {
             let matches = many
                 .iter()
-                .map(|&(key, _)| normalize_identity(key))
+                .map(|&(key, _)| normalize_identity(key.as_inner()))
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(SelectionError::AmbiguousFunction {
@@ -849,7 +864,9 @@ pub(crate) fn named_function(
     let stripped_matches: Vec<_> = index
         .functions
         .iter()
-        .filter(|&(key, _)| strip_type_generics(&normalize_identity(key)) == stripped_query)
+        .filter(|&(key, _)| {
+            strip_type_generics(&normalize_identity(key.as_inner())) == stripped_query
+        })
         .collect();
     match stripped_matches.as_slice() {
         [(key, function)] => resolve(&relative, key, function, &index),
@@ -863,7 +880,7 @@ pub(crate) fn named_function(
                 let available = index
                     .functions
                     .keys()
-                    .map(|key| normalize_identity(key))
+                    .map(|key| normalize_identity(key.as_inner()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 Err(SelectionError::UnknownProductionFunction {
@@ -876,7 +893,7 @@ pub(crate) fn named_function(
         many => {
             let matches = many
                 .iter()
-                .map(|&(key, _)| normalize_identity(key))
+                .map(|&(key, _)| normalize_identity(key.as_inner()))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(SelectionError::AmbiguousFunction {
@@ -972,15 +989,15 @@ fn select(
     current: &Index,
 ) -> Result<Selection, SelectionError> {
     let mut selected = BTreeSet::new();
-    let mut deleted_private: Vec<(&str, &[String])> = Vec::new();
+    let mut deleted_private: Vec<(&FunctionIdentity, &[String])> = Vec::new();
     for (name, definition) in &old.functions {
         if !new.functions.contains_key(name) {
             if definition.public {
                 return Err(SelectionError::DeletedFunction {
-                    identity: name.clone(),
+                    identity: name.as_inner().to_owned(),
                 });
             }
-            deleted_private.push((name.as_str(), definition.module.as_slice()));
+            deleted_private.push((name, definition.module.as_slice()));
         }
     }
     for (name, function) in &new.functions {
@@ -1042,7 +1059,7 @@ fn select(
             .peekable();
         if public_owners.peek().is_none() {
             return Err(SelectionError::DeletedFunction {
-                identity: name.to_owned(),
+                identity: name.as_inner().to_owned(),
             });
         }
         selected.extend(public_owners.map(|(owner, _)| owner.clone()));
@@ -1054,7 +1071,7 @@ fn select(
     for identity in selected {
         let definition = current.functions.get(&identity).ok_or_else(|| {
             SelectionError::FunctionMissingInCurrent {
-                identity: identity.clone(),
+                identity: identity.as_inner().to_owned(),
             }
         })?;
         functions.push(resolve_with(path, &identity, definition, current, &owners)?);
@@ -1071,7 +1088,7 @@ fn select(
 /// Resolve direct public contracts or widen a private helper to its module’s public contracts.
 fn resolve(
     path: &Path,
-    identity: &str,
+    identity: &FunctionIdentity,
     function: &Definition,
     current: &Index,
 ) -> Result<Function, SelectionError> {
@@ -1082,7 +1099,7 @@ fn resolve(
 /// Resolve one function using precomputed per-module owner and ambiguity tables.
 fn resolve_with(
     path: &Path,
-    identity: &str,
+    identity: &FunctionIdentity,
     function: &Definition,
     current: &Index,
     owners: &ModuleOwners<'_>,
@@ -1094,7 +1111,7 @@ fn resolve_with(
         })
     {
         return Err(SelectionError::PrivateDirectTestModule {
-            identity: identity.to_owned(),
+            identity: identity.as_inner().to_owned(),
         });
     }
     let mut unit_prefixes = Vec::new();
@@ -1107,7 +1124,7 @@ fn resolve_with(
             }
             if owners.ambiguous.contains(id) {
                 return Err(SelectionError::AmbiguousTestOwner {
-                    identity: id.to_owned(),
+                    identity: id.as_inner().to_owned(),
                 });
             }
             unit_prefixes.push(owner.prefix("tests"));
@@ -1120,7 +1137,7 @@ fn resolve_with(
     Ok(Function {
         external_prefixes,
         file: path.to_owned(),
-        identity: identity.to_owned(),
+        identity: identity.clone(),
         name: function.name.clone(),
         span: function.span,
         public: function.public,
@@ -1175,7 +1192,10 @@ mod tests {
             let test_target = test_targets.first().expect("one test target");
 
             let selected = all_functions_in_source(root, file, prod, &read).expect("all fns");
-            let names: Vec<&str> = selected.iter().map(|item| item.identity.as_str()).collect();
+            let names: Vec<&str> = selected
+                .iter()
+                .map(|item| item.identity.as_inner().as_str())
+                .collect();
             assert_eq!(names, vec!["alpha", "helper", "sub::entry", "sub::main"]);
 
             let _err1 = all_functions_in_source(root, test_file, test_target, &read)
@@ -1318,9 +1338,38 @@ mod tests {
             let selected = changed_functions(Path::new("src/lib.rs"), &[], before, &after, &after)
                 .expect("valid sources");
             assert!(!selected.declarations_changed);
-            let mut names = selected.functions.iter().map(|item| item.identity.as_str());
+            let mut names = selected
+                .functions
+                .iter()
+                .map(|item| item.identity.as_inner().as_str());
             assert_eq!(names.next(), Some("b"));
             assert_eq!(names.next(), None);
+        }
+
+        #[test]
+        fn rejects_invalid_function_identity_module_segments() {
+            use super::super::{
+                BadFunctionIdentity, FunctionIdentityError, SelectionError, changed_functions,
+            };
+            use std::path::Path;
+
+            let before = "pub fn f() -> u8 { 1 }";
+            let after = "pub fn f() -> u8 { 2 }";
+
+            let id_err = changed_functions(
+                Path::new("src/lib.rs"),
+                &[String::from(" bad")],
+                before,
+                after,
+                after,
+            );
+            assert!(matches!(
+                id_err,
+                Err(SelectionError::InvalidFunctionIdentity {
+                    identity,
+                    source: FunctionIdentityError::ValidFunctionIdentity(BadFunctionIdentity),
+                }) if identity == " bad::f"
+            ));
         }
     }
 
@@ -1438,7 +1487,10 @@ mod proptests {
                 let prod = prod_targets.first().expect("one prod");
                 let test_target = test_targets.first().expect("one test");
                 let selected = all_functions_in_source(root, file, prod, &read).expect("selected");
-                let mut names: Vec<&str> = selected.iter().map(|item| item.identity.as_str()).collect();
+                let mut names: Vec<&str> = selected
+                    .iter()
+                    .map(|item| item.identity.as_inner().as_str())
+                    .collect();
                 names.sort_unstable();
                 let mut expected = vec![pub_name.as_str(), priv_name.as_str(), "sub::entry", "sub::main"];
                 expected.sort_unstable();
@@ -1521,7 +1573,12 @@ mod proptests {
 
     /// Owner, namespace and span properties across generated edits.
     mod changed_functions {
+        use super::super::{
+            BadFunctionIdentity, FunctionIdentityError, SelectionError, changed_functions,
+        };
         use crate::selection::test_support::cases;
+        use proptest::prop_assert;
+        use std::path::Path;
         proptest::proptest! {
                 #![proptest_config(cases())]
             #[test]
@@ -1529,6 +1586,19 @@ mod proptests {
                 left in "alpha_[a-z]{0,6}", right in "zeta_[a-z]{0,6}", value in u16::MIN..u16::MAX
             ) {
                 super::super::test_support::check_selection(&left, &right, value, value.wrapping_add(1));
+
+                let before = format!("pub fn {left}() -> u8 {{ 1 }}");
+                let after = format!("pub fn {left}() -> u8 {{ 2 }}");
+                let padded_mod = format!(" {right}");
+                let expected_bad_id = format!("{padded_mod}::{left}");
+                let bad_id_rejected = matches!(
+                    changed_functions(Path::new("src/lib.rs"), &[padded_mod], &before, &after, &after),
+                    Err(SelectionError::InvalidFunctionIdentity {
+                        identity,
+                        source: FunctionIdentityError::ValidFunctionIdentity(BadFunctionIdentity),
+                    }) if identity == expected_bad_id
+                );
+                prop_assert!(bad_id_rejected);
             }
         }
     }
@@ -1594,7 +1664,7 @@ mod test_support {
         );
         for identity in [name, "helper"] {
             let selected = lookup(identity).expect("captured function");
-            assert_eq!(selected.identity, identity);
+            assert_eq!(selected.identity.as_inner(), &identity);
             assert_eq!(selected.unit_prefixes, [format!("tests::{name}::")]);
             assert_eq!(selected.property_prefixes, [format!("proptests::{name}::")]);
             assert!(
@@ -1639,7 +1709,7 @@ mod test_support {
         let method_source = |path: &Path| Ok((path == child).then(|| method.as_bytes().to_vec()));
         let selected = named_function(&root, child, parser, &identity, &method_source)
             .expect("qualified method in child");
-        assert_eq!(selected.identity, identity);
+        assert_eq!(selected.identity.as_inner(), &identity);
         assert_eq!(
             selected.unit_prefixes,
             [format!("parser::tests::parser::{name}::")]
@@ -1648,8 +1718,9 @@ mod test_support {
         assert_eq!(
             named_function(&root, child, parser, &identity, &method_source)
                 .expect("snapshot-only named function on existing root")
-                .identity,
-            identity
+                .identity
+                .as_inner(),
+            &identity
         );
 
         named_generics_and_hints(&root, child, parser, name);
@@ -2241,7 +2312,12 @@ mod test_support {
         let edited = fixtures.replace("{1}", "{2}");
         let suites = compare(&fixtures, &edited, &edited).expect("shared fixture scope");
         assert_eq!(
-            suites.functions.first().expect("fixture owner").identity,
+            suites
+                .functions
+                .first()
+                .expect("fixture owner")
+                .identity
+                .as_inner(),
             first
         );
     }
@@ -2260,7 +2336,8 @@ mod test_support {
                 .functions
                 .first()
                 .expect("renamed private helper")
-                .identity,
+                .identity
+                .as_inner(),
             "inner::helper_renamed"
         );
         let removed = baseline.replace(&format!("fn helper()->u16{{{old}}}"), "");
@@ -2293,7 +2370,7 @@ mod test_support {
         assert!(!result.declarations_changed);
         assert_eq!(result.functions.len(), 1);
         let function = result.functions.first().expect("one function");
-        assert_eq!(function.identity, format!("inner::{first}"));
+        assert_eq!(function.identity.as_inner(), &format!("inner::{first}"));
         assert_eq!(function.unit_prefixes, [format!("inner::tests::{first}::")]);
         assert_eq!(
             function.property_prefixes,
@@ -2308,7 +2385,7 @@ mod test_support {
         assert!(private_scope.declarations_changed);
         assert_eq!(private_scope.functions.len(), 1);
         let helper = private_scope.functions.first().expect("selected helper");
-        assert_eq!(helper.identity, "inner::helper");
+        assert_eq!(helper.identity.as_inner(), "inner::helper");
         assert_eq!(
             helper.unit_prefixes,
             [

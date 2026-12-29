@@ -38,7 +38,7 @@ pub(super) fn prefixes(scope: &str) {
     assert!(
         index
             .functions
-            .contains_key(&format!("{scope}::Holder::fetch"))
+            .contains_key(format!("{scope}::Holder::fetch").as_str())
     );
     let function = index.functions.values().next().expect("one method");
     assert_eq!(
@@ -103,7 +103,7 @@ pub(super) fn index_contract(scope: &str, owner: &str, snake: &str, value: u16) 
         index
             .functions
             .keys()
-            .any(|key| key.contains(&format!("<{owner} as From")))
+            .any(|key| key.as_inner().contains(&format!("<{owner} as From")))
     );
     assert_eq!(
         method.prefix("tests"),
@@ -137,7 +137,7 @@ pub(super) fn source_graph(name: &str) {
     let owners: Vec<_> = changed
         .functions
         .iter()
-        .map(|function| function.identity.as_str())
+        .map(|function| function.identity.as_inner().as_str())
         .collect();
     assert_eq!(owners, [name]);
     let declaration = format!("pub fn {name}() {{ stringify!(run); }}");
@@ -175,7 +175,7 @@ pub(super) fn module_roles(name: &str) {
             .expect("select production code in a module named like a test suite");
         assert_eq!(changes.functions.len(), 1);
         let function = changes.functions.first().expect("edited function");
-        assert_eq!(function.identity, format!("{suite}::{name}"));
+        assert_eq!(function.identity.as_inner(), &format!("{suite}::{name}"));
     }
     let selected = Index::parse(&[], &code).expect("valid test-only forms");
     assert_eq!(selected.functions.len(), 1);
@@ -233,7 +233,11 @@ pub(super) fn keyword_source(name: &str) {
     ));
     let raw_module = format!("mod r#type {{pub fn {name}(){{let tracked=1;}}}}");
     let raw_index = Index::parse(&[], &raw_module).expect("raw module");
-    assert!(raw_index.functions.contains_key(&format!("type::{name}")));
+    assert!(
+        raw_index
+            .functions
+            .contains_key(format!("type::{name}").as_str())
+    );
     assert!(
         raw_index.declarations.contains("r#type"),
         "the declaration projection must preserve the explicit raw identifier"
@@ -279,7 +283,15 @@ pub(super) fn call_locations(name: &str, padding: &str) {
         let after = format!("pub fn read() {{ {moved} }}");
         let changed = changed_functions(file, &[], &before, &after, &after).expect("call source");
         assert_eq!(changed.functions.len(), 1);
-        assert_eq!(changed.functions.first().expect("caller").identity, "read");
+        assert_eq!(
+            changed
+                .functions
+                .first()
+                .expect("caller")
+                .identity
+                .as_inner(),
+            "read"
+        );
         let unchanged = before.replace(&format!("{name}()"), &format!("{name}{padding}()"));
         let stable = changed_functions(file, &[], &before, &unchanged, &unchanged)
             .expect("fixed call position");
@@ -327,7 +339,8 @@ pub(super) fn call_locations(name: &str, padding: &str) {
             .functions
             .first()
             .expect("only modified top")
-            .identity,
+            .identity
+            .as_inner(),
         "top"
     );
 }
@@ -526,12 +539,16 @@ fn reference_impl_owners(owner: &str) {
         ),
     )
     .expect("reference, array, slice, unit, and tuple impl owners");
-    assert!(borrowed.functions.contains_key(&format!(
-        "<& 'map {owner} < K , V > as IntoIterator>::into_iter"
-    )));
-    assert!(borrowed.functions.contains_key(&format!(
-        "<& mut {owner} < T > as DescribeOpaque>::describe"
-    )));
+    assert!(
+        borrowed.functions.contains_key(
+            format!("<& 'map {owner} < K , V > as IntoIterator>::into_iter").as_str()
+        )
+    );
+    assert!(
+        borrowed
+            .functions
+            .contains_key(format!("<& mut {owner} < T > as DescribeOpaque>::describe").as_str())
+    );
     assert_eq!(
         borrowed
             .functions
@@ -559,7 +576,7 @@ fn reference_impl_owners(owner: &str) {
     assert_eq!(
         borrowed
             .functions
-            .get(&format!("<({owner} , {owner}) as External>::f"))
+            .get(format!("<({owner} , {owner}) as External>::f").as_str())
             .expect("tuple impl")
             .contract
             .first()
@@ -569,9 +586,7 @@ fn reference_impl_owners(owner: &str) {
     assert!(
         borrowed
             .functions
-            .get(&format!(
-                "<{owner} < T > as core :: ops :: Index < () >>::index"
-            ))
+            .get(format!("<{owner} < T > as core :: ops :: Index < () >>::index").as_str(),)
             .expect("unit trait carrier")
             .prefix("tests")
             .ends_with("::core::ops::index::unit::")
@@ -579,9 +594,7 @@ fn reference_impl_owners(owner: &str) {
     assert!(
         borrowed
             .functions
-            .get(&format!(
-                "<{owner} as syn :: visit_mut :: VisitMut>::visit_expr_mut"
-            ))
+            .get(format!("<{owner} as syn :: visit_mut :: VisitMut>::visit_expr_mut").as_str(),)
             .expect("deduplicated trait module path")
             .prefix("tests")
             .ends_with("::syn::visit_mut::visit_expr_mut::")
@@ -621,7 +634,7 @@ fn impl_owners_and_wrappers(owner: &str) {
     assert_eq!(
         specialized
             .functions
-            .get(&format!("{owner} < K , V >::generic"))
+            .get(format!("{owner} < K , V >::generic").as_str())
             .expect("generic impl")
             .prefix("tests"),
         format!("tests::{}::generic::", super::snake(owner))
@@ -694,7 +707,9 @@ fn keyword_and_wrapper_rules(owner: &str) {
     assert_eq!(
         keywords
             .functions
-            .get(&format!("<{owner} < P > as crate :: boundary :: proptest :: ArbitraryRule < S >>::arbitrary_strategy"))
+            .get(
+                format!("<{owner} < P > as crate :: boundary :: proptest :: ArbitraryRule < S >>::arbitrary_strategy").as_str(),
+            )
             .expect("crate-prefixed trait")
             .prefix("tests"),
         format!("tests::{snake_owner}::boundary::proptest::arbitrary_rule::arbitrary_strategy::s::")
@@ -702,7 +717,7 @@ fn keyword_and_wrapper_rules(owner: &str) {
     assert_eq!(
         keywords
             .functions
-            .get(&format!("<{owner} as super :: Rule>::check"))
+            .get(format!("<{owner} as super :: Rule>::check").as_str())
             .expect("super-prefixed trait")
             .prefix("tests"),
         format!("tests::{snake_owner}::rule::check::")
@@ -710,7 +725,7 @@ fn keyword_and_wrapper_rules(owner: &str) {
     assert_eq!(
         keywords
             .functions
-            .get(&format!("<{owner} as self :: LocalRule>::verify"))
+            .get(format!("<{owner} as self :: LocalRule>::verify").as_str())
             .expect("self-prefixed trait")
             .prefix("tests"),
         format!("tests::{snake_owner}::local_rule::verify::")
@@ -774,7 +789,11 @@ fn keyword_and_wrapper_rules(owner: &str) {
     assert!(
         platform_idx
             .functions
-            .contains_key(&format!("{owner}_platform"))
+            .contains_key(format!("{owner}_platform").as_str())
     );
-    assert!(platform_idx.functions.contains_key(&format!("{owner}_os")));
+    assert!(
+        platform_idx
+            .functions
+            .contains_key(format!("{owner}_os").as_str())
+    );
 }
