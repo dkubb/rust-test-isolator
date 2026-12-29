@@ -102,6 +102,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - OPS-CI
+- id: FIX-SELECTION-ORPHAN-DELETE
+  title: Allow deleting previously orphaned test modules in RTI selection
+  description: 'Update src/selection.rs diff selection so deleting or relocating a previously orphaned test module (present in old.suites with no public owner, absent from new.suites) succeeds while newly introduced or retained orphaned test modules still fail closed with TestModuleNoMatchingPublicOwner. Acceptance: unit and property tests cover both orphan-deletion admission and new-orphan rejection, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --locked --lib, cargo test --locked --workspace --all-targets, cargo test --locked --workspace --doc, and diff-scoped rti) pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - OPS-CI
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
