@@ -1,6 +1,7 @@
 //! Validated Verus module- and function-scope planning and AST soundness classification.
 
 use super::{Campaign, Challenge, ExecutionError};
+use crate::checkout::GitTreeId;
 use crate::foundation::{is_known_verus_wrapper_path, is_verus_wrapper};
 use crate::mutation::{Candidate, MutantId, MutationCampaign};
 use crate::parser::parse_file;
@@ -8,6 +9,7 @@ use crate::workspace::graph::{
     explicit_module_path, resolve_module_path, workspace_member_packages,
 };
 use crate::workspace::{PackageName, TargetKind, TargetName, source_targets};
+use core::fmt::Display;
 use core::num::NonZeroUsize;
 use core::ops::Range;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -29,6 +31,9 @@ use verus_syn::{
 
 /// Default upper bound on Verus Z3 solver threads for crate or module verification.
 const DEFAULT_MAX_VERUS_THREADS: usize = 4;
+
+/// Cache file inside the campaign output directory storing tree-bound Verus scopes.
+const SCOPES_FILE: &str = "verus_scopes.json";
 
 /// Body-local Verus solver hints that cannot affect callers outside the function body.
 const ALLOWED_VERIFIER_HINTS: &[&str] = &[
@@ -1513,11 +1518,115 @@ fn load_cargo_metadata(cargo: &OsStr, root: &Path) -> Result<Value, MetadataErro
     serde_json::from_slice(&output.stdout).map_err(MetadataError::Json)
 }
 
+/// Typed diagnostic reasons why `verus_scopes.json` read, validation, or write failed.
+#[derive(Debug, thiserror::Error)]
+enum ScopeCacheError {
+    /// Parsing `verus_scopes.json` failed.
+    #[error("scope cache parse failed: {0}")]
+    Parse(#[source] serde_json::Error),
+    /// Reading `verus_scopes.json` failed.
+    #[error("scope cache read failed: {0}")]
+    Read(#[source] io::Error),
+    /// Cached `verus_scopes.json` belonged to a different Git tree.
+    #[error("scope cache tree mismatch: expected {expected}, found {found}")]
+    TreeMismatch {
+        /// Expected campaign Git tree ID.
+        expected: GitTreeId,
+        /// Git tree ID stored inside the cache file.
+        found: GitTreeId,
+    },
+    /// Writing or atomically persisting `verus_scopes.json` failed.
+    #[error("scope cache write failed: {0}")]
+    Write(#[source] io::Error),
+    /// Serializing `verus_scopes.json` failed.
+    #[error("scope cache write failed: {0}")]
+    WriteJson(#[source] serde_json::Error),
+}
+
+/// Tree-bound on-disk cache of validated Verus verification scopes for one campaign.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeCache {
+    /// Validated scope per Verus-verified candidate ID.
+    scopes: BTreeMap<MutantId, Scope>,
+    /// Git tree ID this scope cache was computed against.
+    tree: GitTreeId,
+}
+
+/// Outcome of consulting the on-disk Verus scope cache before recomputing from source.
+enum CacheLookup {
+    /// Cache matched the campaign tree and passed constructive deserialization.
+    Hit(BTreeMap<MutantId, Scope>),
+    /// Cache file does not exist yet.
+    Miss,
+    /// Cache was unreadable, invalid, or bound to a different Git tree.
+    Rejected(ScopeCacheError),
+}
+
+/// Read and validate `verus_scopes.json` against `campaign.tree`.
+fn load_cached_scopes(campaign: &Campaign) -> CacheLookup {
+    let path = campaign.output.join(SCOPES_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return CacheLookup::Miss,
+        Err(err) => return CacheLookup::Rejected(ScopeCacheError::Read(err)),
+    };
+    let cache = match serde_json::from_slice::<ScopeCache>(&bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => return CacheLookup::Rejected(ScopeCacheError::Parse(err)),
+    };
+    if cache.tree != campaign.tree {
+        return CacheLookup::Rejected(ScopeCacheError::TreeMismatch {
+            expected: campaign.tree.clone(),
+            found: cache.tree,
+        });
+    }
+    CacheLookup::Hit(cache.scopes)
+}
+
+/// Atomically persist `verus_scopes.json` via a same-directory temp file and rename.
+fn write_cached_scopes(
+    campaign: &Campaign,
+    scopes: &BTreeMap<MutantId, Scope>,
+) -> Result<(), ScopeCacheError> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(&campaign.output).map_err(ScopeCacheError::Write)?;
+    let payload = ScopeCache {
+        scopes: scopes.clone(),
+        tree: campaign.tree.clone(),
+    };
+    serde_json::to_writer(&mut temp, &payload).map_err(ScopeCacheError::WriteJson)?;
+    let _persisted = temp
+        .persist(campaign.output.join(SCOPES_FILE))
+        .map_err(|err| ScopeCacheError::Write(err.error))?;
+    Ok(())
+}
+
+/// Format a fallback error together with any earlier cache rejection diagnostic.
+fn combine_diagnostics(prior: Option<ScopeCacheError>, next: &impl Display) -> String {
+    prior.map_or_else(
+        || next.to_string(),
+        |read_err| format!("{read_err}; {next}"),
+    )
+}
+
+/// Persist computed scopes and format any write error together with an earlier cache rejection.
+fn persist_cached_scopes(
+    campaign: &Campaign,
+    scopes: &BTreeMap<MutantId, Scope>,
+    prior: Option<ScopeCacheError>,
+) -> Option<String> {
+    match write_cached_scopes(campaign, scopes) {
+        Ok(()) => prior.map(|err| err.to_string()),
+        Err(write_err) => Some(combine_diagnostics(prior, &write_err)),
+    }
+}
+
 /// Cache key identifying one Cargo target and source file during scope resolution.
 type FileCacheKey = (PackageName, TargetKind, TargetName, PathBuf);
 
-/// Resolve Verus scopes for every Verus-verified `Exec` candidate in `campaign`, reusing Cargo
-/// metadata and per-file source reads across sibling mutants.
+/// Resolve Verus scopes for every Verus-verified `Exec` candidate in `campaign`, reusing the
+/// tree-bound `verus_scopes.json` cache when valid and otherwise computing from baseline source.
 pub(super) fn resolve_scopes(
     campaign: &Campaign,
     cargo: &OsStr,
@@ -1534,11 +1643,21 @@ pub(super) fn resolve_scopes(
             scopes: BTreeMap::new(),
         };
     }
+    let diagnostic = match load_cached_scopes(campaign) {
+        CacheLookup::Hit(scopes) => {
+            return ScopeResolution {
+                fallback_reason: None,
+                scopes,
+            };
+        }
+        CacheLookup::Miss => None,
+        CacheLookup::Rejected(err) => Some(err),
+    };
     let project = match load_cargo_metadata(cargo, &campaign.root) {
         Ok(value) => value,
         Err(err) => {
             return ScopeResolution {
-                fallback_reason: Some(err.to_string()),
+                fallback_reason: Some(combine_diagnostics(diagnostic, &err)),
                 scopes: BTreeMap::new(),
             };
         }
@@ -1590,8 +1709,9 @@ pub(super) fn resolve_scopes(
         });
         let _prev = scopes.insert(item.candidate.id.clone(), scope);
     }
+    let fallback_reason = persist_cached_scopes(campaign, &scopes, diagnostic);
     ScopeResolution {
-        fallback_reason: None,
+        fallback_reason,
         scopes,
     }
 }
@@ -3092,7 +3212,7 @@ mod tests {
 
     mod resolve_scopes {
         //! Resolve Verus function/module scopes with ancestor attribute checks and fallback reasons.
-        use super::super::{ModulePath, Scope, ScopeStrategy, resolve_scopes};
+        use super::super::{ModulePath, SCOPES_FILE, Scope, ScopeStrategy, resolve_scopes};
         use super::{fn_sel, root_path};
         use crate::checkout::GitTreeId;
         use crate::execution::{Campaign, Challenge};
@@ -3240,7 +3360,8 @@ mod tests {
                 let id = MutantId::try_new(id_str.to_owned()).expect("id");
                 assert!(!resolved.scopes().contains_key(&id));
             }
-            // Mutate src/lib.rs with length-changing substitution and verify active restore.
+            // Remove cache and mutate src/lib.rs with length-changing edit to verify active restore.
+            fs::remove_file(campaign.output.join(SCOPES_FILE)).expect("clear cache");
             fs::write(
                 dir.path().join("src/lib.rs"),
                 original_src.replacen("x + 1", "1", 1),
@@ -3250,6 +3371,116 @@ mod tests {
             assert_eq!(active.fallback_reason(), None);
             assert_eq!(active.scopes().get(&m1_cand.id), Some(&root_scope));
             assert_eq!(active.scopes().get(&m2_id), Some(&other_scope));
+        }
+
+        /// Build a single-function Cargo fixture for Verus scope cache tests.
+        fn make_cache_fixture(dir: &Path) -> (Campaign, MutantId) {
+            fs::create_dir_all(dir.join("src")).expect("src dir");
+            fs::write(
+                dir.join("Cargo.toml"),
+                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"fx\"\npath = \"src/lib.rs\"\n",
+            )
+            .expect("manifest");
+            fs::write(
+                dir.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("lock");
+            let src = "use vstd::prelude::*;\nverus! {\npub fn f(x: u8) -> u8 { x + 1 }\n}\n";
+            fs::write(dir.join("src/lib.rs"), src).expect("lib");
+            let item = make_fixture_challenge("M1", "src/lib.rs", src, "x + 1", "1");
+            let id = item.candidate.id.clone();
+            let campaign = Campaign {
+                tree: GitTreeId::try_new("a".repeat(40)).expect("tree"),
+                root: dir.to_path_buf(),
+                output: dir.join("out"),
+                selected: vec![item],
+            };
+            (campaign, id)
+        }
+
+        #[test]
+        fn reuses_cached_scopes_without_running_cargo() {
+            let dir = tempfile::tempdir().expect("cache hit dir");
+            let (campaign, _id) = make_cache_fixture(dir.path());
+            fs::create_dir_all(&campaign.output).expect("out dir");
+            let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let populated = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            assert_eq!(populated.fallback_reason(), None);
+            let hit = resolve_scopes(&campaign, OsStr::new("/nonexistent/cargo"), None);
+            assert_eq!(hit.fallback_reason(), None);
+            assert_eq!(hit.scopes(), populated.scopes());
+        }
+
+        #[test]
+        fn rejects_stale_tree_and_recomputes() {
+            let dir = tempfile::tempdir().expect("stale tree dir");
+            let (mut campaign, _id) = make_cache_fixture(dir.path());
+            fs::create_dir_all(&campaign.output).expect("out dir");
+            let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let populated = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            campaign.tree = GitTreeId::try_new("b".repeat(40)).expect("new tree");
+            let stale = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            assert!(
+                stale
+                    .fallback_reason()
+                    .is_some_and(|msg| msg.contains("scope cache tree mismatch"))
+            );
+            assert_eq!(stale.scopes(), populated.scopes());
+        }
+
+        #[test]
+        fn rejects_invalid_selector_json_at_deserialization() {
+            let dir = tempfile::tempdir().expect("invalid cache dir");
+            let (campaign, _id) = make_cache_fixture(dir.path());
+            fs::create_dir_all(&campaign.output).expect("out dir");
+            let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let populated = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            let cache_path = campaign.output.join(SCOPES_FILE);
+            fs::write(
+                &cache_path,
+                format!(
+                    r#"{{"tree":"{}","scopes":{{"M1":{{"strategy":{{"kind":"function","module":[""],"function":"","recheck_crate_on_pass":false}}}}}}}}"#,
+                    campaign.tree
+                ),
+            )
+            .expect("corrupt cache");
+            let recovered = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            assert!(
+                recovered
+                    .fallback_reason()
+                    .is_some_and(|msg| msg.contains("scope cache parse failed"))
+            );
+            assert_eq!(recovered.scopes(), populated.scopes());
+        }
+
+        #[test]
+        fn reports_cache_write_failure_without_dropping_scopes() {
+            let dir = tempfile::tempdir().expect("write fail dir");
+            let (campaign, id) = make_cache_fixture(dir.path());
+            let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let write_warn = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            assert!(
+                write_warn
+                    .fallback_reason()
+                    .is_some_and(|msg| msg.contains("scope cache write failed"))
+            );
+            assert!(write_warn.scopes().contains_key(&id));
+        }
+
+        #[test]
+        fn reports_both_read_and_write_failures_when_cache_path_is_directory() {
+            let dir = tempfile::tempdir().expect("dir cache fail");
+            let (campaign, id) = make_cache_fixture(dir.path());
+            fs::create_dir_all(campaign.output.join(SCOPES_FILE)).expect("dir at cache path");
+            let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let failed = resolve_scopes(&campaign, cargo.as_os_str(), None);
+            let reason = failed
+                .fallback_reason()
+                .expect("both cache failures must be reported");
+            assert!(reason.contains("scope cache read failed"), "{reason}");
+            assert!(reason.contains("scope cache write failed"), "{reason}");
+            assert!(failed.scopes().contains_key(&id));
         }
 
         #[test]
@@ -4160,6 +4391,7 @@ mod proptests {
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
         use std::env;
+        use std::ffi::OsStr;
         use std::fs;
         proptest::proptest! {
             #![proptest_config(cases(2))]
@@ -4210,8 +4442,10 @@ mod proptests {
                     output: dir.path().join("out"),
                     selected: vec![challenge],
                 };
+                fs::create_dir_all(&campaign.output).expect("out");
                 let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
                 let resolved = resolve_scopes(&campaign, cargo.as_os_str(), None);
+                assert_eq!(resolved.fallback_reason(), None);
                 assert_eq!(
                     resolved.scopes().get(&candidate.id),
                     Some(&Scope {
@@ -4222,6 +4456,9 @@ mod proptests {
                         },
                     })
                 );
+                let cached = resolve_scopes(&campaign, OsStr::new("/nonexistent/cargo"), None);
+                assert_eq!(cached.fallback_reason(), None);
+                assert_eq!(cached.scopes(), resolved.scopes());
             }
         }
     }

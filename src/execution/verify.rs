@@ -485,8 +485,8 @@ fn handle_failed_attempt(
     Err(ExecutionError::UnattributedVerusFailure { key })
 }
 
-/// Resolve the initial verification scope for baseline (always full crate) or one mutant,
-/// recording any fail-closed scope-planning fallback into `journal`.
+/// Resolve the initial verification scope for baseline (always full crate, warming the scope
+/// cache) or one mutant, recording any fail-closed scope-planning fallback into `journal`.
 fn initial_scope(
     campaign: &Campaign,
     item: &Challenge,
@@ -497,6 +497,14 @@ fn initial_scope(
     // Baseline always runs at full Crate scope so widening a mutant can never credit an
     // unrelated pre-existing broken proof outside the baseline's verified surface.
     if !mutant {
+        let warmed = plan::resolve_scopes(campaign, cargo, None);
+        if let Some(reason) = warmed.fallback_reason() {
+            journal.record(
+                "verification_scope_fallback",
+                None,
+                &json!({"reason": reason}),
+            )?;
+        }
         return Ok((plan::VerifyScope::Crate, false));
     }
     let resolved = plan::resolve_scopes(campaign, cargo, Some(&item.candidate));
@@ -1631,6 +1639,32 @@ verification results:: 0 verified, 1 errors",
         assert!(events_log.contains("\"kind\":\"verification_scope_fallback\""));
         assert!(events_log.contains("\"reason\":\"selector_mismatch\""));
     }
+
+    /// Exercise baseline verification warming `verus_scopes.json` inside the campaign output dir.
+    pub(super) fn baseline_warms_scope_cache() {
+        let dir = tempfile::tempdir().expect("cache warm dir");
+        let (campaign, _root_item, sub_item, _const_item) = module_scope_fixture(dir.path());
+        let journal = proof_journal(&campaign.output);
+        let program = dir.path().join("verifier");
+        executable(
+            &program,
+            "printf 'verification results:: 3 verified, 0 errors\\n'\nexit 0",
+        );
+        assert!(!campaign.output.join("verus_scopes.json").exists());
+        assert_eq!(
+            target(
+                &campaign,
+                &sub_item,
+                false,
+                &program,
+                &journal,
+                &mut Vec::new()
+            )
+            .expect("baseline passes"),
+            TargetOutcome::RunTests
+        );
+        assert!(campaign.output.join("verus_scopes.json").is_file());
+    }
 }
 
 #[cfg(test)]
@@ -1684,6 +1718,11 @@ mod tests {
         #[test]
         fn widens_selector_mismatch_and_records_proof_receipt_scope() {
             super::super::test_support::selector_mismatch_widening_and_receipt();
+        }
+
+        #[test]
+        fn warms_scope_cache_on_baseline() {
+            super::super::test_support::baseline_warms_scope_cache();
         }
     }
 }
