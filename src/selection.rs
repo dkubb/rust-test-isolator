@@ -1218,6 +1218,11 @@ fn resolve_with(
     })
 }
 
+/// Report whether an item is excluded from active `--all-features` host production discovery.
+pub(crate) fn is_excluded_item(attrs: &[verus_syn::Attribute]) -> bool {
+    index::excluded(attrs)
+}
+
 #[cfg(test)]
 mod tests {
     mod all_functions_in_source {
@@ -2048,6 +2053,24 @@ mod tests {
                 ),
                 "modifying a retained orphaned test module without public owners must fail closed, got {result:?}"
             );
+        }
+    }
+
+    mod is_excluded_item {
+        use super::super::is_excluded_item;
+        use crate::parser::parse_file;
+        use verus_syn::Item;
+
+        #[test]
+        fn distinguishes_excluded_and_active_module_attributes() {
+            let active = parse_file("mod active {}")
+                .ok()
+                .and_then(|file| file.items.into_iter().next());
+            let excluded = parse_file("#[cfg(not(feature = \"x\"))] mod off {}")
+                .ok()
+                .and_then(|file| file.items.into_iter().next());
+            assert!(matches!(active, Some(Item::Mod(module)) if !is_excluded_item(&module.attrs)));
+            assert!(matches!(excluded, Some(Item::Mod(module)) if is_excluded_item(&module.attrs)));
         }
     }
 
@@ -2904,6 +2927,36 @@ mod proptests {
                     ),
                     "expected TestModuleNoPublicOwner, got {result:?}"
                 );
+            }
+        }
+    }
+
+    mod is_excluded_item {
+        use super::super::{is_excluded_item, test_support::cases};
+        use crate::parser::parse_file;
+        use proptest::prop_assert;
+        use verus_syn::Item;
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+
+            #[test]
+            fn forwards_exclusion_classification_for_generated_modules(
+                name in "item_[a-z]{1,6}",
+                feature in "feat_[a-z]{1,6}",
+            ) {
+                let active = format!("mod {name} {{}}");
+                let gated = format!("#[cfg(not(feature = \"{feature}\"))] mod {name} {{}}");
+                let active_excluded = parse_file(&active)
+                    .ok()
+                    .and_then(|file| file.items.into_iter().next())
+                    .is_some_and(|item| matches!(item, Item::Mod(module) if is_excluded_item(&module.attrs)));
+                let gated_excluded = parse_file(&gated)
+                    .ok()
+                    .and_then(|file| file.items.into_iter().next())
+                    .is_some_and(|item| matches!(item, Item::Mod(module) if is_excluded_item(&module.attrs)));
+                prop_assert!(!active_excluded);
+                prop_assert!(gated_excluded);
             }
         }
     }

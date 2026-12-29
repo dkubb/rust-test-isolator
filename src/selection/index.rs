@@ -987,7 +987,7 @@ fn test_only(attrs: &[Attribute]) -> bool {
 }
 
 /// Whether an item is excluded from active `--all-features` host production discovery.
-fn excluded(attrs: &[Attribute]) -> bool {
+pub(super) fn excluded(attrs: &[Attribute]) -> bool {
     test_only(attrs)
         || inactive_under_all_features(attrs)
         || attrs.iter().any(configured_inactive_on_host)
