@@ -125,6 +125,13 @@ tasks:
   gh_pull_request: dkubb/rust-test-isolator#82
   git_head_revision: fcf2b09225b73a8790241daf41cc90acf5f9b87d
   evidence: 'Rebased and merged PR #82 (0ed31577..fcf2b092, 20 atomic commits) onto main; Sol, Opus, and Neon LGTM; dag-chart validate, render, and check-dates passed.'
+- id: PERF-VERUS-SCOPED-VERIFY
+  title: Scope Verus mutation verification per function with fast-fail and no-codegen
+  description: 'Scope cargo-verus verification during mutation campaigns (src/execution/verify.rs and src/execution.rs) to the mutated module and function (--fwd-verus-args-to roots -- --verify-only-module <mod> --verify-function <fn> --multiple-errors 0, using --verify-root for crate-root functions), skip unnecessary LLVM codegen (--emit=metadata or check-only verification) since RTI never executes the Verus artifact, bound --num-threads from --jobs to prevent Z3 oversubscription across concurrent worktrees, and preserve full soundness (falling back to --verify-only-module when a function match is ambiguous and to whole-crate Verus only for spec-visible/const items or surviving mutants when parity requires it). Acceptance: benchmarked before/after wall-clock speedup on a verin::verus! crate, sound proof/structure/suite attribution preserved, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, cargo test --locked --workspace --all-targets, cargo test --locked --workspace --doc, and diff-scoped rti) pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - OPS-CI
 - id: WAVEB-DOMAIN-TYPES
   title: 'Step 4 Wave B: introduce shared domain newtypes and eliminate swappable tuples'
   description: 'Introduce shared domain newtypes (PackageName, TargetName, TargetKey, FunctionIdentity, TestName, TestPrefix, ExternalShorthand, ExternalTestTarget, ClientPrefixes, OwnerSuites, and constructive InventoryCompleteness) across src/coverage.rs, src/selection.rs, src/workspace/graph.rs, src/mutation.rs, and src/driver.rs. Eliminate ClientKey (7-tuple), OwnerResolutionKey (6-tuple), OwnerKey (5-tuple), parallel prefix slices, "::" sentinel leakage, Target.module duplication, and the TargetExternalCollisions.incomplete contradiction where incomplete can disagree with incomplete_modules. Acceptance: zero #[non_exhaustive], external CLI/JSON wire compatibility preserved, atomic commits, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, cargo test --locked --workspace --all-targets, and diff-scoped rti) pass.'
