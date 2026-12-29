@@ -24,6 +24,7 @@
 extern crate alloc;
 
 mod external;
+mod identity;
 mod index;
 mod visibility;
 
@@ -42,6 +43,9 @@ use crate::foundation::FoundationError;
 pub use crate::workspace::{Target, source_targets, source_targets_at};
 use crate::workspace::{TargetKey, WorkspaceError, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
+pub use identity::{
+    BadFunctionIdentity, FunctionIdentity, FunctionIdentityError, ValidFunctionIdentity,
+};
 use index::{Definition, Index};
 
 /// Failure selecting changed production functions or attributing test modules.
