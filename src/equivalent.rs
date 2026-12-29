@@ -22,8 +22,9 @@
 
 extern crate alloc;
 
+use crate::SourceSubstitution;
 use crate::checkout::{CheckoutError, GitBlobId, GitBlobIdError};
-use crate::mutation::{CandidateError, Challenge, MutantId};
+use crate::mutation::{CandidateError, Challenge, MutantId, build_substitution};
 use crate::workspace::{SourcePath, TargetKind};
 use alloc::collections::BTreeMap;
 use alloc::string::FromUtf8Error;
@@ -179,6 +180,16 @@ pub enum EquivalentError {
         /// Mutant identifier whose substitution drifted.
         id: MutantId,
     },
+    /// Computing the end byte offset (`start + original.len()`) overflowed `usize`.
+    #[error("byte span overflow at {start} + {len} for {id}")]
+    SpanOverflow {
+        /// Mutant identifier whose byte span overflowed.
+        id: MutantId,
+        /// Byte length of the advertised original fragment.
+        len: usize,
+        /// Inclusive start byte offset advertised in policy.
+        start: usize,
+    },
     /// Policy entry's substitution fields or justification did not match the candidate.
     #[error("stale or unjustified equivalence claim for {id}")]
     StaleOrUnjustifiedClaim {
@@ -266,9 +277,9 @@ impl RawRule {
         self.id == rule.id
             && self.file == rule.file
             && self.source_blob == rule.source_blob
-            && self.start == rule.start
-            && self.original == rule.original
-            && self.replacement == rule.replacement
+            && self.start == *rule.substitution.span().start()
+            && self.original == *rule.substitution.original()
+            && self.replacement == *rule.substitution.replacement()
             && self.justification == rule.justification
             && self.lint == rule.lint.code()
             && self.dylint_library.as_deref() == rule.lint.dylint_library()
@@ -346,12 +357,8 @@ struct Rule {
     file: SourcePath,
     /// Unfiltered Git blob ID of the entire original file.
     source_blob: GitBlobId,
-    /// Byte offset of the original fragment.
-    start: usize,
-    /// Original fragment at the specified offset.
-    original: String,
-    /// Bytes substituted for the original fragment.
-    replacement: String,
+    /// Validated non-empty, non-trivial substitution at the policy's edit span.
+    substitution: SourceSubstitution,
     /// Reviewed argument that all valid inputs have equivalent behavior.
     justification: String,
     /// Validated Clippy or Dylint lint specification.
@@ -363,13 +370,20 @@ impl TryFrom<RawRule> for Rule {
 
     fn try_from(raw: RawRule) -> Result<Self, Self::Error> {
         let lint = PolicyLint::parse(raw.lint, raw.dylint_library)?;
+        let Some(end) = raw.start.checked_add(raw.original.len()) else {
+            return Err(EquivalentError::SpanOverflow {
+                id: raw.id,
+                len: raw.original.len(),
+                start: raw.start,
+            });
+        };
+        let substitution =
+            build_substitution(&raw.id, raw.start, end, raw.original, raw.replacement)?;
         Ok(Self {
             id: raw.id,
             file: raw.file,
             source_blob: raw.source_blob,
-            start: raw.start,
-            original: raw.original,
-            replacement: raw.replacement,
+            substitution,
             justification: raw.justification,
             lint,
         })
@@ -418,15 +432,15 @@ fn matches_applied(root: &Path, output: &Path, rule: &Rule) -> Result<bool, Equi
     use std::io::{Seek as _, Write as _};
 
     let bytes = fs::read(root.join(&rule.file))?;
-    let Some((prefix, edited)) = bytes.split_at_checked(rule.start) else {
+    let Some((prefix, edited)) = bytes.split_at_checked(*rule.substitution.span().start()) else {
         return Ok(false);
     };
-    let Some(suffix) = edited.strip_prefix(rule.replacement.as_bytes()) else {
+    let Some(suffix) = edited.strip_prefix(rule.substitution.replacement().as_bytes()) else {
         return Ok(false);
     };
     let mut original = tempfile::tempfile_in(output)?;
     original.write_all(prefix)?;
-    original.write_all(rule.original.as_bytes())?;
+    original.write_all(rule.substitution.original().as_bytes())?;
     original.write_all(suffix)?;
     original.rewind()?;
     let result = git_command(root)
@@ -458,11 +472,8 @@ fn policy(root: &Path, item: &Challenge) -> Result<Option<Rule>, EquivalentError
             id: candidate.id.clone(),
         });
     }
-    let substitution = &candidate.substitution;
     if !(rule.file == candidate.file
-        && rule.start == *substitution.span().start()
-        && rule.original == *substitution.original()
-        && rule.replacement == *substitution.replacement()
+        && rule.substitution == *candidate.substitution
         && !rule.justification.trim().is_empty())
     {
         return Err(EquivalentError::StaleOrUnjustifiedClaim {
@@ -958,12 +969,7 @@ fn bind_active_rule(
     matches_source: &impl Fn(&super::mutation::Candidate, &GitBlobId) -> Result<bool, EquivalentError>,
 ) -> Result<super::mutation::Candidate, EquivalentError> {
     let entry = find_reviewed_candidate(&rule.id, inventory)?;
-    let substitution = &entry.substitution;
-    if !(entry.file == rule.file
-        && *substitution.span().start() == rule.start
-        && *substitution.original() == rule.original
-        && *substitution.replacement() == rule.replacement)
-    {
+    if !(entry.file == rule.file && *entry.substitution == rule.substitution) {
         return Err(EquivalentError::ReviewedSubstitutionMismatch {
             id: rule.id.clone(),
         });

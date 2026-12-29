@@ -14,33 +14,49 @@ mod rule {
             )]
             use crate::checkout::GitBlobId;
             use crate::equivalent::{EquivalentError, RawRule, Rule};
-            use crate::mutation::MutantId;
+            use crate::mutation::{CandidateError, MutantId};
             use crate::workspace::SourcePath;
 
-            fn sample_raw(lint: &str, dylint_library: Option<&str>) -> RawRule {
+            fn sample_raw(
+                start: usize,
+                original: &str,
+                replacement: &str,
+                justification: &str,
+                lint: &str,
+                dylint_library: Option<&str>,
+            ) -> RawRule {
                 RawRule {
                     dylint_library: dylint_library.map(str::to_owned),
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
-                    id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
-                    justification: String::from("equivalent logic"),
+                    id: MutantId::try_new("M1".to_owned()).expect("valid id"),
+                    justification: justification.to_owned(),
                     lint: lint.to_owned(),
-                    original: String::from("a == true"),
-                    replacement: String::from("a"),
+                    original: original.to_owned(),
+                    replacement: replacement.to_owned(),
                     source_blob: GitBlobId::try_new("a".repeat(40)).expect("valid blob"),
-                    start: 10,
+                    start,
                 }
             }
 
             #[test]
             fn converts_valid_clippy_rule_preserving_every_field() {
-                let rule =
-                    Rule::try_from(sample_raw("clippy::bool_comparison", None)).expect("clippy ok");
-                assert_eq!(rule.id.as_inner(), "m-1");
+                let raw = sample_raw(
+                    10,
+                    "a == true",
+                    "a",
+                    "equivalent logic",
+                    "clippy::bool_comparison",
+                    None,
+                );
+
+                let rule = Rule::try_from(raw).expect("clippy ok");
+
+                assert_eq!(rule.id.as_inner(), "M1");
                 assert_eq!(rule.file.as_inner(), "src/lib.rs");
                 assert_eq!(rule.source_blob.as_inner(), &"a".repeat(40));
-                assert_eq!(rule.start, 10);
-                assert_eq!(rule.original, "a == true");
-                assert_eq!(rule.replacement, "a");
+                assert_eq!(rule.substitution.span().range(), 10..19);
+                assert_eq!(rule.substitution.original(), "a == true");
+                assert_eq!(rule.substitution.replacement(), "a");
                 assert_eq!(rule.justification, "equivalent logic");
                 assert_eq!(rule.lint.code(), "clippy::bool_comparison");
                 assert_eq!(rule.lint.dylint_library(), None);
@@ -48,46 +64,146 @@ mod rule {
 
             #[test]
             fn converts_valid_dylint_rule_preserving_every_field() {
-                let rule = Rule::try_from(sample_raw("custom_lint", Some("/opt/libcustom.so")))
-                    .expect("dylint ok");
-                assert_eq!(rule.id.as_inner(), "m-1");
+                let raw = sample_raw(
+                    10,
+                    "a == true",
+                    "a",
+                    "equivalent logic",
+                    "custom_lint",
+                    Some("/opt/libcustom.so"),
+                );
+
+                let rule = Rule::try_from(raw).expect("dylint ok");
+
+                assert_eq!(rule.id.as_inner(), "M1");
                 assert_eq!(rule.file.as_inner(), "src/lib.rs");
                 assert_eq!(rule.source_blob.as_inner(), &"a".repeat(40));
-                assert_eq!(rule.start, 10);
-                assert_eq!(rule.original, "a == true");
-                assert_eq!(rule.replacement, "a");
+                assert_eq!(rule.substitution.span().range(), 10..19);
+                assert_eq!(rule.substitution.original(), "a == true");
+                assert_eq!(rule.substitution.replacement(), "a");
                 assert_eq!(rule.justification, "equivalent logic");
                 assert_eq!(rule.lint.code(), "custom_lint");
                 assert_eq!(rule.lint.dylint_library(), Some("/opt/libcustom.so"));
             }
 
             #[test]
-            fn rejects_unprefixed_clippy_lint() {
+            fn decodes_valid_multibyte_substitution() {
+                let raw = sample_raw(
+                    7,
+                    "caf\u{e9}",
+                    "cafe",
+                    "reviewed",
+                    "clippy::bool_comparison",
+                    None,
+                );
+
+                let rule = Rule::try_from(raw).expect("multibyte substitution ok");
+
+                assert_eq!(rule.substitution.span().range(), 7..12);
+                assert_eq!(rule.substitution.original(), "caf\u{e9}");
+                assert_eq!(rule.substitution.replacement(), "cafe");
+            }
+
+            #[test]
+            fn rejects_empty_original_fragment() {
+                let raw = sample_raw(7, "", "x", "reviewed", "clippy::bool_comparison", None);
+
+                let result = Rule::try_from(raw);
+
                 assert!(matches!(
-                    Rule::try_from(sample_raw("bool_comparison", None)),
-                    Err(EquivalentError::ExpectedClippyLint)
+                    result,
+                    Err(EquivalentError::Candidate(
+                        CandidateError::InvalidByteSpan {
+                            start: 7,
+                            end: 7,
+                            id,
+                        }
+                    )) if id.as_inner() == "M1"
                 ));
             }
 
             #[test]
-            fn rejects_invalid_lint_segment() {
+            fn rejects_unchanged_substitution() {
+                let raw = sample_raw(7, "abc", "abc", "reviewed", "clippy::bool_comparison", None);
+
+                let result = Rule::try_from(raw);
+
                 assert!(matches!(
-                    Rule::try_from(sample_raw("clippy::BadLint", None)),
+                    result,
+                    Err(EquivalentError::Candidate(
+                        CandidateError::Unchanged { id }
+                    )) if id.as_inner() == "M1"
+                ));
+            }
+
+            #[test]
+            fn rejects_overflowed_byte_span() {
+                let raw = sample_raw(
+                    usize::MAX,
+                    "a",
+                    "b",
+                    "reviewed",
+                    "clippy::bool_comparison",
+                    None,
+                );
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(
+                    result,
+                    Err(EquivalentError::SpanOverflow {
+                        id,
+                        len: 1,
+                        start: usize::MAX,
+                    }) if id.as_inner() == "M1"
+                ));
+            }
+
+            #[test]
+            fn rejects_unprefixed_clippy_lint() {
+                let raw = sample_raw(10, "a == true", "a", "reviewed", "bool_comparison", None);
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(result, Err(EquivalentError::ExpectedClippyLint)));
+            }
+
+            #[test]
+            fn rejects_invalid_lint_segment() {
+                let raw = sample_raw(10, "a == true", "a", "reviewed", "clippy::BadLint", None);
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(
+                    result,
                     Err(EquivalentError::InvalidPolicyLintName { source })
                         if !source.to_string().is_empty()
                 ));
             }
 
             #[test]
-            fn rejects_blank_or_nul_dylint_library() {
-                assert!(matches!(
-                    Rule::try_from(sample_raw("custom_lint", Some("   "))),
-                    Err(EquivalentError::InvalidDylintLibrary)
-                ));
-                assert!(matches!(
-                    Rule::try_from(sample_raw("custom_lint", Some("/opt/a\0b.so"))),
-                    Err(EquivalentError::InvalidDylintLibrary)
-                ));
+            fn rejects_blank_dylint_library() {
+                let raw = sample_raw(10, "a == true", "a", "reviewed", "custom_lint", Some("   "));
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(result, Err(EquivalentError::InvalidDylintLibrary)));
+            }
+
+            #[test]
+            fn rejects_nul_dylint_library() {
+                let raw = sample_raw(
+                    10,
+                    "a == true",
+                    "a",
+                    "reviewed",
+                    "custom_lint",
+                    Some("/opt/a\0b.so"),
+                );
+
+                let result = Rule::try_from(raw);
+
+                assert!(matches!(result, Err(EquivalentError::InvalidDylintLibrary)));
             }
         }
     }
@@ -95,6 +211,7 @@ mod rule {
 
 mod baseline {
     use super::super::test_support::{TestResult, Trial, ensure};
+    use crate::mutation::CandidateError;
     use core::slice::from_ref;
     use serde_json::json;
     use std::fs;
@@ -159,12 +276,23 @@ mod baseline {
         ensure(trial.baseline().is_err(), "expected revised source failure")?;
         fs::write(source, original)?;
         trial.claim_original("def")?;
-        ensure(trial.baseline().is_err(), "expected mismatched original")?;
+        ensure(
+            matches!(
+                trial.baseline(),
+                Err(super::super::EquivalentError::ClaimSourceMismatch { id }) if id.as_inner() == "M1"
+            ),
+            "expected ClaimSourceMismatch for M1",
+        )?;
         trial.claim_original("abc")?;
         trial.substitute("abc")?;
         ensure(
-            trial.baseline().is_err(),
-            "expected noop substitution error",
+            matches!(
+                trial.baseline(),
+                Err(super::super::EquivalentError::Candidate(
+                    CandidateError::Unchanged { id }
+                )) if id.as_inner() == "M1"
+            ),
+            "expected CandidateError::Unchanged for M1",
         )?;
         Ok(())
     }

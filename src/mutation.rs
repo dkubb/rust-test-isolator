@@ -156,13 +156,6 @@ impl From<Candidate> for RawCandidate {
 }
 
 /// Validate a byte interval and UTF-8 substitution for one mutant identifier.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "shared helper for Candidate and equivalent::Rule boundary decoding"
-    )
-)]
 pub(crate) fn build_substitution(
     id: &MutantId,
     start: usize,
