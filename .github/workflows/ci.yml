@@ -183,3 +183,45 @@ jobs:
             printf '%s\n' "${changes}" >&2
             exit 1
           fi
+
+  test:
+    name: Workspace Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install nightly-2026-12-09 (llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2026-12-09
+          components: llvm-tools-preview
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build rti binary
+        run: cargo build --locked --bin rti
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --all-targets
+
+      - name: Run doc tests
+        run: cargo test --locked --workspace --doc
+
+      - name: Verify clean working tree
+        run: |
+          changes="$(git status --porcelain)"
+          if [[ -n ${changes} ]]; then
+            printf '%s\n' "${changes}" >&2
+            exit 1
+          fi
