@@ -6765,6 +6765,47 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
         }
     }
+
+    mod build_script_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed package ID satisfies PackageId invariant"
+        )]
+        use super::super::build_script_env;
+        use crate::execution::PackageId;
+        use serde_json::json;
+
+        #[test]
+        fn extracts_env_pairs_only_for_matching_package() {
+            let pkg = PackageId::try_new(String::from("demo-pkg")).expect("valid pkg id");
+            let records = vec![
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-pkg",
+                    "env": [["KEY_A", "val_a"], ["MALFORMED"], ["NUM_VAL", false], "not-array"],
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-pkg",
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "other-pkg",
+                    "env": [["KEY_B", "val_b"]],
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "env": [["WRONG_REASON", "ignored"]],
+                }),
+            ];
+            assert_eq!(build_script_env(&records, None), Vec::new());
+            assert_eq!(
+                build_script_env(&records, Some(&pkg)),
+                vec![(String::from("KEY_A"), String::from("val_a"))]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7385,6 +7426,53 @@ mod proptests {
                     bin_exe_env(&records, Some(&pkg)),
                     vec![(format!("CARGO_BIN_EXE_{bin_name}"), exe)]
                 );
+            }
+        }
+    }
+
+    mod build_script_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated non-empty package IDs are valid"
+        )]
+        use super::super::build_script_env;
+        use crate::execution::PackageId;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn preserves_emitted_key_value_pairs_for_matching_package_only(
+                pkg_raw in "[a-z]{2,8}",
+                key in "[A-Z]{2,8}",
+                val in "[a-z0-9_]{1,12}",
+            ) {
+                let pkg = PackageId::try_new(pkg_raw.clone()).expect("pkg id");
+                let records = vec![
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "env": [["WRONG_REASON", "ignored"]],
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg_raw,
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg_raw,
+                        "env": [[key, val], ["UNPAIRED"], ["NON_STR", false], "bad"],
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": format!("{pkg_raw}-other"),
+                        "env": [["OTHER_KEY", "wrong"]],
+                    }),
+                ];
+                prop_assert_eq!(build_script_env(&records, None), Vec::new());
+                prop_assert_eq!(build_script_env(&records, Some(&pkg)), vec![(key, val)]);
             }
         }
     }
