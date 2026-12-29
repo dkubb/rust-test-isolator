@@ -250,7 +250,7 @@ fn evaluate(
         evidence,
         detail: json!({"unit":"boundary","property":"generated"}),
     };
-    let journal = Journal::open(output, checkout.tree().as_inner())?;
+    let journal = Journal::open(output, checkout.tree())?;
     journal.record("restored", Some(result.id.as_inner()), &Value::Null)?;
     journal.record(
         "mutant_verdict",
@@ -644,7 +644,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             Ok(items)
         },
         evaluate: |checkout, _, output, _, _, observations| {
-            let log = Journal::open(output, checkout.tree().as_inner())?;
+            let log = Journal::open(output, checkout.tree())?;
             let flipped = fs::read_to_string(checkout.root().join("expected"))?.ends_with("passed");
             let (prior, later) = if flipped {
                 (CheckEvidence::Open, CheckEvidence::Structure)
@@ -695,7 +695,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
     );
     assert_replayed_events(contradictory)?;
     verifier.evaluate = |checkout, _, output, _, _, observations| {
-        let log = Journal::open(output, checkout.tree().as_inner())?;
+        let log = Journal::open(output, checkout.tree())?;
         let event = Observation {
             id: MutantId::try_new("first".to_owned()).map_err(io::Error::other)?,
             evidence: CheckEvidence::Proof,
@@ -3016,7 +3016,7 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
                 "unexpected multi-package mutant set: {ids:?}"
             ))));
         }
-        let journal = Journal::open(output, checkout.tree().as_inner())?;
+        let journal = Journal::open(output, checkout.tree())?;
         for challenge in selected {
             let obs = Observation {
                 id: challenge.candidate.id.clone(),
@@ -3133,7 +3133,7 @@ pub(super) fn batched_named_functions() -> TestResult {
                 selected.len()
             ))));
         }
-        let journal = Journal::open(output, checkout.tree().as_inner())?;
+        let journal = Journal::open(output, checkout.tree())?;
         for (challenge, &(id, kind, unit, prop)) in selected.iter().zip(&expected_specs) {
             let units: Vec<&str> = challenge
                 .unit_prefixes

@@ -861,7 +861,7 @@ fn run_inner(
         .find(|(name, _)| *name == "RTI_RUN_DIR")
         .and_then(|(_, value)| value)
         .map(PathBuf::from)
-        .map(|dir| crate::Journal::open(&dir, checkout.tree().as_inner()))
+        .map(|dir| crate::Journal::open(&dir, checkout.tree()))
         .transpose()?;
     let mut pending = BTreeMap::new();
     for edit in edits {
@@ -1791,7 +1791,7 @@ pub(super) mod test_support {
             let journal_dir = fixture.paths.root.join("target/campaign-journal");
             if scenario == "valid" {
                 fs::create_dir_all(&journal_dir).expect("create run directory");
-                crate::Journal::create(&journal_dir, snapshot.tree().as_inner()).expect("journal");
+                crate::Journal::create(&journal_dir, snapshot.tree()).expect("journal");
             }
             let run_one = |edits: &[Edit]| {
                 let mut command = invoke(scenario);

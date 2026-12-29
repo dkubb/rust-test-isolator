@@ -54,7 +54,11 @@ pub(super) fn results(name: &str) {
     ] {
         let folder = dir.path().join(mode);
         fs::create_dir_all(&folder).expect("evidence directory");
-        Journal::create(&folder, &"0".repeat(40)).expect("journal");
+        Journal::create(
+            &folder,
+            &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+        )
+        .expect("journal");
         let physical = dir.path().canonicalize().expect("physical checkout");
         let configured = if mode == "proof" {
             outside.path().to_owned()
@@ -251,7 +255,11 @@ fn early_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
 
     let stale_dir = root.join("stale");
     fs::create_dir_all(&stale_dir).expect("stale dir");
-    Journal::create(&stale_dir, &"0".repeat(40)).expect("stale journal");
+    Journal::create(
+        &stale_dir,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("stale journal");
     let stale_receipt = stale_dir.join(format!("{}.json", item.candidate.id));
     fs::write(&stale_receipt, "preserved-receipt").expect("seed stale receipt");
     let stale_err = run(
@@ -289,7 +297,11 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
     });
     let bad_json = root.join("bad-json");
     fs::create_dir_all(&bad_json).expect("bad-json dir");
-    Journal::create(&bad_json, &"0".repeat(40)).expect("bad-json journal");
+    Journal::create(
+        &bad_json,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("bad-json journal");
     let parse_err = run(
         &parse_stub,
         configured,
@@ -314,7 +326,11 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
     });
     let bad_schema = root.join("bad-schema");
     fs::create_dir_all(&bad_schema).expect("bad-schema dir");
-    Journal::create(&bad_schema, &"0".repeat(40)).expect("bad-schema journal");
+    Journal::create(
+        &bad_schema,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("bad-schema journal");
     let schema_err = run(
         &schema_stub,
         configured,
@@ -338,7 +354,11 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
     });
     let dup_dir = root.join("dup-challenge");
     fs::create_dir_all(&dup_dir).expect("dup-challenge dir");
-    Journal::create(&dup_dir, &"0".repeat(40)).expect("dup-challenge journal");
+    Journal::create(
+        &dup_dir,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("dup-challenge journal");
     let dup_err = run(
         &dup_stub,
         configured,
@@ -363,7 +383,11 @@ fn corroboration_rejection_cases(root: &Path, configured: &Path, item: &Challeng
     });
     let missing_dir = root.join("missing-outcome");
     fs::create_dir_all(&missing_dir).expect("missing-outcome dir");
-    Journal::create(&missing_dir, &"0".repeat(40)).expect("missing-outcome journal");
+    Journal::create(
+        &missing_dir,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("missing-outcome journal");
     let missing_outcome_err = run(
         &missing_outcome_stub,
         configured,
@@ -386,7 +410,11 @@ fn corroboration_rejection_cases(root: &Path, configured: &Path, item: &Challeng
 
     let misattr_dir = root.join("misattributed");
     fs::create_dir_all(&misattr_dir).expect("misattributed dir");
-    Journal::create(&misattr_dir, &"0".repeat(40)).expect("misattributed journal");
+    Journal::create(
+        &misattr_dir,
+        &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+    )
+    .expect("misattributed journal");
     let other_id = MutantId::try_new(String::from("other-id")).expect("valid other ID");
     let misattr_stub = Stub(root, |_: &mut Command, _: &[Edit]| {
         let fake_obs = super::Observation {
@@ -446,7 +474,11 @@ fn mixed_results(root: &Path, name: &str) {
     for duplicate in [false, true] {
         let folder = root.join(if duplicate { "tampered" } else { "partial" });
         fs::create_dir_all(&folder).expect("campaign directory");
-        Journal::create(&folder, &"0".repeat(40)).expect("original");
+        Journal::create(
+            &folder,
+            &GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID"),
+        )
+        .expect("original");
         let stub = Stub(root, |_: &mut Command, _: &[Edit]| {
             let ctx: Campaign = serde_json::from_slice(
                 &fs::read(folder.join("campaign.json")).expect("read context"),
@@ -551,7 +583,7 @@ pub(super) fn callback(name: &str) {
     let folder = root.join("target/evidence");
     fs::create_dir_all(&folder).expect("evidence");
     let tree = GitTreeId::try_new("0".repeat(40)).expect("canonical fixture tree ID");
-    Journal::create(&folder, tree.as_inner()).expect("journal");
+    Journal::create(&folder, &tree).expect("journal");
     fs::create_dir_all(root.join("src")).expect("source directory");
     fs::create_dir_all(root.join("target/verus-mutants")).expect("recovery directory");
     let item = challenge(name);

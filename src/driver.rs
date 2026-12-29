@@ -823,7 +823,7 @@ fn foreground(
         .prefix("run-")
         .tempdir_in(&runs)?
         .keep();
-    let journal = Journal::create(&dir, checkout.tree().as_inner())?;
+    let journal = Journal::create(&dir, checkout.tree())?;
     report["events"] = json!(dir.join("events.jsonl"));
     // A final source check is required even on tool failure. A superseding edit
     // invalidates observations collected earlier in the same invocation.
@@ -3384,7 +3384,7 @@ mod tests {
             let comparison = checkout.comparison(None)?;
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
-            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let journal = Journal::create(&journal_dir, checkout.tree())?;
             let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -3412,7 +3412,7 @@ mod tests {
             let comparison = checkout.comparison(None)?;
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
-            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let journal = Journal::create(&journal_dir, checkout.tree())?;
             let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -3440,7 +3440,7 @@ mod tests {
             let comparison = checkout.comparison(None)?;
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
-            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let journal = Journal::create(&journal_dir, checkout.tree())?;
             let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -3471,7 +3471,7 @@ mod tests {
             let comparison = checkout.comparison(None)?;
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
-            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let journal = Journal::create(&journal_dir, checkout.tree())?;
             let events_path = journal_dir.join("events.jsonl");
             fs::remove_file(&events_path)?;
             fs::create_dir_all(&events_path)?;
@@ -3713,7 +3713,7 @@ mod tests {
             let comparison = checkout.comparison(None)?;
             let journal_dir = root.join("target/journal");
             fs::create_dir_all(&journal_dir)?;
-            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let journal = Journal::create(&journal_dir, checkout.tree())?;
             let declarations = [QualifiedDeclaration {
                 external_test: true,
                 path: PathBuf::from("src/tests.rs"),
@@ -5717,7 +5717,7 @@ mod proptests {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
                 let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -5761,7 +5761,7 @@ mod proptests {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
                 let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -5806,7 +5806,7 @@ mod proptests {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
                 let declarations = [QualifiedDeclaration {
                 external_test: false,
                 path: PathBuf::from("src/lib.rs"),
@@ -5846,7 +5846,7 @@ mod proptests {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
                 let events_path = journal_dir.join("events.jsonl");
                 fs::remove_file(&events_path)?;
                 fs::create_dir_all(&events_path)?;
@@ -6159,7 +6159,7 @@ mod proptests {
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
                 let declarations = [QualifiedDeclaration {
                     external_test: true,
                     path: PathBuf::from("src/tests.rs"),
@@ -6485,7 +6485,7 @@ mod proptests {
                 let project = default_project(&root);
                 let journal_dir = root.join("target/journal");
                 fs::create_dir_all(&journal_dir)?;
-                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let journal = Journal::create(&journal_dir, checkout.tree())?;
 
                 let scoped = scope(&root, &comparison, &project)
                     .map_err(|err| TestCaseError::fail(err.to_string()))?;

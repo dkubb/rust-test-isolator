@@ -19,6 +19,7 @@
 extern crate alloc;
 
 use crate::Journal;
+use crate::checkout::GitTreeId;
 use alloc::string::String;
 use core::fmt::{self, Debug, Formatter};
 use serde::Serialize;
@@ -42,7 +43,7 @@ pub(super) struct Identity {
     /// Identity of the run directory.
     run: String,
     /// Content identity captured at the beginning of the run.
-    working_tree: String,
+    working_tree: GitTreeId,
 }
 
 impl Debug for Journal {
@@ -67,7 +68,7 @@ struct Entry {
     /// Identity of the run directory.
     run: String,
     /// Content identity captured at the beginning of the run.
-    working_tree: String,
+    working_tree: GitTreeId,
     /// Activity reported by the caller or a built-in lifecycle event.
     kind: String,
     /// Mutation ID for an activity scoped to a single mutation.
@@ -552,15 +553,12 @@ impl Journal {
     ///
     /// # Errors
     /// Returns an error for an existing journal, an invalid identity or an I/O failure.
-    pub fn create(run_dir: &Path, working_tree: &str) -> io::Result<Self> {
-        if working_tree.trim().is_empty() {
-            return Err(invalid("missing working tree"));
-        }
+    pub fn create(run_dir: &Path, working_tree: &GitTreeId) -> io::Result<Self> {
         let journal = Self {
             identity: Identity {
                 path: run_dir.join("events.jsonl"),
                 run: run_name(run_dir)?.to_owned(),
-                working_tree: working_tree.to_owned(),
+                working_tree: working_tree.clone(),
             },
         };
         if journal.identity.path.symlink_metadata().is_ok() {
@@ -578,9 +576,9 @@ impl Journal {
     ///
     /// # Errors
     /// Returns an error if the run header is missing, inconsistent, unreadable, or belongs to another tree.
-    pub fn open(run_dir: &Path, expected_tree: &str) -> io::Result<Self> {
+    pub fn open(run_dir: &Path, expected_tree: &GitTreeId) -> io::Result<Self> {
         let (journal, _file) = Self::open_locked(run_dir)?;
-        if journal.identity.working_tree != expected_tree {
+        if &journal.identity.working_tree != expected_tree {
             return Err(invalid("journal source differs from the expected tree"));
         }
         Ok(journal)
@@ -600,7 +598,6 @@ impl Journal {
         if entry.kind != START
             || entry.sequence != 0
             || entry.run != run
-            || entry.working_tree.trim().is_empty()
             || entry.mutant.is_some()
             || !entry.details.is_null()
         {
@@ -804,7 +801,9 @@ impl Journal {
         let fields = value
             .as_object()
             .ok_or_else(|| invalid("report must be an object"))?;
-        if fields.get("working_tree").and_then(Value::as_str) != Some(&self.identity.working_tree) {
+        if fields.get("working_tree").and_then(Value::as_str)
+            != Some(self.identity.working_tree.as_inner())
+        {
             return Err(invalid("report source differs from the journal"));
         }
         let selection = fields

@@ -24,6 +24,7 @@ mod journal {
 
     mod debug {
         mod fmt {
+            use super::super::super::super::test_support::tree_id;
             use crate::Journal;
             use std::fs;
             use std::io;
@@ -34,16 +35,18 @@ mod journal {
                 let directory = tempdir()?;
                 let run = directory.path().join("run");
                 fs::create_dir_all(&run)?;
-                let handle = Journal::create(&run, "tree")?;
+                let tree = tree_id("tree");
+                let handle = Journal::create(&run, &tree)?;
                 let path = run.join("events.jsonl");
                 assert_eq!(
                     format!("{handle:?}"),
-                    format!("Journal {{ path: {path:?}, run: \"run\", working_tree: \"tree\" }}")
+                    format!("Journal {{ path: {path:?}, run: \"run\", working_tree: {tree:?} }}")
                 );
                 assert_eq!(
                     format!("{handle:#?}"),
                     format!(
-                        "Journal {{\n    path: {path:?},\n    run: \"run\",\n    working_tree: \"tree\",\n}}"
+                        "Journal {{\n    path: {path:?},\n    run: \"run\",\n    working_tree: GitTreeId(\n        {:?},\n    ),\n}}",
+                        tree.as_inner()
                     )
                 );
                 Ok(())
@@ -51,7 +54,7 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant, report};
+    use super::super::test_support::{Run, mutant, report, tree_id};
     use crate::Journal;
     use serde_json::{Value, json};
     use std::io;
@@ -68,7 +71,7 @@ mod journal {
             let original = fs::read(&path)?;
             let permissions = fs::metadata(run.dir.path())?.permissions();
             fs::set_permissions(run.dir.path(), fs::Permissions::from_mode(0o555))?;
-            let result = Journal::create(run.dir.path(), "other");
+            let result = Journal::create(run.dir.path(), &tree_id("other"));
             fs::set_permissions(run.dir.path(), permissions)?;
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read(&path)?, original);
@@ -83,7 +86,7 @@ mod journal {
 
             const CHILD_RUN: &str = "RTI_HEADER_LIMIT_TEST_DIR";
             if let Some(directory) = env::var_os(CHILD_RUN) {
-                let result = Journal::create(Path::new(&directory), "tree");
+                let result = Journal::create(Path::new(&directory), &tree_id("tree"));
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
                 return Ok(());
             }
@@ -109,19 +112,13 @@ mod journal {
             let dir = tempfile::tempdir()?;
             let blank_dir = dir.path().join("   ");
             fs::create_dir_all(&blank_dir)?;
+            let tree = tree_id("tree");
             assert_eq!(
-                Journal::create(&blank_dir, "tree").unwrap_err().kind(),
+                Journal::create(&blank_dir, &tree).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert_eq!(fs::read_dir(&blank_dir)?.count(), 0);
             fs::remove_dir(&blank_dir)?;
-            for blank in ["", "  ", "\t"] {
-                assert_eq!(
-                    Journal::create(dir.path(), blank).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
-                assert_eq!(fs::read_dir(dir.path())?.count(), 0);
-            }
             let run = Run::new("tree")?;
             let rows = run.rows()?;
             let [header] = rows.as_slice() else {
@@ -135,14 +132,16 @@ mod journal {
                     .and_then(|name| name.to_str())
                     .unwrap()
             );
-            assert_eq!(header["working_tree"], "tree");
+            assert_eq!(header["working_tree"], tree.as_inner().as_str());
             assert_eq!(header["kind"], "run_started");
             assert_eq!(header["sequence"], 0);
             assert_eq!(header.get("mutant"), Some(&serde_json::Value::Null));
             assert_eq!(header.get("details"), Some(&serde_json::Value::Null));
             assert!(header["unix_millis"].is_u64());
             assert_eq!(
-                Journal::create(run.dir.path(), "other").unwrap_err().kind(),
+                Journal::create(run.dir.path(), &tree_id("other"))
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::AlreadyExists
             );
             assert_eq!(run.rows()?, rows);
@@ -158,22 +157,25 @@ mod journal {
             use std::{fs, path::Path};
             let dir = tempfile::tempdir()?;
             let journal = dir.path().join("events.jsonl");
+            let tree = tree_id("tree");
             for bytes in ["", "\n", "{", "{\n", "{}{}\n"] {
                 fs::write(&journal, bytes)?;
                 assert_eq!(
-                    Journal::open(dir.path(), "tree").unwrap_err().kind(),
+                    Journal::open(dir.path(), &tree).unwrap_err().kind(),
                     io::ErrorKind::InvalidData,
                     "accepted damaged header {bytes:?}",
                 );
             }
             assert_eq!(
-                Journal::open(Path::new("."), "tree").unwrap_err().kind(),
+                Journal::open(Path::new("."), &tree).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
             );
             Ok(())
         }
         #[test]
         fn rejects_every_invalid_header_field() -> io::Result<()> {
+            let tree = tree_id("tree");
+            let other = tree_id("other");
             let run = Run::new("tree")?;
             let rows = run.rows()?;
             for (field, bad) in [
@@ -183,7 +185,8 @@ mod journal {
                 ("run", json!("other")),
                 ("working_tree", json!("")),
                 ("working_tree", json!(" \t")),
-                ("working_tree", json!("other")),
+                ("working_tree", json!("not-a-git-tree")),
+                ("working_tree", json!(other)),
                 ("mutant", json!("stray")),
                 ("details", json!({})),
             ] {
@@ -191,17 +194,17 @@ mod journal {
                 broken[0][field] = bad;
                 run.overwrite(&broken, "\n")?;
                 assert_eq!(
-                    Journal::open(run.dir.path(), "tree").unwrap_err().kind(),
+                    Journal::open(run.dir.path(), &tree).unwrap_err().kind(),
                     io::ErrorKind::InvalidData
                 );
             }
             run.overwrite(&rows, "")?;
             assert_eq!(
-                Journal::open(run.dir.path(), "tree").unwrap_err().kind(),
+                Journal::open(run.dir.path(), &tree).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             run.overwrite(&rows, "\n")?;
-            Journal::open(run.dir.path(), "tree")?.record("run_joined", None, &Value::Null)?;
+            Journal::open(run.dir.path(), &tree)?.record("run_joined", None, &Value::Null)?;
             let appended = run.rows()?;
             assert_eq!(appended.len(), 2);
             assert_eq!(appended[1]["sequence"], 1);
@@ -576,6 +579,7 @@ mod journal {
             for (key, value) in [
                 ("run", json!("other")),
                 ("working_tree", json!("other")),
+                ("working_tree", json!(tree_id("other"))),
                 ("kind", json!("mutant_result")),
                 ("kind", json!("run_finished")),
             ] {
@@ -971,9 +975,11 @@ mod journal {
             foreign.log.record("activity", None, &Value::Null)?;
             foreign.attest(&proof)?;
             let mut mixed = foreign.rows()?;
-            mixed[1]["working_tree"] = json!("wrong tree");
-            foreign.overwrite(&mixed, "\n")?;
-            assert!(foreign.log.finish(&valid).is_err());
+            for bad_tree in [json!("wrong tree"), json!(tree_id("other"))] {
+                mixed[1]["working_tree"] = bad_tree;
+                foreign.overwrite(&mixed, "\n")?;
+                assert!(foreign.log.finish(&valid).is_err());
+            }
 
             let sealed = Run::new("tree")?;
             sealed
@@ -1324,6 +1330,7 @@ mod journal {
                 (1, "sequence", json!(0)),
                 (1, "run", json!("other")),
                 (1, "working_tree", json!("other")),
+                (1, "working_tree", json!(tree_id("other"))),
                 (1, "kind", json!("run_started")),
                 (4, "mutant", json!("other")),
                 (5, "mutant", json!("other")),
