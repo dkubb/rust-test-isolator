@@ -1,6 +1,6 @@
 //! Mutation identities and their source locations.
 
-use crate::workspace::{SourcePath, TargetKind};
+use crate::workspace::{ExternalTestTarget, SourcePath, TargetKind};
 
 /// Mutation generator campaign supported by RTI.
 #[verin::closed_set]
@@ -77,13 +77,13 @@ pub struct Challenge {
     pub external_property_prefixes: Vec<String>,
     /// Optional external `[[test]]` target supplying black-box property tests.
     #[serde(default)]
-    pub external_property_target: Option<String>,
+    pub external_property_target: Option<ExternalTestTarget>,
     /// Resolved allowed prefixes for external unit `[[test]]` matching.
     #[serde(default)]
     pub external_unit_prefixes: Vec<String>,
     /// Optional external `[[test]]` target supplying black-box unit tests.
     #[serde(default)]
-    pub external_unit_target: Option<String>,
+    pub external_unit_target: Option<ExternalTestTarget>,
     /// Fully qualified property test module prefixes.
     pub property_prefixes: Vec<String>,
     /// Cargo target kind supplied by selection.

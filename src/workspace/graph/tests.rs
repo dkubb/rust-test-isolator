@@ -392,6 +392,41 @@ mod testable_target_sources {
     }
 }
 
+mod external_test_targets {
+    #![expect(
+        clippy::expect_used,
+        reason = "fixture Cargo metadata must parse cleanly"
+    )]
+    use super::super::external_test_targets;
+    use crate::workspace::ExternalTestTarget;
+    use serde_json::json;
+
+    #[test]
+    fn discovers_only_eligible_unit_and_property_test_targets() {
+        let metadata = json!({
+            "workspace_members": ["pkg"],
+            "packages": [{
+                "id": "pkg",
+                "name": "pkg",
+                "features": {"default": ["active"], "active": [], "off": []},
+                "targets": [
+                    {"name": "pkg", "kind": ["lib"], "src_path": "/r/src/lib.rs"},
+                    {"name": "unit", "kind": ["test"], "required-features": ["active"], "src_path": "/r/tests/unit.rs"},
+                    {"name": "property", "kind": ["test"], "test": false, "src_path": "/r/tests/property.rs"},
+                    {"name": "integration", "kind": ["test"], "src_path": "/r/tests/integration.rs"}
+                ]
+            }]
+        });
+        let found = external_test_targets(&metadata, "pkg").expect("external targets");
+        assert_eq!(found.unit(), Some(ExternalTestTarget::Unit));
+        assert_eq!(found.property(), None);
+        assert!(found.has_any());
+
+        let missing = external_test_targets(&metadata, "unknown").expect("missing pkg");
+        assert!(!missing.has_any());
+    }
+}
+
 mod workspace_member_packages {
     #[test]
     fn returns_only_validated_workspace_member_packages() {

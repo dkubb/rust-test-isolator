@@ -5,7 +5,7 @@ use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
-use crate::workspace::TargetKind;
+use crate::workspace::{ExternalTestTarget, TargetKind};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use core::num::NonZeroU64;
@@ -43,17 +43,17 @@ struct Names {
     property: BTreeSet<String>,
     /// Optional external `[[test]]` target owning `unit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unit_target: Option<String>,
+    unit_target: Option<ExternalTestTarget>,
     /// Optional external `[[test]]` target owning `property`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    property_target: Option<String>,
+    property_target: Option<ExternalTestTarget>,
 }
 
 /// Which Cargo test target is compiled for a baseline or mutant check.
 #[derive(Clone, Copy)]
 enum BuildTarget<'target> {
-    /// Standalone external `[[test]]` binary (for example `tests/unit.rs` or `tests/property.rs`).
-    ExternalTest(&'target str),
+    /// Standalone external `[[test]]` binary (`unit` or `property`).
+    ExternalTest(ExternalTestTarget),
     /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
     Production(TargetKind, &'target str),
 }
@@ -336,7 +336,8 @@ fn prepare_build_command<'target>(
         "--message-format=json",
     ]);
     let (target_name, expected_kind) = match target {
-        BuildTarget::ExternalTest(test_name) => {
+        BuildTarget::ExternalTest(ext_target) => {
+            let test_name = ext_target.cargo_test_name();
             command.args(["--test", test_name]);
             (test_name, "test")
         }
@@ -847,7 +848,7 @@ fn resolve_mutant_suite(
     item: &Challenge,
     prod_list: &BTreeSet<String>,
     suite_class: SuiteClass,
-    external_target: Option<&str>,
+    external_target: Option<ExternalTestTarget>,
     journal: &Journal,
 ) -> Result<SuiteBuild, ExecutionError> {
     let (prefixes, ext_prefixes) = match suite_class {
@@ -868,14 +869,14 @@ fn resolve_mutant_suite(
             },
         ),
     };
-    let Some(ext_name) = external_target else {
+    let Some(ext_target) = external_target else {
         return Ok(SuiteBuild::Ready(None, matching_names(prod_list, prefixes)));
     };
     let built = build_mutant(
         &campaign.root,
         cargo,
         item,
-        BuildTarget::ExternalTest(ext_name),
+        BuildTarget::ExternalTest(ext_target),
         journal,
     )?;
     let ext_binary = match built {
@@ -954,7 +955,7 @@ fn check_mutant(
         item,
         &prod_list,
         SuiteClass::Unit,
-        baseline.unit_target.as_deref(),
+        baseline.unit_target,
         journal,
     )? {
         SuiteBuild::Ready(bin, found) => (bin, found),
@@ -968,7 +969,7 @@ fn check_mutant(
         item,
         &prod_list,
         SuiteClass::Property,
-        baseline.property_target.as_deref(),
+        baseline.property_target,
         journal,
     )? {
         SuiteBuild::Ready(bin, found) => (bin, found),
@@ -979,8 +980,8 @@ fn check_mutant(
     let scope = Names {
         unit: unit_names,
         property: prop_names,
-        unit_target: baseline.unit_target.clone(),
-        property_target: baseline.property_target.clone(),
+        unit_target: baseline.unit_target,
+        property_target: baseline.property_target,
     };
     if scope != baseline {
         return Err(ExecutionError::MutantChangedTestInventory {
@@ -1058,21 +1059,21 @@ struct ExternalBaseline {
 
 /// Lazily build and validate one external `[[test]]` binary for the original checkout.
 fn ensure_external_baseline<'cache>(
-    cache: &'cache mut BTreeMap<String, ExternalBaseline>,
+    cache: &'cache mut BTreeMap<ExternalTestTarget, ExternalBaseline>,
     cargo: &Path,
     campaign: &Campaign,
     item: &Challenge,
-    ext_name: &str,
+    ext_target: ExternalTestTarget,
     journal: &Journal,
 ) -> Result<&'cache mut ExternalBaseline, ExecutionError> {
     use std::collections::btree_map::Entry;
-    match cache.entry(ext_name.to_owned()) {
+    match cache.entry(ext_target) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
-            let ext_target = BuildTarget::ExternalTest(ext_name);
+            let build_target = BuildTarget::ExternalTest(ext_target);
             let strict_binary =
-                build_original(&campaign.root, cargo, item, ext_target, true, journal)?;
-            let binary = build_original(&campaign.root, cargo, item, ext_target, false, journal)?;
+                build_original(&campaign.root, cargo, item, build_target, true, journal)?;
+            let binary = build_original(&campaign.root, cargo, item, build_target, false, journal)?;
             for original in [&strict_binary, &binary] {
                 checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
             }
@@ -1101,11 +1102,11 @@ fn resolve_baseline_suite(
     prod_capped: &BTreeSet<String>,
     prefixes: &[String],
     external_prefixes: &[String],
-    external_target: Option<&str>,
-    externals: &mut BTreeMap<String, ExternalBaseline>,
+    external_target: Option<ExternalTestTarget>,
+    externals: &mut BTreeMap<ExternalTestTarget, ExternalBaseline>,
     prod_all: &mut BTreeSet<String>,
     journal: &Journal,
-) -> Result<(BTreeSet<String>, Option<String>), ExecutionError> {
+) -> Result<(BTreeSet<String>, Option<ExternalTestTarget>), ExecutionError> {
     let capped = matching_names(prod_capped, prefixes);
     let strict = matching_names(prod_strict, prefixes);
     if capped != strict {
@@ -1115,8 +1116,9 @@ fn resolve_baseline_suite(
         prod_all.extend(capped.iter().cloned());
         return Ok((capped, None));
     }
-    if let Some(ext_name) = external_target {
-        let entry = ensure_external_baseline(externals, cargo, campaign, item, ext_name, journal)?;
+    if let Some(ext_target) = external_target {
+        let entry =
+            ensure_external_baseline(externals, cargo, campaign, item, ext_target, journal)?;
         let ext_slice = if external_prefixes.is_empty() {
             prefixes
         } else {
@@ -1129,7 +1131,7 @@ fn resolve_baseline_suite(
         }
         if !ext_capped.is_empty() {
             entry.tests.extend(ext_capped.iter().cloned());
-            return Ok((ext_capped, Some(ext_name.to_owned())));
+            return Ok((ext_capped, Some(ext_target)));
         }
     }
     Ok((capped, None))
@@ -1156,7 +1158,7 @@ fn baseline_target_group(
     let strict_names = listing(&strict_binary)?;
     let capped_names = listing(&binary)?;
     let mut all = BTreeSet::new();
-    let mut externals: BTreeMap<String, ExternalBaseline> = BTreeMap::new();
+    let mut externals: BTreeMap<ExternalTestTarget, ExternalBaseline> = BTreeMap::new();
     let mut scopes = Vec::new();
     for item in items {
         equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
@@ -1168,7 +1170,7 @@ fn baseline_target_group(
             &capped_names,
             &item.unit_prefixes,
             &item.external_unit_prefixes,
-            item.external_unit_target.as_deref(),
+            item.external_unit_target,
             &mut externals,
             &mut all,
             journal,
@@ -1181,7 +1183,7 @@ fn baseline_target_group(
             &capped_names,
             &item.property_prefixes,
             &item.external_property_prefixes,
-            item.external_property_target.as_deref(),
+            item.external_property_target,
             &mut externals,
             &mut all,
             journal,
@@ -1862,9 +1864,9 @@ cat artifacts
                 "ops::proptests::is_pos::".into(),
                 "ops::is_pos::".into(),
             ],
-            external_property_target: Some("property".into()),
+            external_property_target: Some(super::ExternalTestTarget::Property),
             external_unit_prefixes: vec!["ops::tests::is_pos::".into(), "ops::is_pos::".into()],
-            external_unit_target: Some("unit".into()),
+            external_unit_target: Some(super::ExternalTestTarget::Unit),
             target_kind: super::TargetKind::Lib,
             target_name: "ext_mut".into(),
             unit_prefixes: vec!["ops::tests::is_pos::".into()],

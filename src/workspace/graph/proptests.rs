@@ -430,6 +430,46 @@ mod testable_target_sources {
     }
 }
 
+mod external_test_targets {
+    #![expect(
+        clippy::expect_used,
+        reason = "generated Cargo metadata must resolve cleanly"
+    )]
+    use super::super::external_test_targets;
+    use super::super::test_support::cases;
+    use crate::workspace::ExternalTestTarget;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn discovers_generated_unit_and_property_presence(
+            pkg in "pkg_[a-z]{1,6}",
+            has_unit in any::<bool>(),
+            has_property in any::<bool>(),
+        ) {
+            let targets: Vec<_> = [
+                Some(json!({"name": pkg, "kind": ["lib"], "src_path": "/r/src/lib.rs"})),
+                has_unit.then(|| json!({"name": "unit", "kind": ["test"], "src_path": "/r/tests/unit.rs"})),
+                has_property.then(|| json!({"name": "property", "kind": ["test"], "src_path": "/r/tests/property.rs"})),
+                Some(json!({"name": "other", "kind": ["test"], "src_path": "/r/tests/other.rs"})),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let metadata = json!({
+                "workspace_members": [pkg],
+                "packages": [{"id": pkg, "name": pkg, "targets": targets}]
+            });
+            let found = external_test_targets(&metadata, &pkg).expect("external targets");
+            prop_assert_eq!(found.unit(), has_unit.then_some(ExternalTestTarget::Unit));
+            prop_assert_eq!(found.property(), has_property.then_some(ExternalTestTarget::Property));
+            prop_assert_eq!(found.has_any(), has_unit || has_property);
+        }
+    }
+}
+
 mod workspace_member_packages {
     use super::super::test_support::cases;
     proptest::proptest! {

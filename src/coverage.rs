@@ -26,7 +26,7 @@ use crate::execution::{
     parse_optional_package_id, result_body,
 };
 use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
-use crate::workspace::TargetKind;
+use crate::workspace::{ExternalTestTarget, ExternalTestTargets, TargetKind};
 use crate::{FunctionSpan, Journal, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -449,10 +449,8 @@ const DYNAMIC_LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 pub(crate) struct TargetItem<'item> {
     /// Exact external `[[test]]` shorthand prefixes (`<module>::<owner>::`), parallel to `unit_prefixes`.
     pub external_prefixes: &'item [String],
-    /// Optional external `[[test]]` target supplying black-box property tests.
-    pub external_property_target: Option<&'item str>,
-    /// Optional external `[[test]]` target supplying black-box unit tests.
-    pub external_unit_target: Option<&'item str>,
+    /// Optional external `[[test]]` unit and property targets declared by the package.
+    pub external_targets: ExternalTestTargets,
     /// Workspace-relative source file.
     pub file: &'item Path,
     /// Full source-level identity.
@@ -2066,8 +2064,8 @@ fn list_instrumented_tests(
 /// Which Cargo test target produces an instrumented executable.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum BinarySpec<'spec> {
-    /// Standalone external `[[test]]` binary (for example `tests/unit.rs` or `tests/property.rs`).
-    ExternalTest(&'spec str),
+    /// Standalone external `[[test]]` binary (`unit` or `property`).
+    ExternalTest(ExternalTestTarget),
     /// Library or binary target's built-in unit test harness (`--lib` or `--bin`).
     Production(TargetKind, &'spec str),
 }
@@ -2106,7 +2104,8 @@ fn run_cargo_test_build(
             );
     }
     let (target_name, expected_kind) = match spec {
-        BinarySpec::ExternalTest(test_name) => {
+        BinarySpec::ExternalTest(ext_target) => {
+            let test_name = ext_target.cargo_test_name();
             command.args(["--test", test_name]);
             (test_name, "test")
         }
@@ -2291,13 +2290,16 @@ fn build_target_binaries<'item>(
             )?;
             entry.insert(built);
         }
-        for ext_name in [item.external_unit_target, item.external_property_target]
-            .into_iter()
-            .flatten()
+        for ext_target in [
+            item.external_targets.unit(),
+            item.external_targets.property(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let ext_key = BinaryKey {
                 package: item.package,
-                spec: BinarySpec::ExternalTest(ext_name),
+                spec: BinarySpec::ExternalTest(ext_target),
             };
             if let Entry::Vacant(entry) = binaries.entry(ext_key) {
                 let built = build_test_binary(
@@ -3371,10 +3373,8 @@ fn index_file_spans(root: &Path, items: &[TargetItem<'_>]) -> FileSpanIndex {
 
 /// Scheduled coverage work item for one unique public client.
 struct ClientJob {
-    /// Optional external `[[test]]` target name for property tests.
-    external_property: Option<String>,
-    /// Optional external `[[test]]` target name for unit tests.
-    external_unit: Option<String>,
+    /// Active external integration test targets for this client's package.
+    external_targets: ExternalTestTargets,
     /// Cache key identifying this client.
     key: ClientKey,
     /// Span slot for public fail-fast checking.
@@ -3403,8 +3403,7 @@ fn collect_client_jobs(
             };
             if seen.insert(key.clone()) {
                 jobs.push(ClientJob {
-                    external_property: item.external_property_target.map(str::to_owned),
-                    external_unit: item.external_unit_target.map(str::to_owned),
+                    external_targets: item.external_targets,
                     key,
                     public_slot: Some(slot),
                 });
@@ -3428,8 +3427,7 @@ fn collect_client_jobs(
                 };
                 if seen.insert(key.clone()) {
                     jobs.push(ClientJob {
-                        external_property: item.external_property_target.map(str::to_owned),
-                        external_unit: item.external_unit_target.map(str::to_owned),
+                        external_targets: item.external_targets,
                         key,
                         public_slot: None,
                     });
@@ -3492,19 +3490,15 @@ fn populate_client_cache(
                                     role: BinaryRole::CoverageClient,
                                 },
                             )?;
-                            let external_unit = job.external_unit.as_deref().and_then(|name| {
+                            let ext_bin = |opt: Option<ExternalTestTarget>| {
+                                let ext = opt?;
                                 binaries.get(&BinaryKey {
                                     package,
-                                    spec: BinarySpec::ExternalTest(name),
+                                    spec: BinarySpec::ExternalTest(ext),
                                 })
-                            });
-                            let external_property =
-                                job.external_property.as_deref().and_then(|name| {
-                                    binaries.get(&BinaryKey {
-                                        package,
-                                        spec: BinarySpec::ExternalTest(name),
-                                    })
-                                });
+                            };
+                            let external_unit = ext_bin(job.external_targets.unit());
+                            let external_property = ext_bin(job.external_targets.property());
                             let target_collisions = shorthand_table.get(&(
                                 key.package.clone(),
                                 key.target_kind,
@@ -4025,13 +4019,13 @@ fn plan_aggregate_tests<'item>(
             package: item.package,
             spec: BinarySpec::Production(item.target_kind, item.target_name),
         };
-        let ext_unit = item.external_unit_target.map(|name| BinaryKey {
+        let ext_unit = item.external_targets.unit().map(|target| BinaryKey {
             package: item.package,
-            spec: BinarySpec::ExternalTest(name),
+            spec: BinarySpec::ExternalTest(target),
         });
-        let ext_prop = item.external_property_target.map(|name| BinaryKey {
+        let ext_prop = item.external_targets.property().map(|target| BinaryKey {
             package: item.package,
-            spec: BinarySpec::ExternalTest(name),
+            spec: BinarySpec::ExternalTest(target),
         });
         let target_collisions = effective_table.get(&(
             item.package.to_owned(),
@@ -4285,7 +4279,8 @@ pub(crate) fn run_tests(
                     role: BinaryRole::CompiledTest,
                 })?;
             let target_name = match key.spec {
-                BinarySpec::ExternalTest(name) | BinarySpec::Production(_, name) => name,
+                BinarySpec::ExternalTest(target) => target.cargo_test_name(),
+                BinarySpec::Production(_, name) => name,
             };
             for batch in batch_test_names(tests)? {
                 let mut command = Command::new(&binary.path);
@@ -4409,7 +4404,7 @@ mod test_support {
 
     use super::{TargetItem, run};
     use crate::checkout::{Checkout, git_command};
-    use crate::workspace::TargetKind;
+    use crate::workspace::{ExternalTestTarget, ExternalTestTargets, TargetKind};
     use crate::{FunctionSpan, Journal};
     use serde_json::{Value, json};
     use std::fs;
@@ -4534,8 +4529,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let items = vec![
             TargetItem {
                 external_prefixes: &ext_covered,
-                external_property_target: None,
-                external_unit_target: None,
+                external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "covered",
                 package: "cov_fixture",
@@ -4549,8 +4543,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_prefixes: &ext_uncovered,
-                external_property_target: None,
-                external_unit_target: None,
+                external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "uncovered",
                 package: "cov_fixture",
@@ -4564,8 +4557,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             },
             TargetItem {
                 external_prefixes: &ext_covered,
-                external_property_target: None,
-                external_unit_target: None,
+                external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
                 identity: "helper",
                 package: "cov_fixture",
@@ -4655,10 +4647,12 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let unit_prefixes = vec!["ops::tests::clamp_pos::".to_owned()];
         let prop_prefixes = vec!["ops::proptests::clamp_pos::".to_owned()];
         let ext_prefixes = vec!["ops::clamp_pos::".to_owned()];
+        let mut external_targets = ExternalTestTargets::default();
+        external_targets.insert(ExternalTestTarget::Unit);
+        external_targets.insert(ExternalTestTarget::Property);
         let items = vec![TargetItem {
             external_prefixes: &ext_prefixes,
-            external_property_target: Some("property"),
-            external_unit_target: Some("unit"),
+            external_targets,
             file: Path::new("src/ops.rs"),
             identity: "ops::clamp_pos",
             package: "ext_cov",
@@ -4761,8 +4755,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let span = FunctionSpan::new(0, lib_source.len()).unwrap();
         let make = |identity, public, unit_prefixes, property_prefixes| TargetItem {
             external_prefixes: &no_ext,
-            external_property_target: None,
-            external_unit_target: None,
+            external_targets: ExternalTestTargets::default(),
             file: Path::new("src/lib.rs"),
             identity,
             package: "agg_cov",
@@ -5111,7 +5104,8 @@ mod tests {
             LineSpan, Metrics, TargetItem, check_proc_macro_span_collapse,
             collect_collapsed_macro_symbols, symbol_matches_identity,
         };
-        use crate::{FunctionSpan, workspace::TargetKind};
+        use crate::FunctionSpan;
+        use crate::workspace::{ExternalTestTargets, TargetKind};
         use serde_json::json;
         use std::path::Path;
 
@@ -5192,8 +5186,7 @@ mod tests {
             let empty_prefixes: Vec<String> = Vec::new();
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
-                external_property_target: None,
-                external_unit_target: None,
+                external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: "domain::GitOid::is_sha1",
                 package: "symbiote-babl",
@@ -5253,8 +5246,7 @@ mod tests {
             let empty_prefixes: Vec<String> = Vec::new();
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
-                external_property_target: None,
-                external_unit_target: None,
+                external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
                 identity: "domain::GitOid::is_sha1",
                 package: "symbiote-babl",

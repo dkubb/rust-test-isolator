@@ -1273,7 +1273,7 @@ impl Owner {
         &self,
         candidate: &Candidate,
         verus_verified: bool,
-        external: &ExternalTestTargets,
+        external: ExternalTestTargets,
         collisions: Option<&selection::TargetExternalCollisions>,
     ) -> Result<Challenge, DriverError> {
         let is_lib = self.target.kind != TargetKind::Bin;
@@ -1315,9 +1315,9 @@ impl Owner {
         Ok(Challenge {
             candidate: candidate.clone(),
             external_property_prefixes,
-            external_property_target: is_lib.then(|| external.property.clone()).flatten(),
+            external_property_target: is_lib.then(|| external.property()).flatten(),
             external_unit_prefixes,
-            external_unit_target: is_lib.then(|| external.unit.clone()).flatten(),
+            external_unit_target: is_lib.then(|| external.unit()).flatten(),
             target_name: self.target.name.clone(),
             target_kind: self.target.kind,
             unit_prefixes: self.function.unit_prefixes.clone(),
@@ -1421,7 +1421,7 @@ fn challenges(
                 && contains_edit(function.span, edit)
         }) {
             let item = Planned {
-                challenge: owner.challenge(candidate, verus_verified, &external, collisions)?,
+                challenge: owner.challenge(candidate, verus_verified, external, collisions)?,
                 function: function.identity.clone(),
                 requires_lint: false,
             };
@@ -1566,12 +1566,11 @@ fn include_policy(
                     incomplete: true,
                     ..selection::TargetExternalCollisions::default()
                 };
-                let collisions = shorthand_table.get(&target_key).or_else(|| {
-                    (external.unit.is_some() || external.property.is_some())
-                        .then_some(&fallback_incomplete)
-                });
+                let collisions = shorthand_table
+                    .get(&target_key)
+                    .or_else(|| external.has_any().then_some(&fallback_incomplete));
                 entry.insert(Planned {
-                    challenge: owner.challenge(candidate, verus_verified, &external, collisions)?,
+                    challenge: owner.challenge(candidate, verus_verified, external, collisions)?,
                     function: owner.function.identity,
                     requires_lint: claim.expects_lint,
                 });
@@ -1808,8 +1807,7 @@ fn build_target_items<'scope>(
                 .flatten();
             Ok(TargetItem {
                 external_prefixes: owner.function.external_prefixes.as_slice(),
-                external_property_target: external.and_then(|ext| ext.property.as_deref()),
-                external_unit_target: external.and_then(|ext| ext.unit.as_deref()),
+                external_targets: external.copied().unwrap_or_default(),
                 file: owner.function.file.as_path(),
                 identity: owner.function.identity.as_str(),
                 package: owner.target.package.as_str(),
