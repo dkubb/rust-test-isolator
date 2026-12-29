@@ -1305,6 +1305,109 @@ mod tests {
             );
         }
     }
+
+    mod validate_checkout_file {
+        #![expect(
+            clippy::expect_used,
+            reason = "captured checkout file validation fixture must succeed"
+        )]
+        use super::super::{CheckoutError, git, validate_checkout_file};
+        use crate::checkout::test_support::Fixture;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn returns_relative_path_and_exact_blob_oid_for_captured_file() {
+            let fixture = Fixture::create();
+            fixture.write("src/check.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let file = fixture.paths.root.join("src/check.rs");
+            let (rel, oid) =
+                validate_checkout_file(&fixture.paths.root, &tree, &file).expect("valid");
+            assert_eq!(rel, "src/check.rs");
+            assert_eq!(oid.as_inner(), "ce013625030ba8dba906f756967f9e9ca394464a");
+        }
+
+        #[test]
+        fn rejects_modified_bytes_with_absent_or_changed_error() {
+            let fixture = Fixture::create();
+            fixture.write("src/check.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let file = fixture.paths.root.join("src/check.rs");
+            fixture.write("src/check.rs", b"tampered\n");
+            let err = validate_checkout_file(&fixture.paths.root, &tree, &file)
+                .expect_err("tampered file must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputAbsentOrChanged { path, tree: seen }
+                    if path == file && seen == tree
+            ));
+        }
+
+        #[test]
+        fn accepts_captured_symlink_chain_to_captured_file() {
+            let fixture = Fixture::create();
+            fixture.write("src/real.rs", b"hello\n");
+            let hop_a = fixture.paths.root.join("src/hop_a.rs");
+            let hop_b = fixture.paths.root.join("src/hop_b.rs");
+            symlink("hop_b.rs", &hop_a).expect("hop a");
+            symlink("real.rs", &hop_b).expect("hop b");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let (rel, oid) =
+                validate_checkout_file(&fixture.paths.root, &tree, &hop_a).expect("valid chain");
+            assert_eq!(rel, "src/real.rs");
+            assert_eq!(oid.as_inner(), "ce013625030ba8dba906f756967f9e9ca394464a");
+        }
+
+        #[test]
+        fn rejects_uncaptured_second_hop_symlink() {
+            let fixture = Fixture::create();
+            fixture.write("src/real.rs", b"hello\n");
+            let hop_a = fixture.paths.root.join("src/hop_a.rs");
+            let hop_b = fixture.paths.root.join("src/hop_b.rs");
+            symlink("hop_b.rs", &hop_a).expect("hop a");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            symlink("real.rs", &hop_b).expect("uncaptured hop b");
+            let err = validate_checkout_file(&fixture.paths.root, &tree, &hop_a)
+                .expect_err("uncaptured second hop rejected");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputUncapturedSymlink { path } if path == hop_b
+            ));
+        }
+
+        #[test]
+        fn rejects_file_outside_checkout() {
+            use std::fs;
+
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"hello\n");
+            let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+            let external = tempfile::tempdir().expect("external dir");
+            let outside_file = external.path().join("outside.rs");
+            fs::write(&outside_file, b"outside").expect("write outside");
+            let err = validate_checkout_file(&fixture.paths.root, &tree, &outside_file)
+                .expect_err("outside file must fail");
+            assert!(matches!(
+                err,
+                CheckoutError::TestInputOutsideCheckout { path, source }
+                    if path == outside_file && !source.to_string().is_empty()
+            ));
+
+            let bad_tree =
+                super::super::GitTreeId::try_new("0".repeat(40)).expect("valid zero tree");
+            let tree_err = validate_checkout_file(
+                &fixture.paths.root,
+                &bad_tree,
+                &fixture.paths.root.join("src/lib.rs"),
+            )
+            .expect_err("unknown tree must fail");
+            assert!(matches!(
+                tree_err,
+                CheckoutError::GitCommandFailed { command, stderr }
+                    if !command.is_empty() && !stderr.is_empty()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1793,6 +1896,131 @@ mod proptests {
                 let actual: Vec<String> =
                     batch.into_iter().map(|oid| oid.as_inner().to_owned()).collect();
                 prop_assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    mod validate_checkout_file {
+        #![expect(
+            clippy::expect_used,
+            reason = "captured file validation fixture must succeed"
+        )]
+        use super::super::{CheckoutError, git, validate_checkout_file};
+        use crate::checkout::test_support::{Fixture, cases};
+        use crate::test_support::plain_git;
+        use proptest::prelude::*;
+        use std::os::unix::fs::symlink;
+
+        proptest! {
+            #![proptest_config(cases(2))]
+            #[test]
+            fn accepts_exact_captured_blob_and_rejects_tampered_bytes(
+                stem in "[a-z]{2,8}",
+                body in "[a-z0-9]{1,16}",
+            ) {
+                let fixture = Fixture::create();
+                let rel_str = format!("src/{stem}.txt");
+                fixture.write(&rel_str, body.as_bytes());
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let full = fixture.paths.root.join(&rel_str);
+                let out = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["hash-object", "--"])
+                    .arg(&full)
+                    .output()
+                    .expect("plain git hash-object");
+                prop_assert!(out.status.success());
+                let expected_oid = String::from_utf8(out.stdout).expect("utf8");
+                let (rel, oid) =
+                    validate_checkout_file(&fixture.paths.root, &tree, &full).expect("valid");
+                prop_assert_eq!(rel, rel_str.as_str());
+                prop_assert_eq!(oid.as_inner(), expected_oid.trim());
+
+                fixture.write(&rel_str, format!("{body}!").as_bytes());
+                let err = validate_checkout_file(&fixture.paths.root, &tree, &full)
+                    .expect_err("tampered bytes rejected");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputAbsentOrChanged { path, tree: seen }
+                        if path == full && seen == tree
+                );
+                prop_assert!(rejected);
+            }
+
+            #[test]
+            fn accepts_captured_symlink_chain_and_rejects_uncaptured_second_hop(
+                stem in "[a-z]{2,8}",
+                body in "[a-z0-9]{1,16}",
+            ) {
+                let fixture = Fixture::create();
+                let real_rel = format!("src/{stem}_real.txt");
+                fixture.write(&real_rel, body.as_bytes());
+                let real_full = fixture.paths.root.join(&real_rel);
+                let hop_a = fixture.paths.root.join(format!("src/{stem}_a.txt"));
+                let hop_b = fixture.paths.root.join(format!("src/{stem}_b.txt"));
+                symlink(format!("{stem}_b.txt"), &hop_a).expect("hop a");
+                symlink(format!("{stem}_real.txt"), &hop_b).expect("hop b");
+                let unc_a = fixture.paths.root.join(format!("src/{stem}_ua.txt"));
+                let unc_b = fixture.paths.root.join(format!("src/{stem}_ub.txt"));
+                symlink(format!("{stem}_ub.txt"), &unc_a).expect("uncaptured hop a");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+
+                let out = plain_git()
+                    .current_dir(&fixture.paths.root)
+                    .args(["hash-object", "--"])
+                    .arg(&real_full)
+                    .output()
+                    .expect("plain git hash-object");
+                prop_assert!(out.status.success());
+                let expected_oid = String::from_utf8(out.stdout).expect("utf8");
+                let (rel, oid) =
+                    validate_checkout_file(&fixture.paths.root, &tree, &hop_a).expect("chain");
+                prop_assert_eq!(rel, real_rel);
+                prop_assert_eq!(oid.as_inner(), expected_oid.trim());
+
+                symlink(format!("{stem}_real.txt"), &unc_b).expect("uncaptured hop b");
+                let err = validate_checkout_file(&fixture.paths.root, &tree, &unc_a)
+                    .expect_err("uncaptured second hop rejected");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputUncapturedSymlink { path } if path == unc_b
+                );
+                prop_assert!(rejected);
+            }
+
+            #[test]
+            fn rejects_file_outside_checkout(stem in "[a-z]{2,8}") {
+                use std::fs;
+
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"hello\n");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture");
+                let external = tempfile::tempdir().expect("external dir");
+                let outside_file = external.path().join(format!("{stem}.rs"));
+                fs::write(&outside_file, b"outside").expect("write outside");
+                let err = validate_checkout_file(&fixture.paths.root, &tree, &outside_file)
+                    .expect_err("outside file must fail");
+                let rejected = matches!(
+                    err,
+                    CheckoutError::TestInputOutsideCheckout { path, source }
+                        if path == outside_file && !source.to_string().is_empty()
+                );
+                prop_assert!(rejected);
+
+                let bad_tree =
+                    super::super::GitTreeId::try_new("0".repeat(40)).expect("valid zero tree");
+                let tree_err = validate_checkout_file(
+                    &fixture.paths.root,
+                    &bad_tree,
+                    &fixture.paths.root.join("src/lib.rs"),
+                )
+                .expect_err("unknown tree must fail");
+                let is_git_err = matches!(
+                    tree_err,
+                    CheckoutError::GitCommandFailed { command, stderr }
+                        if !command.is_empty() && !stderr.is_empty()
+                );
+                prop_assert!(is_git_err);
             }
         }
     }
