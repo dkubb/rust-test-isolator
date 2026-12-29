@@ -345,6 +345,14 @@ fn verus_command(spec: &CommandSpec<'_>) -> Result<Command, ExecutionError> {
         .args(["--", "--multiple-errors", "0", "--log-dir"])
         .arg(spec.marker);
     match spec.scope {
+        plan::VerifyScope::Function { function, module } => {
+            if let Some(joined) = module.joined() {
+                command.args(["--verify-only-module", &joined]);
+            } else {
+                command.arg("--verify-root");
+            }
+            command.args(["--verify-function", &function.to_selector_string()]);
+        }
         plan::VerifyScope::Module { module } => {
             if let Some(joined) = module.joined() {
                 command.args(["--verify-only-module", &joined]);
@@ -1458,15 +1466,15 @@ verification results:: 0 verified, 1 errors",
         let sub_call = lines.next().expect("sub mutant call");
         assert_eq!(lines.next(), None);
         assert!(!baseline.contains("--verify-"));
-        assert!(root_call.contains("--verify-root"));
-        assert!(sub_call.contains("--verify-only-module sub"));
+        assert!(root_call.contains("--verify-root --verify-function root_fn"));
+        assert!(sub_call.contains("--verify-only-module sub --verify-function sub_fn"));
         let events_log =
             fs::read_to_string(campaign.output.join("events.jsonl")).expect("journal events");
         assert!(events_log.contains("\"kind\":\"verification_attempt\""));
-        assert!(events_log.contains("\"module\":\"sub\""));
+        assert!(events_log.contains("\"function\":\"sub_fn\""));
     }
 
-    /// Exercise `const fn` mutant rechecking at full crate scope after a module-scoped pass.
+    /// Exercise `const fn` mutant rechecking at full crate scope after a function-scoped pass.
     pub(super) fn const_fn_crate_recheck() {
         let dir = tempfile::tempdir().expect("const recheck dir");
         let (campaign, _root_item, _sub_item, const_item) = module_scope_fixture(dir.path());
@@ -1476,7 +1484,7 @@ verification results:: 0 verified, 1 errors",
         executable(
             &program,
             &format!(
-                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *'--verify-only-module'*) printf 'verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)\\n' ;;\n  *) printf 'verification results:: 3 verified, 0 errors\\n' ;;\nesac\nexit 0",
+                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *'--verify-function'*) printf 'verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)\\n' ;;\n  *) printf 'verification results:: 3 verified, 0 errors\\n' ;;\nesac\nexit 0",
                 calls_file.display()
             ),
         );
@@ -1497,11 +1505,11 @@ verification results:: 0 verified, 1 errors",
         let const_sub = lines.next().expect("const sub call");
         let const_crate = lines.next().expect("const crate recheck");
         assert_eq!(lines.next(), None);
-        assert!(const_sub.contains("--verify-only-module sub"));
+        assert!(const_sub.contains("--verify-only-module sub --verify-function sub_const"));
         assert!(!const_crate.contains("--verify-"));
     }
 
-    /// Exercise widening on `0 verified, 0 errors` and verify the `verification_scope_fallback` event.
+    /// Exercise `Function -> Module -> Crate` widening on `0 verified, 0 errors` with fallback events.
     pub(super) fn zero_verified_widening() {
         let dir = tempfile::tempdir().expect("zero verified dir");
         let (campaign, _root_item, sub_item, _const_item) = module_scope_fixture(dir.path());
@@ -1511,7 +1519,7 @@ verification results:: 0 verified, 1 errors",
         executable(
             &program,
             &format!(
-                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *'--verify-only-module'*) printf 'verification results:: 0 verified, 0 errors (partial verification with `--verify-*`)\\n' ;;\n  *) printf 'verification results:: 2 verified, 0 errors\\n' ;;\nesac\nexit 0",
+                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *'--verify-function'*|*'--verify-only-module'*) printf 'verification results:: 0 verified, 0 errors (partial verification with `--verify-*`)\\n' ;;\n  *) printf 'verification results:: 2 verified, 0 errors\\n' ;;\nesac\nexit 0",
                 calls_file.display()
             ),
         );
@@ -1524,7 +1532,7 @@ verification results:: 0 verified, 1 errors",
                 &journal,
                 &mut Vec::new()
             )
-            .expect("zero verified widens to crate"),
+            .expect("zero verified widens through function -> module -> crate"),
             TargetOutcome::RunTests
         );
         assert_eq!(
@@ -1532,7 +1540,7 @@ verification results:: 0 verified, 1 errors",
                 .expect("calls")
                 .lines()
                 .count(),
-            2
+            3
         );
         let events_log =
             fs::read_to_string(campaign.output.join("events.jsonl")).expect("journal events");
@@ -1570,7 +1578,7 @@ verification results:: 0 verified, 1 errors",
         let program = dir.path().join("verifier");
         executable(
             &program,
-            "case \"$*\" in\n  *'--verify-only-module'*) printf 'error: could not find module sub specified by --verify-module\\n' >&2; exit 101 ;;\n  *) printf 'verification results:: 0 verified, 1 errors\\n'; printf 'error: assertion failed\\nerror: could not compile `fx` (lib)\\n' >&2; exit 101 ;;\nesac",
+            "case \"$*\" in\n  *'--verify-function'*) printf 'error: could not find function sub_fn specified by --verify-function\\n' >&2; exit 101 ;;\n  *'--verify-only-module'*) printf 'error: could not find module sub specified by --verify-module\\n' >&2; exit 101 ;;\n  *) printf 'verification results:: 0 verified, 1 errors\\n'; printf 'error: assertion failed\\nerror: could not compile `fx` (lib)\\n' >&2; exit 101 ;;\nesac",
         );
         let err = target(
             &campaign,
