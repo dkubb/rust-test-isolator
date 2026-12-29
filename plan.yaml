@@ -95,6 +95,13 @@ tasks:
   gh_pull_request: dkubb/rust-test-isolator#81
   git_head_revision: 4ada4d1e31996ef9d443c0eaedb27b4cf22b322d
   evidence: 'Rebased and merged PR #81 (f25af256..4ada4d1e, 9 atomic commits) onto main after Sol, Opus, and Neon LGTM; hosted CI run 52434197381 passed 4/4 (454 lib + 10 bin tests, 330 Verus verified).'
+- id: FIX-MISSING-RTI-SUITES
+  title: Backfill pre-existing missing RTI unit and property test suites
+  description: 'Backfill the pre-existing missing unit and property test suites on public owners across src/ (including Watch::failure, Watch::remember, harness::result_body, selection::contains_edit, CheckEvidence::closed, and remaining owners surfaced when editing shared test_support modules) so diff-scoped rti succeeds cleanly on changes touching shared test fixtures. Acceptance: zero missing suite prefixes across the backfilled owners, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --locked --lib, cargo test --locked --workspace --all-targets, cargo test --locked --workspace --doc, and diff-scoped rti) pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - OPS-CI
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
