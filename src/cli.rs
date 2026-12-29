@@ -5,6 +5,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use core::fmt;
 use core::num::{NonZeroUsize, ParseIntError};
+use core::slice::Iter;
 use rust_test_isolator::checkout::CheckoutError;
 use rust_test_isolator::execution::ExecutionError;
 use rust_test_isolator::format_error_chain;
@@ -92,6 +93,12 @@ pub(super) enum CliError {
         /// Repeated CLI flag.
         flag: RepeatedFlag,
     },
+    /// Exact duplicate `--function FILE QUALIFIED_NAME` selector supplied more than once.
+    #[error("duplicate --function selector at occurrence {occurrence}")]
+    DuplicateFunction {
+        /// 1-based `--function` occurrence index that duplicated an earlier selector.
+        occurrence: usize,
+    },
     /// Empty Git revision string was supplied.
     #[error("empty Git reference")]
     EmptyGitReference,
@@ -128,7 +135,7 @@ pub(super) enum CliError {
     OracleArgsRequired,
     /// CLI arguments violated the supported usage grammar.
     #[error(
-        "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME, or --all-functions"
+        "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME [--function FILE QUALIFIED_NAME ...], or --all-functions"
     )]
     Usage,
 }
@@ -195,9 +202,49 @@ const fn set_toggle(
     Ok(())
 }
 
+/// Parse and record one `--function FILE QUALIFIED_NAME` selector occurrence.
+fn parse_function_arg<'args>(
+    arguments: &mut Iter<'args, String>,
+    selection: &mut Option<super::driver::Request<'args>>,
+    function_occurrences: &mut usize,
+) -> Result<(), CliError> {
+    use super::driver::{FunctionSelector, FunctionSelectors, Request};
+
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow existing FunctionSelectors mutably without ref patterns"
+    )]
+    let existing = match selection {
+        None => None,
+        Some(Request::Functions(selectors)) => Some(selectors),
+        Some(Request::AllFunctions | Request::Diff(_)) => return Err(CliError::Usage),
+    };
+    let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
+        return Err(CliError::ExpectedFunctionArgs);
+    };
+    for value in [file, identity] {
+        if value.starts_with('-') {
+            return Err(CliError::ExpectedFunctionArgs);
+        }
+    }
+    let selector = FunctionSelector::try_new(file, identity)
+        .map_err(|_empty| CliError::ExpectedFunctionArgs)?;
+    *function_occurrences = function_occurrences.wrapping_add(1);
+    if let Some(selectors) = existing {
+        if !selectors.insert(selector) {
+            return Err(CliError::DuplicateFunction {
+                occurrence: *function_occurrences,
+            });
+        }
+    } else {
+        *selection = Some(Request::Functions(FunctionSelectors::single(selector)));
+    }
+    Ok(())
+}
+
 /// Parse foreground CLI flags and selection arguments.
 fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
-    use super::driver::{FunctionSelector, FunctionSelectors, Options, Request};
+    use super::driver::{Options, Request};
 
     let mut json = false;
     let mut verbose = false;
@@ -206,6 +253,7 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
     let mut coverage_flag: Option<bool> = None;
     let mut mutate_flag: Option<bool> = None;
     let mut selection = None;
+    let mut function_occurrences: usize = 0;
     let mut arguments = args.iter();
     while let Some(arg) = arguments.next() {
         match arg.as_str() {
@@ -243,18 +291,8 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
                 }
                 selection = Some(Request::AllFunctions);
             }
-            "--function" if selection.is_none() => {
-                let (Some(file), Some(identity)) = (arguments.next(), arguments.next()) else {
-                    return Err(CliError::ExpectedFunctionArgs);
-                };
-                for value in [file, identity] {
-                    if value.starts_with('-') {
-                        return Err(CliError::ExpectedFunctionArgs);
-                    }
-                }
-                let selector = FunctionSelector::try_new(file, identity)
-                    .map_err(|_empty| CliError::ExpectedFunctionArgs)?;
-                selection = Some(Request::Functions(FunctionSelectors::single(selector)));
+            "--function" => {
+                parse_function_arg(&mut arguments, &mut selection, &mut function_occurrences)?;
             }
             reference => {
                 if reference.is_empty() {
@@ -317,7 +355,7 @@ pub(super) fn invoke(
         [entry] if matches!(entry.as_str(), "--help" | "-h") => {
             writeln!(
                 out,
-                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --function FILE QUALIFIED_NAME\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --all-functions\n       rti --capture-parent\n       rti --version\nWith no revision, check HEAD against the working source. By default runs coverage then mutation; pass --fast (or --no-coverage --no-mutate) for a fast test-only pass."
+                "Usage: rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --function FILE QUALIFIED_NAME [--function FILE QUALIFIED_NAME ...]\n       rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] --all-functions\n       rti --capture-parent\n       rti --version\nWith no revision, check HEAD against the working source. By default runs coverage then mutation; pass --fast (or --no-coverage --no-mutate) for a fast test-only pass."
             )?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -595,6 +633,7 @@ mod test_support {
                 report
             );
         }
+        repeatable_explicit(file, identity, &report);
         for args in [
             vec!["--all-functions"],
             vec!["--json", "--all-functions"],
@@ -616,6 +655,7 @@ mod test_support {
             vec!["--function", file, ""],
             vec!["--function", file],
             vec!["--function", file, identity, "HEAD"],
+            vec!["--function", file, identity, "--all-functions"],
             vec!["--function", "--json", file, identity],
             vec!["--function", file, "--json", identity],
             vec!["--function", "--help", identity],
@@ -644,6 +684,144 @@ mod test_support {
             assert_eq!(invalid.selections, []);
         }
         assert_eq!(request(&[], &report).selections, [None]);
+    }
+
+    fn repeatable_explicit(file: &str, identity: &str, report: &Value) {
+        let second_identity = format!("{identity}_other");
+        let second_file = "src/zzz_other.rs";
+        let expected_same_file = format!("{identity} in {file}, {second_identity} in {file}");
+        for args in [
+            vec![
+                "--json",
+                "--function",
+                file,
+                identity,
+                "--function",
+                file,
+                &second_identity,
+            ],
+            vec![
+                "--function",
+                file,
+                &second_identity,
+                "--json",
+                "--function",
+                file,
+                identity,
+            ],
+        ] {
+            let reply = request(&args, report);
+            assert_eq!(reply.code.expect("reported survivor"), ExitCode::FAILURE);
+            assert_eq!(reply.selections, [Some(expected_same_file.clone())]);
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply.output).expect("JSON report"),
+                *report
+            );
+        }
+        let expected_multi_file = if file <= second_file {
+            format!("{identity} in {file}, {second_identity} in {second_file}")
+        } else {
+            format!("{second_identity} in {second_file}, {identity} in {file}")
+        };
+        let multi_file = request(
+            &[
+                "--coverage",
+                "--function",
+                second_file,
+                &second_identity,
+                "--jobs",
+                "2",
+                "--function",
+                file,
+                identity,
+            ],
+            report,
+        );
+        assert_eq!(
+            multi_file.code.expect("reported survivor"),
+            ExitCode::FAILURE
+        );
+        assert_eq!(multi_file.selections, [Some(expected_multi_file)]);
+        reject_duplicate_and_invalid_functions(
+            file,
+            identity,
+            second_file,
+            &second_identity,
+            report,
+        );
+    }
+
+    fn reject_duplicate_and_invalid_functions(
+        file: &str,
+        identity: &str,
+        second_file: &str,
+        second_identity: &str,
+        report: &Value,
+    ) {
+        let duplicate_cases: [(Vec<&str>, usize); 2] = [
+            (
+                vec!["--function", file, identity, "--function", file, identity],
+                2,
+            ),
+            (
+                vec![
+                    "--function",
+                    file,
+                    identity,
+                    "--function",
+                    second_file,
+                    second_identity,
+                    "--function",
+                    file,
+                    identity,
+                ],
+                3,
+            ),
+        ];
+        for (args, expected_occurrence) in duplicate_cases {
+            let duplicate = request(&args, report);
+            let duplicate_err = duplicate.code.expect_err("duplicate --function rejected");
+            assert!(matches!(
+                duplicate_err,
+                CliError::DuplicateFunction { occurrence } if occurrence == expected_occurrence
+            ));
+            let rendered = duplicate_err.to_string();
+            let debug_rendered = format!("{duplicate_err:?}");
+            assert_eq!(
+                rendered,
+                format!("duplicate --function selector at occurrence {expected_occurrence}")
+            );
+            assert!(!rendered.contains(file));
+            assert!(!rendered.contains(identity));
+            assert!(!debug_rendered.contains(file));
+            assert!(!debug_rendered.contains(identity));
+            assert_eq!(duplicate.selections, []);
+        }
+        for args in [
+            vec!["--function", file, identity, "--function", file],
+            vec![
+                "--function",
+                file,
+                identity,
+                "--function",
+                "",
+                second_identity,
+            ],
+            vec!["--function", file, identity, "--function", file, ""],
+            vec![
+                "--function",
+                file,
+                identity,
+                "--function",
+                "--json",
+                second_identity,
+            ],
+            vec!["--function", file, identity, "--function", file, "--json"],
+        ] {
+            let invalid = request(&args, report);
+            let _rejected = invalid.code.expect_err("invalid repeated --function args");
+            assert_eq!(invalid.selections, []);
+        }
     }
 
     /// A successful parent capture prints one identifier. A failed capture prints none.
@@ -988,6 +1166,9 @@ mod tests {
                 let reply = request(&args, &Value::Null);
                 assert_eq!(reply.code.expect("help"), ExitCode::SUCCESS);
                 assert!(reply.output.starts_with("Usage: rti "));
+                assert!(reply.output.contains(
+                    "--function FILE QUALIFIED_NAME [--function FILE QUALIFIED_NAME ...]"
+                ));
                 assert_eq!(reply.selections, []);
             }
             for args in [["--version"], ["-V"]] {
