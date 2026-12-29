@@ -86,13 +86,15 @@ tasks:
 - id: OPS-CI
   title: Restore and harden GitHub Actions CI workflows
   description: 'Restore deterministic, explicitly version-pinned GitHub Actions workflows (no -latest runner or floating action tags; pin explicit action commits/versions and Rust/Verus toolchains) covering bounded PR gates (cargo fmt --all --check, ast-grep scan src, ast-grep test --skip-snapshot-tests, cargo clippy --locked --workspace --all-targets --all-features -- -D warnings, RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items, cargo test --locked --workspace --all-targets, and Verus verification where runner-supported) while keeping heavy coverage and mutation sweeps opt-in or scheduled. Acceptance: workflow files are pinned, deterministic, and green on GitHub Actions PR runs.'
-  status: active
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEA-PR80
   git_branch: dkubb/ci/restore-github-actions
-  git_base_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
+  git_base_revision: f25af2564f44675685f8a050275a07740101ce31
   gh_pull_request: dkubb/rust-test-isolator#81
+  git_head_revision: 4ada4d1e31996ef9d443c0eaedb27b4cf22b322d
+  evidence: 'Rebased and merged PR #81 (f25af256..4ada4d1e, 9 atomic commits) onto main after Sol, Opus, and Neon LGTM; hosted CI run 52434197381 passed 4/4 (454 lib + 10 bin tests, 330 Verus verified).'
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
