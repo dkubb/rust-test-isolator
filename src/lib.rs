@@ -808,6 +808,30 @@ mod tests {
             }
         }
     }
+
+    mod contains_edit {
+        #![expect(clippy::expect_used, reason = "fixed test spans satisfy start < end")]
+        use super::super::{EditSpan, FunctionSpan, contains_edit};
+
+        #[test]
+        fn requires_edit_within_function_endpoints() {
+            let func = FunctionSpan::new(10, 20).expect("valid function span");
+            assert!(contains_edit(func, EditSpan::new(10, 20).expect("exact")));
+            assert!(contains_edit(func, EditSpan::new(12, 18).expect("inner")));
+            assert!(!contains_edit(
+                func,
+                EditSpan::new(9, 20).expect("left out")
+            ));
+            assert!(!contains_edit(
+                func,
+                EditSpan::new(10, 21).expect("right out")
+            ));
+            assert!(!contains_edit(
+                func,
+                EditSpan::new(20, 25).expect("disjoint")
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -869,6 +893,36 @@ mod proptests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    mod contains_edit {
+        #![expect(
+            clippy::expect_used,
+            reason = "proptest strategies construct strictly ordered spans"
+        )]
+        use super::super::{EditSpan, FunctionSpan, contains_edit};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+
+        const ZERO: usize = 0;
+        const ONE: usize = 1;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(32))]
+            #[test]
+            fn matches_endpoint_inclusion_predicate(
+                f_start in ZERO..1000,
+                f_len in ONE..500,
+                e_start in ZERO..1500,
+                e_len in ONE..500,
+            ) {
+                let f_end = f_start.checked_add(f_len).expect("bounded");
+                let e_end = e_start.checked_add(e_len).expect("bounded");
+                let func = FunctionSpan::new(f_start, f_end).expect("valid function span");
+                let edit = EditSpan::new(e_start, e_end).expect("valid edit span");
+                prop_assert_eq!(contains_edit(func, edit), f_start <= e_start && e_end <= f_end);
             }
         }
     }
