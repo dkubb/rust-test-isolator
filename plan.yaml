@@ -124,3 +124,10 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-DOMAIN-TYPES
+- id: WAVEC-TYPED-REPORT
+  title: 'Step 4 Wave C: replace untyped JSON run report with typed RunReport and Status'
+  description: 'Promote events::Status (#[verin::closed_set] with Verus-proved Status::permits in src/events.rs) and build a typed internal RunReport in src/driver.rs instead of mutating untyped serde_json::Value. Pass typed RunReport directly to cli::invoke (src/cli.rs), serialize to JSON only at the public egress boundary, remove impossible DriverError::{InvalidReportMutantList, InvalidScope} variants, and eliminate raw status string re-parsing in src/cli.rs while preserving exact driver::run evidence semantics (retaining confirmed evidence on incomplete runs per driver::test_support::check_attribution and discarding invalidated evidence on superseded runs per driver::test_support::check_superseded). Acceptance: exact JSON wire keys and exit codes (0/1/2) preserved, Verus proofs and verin invariants pass with zero escapes, atomic commits, and all repo verification gates pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEB-MODE-SCOPE
