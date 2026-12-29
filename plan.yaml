@@ -6,3 +6,15 @@ tasks:
   assignee: https://github.com/dkubb
   git_head_revision: 57b97c343ef10f42e39a8bd225e80e937d6cfb85
   evidence: 'Post-merge main commit 57b97c343ef10f42e39a8bd225e80e937d6cfb85: Upgrade documented Verus and cargo-verus-mutants tool pins in README.'
+- id: BASE-PR76
+  title: Add fast test-only execution mode and default coverage+mutate
+  description: Default rti to coverage+mutate and add --fast (or --no-coverage --no-mutate together) for scoped test-only execution with aggregate test summaries.
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - main
+  git_branch: dkubb/add/fast-test-only-mode
+  git_base_revision: 57b97c343ef10f42e39a8bd225e80e937d6cfb85
+  git_head_revision: 56e4783dca8ea53159e8c21e09db6b6bf2c3bf23
+  gh_pull_request: dkubb/rust-test-isolator#76
+  evidence: 'Merged PR #76 on main as post-merge commit 56e4783dca8ea53159e8c21e09db6b6bf2c3bf23 (range 57b97c34..56e4783d, 1 commit).'
