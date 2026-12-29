@@ -3,7 +3,7 @@ name: rust-test-isolator
 description: >-
   Run RTI for fast scoped test-only inner loops (`--fast` / `--no-coverage --no-mutate`),
   isolated 4-axis coverage (`--coverage`), and mutation testing (`--mutate`)
-  of changed Rust functions, one named function, or all workspace functions
+  of changed Rust functions, named functions, or all workspace functions
   across plain Rust, verin, and Verus crates. Read test, coverage, proof,
   structural, unit, and property verdicts before preparing atomic commits.
 compatibility: Unix checkout with Git, Cargo, an up-to-date Cargo.lock, and mode-specific tools (nightly llvm-tools for coverage, cargo-verus-mutants/cargo-mutants for mutation, foundation tools for declaration changes).
@@ -28,7 +28,7 @@ metadata:
 ## Inputs
 
 - A Git checkout and its configured Rust toolchain.
-- A revision (`HEAD`), revision range (`A..B` or open-ended `A..`), workspace-relative file and qualified function name (`--function FILE QUALIFIED_NAME`), or `--all-functions`. Omit the selector to check working changes against `HEAD`.
+- A revision (`HEAD`), revision range (`A..B` or open-ended `A..`), one or more workspace-relative file and qualified function pairs (`--function FILE QUALIFIED_NAME`, repeatable to batch functions across files or targets in one run), or `--all-functions`. Omit the selector to check working changes against `HEAD`.
 - The RTI binary, an up-to-date `Cargo.lock` (coverage, fast, and mutation builds use `--locked`), plus nightly `llvm-tools-preview` when coverage is enabled, a compatible mutation runner (`cargo-verus-mutants` or `RTI_MUTANTS`) when mutation is enabled, and foundation checks (`rustfmt`, `clippy`, `rustdoc`, Verus) when workspace declarations change. On diff selections, changes to `.rti-equivalents.toml` require `--mutate` (otherwise RTI exits `2`). `RTI_TEST_TIMEOUT_SECS` overrides the per-test timeout (default 60s idle per test in fast/coverage modes; 10s per test in mutation mode). See [README.md](README.md) for the tool pins and Verus setup.
 
 ## Outputs
@@ -40,14 +40,14 @@ metadata:
 - **Fast inner loop (start here while iterating — test-only, no coverage/mutation):**
   - `rti --fast` (equivalent to `rti --no-coverage --no-mutate`; errors if combined with `--coverage`, `--no-coverage`, `--mutate`, or `--no-mutate`) builds each affected target once with the normal workspace toolchain (no nightly coverage instrumentation, no mutation builds) and runs only the selected functions' deduplicated unit and property tests in one aggregate pass, returning an aggregate pass/fail verdict (and flagging missing or `#[ignore]`d suites).
   - `rti --fast --fail-fast --jobs 4` stops on the first missing suite or failing test batch.
-  - `rti --fast --function src/parser.rs parser::Parser::parse` runs only the unit and property tests for one function.
+  - `rti --fast --function src/parser.rs parser::Parser::parse` runs only the unit and property tests for one function; repeat `--function FILE QUALIFIED_NAME` to batch multiple functions in one shared run.
 - **Full gate and phase-selective modes (2×2 matrix):**
   - `rti` (or `rti --coverage --mutate`) runs isolated 4-axis coverage first and gates mutation testing on it.
   - `rti --coverage` (or `rti --no-mutate`, or `rti --coverage --no-mutate`) checks isolated 4-axis unit and property coverage only.
   - `rti --mutate` (or `rti --no-coverage`, or `rti --no-coverage --mutate`) checks mutation testing only.
 - **Selectors & helpers:**
   - `rti --verbose HEAD` selects the commit’s changes against its parent and prints skipped non-production files.
-  - `rti --function src/parser.rs parser::Parser::parse` checks one function, including before any edit. Generic whitespace is normalized automatically (e.g. `policy::SchedulerPolicy<R>::capacity` or unambiguous `policy::SchedulerPolicy::capacity`, and `module::<Type as Trait>::method`).
+  - `rti --function src/parser.rs parser::Parser::parse` checks one function, including before any edit. Repeat `--function FILE QUALIFIED_NAME` (e.g. `rti --coverage --function src/foo.rs foo::a --function src/foo.rs foo::b --function src/bar.rs bar::c`) to batch multiple functions across files or Cargo targets in one invocation with one mutation campaign and shared baseline, Verus, and coverage builds per affected Cargo target (duplicate selectors fail closed). Generic whitespace is normalized automatically (e.g. `policy::SchedulerPolicy<R>::capacity` or unambiguous `policy::SchedulerPolicy::capacity`, and `module::<Type as Trait>::method`).
   - `rti --coverage --all-functions --jobs 4 --fail-fast` audits every workspace function with bounded concurrency.
   - `rti --json main..feature` or `rti --json main..` selects changes across a commit range or from a base commit to the working tree.
   - `rti --capture-parent` records compiler evidence in the clean parent.
