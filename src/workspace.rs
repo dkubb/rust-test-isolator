@@ -42,7 +42,8 @@ pub(crate) use graph::all_production_targets_at;
 pub use graph::{Target, TargetKind, source_targets_at};
 pub(crate) use identity::ExternalTestTargets;
 pub use identity::{
-    BadPackageName, ExternalTestTarget, PackageName, PackageNameError, ValidPackageName,
+    BadPackageName, BadTargetName, ExternalTestTarget, PackageName, PackageNameError, TargetName,
+    TargetNameError, ValidPackageName, ValidTargetName,
 };
 
 /// Failure resolving Cargo workspace targets or Rust module graphs.

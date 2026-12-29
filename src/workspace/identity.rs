@@ -13,6 +13,11 @@ pub enum BadPackageName {
     InvalidStart,
 }
 
+/// Error returned when a Cargo target name is blank or contains control or line-separator characters.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+#[error("target name must be non-blank and cannot contain control or line-separator characters")]
+pub struct BadTargetName;
+
 /// Closed set of external Cargo `[[test]]` target names recognized by RTI.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -95,6 +100,14 @@ impl ExternalTestTargets {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PackageName(String);
 
+/// Non-empty single-line Unicode Cargo target name.
+///
+/// No artificial byte or character upper bound is imposed because Cargo target names may be any
+/// valid single-line UTF-8 target identifier reported by `cargo metadata`.
+#[verin::domain(non_empty, predicate(ValidTargetName), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TargetName(String);
+
 /// Pure predicate enforcing Cargo's package name rules (Unicode `XID_Start`/`_` first char,
 /// Unicode `XID_Continue`/`-` continuation chars).
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +147,31 @@ impl Predicate<str> for ValidPackageName {
             Ok(())
         } else {
             Err(BadPackageName::InvalidChar)
+        }
+    }
+}
+
+/// Pure predicate enforcing non-control single-line Unicode Cargo target names.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidTargetName;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidTargetName {
+    type Error = BadTargetName;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.trim().is_empty()
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            Err(BadTargetName)
+        } else {
+            Ok(())
         }
     }
 }
@@ -333,6 +371,71 @@ mod tests {
             }
         }
     }
+
+    mod valid_target_name {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "valid target fixtures must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadTargetName, TargetName, TargetNameError, ValidTargetName,
+                    };
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    #[test]
+                    fn admits_single_line_unicode_targets_and_rejects_controls() {
+                        for valid in [
+                            "rti",
+                            "rust_test_isolator",
+                            "my-bin",
+                            "tool.v2",
+                            "1bin",
+                            "_bin",
+                            "caf\u{e9}",
+                            "\u{03b1}\u{03b2}\u{03b3}",
+                        ] {
+                            assert_eq!(ValidTargetName::check(valid), Ok(()), "{valid}");
+                            let parsed =
+                                TargetName::try_new(valid.to_owned()).expect("valid target name");
+                            assert_eq!(parsed.as_inner(), valid);
+                            assert_eq!(to_value(&parsed).expect("serialize"), json!(valid));
+                            let decoded: TargetName =
+                                from_value(json!(valid)).expect("deserialize");
+                            assert_eq!(decoded, parsed);
+                        }
+                        assert_eq!(
+                            TargetName::try_new(String::new()),
+                            Err(TargetNameError::Empty)
+                        );
+                        for invalid in [
+                            " ",
+                            "  ",
+                            "line\nbreak",
+                            "tab\there",
+                            "null\0byte",
+                            "cr\rreturn",
+                            "del\x7fchar",
+                            "line\u{2028}sep",
+                            "para\u{2029}sep",
+                        ] {
+                            assert_eq!(ValidTargetName::check(invalid), Err(BadTargetName));
+                            assert_eq!(
+                                TargetName::try_new(invalid.to_owned()),
+                                Err(TargetNameError::ValidTargetName(BadTargetName)),
+                                "{invalid:?}"
+                            );
+                            let _err = from_value::<TargetName>(json!(invalid))
+                                .expect_err("invalid JSON target name");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +617,59 @@ mod proptests {
                                     ))
                                 );
                                 prop_assert!(from_value::<PackageName>(json!(bad_char)).is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod valid_target_name {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "generated valid target names must round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadTargetName, TargetName, TargetNameError, ValidTargetName,
+                    };
+                    use proptest::prelude::*;
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                        #[test]
+                        fn round_trips_valid_targets_and_rejects_control_characters(
+                            stem in prop_oneof![
+                                "[A-Za-z0-9._-]{1,12}",
+                                Just(String::from("caf\u{e9}-bin")),
+                                Just(String::from("\u{03b1}_lib")),
+                            ],
+                            ctrl in prop_oneof![Just('\n'), Just('\r'), Just('\t'), Just('\0')],
+                        ) {
+                            prop_assert_eq!(ValidTargetName::check(&stem), Ok(()));
+                            let parsed = TargetName::try_new(stem.clone()).expect("valid target");
+                            prop_assert_eq!(parsed.as_inner(), &stem);
+                            prop_assert_eq!(to_value(&parsed).expect("serialize"), json!(stem));
+                            let decoded: TargetName = from_value(json!(stem)).expect("deserialize");
+                            prop_assert_eq!(decoded, parsed);
+
+                            for bad in [
+                                String::from("  "),
+                                format!("{stem}{ctrl}tail"),
+                                format!("{stem}\u{2028}tail"),
+                                format!("{stem}\u{2029}tail"),
+                            ] {
+                                prop_assert_eq!(ValidTargetName::check(&bad), Err(BadTargetName));
+                                prop_assert_eq!(
+                                    TargetName::try_new(bad.clone()),
+                                    Err(TargetNameError::ValidTargetName(BadTargetName))
+                                );
+                                prop_assert!(from_value::<TargetName>(json!(bad)).is_err());
                             }
                         }
                     }
