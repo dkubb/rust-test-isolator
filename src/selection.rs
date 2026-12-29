@@ -164,6 +164,15 @@ pub enum SelectionError {
         /// Qualified function identity.
         identity: String,
     },
+    /// Owner module or contract produced an invalid test prefix.
+    #[error("invalid test prefix for {identity}")]
+    InvalidTestPrefix {
+        /// Qualified function identity whose test prefix failed validation.
+        identity: String,
+        /// Underlying [`TestPrefixError`] explaining the violation.
+        #[source]
+        source: TestPrefixError,
+    },
     /// Filesystem I/O failed while resolving a snapshot or reading a source file.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -421,7 +430,7 @@ struct ModuleOwners<'index> {
 
 impl<'index> ModuleOwners<'index> {
     /// Precompute per-module public owners and prefix-collision ambiguities once per `Index`.
-    fn from_index(current: &'index Index) -> Self {
+    fn from_index(current: &'index Index) -> Result<Self, SelectionError> {
         let mut by_module: BTreeMap<
             &'index [String],
             Vec<(&'index FunctionIdentity, &'index Definition)>,
@@ -479,20 +488,26 @@ impl<'index> ModuleOwners<'index> {
                 stack.push((contract, id));
             }
         }
-        let mut by_canonical_prefix: BTreeMap<String, BTreeSet<&'index FunctionIdentity>> =
+        let mut by_canonical_prefix: BTreeMap<TestPrefix, BTreeSet<&'index FunctionIdentity>> =
             BTreeMap::new();
         for (id, def) in &current.functions {
             if !def.public || def.proc_macro {
                 continue;
             }
-            by_canonical_prefix
-                .entry(def.prefix("tests"))
-                .or_default()
-                .insert(id);
-            by_canonical_prefix
-                .entry(def.prefix("proptests"))
-                .or_default()
-                .insert(id);
+            let unit = def
+                .prefix("tests")
+                .map_err(|source| SelectionError::InvalidTestPrefix {
+                    identity: id.as_inner().clone(),
+                    source,
+                })?;
+            let property =
+                def.prefix("proptests")
+                    .map_err(|source| SelectionError::InvalidTestPrefix {
+                        identity: id.as_inner().clone(),
+                        source,
+                    })?;
+            by_canonical_prefix.entry(unit).or_default().insert(id);
+            by_canonical_prefix.entry(property).or_default().insert(id);
         }
         for ids in by_canonical_prefix.values() {
             if ids.len() > 1 {
@@ -501,10 +516,10 @@ impl<'index> ModuleOwners<'index> {
                 }
             }
         }
-        Self {
+        Ok(Self {
             ambiguous,
             public_by_module,
-        }
+        })
     }
 }
 
@@ -700,10 +715,22 @@ pub(crate) fn external_shorthand_table(
             }
             let shorthand = definition.external_shorthand();
             if shorthand != "::" {
+                let unit = definition.prefix("tests").map_err(|source| {
+                    SelectionError::InvalidTestPrefix {
+                        identity: identity.as_inner().clone(),
+                        source,
+                    }
+                })?;
+                let property = definition.prefix("proptests").map_err(|source| {
+                    SelectionError::InvalidTestPrefix {
+                        identity: identity.as_inner().clone(),
+                        source,
+                    }
+                })?;
                 entry.push((
                     identity.clone(),
-                    definition.prefix("tests"),
-                    definition.prefix("proptests"),
+                    unit.into_inner(),
+                    property.into_inner(),
                     shorthand,
                 ));
             }
@@ -740,7 +767,7 @@ pub(crate) fn all_functions_in_source(
         });
     }
     let index = external::parse(target.source(), &canonical, &relative, working)?;
-    let owners = ModuleOwners::from_index(&index);
+    let owners = ModuleOwners::from_index(&index)?;
     index
         .functions
         .iter()
@@ -1069,7 +1096,7 @@ fn select(
     }
     let all_functions_selected =
         complete_scope(selected.len(), new.functions.len(), current.functions.len());
-    let owners = ModuleOwners::from_index(current);
+    let owners = ModuleOwners::from_index(current)?;
     let mut functions = Vec::with_capacity(selected.len());
     for identity in selected {
         let definition = current.functions.get(&identity).ok_or_else(|| {
@@ -1095,7 +1122,7 @@ fn resolve(
     function: &Definition,
     current: &Index,
 ) -> Result<Function, SelectionError> {
-    let owners = ModuleOwners::from_index(current);
+    let owners = ModuleOwners::from_index(current)?;
     resolve_with(path, identity, function, current, &owners)
 }
 
@@ -1130,8 +1157,22 @@ fn resolve_with(
                     identity: id.as_inner().to_owned(),
                 });
             }
-            unit_prefixes.push(owner.prefix("tests"));
-            property_prefixes.push(owner.prefix("proptests"));
+            let unit =
+                owner
+                    .prefix("tests")
+                    .map_err(|source| SelectionError::InvalidTestPrefix {
+                        identity: id.as_inner().clone(),
+                        source,
+                    })?;
+            let property =
+                owner
+                    .prefix("proptests")
+                    .map_err(|source| SelectionError::InvalidTestPrefix {
+                        identity: id.as_inner().clone(),
+                        source,
+                    })?;
+            unit_prefixes.push(unit.into_inner());
+            property_prefixes.push(property.into_inner());
             external_prefixes.push(owner.external_shorthand());
         }
     }
@@ -1350,9 +1391,10 @@ mod tests {
         }
 
         #[test]
-        fn rejects_invalid_function_identity_module_segments() {
+        fn rejects_invalid_function_identity_and_test_prefix_module_segments() {
             use super::super::{
-                BadFunctionIdentity, FunctionIdentityError, SelectionError, changed_functions,
+                BadFunctionIdentity, BadPrefixPath, FunctionIdentityError, SelectionError,
+                TestPrefixError, changed_functions,
             };
             use std::path::Path;
 
@@ -1372,6 +1414,21 @@ mod tests {
                     identity,
                     source: FunctionIdentityError::ValidFunctionIdentity(BadFunctionIdentity),
                 }) if identity == " bad::f"
+            ));
+
+            let prefix_err = changed_functions(
+                Path::new("src/lib.rs"),
+                &[String::from("bad::path")],
+                before,
+                after,
+                after,
+            );
+            assert!(matches!(
+                prefix_err,
+                Err(SelectionError::InvalidTestPrefix {
+                    identity,
+                    source: TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment),
+                }) if identity == "bad::path::f"
             ));
         }
     }
@@ -1577,7 +1634,8 @@ mod proptests {
     /// Owner, namespace and span properties across generated edits.
     mod changed_functions {
         use super::super::{
-            BadFunctionIdentity, FunctionIdentityError, SelectionError, changed_functions,
+            BadFunctionIdentity, BadPrefixPath, FunctionIdentityError, SelectionError,
+            TestPrefixError, changed_functions,
         };
         use crate::selection::test_support::cases;
         use proptest::prop_assert;
@@ -1602,6 +1660,17 @@ mod proptests {
                     }) if identity == expected_bad_id
                 );
                 prop_assert!(bad_id_rejected);
+
+                let embedded_mod = format!("{right}::nested");
+                let expected_bad_prefix_id = format!("{embedded_mod}::{left}");
+                let bad_prefix_rejected = matches!(
+                    changed_functions(Path::new("src/lib.rs"), &[embedded_mod], &before, &after, &after),
+                    Err(SelectionError::InvalidTestPrefix {
+                        identity,
+                        source: TestPrefixError::ValidPrefixPath(BadPrefixPath::InvalidSegment),
+                    }) if identity == expected_bad_prefix_id
+                );
+                prop_assert!(bad_prefix_rejected);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Index executable definitions, named suites and declaration-only projections.
 
 use super::alloc::collections::{BTreeMap, BTreeSet};
-use super::{FunctionIdentity, SelectionError};
+use super::{FunctionIdentity, SelectionError, TestPrefix, TestPrefixError};
 use crate::FunctionSpan;
 use crate::foundation::is_verus_wrapper;
 use crate::parser::parse_file;
@@ -103,12 +103,12 @@ impl Definition {
         format!("{}::", path.join("::"))
     }
 
-    /// Render the namespace immediately above this owner's concrete test names.
-    pub(super) fn prefix(&self, suite: &str) -> String {
+    /// Render the validated namespace immediately above this owner's concrete test names.
+    pub(super) fn prefix(&self, suite: &str) -> Result<TestPrefix, TestPrefixError> {
         let mut path = self.module.clone();
         path.push(suite.to_owned());
         path.extend(self.contract.iter().cloned());
-        format!("{}::", path.join("::"))
+        TestPrefix::from_segments(&path)
     }
 }
 
