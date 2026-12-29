@@ -8,6 +8,7 @@ use crate::workspace::graph::{
     explicit_module_path, resolve_module_path, workspace_member_packages,
 };
 use crate::workspace::{PackageName, TargetKind, TargetName, source_targets};
+use core::num::NonZeroUsize;
 use core::ops::Range;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value, json};
@@ -25,6 +26,9 @@ use verus_syn::{
     Attribute, Block, ExprMacro, FnMode, ImplItem, ImplItemFn, Item, ItemFn, ItemImpl, ItemMacro,
     ItemMod, ItemTrait, Macro, Meta, Signature, StmtMacro, Token, TraitItem, TraitItemFn, Type,
 };
+
+/// Default upper bound on Verus Z3 solver threads for crate or module verification.
+const DEFAULT_MAX_VERUS_THREADS: usize = 4;
 
 /// Body-local Verus solver hints that cannot affect callers outside the function body.
 const ALLOWED_VERIFIER_HINTS: &[&str] = &[
@@ -297,6 +301,15 @@ impl VerifyScope {
         !matches!(*self, Self::Crate)
     }
 
+    /// Return whether this scope targets a single Verus function.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "single-function predicate only checks the variant"
+    )]
+    pub(super) const fn is_single_function(&self) -> bool {
+        matches!(*self, Self::Function { .. })
+    }
+
     /// Widen a failing or zero-verified narrow scope (`Function -> Module -> Crate -> None`).
     #[expect(
         clippy::pattern_type_mismatch,
@@ -367,6 +380,16 @@ impl ScopeResolution {
     pub(super) const fn scopes(&self) -> &BTreeMap<MutantId, Scope> {
         &self.scopes
     }
+}
+
+/// Compute the bounded Verus `--num-threads` count: `1` for single-function checks and
+/// `host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS)` for module or crate verification.
+pub(super) fn verus_num_threads(single_function: bool, host_parallelism: usize) -> NonZeroUsize {
+    if single_function {
+        return NonZeroUsize::MIN;
+    }
+    NonZeroUsize::new(host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS))
+        .unwrap_or(NonZeroUsize::MIN)
 }
 
 /// Return the initial `(VerifyScope, recheck_crate_on_pass)` for one mutant from its resolved scope.
@@ -2358,6 +2381,30 @@ mod tests {
             }
         }
 
+        mod is_single_function {
+            //! Only `VerifyScope::Function` reports single-function scope.
+            use super::super::super::VerifyScope;
+            use super::super::{fn_sel, root_path};
+
+            #[test]
+            fn distinguishes_function_from_module_and_crate() {
+                assert!(
+                    VerifyScope::Function {
+                        function: fn_sel("f"),
+                        module: root_path(),
+                    }
+                    .is_single_function()
+                );
+                assert!(
+                    !VerifyScope::Module {
+                        module: root_path(),
+                    }
+                    .is_single_function()
+                );
+                assert!(!VerifyScope::Crate.is_single_function());
+            }
+        }
+
         mod next_fallback {
             //! Widening ascends Function -> Module -> Crate -> None.
             use super::super::super::{ModulePath, VerifyScope};
@@ -2410,6 +2457,23 @@ mod tests {
                     json!({"kind": "function", "module": "sub", "function": "Item::check"})
                 );
             }
+        }
+    }
+
+    mod verus_num_threads {
+        //! Default Z3 solver thread bounds for single-function and multi-item scopes.
+        use super::super::{DEFAULT_MAX_VERUS_THREADS, verus_num_threads};
+
+        #[test]
+        fn bounds_solver_threads_by_scope_and_host_parallelism() {
+            assert_eq!(verus_num_threads(true, 0).get(), 1);
+            assert_eq!(verus_num_threads(true, 16).get(), 1);
+            assert_eq!(verus_num_threads(false, 0).get(), 1);
+            assert_eq!(verus_num_threads(false, 2).get(), 2);
+            assert_eq!(
+                verus_num_threads(false, 32).get(),
+                DEFAULT_MAX_VERUS_THREADS
+            );
         }
     }
 
@@ -3804,6 +3868,29 @@ mod proptests {
             }
         }
 
+        mod is_single_function {
+            //! Generated Function scopes return true; Module scopes return false.
+            use super::super::super::{FunctionSelector, ModulePath, VerifyScope};
+            use crate::discovery::test_support::cases;
+            proptest::proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn classifies_generated_scopes(suffix in "[a-z0-9_]{1,6}") {
+                    let name = format!("fn_{suffix}");
+                    let module = ModulePath::try_new(vec![format!("m_{suffix}")]).expect("valid");
+                    let function = FunctionSelector::parse(&name).expect("valid");
+                    assert!(
+                        VerifyScope::Function {
+                            function,
+                            module: module.clone(),
+                        }
+                        .is_single_function()
+                    );
+                    assert!(!VerifyScope::Module { module }.is_single_function());
+                }
+            }
+        }
+
         mod next_fallback {
             //! Any generated Module widens directly to Crate.
             use super::super::super::{ModulePath, VerifyScope};
@@ -3835,6 +3922,30 @@ mod proptests {
                     };
                     assert_eq!(scope.as_json(), json!({"kind": "module", "module": name}));
                 }
+            }
+        }
+    }
+
+    mod verus_num_threads {
+        #![expect(
+            clippy::unseparated_literal_suffix,
+            reason = "proptest range literals specify input widths"
+        )]
+        //! Solver threads are always bounded to `1` (single-function) or `1..=4` (module/crate).
+        use super::super::{DEFAULT_MAX_VERUS_THREADS, verus_num_threads};
+        use crate::discovery::test_support::cases;
+        use proptest::bool::ANY;
+        proptest::proptest! {
+            #![proptest_config(cases(8))]
+            #[test]
+            fn bounds_generated_parallelism(single_function in ANY, host in 0usize..64usize) {
+                let threads = verus_num_threads(single_function, host).get();
+                let expected = if single_function {
+                    1
+                } else {
+                    host.clamp(1, DEFAULT_MAX_VERUS_THREADS)
+                };
+                assert_eq!(threads, expected);
             }
         }
     }

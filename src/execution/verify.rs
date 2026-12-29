@@ -10,6 +10,7 @@ use super::{
 };
 use crate::workspace::TargetKind;
 use crate::{CheckEvidence, Journal};
+use core::num::NonZeroUsize;
 use core::result::Result as ParseResult;
 use serde_json::json;
 use std::env;
@@ -19,6 +20,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output};
+use std::thread;
 
 /// Exit status from Cargo when the selected compilation fails.
 const CARGO_BUILD_FAILED: i32 = 101;
@@ -76,6 +78,8 @@ struct CommandSpec<'spec> {
     mutant: bool,
     /// Constructive verification scope passed after `--`.
     scope: &'spec plan::VerifyScope,
+    /// Bounded solver thread count passed via `--num-threads`.
+    threads: NonZeroUsize,
     /// Path to the `cargo-verus` executable.
     verifier: &'spec Path,
     /// Optional sibling `z3` executable path to pin via `VERUS_Z3_PATH` when unset.
@@ -342,7 +346,14 @@ fn verus_command(spec: &CommandSpec<'_>) -> Result<Command, ExecutionError> {
         command.arg("--message-format=json");
     }
     command
-        .args(["--", "--multiple-errors", "0", "--log-dir"])
+        .args([
+            "--",
+            "--multiple-errors",
+            "0",
+            "--num-threads",
+            &spec.threads.to_string(),
+            "--log-dir",
+        ])
         .arg(spec.marker);
     match spec.scope {
         plan::VerifyScope::Function { function, module } => {
@@ -545,16 +556,19 @@ pub(super) fn target(
         env::var_os("VERUS_Z3_PATH").as_deref(),
         env::var_os("PATH").as_deref(),
     );
+    let host_parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
     let (mut scope, mut recheck_crate_on_pass) =
         initial_scope(campaign, item, mutant, &cargo, journal)?;
     let mut attempt: usize = 0;
     loop {
+        let threads = plan::verus_num_threads(scope.is_single_function(), host_parallelism);
         journal.record(
             "verification_attempt",
             mutant.then_some(item.candidate.id.as_inner().as_str()),
             &json!({
                 "attempt": attempt,
                 "scope": scope.as_json(),
+                "threads": threads.get(),
             }),
         )?;
         // Warm Cargo skips verifier output. Pass a per-attempt `--log-dir` to the root crate via
@@ -570,6 +584,7 @@ pub(super) fn target(
             marker: marker.path(),
             mutant,
             scope: &scope,
+            threads,
             verifier,
             z3_path: z3_path.as_deref(),
         };
@@ -636,9 +651,9 @@ mod test_support {
     )]
     //! Real process exit codes and verifier output, with injected tools and no workspace writes.
     use super::{
-        Campaign, Challenge, CommandSpec, ExitCode, Journal, OsStr, OsString, Path, ProxyContext,
-        TargetOutcome, cargo_program, forward, package_id, plan, resolve_sibling_z3, target,
-        verus_command,
+        Campaign, Challenge, CommandSpec, ExitCode, Journal, NonZeroUsize, OsStr, OsString, Path,
+        ProxyContext, TargetOutcome, cargo_program, forward, package_id, plan, resolve_sibling_z3,
+        target, verus_command,
     };
     use crate::execution::Candidate;
     use crate::test_support::write_test_executable;
@@ -1047,7 +1062,7 @@ verification results:: 0 verified, 1 errors",
         executable(
             program,
             &format!(
-                "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0'*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0'*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
+                "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0 --num-threads '*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0 --num-threads '*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
             ),
         );
         let outcome = target(campaign, item, true, program, journal, &mut Vec::new())
@@ -1099,6 +1114,7 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: false,
             scope: &plan::VerifyScope::Crate,
+            threads: NonZeroUsize::MIN,
             verifier: &verifier,
             z3_path: None,
         })
@@ -1116,6 +1132,7 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: true,
             scope: &plan::VerifyScope::Crate,
+            threads: NonZeroUsize::MIN,
             verifier: &verifier,
             z3_path: None,
         })
@@ -1206,6 +1223,7 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: false,
             scope: &plan::VerifyScope::Crate,
+            threads: NonZeroUsize::MIN,
             verifier: &real_tool,
             z3_path: Some(&canonical_z3),
         })
@@ -1221,6 +1239,7 @@ verification results:: 0 verified, 1 errors",
             marker: dir.path(),
             mutant: false,
             scope: &plan::VerifyScope::Crate,
+            threads: NonZeroUsize::MIN,
             verifier: &lone_tool,
             z3_path: None,
         })
@@ -1237,7 +1256,7 @@ verification results:: 0 verified, 1 errors",
         executable(
             program,
             &format!(
-                "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\ncase \"$*\" in *'-- --multiple-errors 0 --log-dir '*) ;; *) exit 119 ;; esac\nmarker=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--log-dir' ]; then marker=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ntest -d \"$marker\" || exit 120\nprintf %s \"$marker\" > marker\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}' >&2\nexit {code}",
+                "test \"$CARGO_TERM_COLOR\" = never || {{ printf '\\033[31merror\\033[0m\\n' >&2; exit 1; }}\ncase \"$*\" in *'-- --multiple-errors 0 --num-threads '[1-4]' --log-dir '*) ;; *) exit 119 ;; esac\nmarker=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--log-dir' ]; then marker=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ntest -d \"$marker\" || exit 120\nprintf %s \"$marker\" > marker\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}' >&2\nexit {code}",
                 summary.replace('\'', "'\\''"),
                 diagnostic.replace('\'', "'\\''"),
             ),
@@ -1466,7 +1485,9 @@ verification results:: 0 verified, 1 errors",
         let sub_call = lines.next().expect("sub mutant call");
         assert_eq!(lines.next(), None);
         assert!(!baseline.contains("--verify-"));
+        assert!(root_call.contains("--num-threads 1"));
         assert!(root_call.contains("--verify-root --verify-function root_fn"));
+        assert!(sub_call.contains("--num-threads 1"));
         assert!(sub_call.contains("--verify-only-module sub --verify-function sub_fn"));
         let events_log =
             fs::read_to_string(campaign.output.join("events.jsonl")).expect("journal events");
@@ -1505,6 +1526,7 @@ verification results:: 0 verified, 1 errors",
         let const_sub = lines.next().expect("const sub call");
         let const_crate = lines.next().expect("const crate recheck");
         assert_eq!(lines.next(), None);
+        assert!(const_sub.contains("--num-threads 1"));
         assert!(const_sub.contains("--verify-only-module sub --verify-function sub_const"));
         assert!(!const_crate.contains("--verify-"));
     }
