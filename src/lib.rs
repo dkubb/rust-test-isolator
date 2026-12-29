@@ -29,6 +29,7 @@ pub mod workspace;
 
 use core::{error::Error, ops::Range};
 pub use parser::ParseError;
+use verin::Predicate;
 
 /// A single run's append-only JSON Lines journal.
 #[derive(Clone)]
@@ -167,6 +168,42 @@ pub struct FunctionSpan {
     start: usize,
     /// First byte after the function.
     end: usize,
+}
+
+/// Rejection returned when text contains only Unicode whitespace or is empty.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+#[error("text must contain at least one non-whitespace character")]
+pub struct BadNonBlankText;
+
+/// Non-blank UTF-8 text containing at least one non-whitespace Unicode scalar value.
+///
+/// Enforced at runtime via [`verin::Predicate`] ([`ValidNonBlankText`]) on construction and
+/// serde deserialization rather than via a Verus SMT proof. Unlike [`workspace::TargetName`],
+/// multiline text and non-whitespace control characters are permitted because this type models
+/// general human-readable prose such as equivalence justifications.
+#[verin::domain(predicate(ValidNonBlankText), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NonBlankText(String);
+
+/// Pure runtime predicate enforcing at least one non-whitespace Unicode scalar value.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidNonBlankText;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidNonBlankText {
+    type Error = BadNonBlankText;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.trim().is_empty() {
+            Err(BadNonBlankText)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Non-empty, non-trivial UTF-8 substitution (`end - start == original.len()` and `original != replacement`).
@@ -945,6 +982,100 @@ mod tests {
             }
         }
     }
+
+    mod valid_non_blank_text {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "valid fixture text must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadNonBlankText, NonBlankText, NonBlankTextError, ValidNonBlankText,
+                    };
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    #[test]
+                    fn accepts_non_blank_ascii_text() {
+                        let raw = "  approved justification  ";
+
+                        let result = ValidNonBlankText::check(raw);
+
+                        assert_eq!(result, Ok(()));
+                    }
+
+                    #[test]
+                    fn accepts_multiline_and_unicode_non_blank_text() {
+                        let raw =
+                            String::from("\u{2003}caf\u{e9}\r\nsecond line\t\u{03b1}\u{2014}");
+
+                        let text =
+                            NonBlankText::try_new(raw.clone()).expect("non-blank unicode prose");
+
+                        assert_eq!(text.as_inner(), &raw);
+                    }
+
+                    #[test]
+                    fn rejects_empty_text() {
+                        let result = ValidNonBlankText::check("");
+
+                        assert_eq!(result, Err(BadNonBlankText));
+                    }
+
+                    #[test]
+                    fn rejects_ascii_whitespace_only_text() {
+                        let result = NonBlankText::try_new(String::from(" \t\r\n "));
+
+                        assert_eq!(
+                            result,
+                            Err(NonBlankTextError::ValidNonBlankText(BadNonBlankText))
+                        );
+                    }
+
+                    #[test]
+                    fn rejects_unicode_whitespace_only_text() {
+                        let result =
+                            NonBlankText::try_new(String::from("\u{00a0}\u{2003}\u{3000}"));
+
+                        assert_eq!(
+                            result,
+                            Err(NonBlankTextError::ValidNonBlankText(BadNonBlankText))
+                        );
+                    }
+
+                    #[test]
+                    fn round_trips_non_blank_text_as_plain_json_string() {
+                        let text = NonBlankText::try_new(String::from("line 1\nline 2"))
+                            .expect("non-blank text");
+
+                        let wire = to_value(&text).expect("serialize non-blank text");
+                        let decoded: NonBlankText =
+                            from_value(wire.clone()).expect("deserialize non-blank text");
+
+                        assert_eq!(wire, json!("line 1\nline 2"));
+                        assert_eq!(decoded, text);
+                    }
+
+                    #[test]
+                    fn rejects_blank_json_string_on_deserialization() {
+                        let wire = json!(" \t\r\n\u{2003}");
+
+                        let err = from_value::<NonBlankText>(wire)
+                            .expect_err("blank json string must fail");
+
+                        assert!(
+                            err.to_string().contains(
+                                "text must contain at least one non-whitespace character"
+                            ),
+                            "unexpected error: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1235,6 +1366,72 @@ mod proptests {
                     let result = SourceSubstitution::new(wider, original, replacement);
 
                     prop_assert_eq!(result, Err(SourceSubstitutionError::WidthMismatch));
+                }
+            }
+        }
+    }
+
+    mod valid_non_blank_text {
+        mod predicate {
+            mod check {
+                mod str {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "oracle-valid text must construct and round-trip cleanly"
+                    )]
+                    use super::super::super::super::super::{
+                        BadNonBlankText, NonBlankText, NonBlankTextError, ValidNonBlankText,
+                    };
+                    use proptest::collection::vec as prop_vec;
+                    use proptest::prelude::*;
+                    use proptest::test_runner::Config;
+                    use serde_json::{from_value, json, to_value};
+                    use verin::Predicate as _;
+
+                    proptest! {
+                        #![proptest_config(Config::with_cases(64))]
+                        #[test]
+                        fn agrees_with_independent_char_whitespace_oracle(
+                            chars in prop_vec(
+                                prop_oneof![
+                                    Just(' '),
+                                    Just('\t'),
+                                    Just('\r'),
+                                    Just('\n'),
+                                    Just('\u{00a0}'),
+                                    Just('\u{2003}'),
+                                    Just('a'),
+                                    Just('Z'),
+                                    Just('0'),
+                                    Just('\u{00e9}'),
+                                    Just('\u{03b1}'),
+                                    Just('\u{2014}'),
+                                    Just('\u{0007}'),
+                                ],
+                                0..16,
+                            ),
+                        ) {
+                            let raw: String = chars.into_iter().collect();
+                            let expected_valid = raw.chars().any(|ch| !ch.is_whitespace());
+                            if expected_valid {
+                                prop_assert_eq!(ValidNonBlankText::check(&raw), Ok(()));
+                                let text = NonBlankText::try_new(raw.clone())
+                                    .expect("non-blank string");
+                                prop_assert_eq!(text.as_inner(), &raw);
+                                prop_assert_eq!(to_value(&text).expect("serialize"), json!(raw));
+                                let decoded: NonBlankText =
+                                    from_value(json!(raw)).expect("deserialize");
+                                prop_assert_eq!(decoded, text);
+                            } else {
+                                prop_assert_eq!(ValidNonBlankText::check(&raw), Err(BadNonBlankText));
+                                prop_assert_eq!(
+                                    NonBlankText::try_new(raw.clone()),
+                                    Err(NonBlankTextError::ValidNonBlankText(BadNonBlankText))
+                                );
+                                prop_assert!(from_value::<NonBlankText>(json!(raw)).is_err());
+                            }
+                        }
+                    }
                 }
             }
         }
