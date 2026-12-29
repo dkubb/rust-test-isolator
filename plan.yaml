@@ -131,3 +131,11 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-MODE-SCOPE
+- id: WAVEC-JOURNAL-NOMINAL
+  title: 'Step 4 Wave C: harden events journal and nominal configuration verin/verus! boundaries'
+  description: 'Replace untyped (kind, mutant, details), overloaded Receipts.mutants, and duplicated Observation.closed in src/events.rs with tagged JournalEvent and MutantReceipt backed by GitTreeId and MutantId. Preserve replay of journals written by earlier RTI versions (whose production working-tree IDs come from checkout.tree() as valid Git tree IDs) and replace non-OID test fixture values such as "source" in events::tests journal replay fixtures (src/events/tests.rs) with valid Git tree IDs. Replace the string-prefix security gate in nominal::Receipt::configuration (enforced() in src/nominal.rs) with a structured CompilerConfiguration separating tool_blobs, rustc_version, cargo_configs, custom_env, and verus settings with Verus-proved invariants. Acceptance: deterministic replay of prior and new events.jsonl runs preserved, zero Verus escapes or auto-triggers, zero #[non_exhaustive], atomic commits, and all repo verification gates pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEB-BOUNDARY-DECODE
+  - WAVEC-TYPED-REPORT
