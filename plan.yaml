@@ -148,10 +148,12 @@ tasks:
 - id: PERF-VERUS-SCOPED-VERIFY
   title: Scope Verus mutation verification per function with fast-fail and no-codegen
   description: 'Scope cargo-verus verification during mutation campaigns (src/execution/verify.rs and src/execution.rs) to the mutated module and function (--fwd-verus-args-to roots -- --verify-only-module <mod> --verify-function <fn> --multiple-errors 0, using --verify-root for crate-root functions), skip unnecessary LLVM codegen (--emit=metadata or check-only verification) since RTI never executes the Verus artifact, bound --num-threads from --jobs to prevent Z3 oversubscription across concurrent worktrees, and preserve full soundness (falling back to --verify-only-module when a function match is ambiguous and to whole-crate Verus only for spec-visible/const items or surviving mutants when parity requires it). Acceptance: benchmarked before/after wall-clock speedup on a verin::verus! crate, sound proof/structure/suite attribution preserved, and all repo verification gates (ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, cargo test --locked --workspace --all-targets, cargo test --locked --workspace --doc, and diff-scoped rti) pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - OPS-CI
+  git_branch: dkubb/change/scope-verus-mutation-verify
+  evidence: 'Rebased and merged PR #87 (62b95c0f..c3cdca1ec7be, 8 atomic commits) onto main after Round 8 unanimous 3/3 LGTM (Sol LGTM, Opus LGTM, Fresh Neon LGTM with 0 findings); hosted CI run 52624172761 passed 4/4 (1068 workspace tests, 347 Verus verified, and live_verus_soundness --ignored executing real verus in CI). Measured 14.5x-19.8x per-mutant Verus speedup (48.30s -> 2.44s-3.32s) and 10.5x less CPU with check-only verify baseline, check-only focus mutants, --multiple-errors 0, executable sibling Z3, constructive IdentSegment/ModulePath/FunctionSelector, fail-closed attribute allowlist, and atomic tree-bound verus_scopes.json cache.'
 - id: PERF-PARALLEL-MUTATION
   title: Honor --jobs N during mutation execution across isolated workers
   description: 'Replace the hardcoded --in-place --jobs 1 mutation invocation in src/execution.rs with bounded parallel mutation execution when --jobs > 1 using isolated scratch clones/worktrees and per-worker target directories while bounding Verus --num-threads per worker so total Z3 concurrency stays within --jobs. Preserve checkout integrity, exact receipt corroboration, deterministic JSON report ordering, and clean recovery on interruption. Acceptance: measured wall-clock speedup with --jobs 4 vs --jobs 1, deterministic output parity, zero workspace contamination, and all repo verification gates pass.'
