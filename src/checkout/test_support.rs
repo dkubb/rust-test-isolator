@@ -53,7 +53,12 @@ pub(super) fn resolve_real_git() -> PathBuf {
 /// Execute one checked fixture Git command and return its text response.
 pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let output = super::git_command(root)
+        .env_remove("GIT_DEFAULT_HASH")
         .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultObjectFormat=sha1",
             "-c",
             "user.name=RTI fixture",
             "-c",
