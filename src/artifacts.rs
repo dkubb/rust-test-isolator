@@ -434,7 +434,7 @@ fn artifact_depfile_and_target(
     clippy::single_call_fn,
     reason = "isolate Cargo filename conventions and retain the failing path"
 )]
-pub(crate) fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, ArtifactsError> {
+fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, ArtifactsError> {
     let paths = files
         .as_array()
         .ok_or(ArtifactsError::LocalFilenamesMissing)?;
