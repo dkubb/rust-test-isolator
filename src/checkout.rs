@@ -1023,6 +1023,139 @@ mod tests {
                 super::super::super::test_support::command("file with spaces");
             }
         }
+
+        mod run_with_timeout {
+            #![expect(
+                clippy::expect_used,
+                reason = "timeout command fixtures must run cleanly"
+            )]
+            use crate::checkout::test_support::{Fixture, checkout};
+            use crate::checkout::{
+                CheckoutError, CheckoutFailure, RecoveryOutcome, TimedOutput, TimeoutBudget, git,
+            };
+            use std::path::Path;
+            use std::process::Command;
+            use std::time::Duration;
+
+            #[test]
+            fn closes_blob_store_and_captures_stdout_on_normal_exit() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let snapshot = checkout(&fixture);
+                assert_eq!(
+                    snapshot
+                        .working_file(Path::new("src/lib.rs"))
+                        .expect("prime blob store"),
+                    Some(b"pub fn ok() {}\n".to_vec())
+                );
+                assert!(git::test_support::has_open_reader(&snapshot.blobs));
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf timeout-ok"]);
+                let outcome = snapshot
+                    .run_with_timeout(
+                        &mut cmd,
+                        TimeoutBudget {
+                            hard: Duration::from_secs(5),
+                            idle: Duration::from_secs(5),
+                        },
+                    )
+                    .expect("run_with_timeout");
+                assert!(!git::test_support::has_open_reader(&snapshot.blobs));
+                assert!(matches!(
+                    outcome,
+                    TimedOutput::Exited(output)
+                        if output.status.success() && output.stdout == b"timeout-ok"
+                ));
+            }
+
+            #[test]
+            fn terminates_on_idle_timeout_before_hard_deadline() {
+                let fixture = Fixture::create();
+                let snapshot = checkout(&fixture);
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "sleep 0.6"]);
+                let outcome = snapshot
+                    .run_with_timeout(
+                        &mut cmd,
+                        TimeoutBudget {
+                            hard: Duration::from_secs(5),
+                            idle: Duration::from_millis(80),
+                        },
+                    )
+                    .expect("idle timeout returns TimedOut");
+                assert!(matches!(
+                    outcome,
+                    TimedOutput::TimedOut(output) if output.stdout.is_empty()
+                ));
+            }
+
+            #[test]
+            fn terminates_on_hard_timeout_despite_periodic_output() {
+                let fixture = Fixture::create();
+                let snapshot = checkout(&fixture);
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 200 ]; do printf x; sleep 0.02; i=$((i + 1)); done",
+                ]);
+                let outcome = snapshot
+                    .run_with_timeout(
+                        &mut cmd,
+                        TimeoutBudget {
+                            hard: Duration::from_millis(160),
+                            idle: Duration::from_secs(5),
+                        },
+                    )
+                    .expect("hard timeout returns TimedOut");
+                assert!(matches!(
+                    outcome,
+                    TimedOutput::TimedOut(output) if !output.stdout.is_empty()
+                ));
+            }
+
+            #[test]
+            fn detects_source_tampering_during_supervised_command() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let snapshot = checkout(&fixture);
+                let target_file = fixture.paths.root.join("src/lib.rs");
+                let mut cmd = Command::new("/bin/sh");
+                // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
+                // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
+                cmd.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 100 ]; do printf 'pub fn altered_%s() {}\\n' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
+                    "_",
+                ])
+                .arg(&target_file);
+                let outcome = snapshot.run_with_timeout(
+                    &mut cmd,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(12),
+                        idle: Duration::from_secs(12),
+                    },
+                );
+                let unexpected = match outcome {
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => None,
+                    Err(CheckoutError::CampaignRecovered {
+                        err,
+                        record,
+                        recovery: RecoveryOutcome::NotAttempted,
+                    }) if !record.as_os_str().is_empty()
+                        && matches!(
+                            err.as_ref(),
+                            CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                        ) =>
+                    {
+                        None
+                    }
+                    Ok(TimedOutput::Exited(out)) => Some(format!("Exited({out:?})")),
+                    Ok(TimedOutput::TimedOut(out)) => Some(format!("TimedOut({out:?})")),
+                    Err(other) => Some(format!("Err({other:?})")),
+                };
+                assert_eq!(unexpected, None, "expected Superseded tampering error");
+            }
+        }
     }
 
     /// Compiler-reported expansion inputs use the same physical source and byte checks.
@@ -1207,6 +1340,163 @@ mod proptests {
             proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::command(&name); }
+            }
+        }
+
+        mod run_with_timeout {
+            #![expect(
+                clippy::expect_used,
+                reason = "timeout command fixture must succeed for ASCII payloads"
+            )]
+            use crate::checkout::test_support::{Fixture, cases, checkout};
+            use crate::checkout::{
+                CheckoutError, CheckoutFailure, RecoveryOutcome, TimedOutput, TimeoutBudget, git,
+            };
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+            use std::process::Command;
+            use std::time::Duration;
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn closes_blob_store_captures_stdout_and_detects_tampering(
+                    stem in "[a-z]{2,8}",
+                    token in "[a-z0-9]{1,12}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel = format!("src/{stem}.rs");
+                    fixture.write(&rel, b"pub fn ok() {}\n");
+                    let snapshot = checkout(&fixture);
+                    prop_assert_eq!(
+                        snapshot
+                            .working_file(&PathBuf::from(&rel))
+                            .expect("prime blob store"),
+                        Some(b"pub fn ok() {}\n".to_vec())
+                    );
+                    prop_assert!(git::test_support::has_open_reader(&snapshot.blobs));
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf '%s' \"$1\"", "_", &token]);
+                    let outcome = snapshot
+                        .run_with_timeout(
+                            &mut cmd,
+                            TimeoutBudget {
+                                hard: Duration::from_secs(5),
+                                idle: Duration::from_secs(5),
+                            },
+                        )
+                        .expect("run_with_timeout");
+                    prop_assert!(!git::test_support::has_open_reader(&snapshot.blobs));
+                    let matched = matches!(
+                        outcome,
+                        TimedOutput::Exited(output)
+                            if output.status.success() && output.stdout == token.as_bytes()
+                    );
+                    prop_assert!(matched);
+
+                    let mut tamper = Command::new("/bin/sh");
+                    // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
+                    // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
+                    tamper
+                        .args([
+                            "-c",
+                            "i=0; while [ \"$i\" -lt 100 ]; do printf 'tampered_%s' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
+                            "_",
+                        ])
+                        .arg(fixture.paths.root.join(&rel));
+                    let tamper_outcome = snapshot.run_with_timeout(
+                        &mut tamper,
+                        TimeoutBudget {
+                            hard: Duration::from_secs(12),
+                            idle: Duration::from_secs(12),
+                        },
+                    );
+                    match tamper_outcome {
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => {}
+                        Err(CheckoutError::CampaignRecovered {
+                            err,
+                            record,
+                            recovery: RecoveryOutcome::NotAttempted,
+                        }) if !record.as_os_str().is_empty()
+                            && matches!(
+                                err.as_ref(),
+                                CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                            ) => {}
+                        Ok(TimedOutput::Exited(out)) => {
+                            return Err(TestCaseError::fail(format!(
+                                "expected Superseded tampering error, got Exited({out:?})"
+                            )));
+                        }
+                        Ok(TimedOutput::TimedOut(out)) => {
+                            return Err(TestCaseError::fail(format!(
+                                "expected Superseded tampering error, got TimedOut({out:?})"
+                            )));
+                        }
+                        Err(other) => {
+                            return Err(TestCaseError::fail(format!(
+                                "expected Superseded tampering error, got Err({other:?})"
+                            )));
+                        }
+                    }
+                }
+
+                #[test]
+                fn terminates_on_idle_timeout_before_hard_deadline(
+                    token in "[a-z0-9]{1,8}",
+                ) {
+                    let fixture = Fixture::create();
+                    let snapshot = checkout(&fixture);
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf '%s' \"$1\"; sleep 0.6", "_", &token]);
+                    let outcome = snapshot
+                        .run_with_timeout(
+                            &mut cmd,
+                            TimeoutBudget {
+                                hard: Duration::from_secs(5),
+                                idle: Duration::from_millis(80),
+                            },
+                        )
+                        .expect("idle timeout returns TimedOut");
+                    match outcome {
+                        TimedOutput::TimedOut(output) => {
+                            prop_assert_eq!(output.stdout, token.as_bytes());
+                        }
+                        TimedOutput::Exited(output) => {
+                            return Err(TestCaseError::fail(format!(
+                                "expected idle TimedOut with prefix {token:?}, got Exited({output:?})"
+                            )));
+                        }
+                    }
+                }
+
+                #[test]
+                fn terminates_on_hard_timeout_despite_periodic_output(
+                    token in "[a-z0-9]{1,8}",
+                ) {
+                    let fixture = Fixture::create();
+                    let snapshot = checkout(&fixture);
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "i=0; while [ \"$i\" -lt 200 ]; do printf '%s' \"$1\"; sleep 0.02; i=$((i + 1)); done",
+                        "_",
+                        &token,
+                    ]);
+                    let outcome = snapshot
+                        .run_with_timeout(
+                            &mut cmd,
+                            TimeoutBudget {
+                                hard: Duration::from_millis(160),
+                                idle: Duration::from_secs(5),
+                            },
+                        )
+                        .expect("hard timeout returns TimedOut");
+                    let timed_ok = matches!(
+                        outcome,
+                        TimedOutput::TimedOut(output) if output.stdout.starts_with(token.as_bytes())
+                    );
+                    prop_assert!(timed_ok);
+                }
             }
         }
     }

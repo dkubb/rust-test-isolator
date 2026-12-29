@@ -906,7 +906,7 @@ pub(super) fn validate_outputs(
 }
 
 #[cfg(test)]
-mod test_support {
+pub(super) mod test_support {
     #![expect(
         clippy::expect_used,
         reason = "identify unexpected fixture setup and Git outcomes"
@@ -920,6 +920,11 @@ mod test_support {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
+
+    /// Report whether a `git cat-file --batch` reader process is currently open on `store`.
+    pub(in crate::checkout) fn has_open_reader(store: &BlobStore) -> bool {
+        store.batch.borrow().is_some()
+    }
 
     /// Subprocess probe invoked via `--exact --ignored` by truncated `hash_objects_batch` tests.
     #[test]
