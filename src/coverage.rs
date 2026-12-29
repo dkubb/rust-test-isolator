@@ -3970,6 +3970,30 @@ fn record_suite_groups<'item>(
     any
 }
 
+/// Count how many selected items share each qualified identity.
+fn item_identity_counts<'item>(
+    items: &[TargetItem<'item>],
+) -> BTreeMap<&'item FunctionIdentity, usize> {
+    let mut counts: BTreeMap<&'item FunctionIdentity, usize> = BTreeMap::new();
+    for item in items {
+        let count = counts.entry(item.identity).or_insert(0);
+        *count = count.wrapping_add(1);
+    }
+    counts
+}
+
+/// Format a target item label, qualifying by file path when multiple selected items share an identity.
+fn format_item_label(
+    item: &TargetItem<'_>,
+    identity_counts: &BTreeMap<&FunctionIdentity, usize>,
+) -> String {
+    if identity_counts.get(item.identity).copied().unwrap_or(0) > 1 {
+        format!("{} in {}", item.identity, item.file.display())
+    } else {
+        item.identity.as_inner().clone()
+    }
+}
+
 /// Resolve all selected functions' unit and property tests into one per-binary execution plan.
 fn plan_aggregate_tests<'item>(
     binaries: &BTreeMap<BinaryKey<'item>, InstrumentedBinary>,
@@ -3977,6 +4001,7 @@ fn plan_aggregate_tests<'item>(
     shorthand_table: &ExternalShorthandTable,
 ) -> Result<AggregateTestPlan<'item>, CoverageError> {
     let effective_table = item_external_collisions(items, shorthand_table);
+    let identity_counts = item_identity_counts(items);
     let mut plan = AggregateTestPlan {
         by_binary: BTreeMap::new(),
         missing: Vec::new(),
@@ -3989,7 +4014,7 @@ fn plan_aggregate_tests<'item>(
         if is_public && item.suites.clients().is_empty() {
             plan.missing.push(format!(
                 "missing unit and property test owners for {}",
-                item.identity
+                format_item_label(item, &identity_counts)
             ));
             continue;
         }
@@ -4051,12 +4076,16 @@ fn plan_aggregate_tests<'item>(
                 any_complete_client = true;
             } else if is_public {
                 if !has_unit {
-                    plan.missing
-                        .push(format!("missing unit tests for {}", item.identity));
+                    plan.missing.push(format!(
+                        "missing unit tests for {}",
+                        format_item_label(item, &identity_counts)
+                    ));
                 }
                 if !has_prop {
-                    plan.missing
-                        .push(format!("missing property tests for {}", item.identity));
+                    plan.missing.push(format!(
+                        "missing property tests for {}",
+                        format_item_label(item, &identity_counts)
+                    ));
                 }
             } else {
                 // Private helpers only need at least one public owner in the module with both suites.
@@ -4065,7 +4094,7 @@ fn plan_aggregate_tests<'item>(
         if !is_public && !any_complete_client {
             plan.missing.push(format!(
                 "missing unit and property tests for public owners of {}",
-                item.identity
+                format_item_label(item, &identity_counts)
             ));
         }
     }
@@ -4802,6 +4831,94 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         assert_eq!(summary.rows[0]["property"]["covered"], true);
     }
 
+    /// Verify `plan_aggregate_tests` qualifies colliding identities by file path while leaving unique identities unqualified.
+    pub(super) fn check_aggregate_collision_labels(shared: &str, unique: &str) {
+        use super::{
+            BTreeMap, BinaryKey, BinarySpec, InstrumentedBinary, TargetItem, plan_aggregate_tests,
+        };
+        use crate::FunctionSpan;
+        use crate::selection::{
+            ClientPrefixes, ExternalShorthandTable, FunctionIdentity, OwnerSuites, TestName,
+        };
+        use crate::workspace::{ExternalTestTargets, PackageName, TargetKind, TargetName};
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        let pkg = PackageName::try_new(String::from("demo")).expect("package");
+        let target = TargetName::try_new(String::from("demo")).expect("target");
+        let shared_id = FunctionIdentity::try_new(shared.to_owned()).expect("shared id");
+        let unique_id = FunctionIdentity::try_new(unique.to_owned()).expect("unique id");
+        let span = FunctionSpan::new(0, 1).expect("span");
+        let empty: [&str; 0] = [];
+        let shared_client =
+            ClientPrefixes::from_contract(&empty, &[shared]).expect("shared prefixes");
+        let unique_client =
+            ClientPrefixes::from_contract(&empty, &[unique]).expect("unique prefixes");
+        let lib_key = BinaryKey {
+            package: &pkg,
+            spec: BinarySpec::Production(TargetKind::Lib, &target),
+        };
+        let bin_key = BinaryKey {
+            package: &pkg,
+            spec: BinarySpec::Production(TargetKind::Bin, &target),
+        };
+        let lib_bin = InstrumentedBinary {
+            by_prefix: BTreeMap::from([
+                (
+                    format!("tests::{shared}"),
+                    vec![TestName::try_new(format!("tests::{shared}::ok")).expect("unit test")],
+                ),
+                (
+                    format!("tests::{unique}"),
+                    vec![TestName::try_new(format!("tests::{unique}::ok")).expect("unit test")],
+                ),
+            ]),
+            cargo_env: Vec::new(),
+            library_path: OsString::new(),
+            package_dir: PathBuf::from("."),
+            path: PathBuf::from("demo-lib"),
+        };
+        let bin_bin = InstrumentedBinary {
+            by_prefix: BTreeMap::from([(
+                format!("proptests::{shared}"),
+                vec![TestName::try_new(format!("proptests::{shared}::ok")).expect("prop test")],
+            )]),
+            cargo_env: Vec::new(),
+            library_path: OsString::new(),
+            package_dir: PathBuf::from("."),
+            path: PathBuf::from("demo-bin"),
+        };
+        let binaries = BTreeMap::from([(lib_key, lib_bin), (bin_key, bin_bin)]);
+        let shared_suites = OwnerSuites::Public(Some(shared_client));
+        let unique_suites = OwnerSuites::Public(Some(unique_client));
+        let make_item = |file, identity, suites, target_kind| TargetItem {
+            external_targets: ExternalTestTargets::default(),
+            file: Path::new(file),
+            identity,
+            package: &pkg,
+            source: "pub fn f() {}",
+            span,
+            suites,
+            target_kind,
+            target_name: &target,
+        };
+        let items = [
+            make_item("src/lib.rs", &shared_id, &shared_suites, TargetKind::Lib),
+            make_item("src/main.rs", &shared_id, &shared_suites, TargetKind::Bin),
+            make_item("src/other.rs", &unique_id, &unique_suites, TargetKind::Lib),
+        ];
+        let plan = plan_aggregate_tests(&binaries, &items, &ExternalShorthandTable::new())
+            .expect("aggregate plan");
+        assert_eq!(
+            plan.missing,
+            vec![
+                format!("missing property tests for {shared} in src/lib.rs"),
+                format!("missing unit tests for {shared} in src/main.rs"),
+                format!("missing property tests for {unique}"),
+            ]
+        );
+    }
+
     /// Exercise aggregate test-only execution across passing, missing-suite, and failing fixtures.
     #[expect(
         clippy::too_many_lines,
@@ -4837,6 +4954,12 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
              }}\n"
         );
         fs::write(root.join("src/lib.rs"), &lib_source).expect("lib.rs");
+        let main_source = "pub fn missing_prop(x: i32) -> bool { x == 0 }\n\
+             fn main() { let _unused = missing_prop(0); }\n\
+             #[cfg(test)] mod proptests {\n\
+                 mod missing_prop { #[test] fn ok() { assert!(super::super::missing_prop(0)); } }\n\
+             }\n";
+        fs::write(root.join("src/main.rs"), main_source).expect("main.rs");
         assert!(
             StdCommand::new("cargo")
                 .current_dir(root)
@@ -4942,7 +5065,36 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             false,
         );
         assert!(!missing.passed, "{missing:?}");
-        assert_eq!(missing.report["missing"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            missing.report["missing"],
+            json!(["missing property tests for missing_prop"])
+        );
+
+        let main_span = FunctionSpan::new(0, main_source.len()).expect("main span");
+        let main_missing = TargetItem {
+            external_targets: ExternalTestTargets::default(),
+            file: Path::new("src/main.rs"),
+            identity: &id_missing,
+            package: &pkg,
+            source: main_source,
+            span: main_span,
+            suites: &missing_suites,
+            target_kind: TargetKind::Bin,
+            target_name: &tgt,
+        };
+        let colliding = run_case(
+            "run-agg-colliding",
+            &[make(&id_missing, &missing_suites), main_missing],
+            false,
+        );
+        assert!(!colliding.passed, "{colliding:?}");
+        assert_eq!(
+            colliding.report["missing"],
+            json!([
+                "missing property tests for missing_prop in src/lib.rs",
+                "missing unit tests for missing_prop in src/main.rs",
+            ])
+        );
 
         let broken_suites = super::OwnerSuites::Public(Some(
             super::ClientPrefixes::from_contract::<&str, _>(&[], &["broken"]).expect("client"),
@@ -5605,6 +5757,12 @@ mod tests {
         #[test]
         fn verifies_passing_missing_and_failing_suites() {
             check_aggregate_tests(7);
+        }
+
+        #[test]
+        fn qualifies_colliding_identities_and_keeps_singleton_labels() {
+            use super::super::test_support::check_aggregate_collision_labels;
+            check_aggregate_collision_labels("run", "solo");
         }
 
         #[test]
@@ -6969,7 +7127,7 @@ mod proptests {
     }
 
     mod run_tests {
-        use super::super::test_support::check_aggregate_tests;
+        use super::super::test_support::{check_aggregate_collision_labels, check_aggregate_tests};
         use proptest::prelude::*;
         use proptest::test_runner::Config;
 
@@ -6978,6 +7136,17 @@ mod proptests {
             #[test]
             fn verifies_generated_aggregate_witness(value in 1i32..100i32) {
                 check_aggregate_tests(value);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn qualifies_generated_colliding_and_singleton_identities(
+                shared in "shared_[a-z]{1,6}",
+                unique in "unique_[a-z]{1,6}",
+            ) {
+                check_aggregate_collision_labels(&shared, &unique);
             }
         }
     }
