@@ -1156,6 +1156,122 @@ mod tests {
                 assert_eq!(unexpected, None, "expected Superseded tampering error");
             }
         }
+
+        mod capture_attested {
+            #![expect(
+                clippy::expect_used,
+                reason = "attested capture fixture must succeed in clean repository"
+            )]
+            use crate::checkout::test_support::Fixture;
+            use crate::checkout::{Checkout, CheckoutFailure, git};
+            use std::fs;
+            use std::path::Path;
+
+            #[test]
+            fn captures_clean_checkout_matching_git_tree_and_bytes() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let expected_tree = git::capture(&fixture.paths, |_, _| ()).expect("expected tree");
+                let target = fixture.paths.root.join("target");
+                let attested =
+                    Checkout::capture_attested(&fixture.paths.root, &target, &[]).expect("capture");
+                assert_eq!(attested.root(), fixture.paths.root.as_path());
+                assert_eq!(attested.tree(), &expected_tree);
+                assert_eq!(
+                    attested
+                        .working_file(Path::new("src/lib.rs"))
+                        .expect("working file"),
+                    Some(b"pub fn ok() {}\n".to_vec())
+                );
+            }
+
+            #[test]
+            fn returns_incomplete_when_previous_backup_requires_recovery() {
+                use std::path::PathBuf;
+                use std::slice;
+
+                let fixture = Fixture::create();
+                let target = fixture.paths.root.join("target");
+                let bad_seed = PathBuf::from("bad.rs");
+                let seed_err = Checkout::capture_attested(
+                    &fixture.paths.root,
+                    &target,
+                    slice::from_ref(&bad_seed),
+                )
+                .expect_err("invalid seed must fail capture");
+                assert_eq!(
+                    seed_err,
+                    CheckoutFailure::Incomplete(String::from(
+                        "unexpected regression seed path bad.rs"
+                    ))
+                );
+
+                let state = fixture.paths.root.join("target/verus-mutants");
+                fs::create_dir_all(&state).expect("mkdir state");
+                fs::write(state.join("in-place-original.json"), b"{}").expect("backup file");
+                let err = Checkout::capture_attested(&fixture.paths.root, &target, &[])
+                    .expect_err("existing backup must fail capture");
+                assert_eq!(
+                    err,
+                    CheckoutFailure::Incomplete(format!(
+                        "previous mutation backup requires recovery at {}/in-place-original.json",
+                        state.display()
+                    ))
+                );
+            }
+
+            #[test]
+            fn returns_superseded_when_boundary_detects_root_replacement() {
+                use crate::checkout::test_support::resolve_real_git;
+                use crate::test_support::{plain_git, write_test_executable};
+                use std::env;
+                use std::process::Command;
+
+                const PROBE: &str =
+                    "checkout::test_support::assert_boundary_root_replacement_returns_superseded";
+
+                let parent = tempfile::tempdir().expect("parent dir");
+                let repo = parent.path().join("repo");
+                let moved = parent.path().join("repo_moved");
+                fs::create_dir_all(repo.join("src")).expect("mkdir repo");
+                assert!(
+                    plain_git()
+                        .args(["init", "--quiet"])
+                        .arg(&repo)
+                        .status()
+                        .expect("git init")
+                        .success()
+                );
+                fs::write(repo.join("src/lib.rs"), b"pub fn ok() {}\n").expect("write lib");
+                let canonical_repo = repo.canonicalize().expect("canonical repo");
+                let shim_dir = tempfile::tempdir().expect("shim dir");
+                let real_git = resolve_real_git();
+                write_test_executable(
+                    &shim_dir.path().join("git"),
+                    "#!/bin/sh\nis_write_tree=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"write-tree\" ]; then\n    is_write_tree=1\n  fi\ndone\n\"$RTI_TEST_REAL_GIT\" \"$@\"\nstatus=$?\nif [ \"$is_write_tree\" -eq 1 ] && [ \"$status\" -eq 0 ]; then\n  mv \"$RTI_TEST_CAPTURE_ROOT\" \"$RTI_TEST_MOVED_ROOT\"\nfi\nexit \"$status\"\n",
+                )
+                .expect("write git shim");
+                let mut paths = vec![shim_dir.path().to_path_buf()];
+                let existing = env::var_os("PATH").expect("PATH must be set");
+                paths.extend(env::split_paths(&existing));
+                let joined_path = env::join_paths(paths).expect("join PATH");
+                let out = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", PROBE, "--ignored"])
+                    .env("PATH", joined_path)
+                    .env("RTI_TEST_REAL_GIT", &real_git)
+                    .env("RTI_TEST_CAPTURE_ROOT", &canonical_repo)
+                    .env("RTI_TEST_MOVED_ROOT", &moved)
+                    .output()
+                    .expect("run capture_attested probe");
+                assert!(
+                    out.status.success(),
+                    "capture_attested probe failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+        }
     }
 
     /// Compiler-reported expansion inputs use the same physical source and byte checks.
@@ -2293,6 +2409,132 @@ mod proptests {
                         TimedOutput::TimedOut(output) if output.stdout.starts_with(token.as_bytes())
                     );
                     prop_assert!(timed_ok);
+                }
+            }
+        }
+
+        mod capture_attested {
+            #![expect(
+                clippy::expect_used,
+                reason = "attested capture fixture must succeed in generated repo"
+            )]
+            use crate::checkout::test_support::{Fixture, cases, resolve_real_git};
+            use crate::checkout::{Checkout, CheckoutFailure, git};
+            use crate::test_support::{plain_git, write_test_executable};
+            use proptest::prelude::*;
+            use std::env;
+            use std::fs;
+            use std::path::PathBuf;
+            use std::process::Command;
+
+            const PROBE: &str =
+                "checkout::test_support::assert_boundary_root_replacement_returns_superseded";
+
+            proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn matches_git_tree_and_captured_file_bytes(
+                    stem in "[a-z]{2,8}",
+                    body in "[a-z0-9]{1,16}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel = format!("src/{stem}.txt");
+                    fixture.write(&rel, body.as_bytes());
+                    let expected_tree =
+                        git::capture(&fixture.paths, |_, _| ()).expect("expected tree");
+                    let target = fixture.paths.root.join("target");
+                    let attested = Checkout::capture_attested(&fixture.paths.root, &target, &[])
+                        .expect("capture");
+                    prop_assert_eq!(attested.tree(), &expected_tree);
+                    prop_assert_eq!(
+                        attested.working_file(&PathBuf::from(rel)).expect("working file"),
+                        Some(body.into_bytes())
+                    );
+                }
+
+                #[test]
+                fn returns_superseded_when_boundary_detects_generated_root_replacement(
+                    stem in "[a-z]{2,8}",
+                ) {
+                    let parent = tempfile::tempdir().expect("parent dir");
+                    let repo = parent.path().join(format!("repo_{stem}"));
+                    let moved = parent.path().join(format!("moved_{stem}"));
+                    fs::create_dir_all(repo.join("src")).expect("mkdir repo");
+                    prop_assert!(
+                        plain_git()
+                            .args(["init", "--quiet"])
+                            .arg(&repo)
+                            .status()
+                            .expect("git init")
+                            .success()
+                    );
+                    fs::write(repo.join(format!("src/{stem}.rs")), b"pub fn ok() {}\n")
+                        .expect("write src");
+                    let canonical_repo = repo.canonicalize().expect("canonical repo");
+                    let shim_dir = tempfile::tempdir().expect("shim dir");
+                    let real_git = resolve_real_git();
+                    write_test_executable(
+                        &shim_dir.path().join("git"),
+                        "#!/bin/sh\nis_write_tree=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"write-tree\" ]; then\n    is_write_tree=1\n  fi\ndone\n\"$RTI_TEST_REAL_GIT\" \"$@\"\nstatus=$?\nif [ \"$is_write_tree\" -eq 1 ] && [ \"$status\" -eq 0 ]; then\n  mv \"$RTI_TEST_CAPTURE_ROOT\" \"$RTI_TEST_MOVED_ROOT\"\nfi\nexit \"$status\"\n",
+                    )
+                    .expect("write git shim");
+                    let mut paths = vec![shim_dir.path().to_path_buf()];
+                    let existing = env::var_os("PATH").expect("PATH must be set");
+                    paths.extend(env::split_paths(&existing));
+                    let joined_path = env::join_paths(paths).expect("join PATH");
+                    let out = Command::new(env::current_exe().expect("test binary"))
+                        .args(["--exact", PROBE, "--ignored"])
+                        .env("PATH", joined_path)
+                        .env("RTI_TEST_REAL_GIT", &real_git)
+                        .env("RTI_TEST_CAPTURE_ROOT", &canonical_repo)
+                        .env("RTI_TEST_MOVED_ROOT", &moved)
+                        .output()
+                        .expect("run capture_attested probe");
+                    prop_assert!(
+                        out.status.success(),
+                        "capture_attested probe failed:\nstdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                    prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+                }
+
+                #[test]
+                fn returns_incomplete_when_previous_backup_exists(
+                    payload in "[a-z0-9]{1,8}",
+                    seed_stem in "[a-z]{2,8}",
+                ) {
+                    use std::slice;
+
+                    let fixture = Fixture::create();
+                    let target = fixture.paths.root.join("target");
+                    let bad_seed = PathBuf::from(format!("{seed_stem}.rs"));
+                    let seed_err = Checkout::capture_attested(
+                        &fixture.paths.root,
+                        &target,
+                        slice::from_ref(&bad_seed),
+                    )
+                    .expect_err("invalid seed must fail capture");
+                    prop_assert_eq!(
+                        seed_err,
+                        CheckoutFailure::Incomplete(format!(
+                            "unexpected regression seed path {seed_stem}.rs"
+                        ))
+                    );
+
+                    let state = fixture.paths.root.join("target/verus-mutants");
+                    fs::create_dir_all(&state).expect("mkdir state");
+                    fs::write(state.join("in-place-original.json"), payload.as_bytes())
+                        .expect("backup file");
+                    let err = Checkout::capture_attested(&fixture.paths.root, &target, &[])
+                        .expect_err("existing backup must fail capture");
+                    prop_assert_eq!(
+                        err,
+                        CheckoutFailure::Incomplete(format!(
+                            "previous mutation backup requires recovery at {}/in-place-original.json",
+                            state.display()
+                        ))
+                    );
                 }
             }
         }
