@@ -2335,6 +2335,285 @@ mod tests {
             ));
         }
     }
+
+    mod external_shorthand_table {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture workspace files and targets must initialize cleanly"
+        )]
+        use super::super::alloc::collections::BTreeSet;
+        use super::super::{
+            ExternalShorthand, InventoryCompleteness, SelectionError, TestPrefix,
+            external_shorthand_table, source_targets_at,
+        };
+        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use serde_json::json;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        #[test]
+        fn records_shorthand_and_canonical_collisions_within_same_module() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let canonical_root = dir.path().canonicalize().expect("canonical root");
+            let root = canonical_root.as_path();
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(root.join("src/lib.rs"), "pub mod a;\npub fn unique() {}\n")
+                .expect("write lib");
+            fs::write(
+                root.join("src/a.rs"),
+                concat!(
+                    "pub struct S; impl S { pub fn collide() {} }\n",
+                    "pub mod s { pub fn collide() {} }\n",
+                    "pub struct HTTP2Reply; impl HTTP2Reply { pub fn send() {} }\n",
+                    "pub struct Http2Reply; impl Http2Reply { pub fn send() {} }\n",
+                    "pub fn solo_u() {}\n",
+                    "pub struct Tests; impl Tests { pub fn solo_u() {} }\n",
+                    "pub fn solo_p() {}\n",
+                    "pub struct Proptests; impl Proptests { pub fn solo_p() {} }\n",
+                    "struct PrivOnly; impl PrivOnly { fn hidden() {} }\n",
+                    "mod priv_only { fn hidden() {} }\n",
+                ),
+            )
+            .expect("write a");
+
+            let project = json!({
+                "workspace_root": root,
+                "workspace_members": ["demo"],
+                "packages": [{
+                    "id": "demo",
+                    "name": "demo",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [{ "name": "demo", "kind": ["lib"], "src_path": root.join("src/lib.rs") }]
+                }]
+            });
+            let read_ws = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let mut targets = source_targets_at(root, Path::new("src/lib.rs"), &project, &read_ws)
+                .expect("lib target");
+            targets.extend(
+                source_targets_at(root, Path::new("src/a.rs"), &project, &read_ws)
+                    .expect("a target"),
+            );
+
+            let selected = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+            let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let table =
+                external_shorthand_table(root, &targets, &selected, &read_sel).expect("table");
+            let key = TargetKey::new(
+                PackageName::try_new(String::from("demo")).expect("pkg"),
+                TargetKind::Lib,
+                TargetName::try_new(String::from("demo")).expect("name"),
+            );
+            let entry = table.get(&key).expect("demo target entry");
+            let sh = |segs: &[&str]| ExternalShorthand::from_segments(segs).expect("shorthand");
+            let px = |raw: &str| TestPrefix::try_new(raw.to_owned()).expect("prefix");
+            assert_eq!(entry.completeness, InventoryCompleteness::Complete);
+            assert_eq!(
+                entry.unit,
+                BTreeSet::from([
+                    sh(&["a", "http2_reply", "send"]),
+                    sh(&["a", "s", "collide"]),
+                    sh(&["a", "tests", "solo_u"]),
+                ])
+            );
+            assert_eq!(
+                entry.property,
+                BTreeSet::from([
+                    sh(&["a", "http2_reply", "send"]),
+                    sh(&["a", "proptests", "solo_p"]),
+                    sh(&["a", "s", "collide"]),
+                ])
+            );
+            assert_eq!(
+                entry.ambiguous_canonicals,
+                BTreeSet::from([
+                    px("a::proptests::http2_reply::send::"),
+                    px("a::tests::http2_reply::send::"),
+                ])
+            );
+        }
+
+        #[test]
+        fn skips_external_test_targets_foreign_roots_and_proc_macros() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let canonical_root = dir.path().canonicalize().expect("canonical root");
+            let root = canonical_root.as_path();
+            let foreign_dir = tempfile::tempdir().expect("foreign dir");
+            let foreign_root = foreign_dir.path().canonicalize().expect("foreign root");
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::create_dir_all(foreign_root.join("src")).expect("mkdir foreign src");
+            fs::write(
+                root.join("src/lib.rs"),
+                "#[proc_macro] pub fn macro_fn() {}\npub struct Tests; impl Tests { pub fn macro_fn() {} }\n#[cfg(test)] mod tests;\n",
+            )
+            .expect("write lib");
+            fs::write(
+                root.join("src/tests.rs"),
+                "mod ok { #[test] fn pass() {} }\n",
+            )
+            .expect("write tests");
+            fs::write(foreign_root.join("src/lib.rs"), "pub fn foreign() {}\n")
+                .expect("write foreign");
+
+            let project = json!({
+                "workspace_root": root,
+                "workspace_members": ["demo"],
+                "packages": [{
+                    "id": "demo",
+                    "name": "demo",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [{ "name": "demo", "kind": ["lib"], "src_path": root.join("src/lib.rs") }]
+                }]
+            });
+            let foreign_project = json!({
+                "workspace_root": &foreign_root,
+                "workspace_members": ["foreign"],
+                "packages": [{
+                    "id": "foreign",
+                    "name": "foreign",
+                    "manifest_path": foreign_root.join("Cargo.toml"),
+                    "targets": [{ "name": "foreign", "kind": ["lib"], "src_path": foreign_root.join("src/lib.rs") }]
+                }]
+            });
+            let read_ws = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let read_foreign = |rel: &Path| Ok(fs::read(foreign_root.join(rel)).ok());
+            let mut targets = source_targets_at(root, Path::new("src/lib.rs"), &project, &read_ws)
+                .expect("lib target");
+            targets.extend(
+                source_targets_at(root, Path::new("src/tests.rs"), &project, &read_ws)
+                    .expect("tests target"),
+            );
+            targets.extend(
+                source_targets_at(
+                    &foreign_root,
+                    Path::new("src/lib.rs"),
+                    &foreign_project,
+                    &read_foreign,
+                )
+                .expect("foreign target"),
+            );
+            let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let table =
+                external_shorthand_table(root, &targets, &BTreeSet::new(), &read_sel).expect("ok");
+            let key = TargetKey::new(
+                PackageName::try_new(String::from("demo")).expect("pkg"),
+                TargetKind::Lib,
+                TargetName::try_new(String::from("demo")).expect("name"),
+            );
+            let entry = table.get(&key).expect("demo entry");
+            assert_eq!(entry.completeness, InventoryCompleteness::Complete);
+            assert_eq!(entry.unit, BTreeSet::new());
+            assert_eq!(entry.property, BTreeSet::new());
+            assert_eq!(entry.ambiguous_canonicals, BTreeSet::new());
+            assert_eq!(table.len(), 1);
+        }
+
+        #[test]
+        fn marks_unselected_parse_errors_incomplete() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let canonical_root = dir.path().canonicalize().expect("canonical root");
+            let root = canonical_root.as_path();
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(root.join("src/lib.rs"), "pub mod b;\npub fn unique() {}\n")
+                .expect("write lib");
+            fs::write(root.join("src/b.rs"), "pub fn ok() {}\n").expect("write b");
+
+            let project = json!({
+                "workspace_root": root,
+                "workspace_members": ["demo"],
+                "packages": [{
+                    "id": "demo",
+                    "name": "demo",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [{
+                        "name": "demo",
+                        "kind": ["lib"],
+                        "src_path": root.join("src/lib.rs"),
+                    }]
+                }]
+            });
+            let read_ws = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let mut targets = source_targets_at(root, Path::new("src/lib.rs"), &project, &read_ws)
+                .expect("lib target");
+            targets.extend(
+                source_targets_at(root, Path::new("src/b.rs"), &project, &read_ws)
+                    .expect("b target"),
+            );
+
+            fs::write(root.join("src/b.rs"), "pub fn broken(").expect("break b");
+            let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let selected_lib = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+            let incomplete_table =
+                external_shorthand_table(root, &targets, &selected_lib, &read_sel)
+                    .expect("unselected parse error marks incomplete");
+            let key = TargetKey::new(
+                PackageName::try_new(String::from("demo")).expect("pkg"),
+                TargetKind::Lib,
+                TargetName::try_new(String::from("demo")).expect("name"),
+            );
+            let expected_completeness = InventoryCompleteness::IncompleteModules {
+                first: vec![String::from("b")],
+                rest: Vec::new(),
+            };
+            let entry = incomplete_table.get(&key).expect("entry");
+            assert_eq!(entry.completeness, expected_completeness);
+            assert_eq!(entry.unit, BTreeSet::new());
+            assert_eq!(entry.property, BTreeSet::new());
+            assert_eq!(entry.ambiguous_canonicals, BTreeSet::new());
+
+            let only_broken_targets = targets
+                .into_iter()
+                .filter(|target| target.source().file() == root.join("src/b.rs"))
+                .collect::<Vec<_>>();
+            let only_incomplete =
+                external_shorthand_table(root, &only_broken_targets, &selected_lib, &read_sel)
+                    .expect("sole unselected unparseable target marks incomplete");
+            let solo_entry = only_incomplete.get(&key).expect("sole target entry");
+            assert_eq!(solo_entry.completeness, expected_completeness);
+            assert_eq!(solo_entry.unit, BTreeSet::new());
+            assert_eq!(solo_entry.property, BTreeSet::new());
+            assert_eq!(solo_entry.ambiguous_canonicals, BTreeSet::new());
+        }
+
+        #[test]
+        fn propagates_selected_parse_errors() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let canonical_root = dir.path().canonicalize().expect("canonical root");
+            let root = canonical_root.as_path();
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(root.join("src/lib.rs"), "pub mod b;\npub fn unique() {}\n")
+                .expect("write lib");
+            fs::write(root.join("src/b.rs"), "pub fn ok() {}\n").expect("write b");
+
+            let project = json!({
+                "workspace_root": root,
+                "workspace_members": ["demo"],
+                "packages": [{
+                    "id": "demo",
+                    "name": "demo",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "targets": [{
+                        "name": "demo",
+                        "kind": ["lib"],
+                        "src_path": root.join("src/lib.rs"),
+                    }]
+                }]
+            });
+            let read_ws = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let mut targets = source_targets_at(root, Path::new("src/lib.rs"), &project, &read_ws)
+                .expect("lib target");
+            targets.extend(
+                source_targets_at(root, Path::new("src/b.rs"), &project, &read_ws)
+                    .expect("b target"),
+            );
+
+            fs::write(root.join("src/b.rs"), "pub fn broken(").expect("break b");
+            let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+            let selected_broken = BTreeSet::from([PathBuf::from("src/b.rs")]);
+            let err = external_shorthand_table(root, &targets, &selected_broken, &read_sel)
+                .expect_err("selected parse error must fail");
+            assert!(matches!(err, SelectionError::Parse(_)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3184,6 +3463,187 @@ mod proptests {
                             if inner.downcast_ref::<io::Error>().is_some()
                     ));
                 }
+            }
+        }
+    }
+
+    mod external_shorthand_table {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated valid Rust identifiers form clean temporary target fixtures"
+        )]
+        use super::super::alloc::collections::BTreeSet;
+        use super::super::{
+            ExternalShorthand, InventoryCompleteness, SelectionError, TestPrefix,
+            external_shorthand_table, source_targets_at, test_support::cases,
+        };
+        use crate::workspace::{PackageName, TargetKey, TargetKind, TargetName};
+        use proptest::prelude::*;
+        use serde_json::json;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn detects_same_module_shorthand_collisions_and_unselected_parse_incompleteness(
+                func in "fn_[a-z]{1,6}",
+                broken_mod in "mod_[a-z]{1,6}",
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let canonical_root = dir.path().canonicalize().expect("canonical root");
+                let root = canonical_root.as_path();
+                let foreign_dir = tempfile::tempdir().expect("foreign dir");
+                let foreign_root = foreign_dir.path().canonicalize().expect("foreign root");
+                fs::create_dir_all(root.join("src")).expect("mkdir");
+                fs::create_dir_all(foreign_root.join("src")).expect("mkdir foreign");
+                let lib_src = format!(
+                    concat!(
+                        "pub mod {broken_mod};\n",
+                        "pub fn unique_{func}() {{}}\n",
+                        "#[proc_macro] pub fn macro_{func}() {{}}\n",
+                        "#[cfg(test)] mod tests;\n",
+                        "pub struct Owner;\n",
+                        "impl Owner {{ pub fn {func}() {{}} }}\n",
+                        "pub mod owner {{ pub fn {func}() {{}} }}\n",
+                        "pub struct HTTP2Reply;\n",
+                        "impl HTTP2Reply {{ pub fn {func}() {{}} }}\n",
+                        "pub struct Http2Reply;\n",
+                        "impl Http2Reply {{ pub fn {func}() {{}} }}\n",
+                        "pub fn u_{func}() {{}}\n",
+                        "pub struct Tests;\n",
+                        "impl Tests {{ pub fn u_{func}() {{}} pub fn macro_{func}() {{}} }}\n",
+                        "pub fn p_{func}() {{}}\n",
+                        "pub struct Proptests;\n",
+                        "impl Proptests {{ pub fn p_{func}() {{}} }}\n",
+                        "struct PrivOnly;\n",
+                        "impl PrivOnly {{ fn {func}() {{}} }}\n",
+                        "mod priv_only {{ fn {func}() {{}} }}\n",
+                    ),
+                    broken_mod = broken_mod,
+                    func = func,
+                );
+                fs::write(root.join("src/lib.rs"), lib_src).expect("write lib");
+                fs::write(root.join("src/tests.rs"), "mod ok { #[test] fn pass() {} }\n")
+                    .expect("write tests");
+                fs::write(root.join(format!("src/{broken_mod}.rs")), "pub fn ok() {}\n")
+                    .expect("write mod");
+                fs::write(foreign_root.join("src/lib.rs"), "pub fn foreign() {}\n")
+                    .expect("write foreign");
+                let project = json!({
+                    "workspace_root": root,
+                    "workspace_members": ["demo"],
+                    "packages": [{
+                        "id": "demo",
+                        "name": "demo",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "targets": [{
+                            "name": "demo",
+                            "kind": ["lib"],
+                            "src_path": root.join("src/lib.rs"),
+                        }]
+                    }]
+                });
+                let foreign_project = json!({
+                    "workspace_root": &foreign_root,
+                    "workspace_members": ["foreign"],
+                    "packages": [{
+                        "id": "foreign",
+                        "name": "foreign",
+                        "manifest_path": foreign_root.join("Cargo.toml"),
+                        "targets": [{
+                            "name": "foreign",
+                            "kind": ["lib"],
+                            "src_path": foreign_root.join("src/lib.rs"),
+                        }]
+                    }]
+                });
+                let read_ws = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+                let read_foreign = |rel: &Path| Ok(fs::read(foreign_root.join(rel)).ok());
+                let mut targets =
+                    source_targets_at(root, Path::new("src/lib.rs"), &project, &read_ws)
+                        .expect("lib target");
+                targets.extend(
+                    source_targets_at(root, Path::new("src/tests.rs"), &project, &read_ws)
+                        .expect("tests target"),
+                );
+                let mod_rel = PathBuf::from(format!("src/{broken_mod}.rs"));
+                targets.extend(
+                    source_targets_at(root, &mod_rel, &project, &read_ws).expect("mod target"),
+                );
+                targets.extend(
+                    source_targets_at(
+                        &foreign_root,
+                        Path::new("src/lib.rs"),
+                        &foreign_project,
+                        &read_foreign,
+                    )
+                    .expect("foreign target"),
+                );
+
+                let selected = BTreeSet::from([PathBuf::from("src/lib.rs")]);
+                let read_sel = |rel: &Path| Ok(fs::read(root.join(rel)).ok());
+                let clean = external_shorthand_table(root, &targets, &selected, &read_sel)
+                    .expect("clean table");
+                let key = TargetKey::new(
+                    PackageName::try_new(String::from("demo")).expect("pkg"),
+                    TargetKind::Lib,
+                    TargetName::try_new(String::from("demo")).expect("name"),
+                );
+                let sh = |segs: &[&str]| ExternalShorthand::from_segments(segs).expect("shorthand");
+                let px = |raw: String| TestPrefix::try_new(raw).expect("prefix");
+                let clean_entry = clean.get(&key).expect("target entry");
+                let expected_unit = BTreeSet::from([
+                    sh(&["http2_reply", func.as_str()]),
+                    sh(&["owner", func.as_str()]),
+                    sh(&["tests", &format!("u_{func}")]),
+                ]);
+                let expected_property = BTreeSet::from([
+                    sh(&["http2_reply", func.as_str()]),
+                    sh(&["owner", func.as_str()]),
+                    sh(&["proptests", &format!("p_{func}")]),
+                ]);
+                let expected_ambiguous = BTreeSet::from([
+                    px(format!("proptests::http2_reply::{func}::")),
+                    px(format!("tests::http2_reply::{func}::")),
+                ]);
+                prop_assert_eq!(&clean_entry.completeness, &InventoryCompleteness::Complete);
+                prop_assert_eq!(&clean_entry.unit, &expected_unit);
+                prop_assert_eq!(&clean_entry.property, &expected_property);
+                prop_assert_eq!(&clean_entry.ambiguous_canonicals, &expected_ambiguous);
+
+                fs::write(root.join(&mod_rel), "pub fn broken(").expect("corrupt mod");
+                let incomplete = external_shorthand_table(root, &targets, &selected, &read_sel)
+                    .expect("incomplete table");
+                let expected_completeness = InventoryCompleteness::IncompleteModules {
+                    first: vec![broken_mod],
+                    rest: Vec::new(),
+                };
+                let inc_entry = incomplete.get(&key).expect("target entry");
+                prop_assert_eq!(&inc_entry.completeness, &expected_completeness);
+                prop_assert_eq!(&inc_entry.unit, &expected_unit);
+                prop_assert_eq!(&inc_entry.property, &expected_property);
+                prop_assert_eq!(&inc_entry.ambiguous_canonicals, &expected_ambiguous);
+
+                let only_broken: Vec<_> = targets
+                    .iter()
+                    .filter(|target| target.source().file() == root.join(&mod_rel))
+                    .cloned()
+                    .collect();
+                let solo_incomplete =
+                    external_shorthand_table(root, &only_broken, &selected, &read_sel)
+                        .expect("sole unselected unparseable target marks incomplete");
+                let solo_entry = solo_incomplete.get(&key).expect("sole target entry");
+                prop_assert_eq!(&solo_entry.completeness, &expected_completeness);
+                prop_assert_eq!(&solo_entry.unit, &BTreeSet::new());
+                prop_assert_eq!(&solo_entry.property, &BTreeSet::new());
+                prop_assert_eq!(&solo_entry.ambiguous_canonicals, &BTreeSet::new());
+
+                let selected_broken = BTreeSet::from([mod_rel]);
+                let err = external_shorthand_table(root, &targets, &selected_broken, &read_sel)
+                    .expect_err("selected parse failure propagates");
+                let is_parse = matches!(err, SelectionError::Parse(_));
+                prop_assert!(is_parse);
             }
         }
     }
