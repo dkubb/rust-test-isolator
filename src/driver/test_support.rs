@@ -185,8 +185,17 @@ fn evaluate(
     let (name, status) = expected
         .split_once(' ')
         .ok_or_else(|| ExecutionError::Io(io::Error::other("missing expected test scope")))?;
-    if !(item.unit_prefixes == [format!("tests::{name}::")]
-        && item.property_prefixes == [format!("proptests::{name}::")])
+    let unit_strs: Vec<&str> = item
+        .unit_prefixes
+        .iter()
+        .map(|prefix| prefix.as_inner().as_str())
+        .collect();
+    let prop_strs: Vec<&str> = item
+        .property_prefixes
+        .iter()
+        .map(|prefix| prefix.as_inner().as_str())
+        .collect();
+    if !(unit_strs == [format!("tests::{name}::")] && prop_strs == [format!("proptests::{name}::")])
     {
         return Err(ExecutionError::Io(io::Error::other(format!(
             "unexpected suites: {:?} / {:?}",

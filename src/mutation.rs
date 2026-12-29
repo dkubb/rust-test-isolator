@@ -1,5 +1,6 @@
 //! Mutation identities and their source locations.
 
+use crate::selection::TestPrefix;
 use crate::workspace::{ExternalTestTarget, PackageName, SourcePath, TargetKind, TargetName};
 
 /// Mutation generator campaign supported by RTI.
@@ -74,24 +75,24 @@ pub struct Challenge {
     pub candidate: Candidate,
     /// Resolved allowed prefixes for external property `[[test]]` matching.
     #[serde(default)]
-    pub external_property_prefixes: Vec<String>,
+    pub external_property_prefixes: Vec<TestPrefix>,
     /// Optional external `[[test]]` target supplying black-box property tests.
     #[serde(default)]
     pub external_property_target: Option<ExternalTestTarget>,
     /// Resolved allowed prefixes for external unit `[[test]]` matching.
     #[serde(default)]
-    pub external_unit_prefixes: Vec<String>,
+    pub external_unit_prefixes: Vec<TestPrefix>,
     /// Optional external `[[test]]` target supplying black-box unit tests.
     #[serde(default)]
     pub external_unit_target: Option<ExternalTestTarget>,
     /// Fully qualified property test module prefixes.
-    pub property_prefixes: Vec<String>,
+    pub property_prefixes: Vec<TestPrefix>,
     /// Cargo target kind supplied by selection.
     pub target_kind: TargetKind,
     /// Compiled Cargo target owning the changed code.
     pub target_name: TargetName,
     /// Fully qualified unit test module prefixes.
-    pub unit_prefixes: Vec<String>,
+    pub unit_prefixes: Vec<TestPrefix>,
     /// Whether the owning Cargo package enables Verus verification.
     #[serde(default)]
     pub verus_verified: bool,
