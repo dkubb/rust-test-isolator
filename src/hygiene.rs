@@ -631,3 +631,74 @@ fn workspace_sources_separate_sibling_inline_mods() {
         violations.join(", ")
     );
 }
+
+#[cfg(test)]
+mod tests {
+    mod non_exhaustive_finder {
+        mod visit {
+            mod visit_attribute {
+                use crate::hygiene::{NonExhaustiveFinder, find_non_exhaustive_lines};
+                use crate::parser::parse_file;
+                use verus_syn::visit::Visit as _;
+
+                #[test]
+                fn records_path_list_and_nested_cfg_attr_non_exhaustive_lines() {
+                    let source = "\
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Direct { A }
+#[non_exhaustive(reason)]
+pub struct ListForm;
+#[cfg_attr(unix, cfg_attr(all(), r#non_exhaustive))]
+pub struct Nested;
+#[cfg_attr(all(), derive(Clone))]
+pub struct Clean;
+";
+                    let parsed = parse_file(source).expect("fixture parses");
+                    let mut finder = NonExhaustiveFinder { lines: Vec::new() };
+                    finder.visit_file(&parsed);
+                    assert_eq!(finder.lines, vec![2, 4, 6]);
+                    assert_eq!(find_non_exhaustive_lines(source), vec![2, 4, 6]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod non_exhaustive_finder {
+        mod visit {
+            mod visit_attribute {
+                use crate::hygiene::find_non_exhaustive_lines;
+                use proptest::prelude::*;
+                use proptest::sample::select;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const SIX: usize = 6;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(32))]
+                    #[test]
+                    fn reports_exact_one_based_line_for_generated_prefix_and_attr_form(
+                        blank_lines in ZERO..SIX,
+                        ident in "Item[a-z]{1,8}",
+                        attr in select(&[
+                            "#[non_exhaustive]",
+                            "#[non_exhaustive(reason)]",
+                            "#[cfg_attr(all(), non_exhaustive)]",
+                        ]),
+                    ) {
+                        let prefix = "\n".repeat(blank_lines);
+                        let source = format!(
+                            "{prefix}#[derive(Debug)]\n{attr}\npub struct {ident};\n#[cfg_attr(all(), derive(Clone))]\npub struct Clean{ident};\n"
+                        );
+                        let expected_line = blank_lines.checked_add(2).expect("bounded line");
+                        prop_assert_eq!(find_non_exhaustive_lines(&source), vec![expected_line]);
+                    }
+                }
+            }
+        }
+    }
+}
