@@ -13,64 +13,206 @@ mod rule {
                 reason = "generated identifiers satisfy MutantId, SourcePath, and GitBlobId bounds"
             )]
             use crate::checkout::GitBlobId;
-            use crate::equivalent::{EquivalentError, RawRule, Rule};
-            use crate::mutation::MutantId;
+            use crate::equivalent::{EquivalentError, RawRule, Rule, parse_policies};
+            use crate::mutation::{CandidateError, MutantId};
             use crate::workspace::SourcePath;
             use proptest::prelude::*;
-            use proptest::test_runner::Config;
+            use proptest::test_runner::{Config, TestCaseError};
 
             const ZERO: usize = 0;
 
             proptest! {
                 #![proptest_config(Config::with_cases(32))]
                 #[test]
-                fn converts_valid_lint_segments_preserving_all_fields_and_rejects_unprefixed(
+                fn converts_valid_clippy_rule_preserving_all_fields(
                     id_raw in "[a-z][a-z0-9-]{0,8}",
                     file_stem in "[a-z]{2,8}",
                     start in ZERO..500,
                     original in "[a-z]{1,8}",
-                    replacement in "[a-z]{1,8}",
-                    justification in "[a-z ]{1,16}",
+                    justification in "[a-z][a-z ]{0,15}",
                     segment in "[a-z][a-z0-9_]{0,12}",
-                    lib_name in "[a-z][a-z0-9_]{0,8}",
                 ) {
                     let file_rel = format!("src/{file_stem}.rs");
                     let blob = "a".repeat(40);
-                    let make = |lint: String, dylint_library: Option<String>| RawRule {
-                        dylint_library,
+                    let replacement = format!("{original}!");
+                    let clippy_code = format!("clippy::{segment}");
+                    let raw = RawRule {
+                        dylint_library: None,
                         file: SourcePath::try_new(file_rel.clone()).expect("valid path"),
                         id: MutantId::try_new(id_raw.clone()).expect("valid id"),
                         justification: justification.clone(),
-                        lint,
+                        lint: clippy_code.clone(),
                         original: original.clone(),
                         replacement: replacement.clone(),
                         source_blob: GitBlobId::try_new(blob.clone()).expect("valid blob"),
                         start,
                     };
 
-                    let clippy_code = format!("clippy::{segment}");
-                    let clippy = Rule::try_from(make(clippy_code.clone(), None)).expect("clippy");
+                    let clippy = Rule::try_from(raw).expect("clippy");
+
+                    let end = start.checked_add(original.len()).expect("bounded end");
                     prop_assert_eq!(clippy.id.as_inner(), &id_raw);
                     prop_assert_eq!(clippy.file.as_inner(), &file_rel);
                     prop_assert_eq!(clippy.source_blob.as_inner(), &blob);
-                    prop_assert_eq!(clippy.start, start);
-                    prop_assert_eq!(clippy.original.as_str(), original.as_str());
-                    prop_assert_eq!(clippy.replacement.as_str(), replacement.as_str());
-                    prop_assert_eq!(clippy.justification.as_str(), justification.as_str());
+                    prop_assert_eq!(clippy.substitution.span().range(), start..end);
+                    prop_assert_eq!(clippy.substitution.original(), &original);
+                    prop_assert_eq!(clippy.substitution.replacement(), &replacement);
+                    prop_assert_eq!(&clippy.justification, &justification);
                     prop_assert_eq!(clippy.lint.code(), clippy_code);
                     prop_assert_eq!(clippy.lint.dylint_library(), None);
+                }
 
+                #[test]
+                fn converts_valid_dylint_rule_preserving_all_fields(
+                    id_raw in "[a-z][a-z0-9-]{0,8}",
+                    file_stem in "[a-z]{2,8}",
+                    start in ZERO..500,
+                    original in "[a-z]{1,8}",
+                    justification in "[a-z][a-z ]{0,15}",
+                    segment in "[a-z][a-z0-9_]{0,12}",
+                    lib_name in "[a-z][a-z0-9_]{0,8}",
+                ) {
+                    let file_rel = format!("src/{file_stem}.rs");
+                    let blob = "a".repeat(40);
+                    let replacement = format!("{original}!");
                     let lib_path = format!("/opt/{lib_name}.so");
-                    let dylint =
-                        Rule::try_from(make(segment.clone(), Some(lib_path.clone()))).expect("dylint");
+                    let raw = RawRule {
+                        dylint_library: Some(lib_path.clone()),
+                        file: SourcePath::try_new(file_rel).expect("valid path"),
+                        id: MutantId::try_new(id_raw).expect("valid id"),
+                        justification,
+                        lint: segment.clone(),
+                        original,
+                        replacement,
+                        source_blob: GitBlobId::try_new(blob).expect("valid blob"),
+                        start,
+                    };
+
+                    let dylint = Rule::try_from(raw).expect("dylint");
+
                     prop_assert_eq!(dylint.lint.code(), segment.as_str());
                     prop_assert_eq!(dylint.lint.dylint_library(), Some(lib_path.as_str()));
+                }
 
-                    let rejected = matches!(
-                        Rule::try_from(make(segment, None)),
-                        Err(EquivalentError::ExpectedClippyLint)
+                #[test]
+                fn decodes_multibyte_substitutions_and_rejects_empty_noop_or_overflow(
+                    original in "[a-z\u{e9}\u{03b1}\u{2014}]{0,6}",
+                    replacement in "[a-z\u{e9}\u{03b1}\u{2014}]{0,6}",
+                    offset in 0..=u16::MAX,
+                ) {
+                    let start = usize::from(offset);
+                    let blob = "0".repeat(40);
+                    let document = format!(
+                        "[[equivalent]]\nid='M1'\nfile='src/lib.rs'\nsource_blob='{blob}'\nstart={start}\noriginal='{original}'\nreplacement='{replacement}'\njustification='reviewed'\nlint='clippy::bool_comparison'\n"
                     );
-                    prop_assert!(rejected);
+                    let parsed = parse_policies(&document);
+                    if original.is_empty() {
+                        let matched = matches!(
+                            parsed,
+                            Err(EquivalentError::Candidate(
+                                CandidateError::InvalidByteSpan {
+                                    start: observed_start,
+                                    end: observed_end,
+                                    id,
+                                }
+                            )) if observed_start == start
+                                && observed_end == start
+                                && id.as_inner() == "M1"
+                        );
+                        prop_assert!(matched);
+                    } else if original == replacement {
+                        let matched = matches!(
+                            parsed,
+                            Err(EquivalentError::Candidate(
+                                CandidateError::Unchanged { id }
+                            )) if id.as_inner() == "M1"
+                        );
+                        prop_assert!(matched);
+                    } else {
+                        let Ok(rules) = parsed else {
+                            return Err(TestCaseError::fail("valid policy rule must decode"));
+                        };
+                        let Ok([rule]) = <[_; 1]>::try_from(rules) else {
+                            return Err(TestCaseError::fail("expected exactly one decoded rule"));
+                        };
+                        let Some(expected_end) = start.checked_add(original.len()) else {
+                            return Err(TestCaseError::fail("bounded offset"));
+                        };
+                        prop_assert_eq!(rule.substitution.span().range(), start..expected_end);
+                        prop_assert_eq!(rule.substitution.original(), &original);
+                        prop_assert_eq!(rule.substitution.replacement(), &replacement);
+
+                        let Some(overflow_start) = usize::MAX
+                            .checked_sub(original.len())
+                            .and_then(|value| value.checked_add(1))
+                        else {
+                            return Err(TestCaseError::fail("bounded length"));
+                        };
+                        let expected_len = original.len();
+                        let overflowed = RawRule {
+                            id: MutantId::try_new(String::from("M1")).expect("valid id"),
+                            file: SourcePath::try_new(String::from("src/lib.rs")).expect("path"),
+                            source_blob: GitBlobId::try_new(blob).expect("blob"),
+                            start: overflow_start,
+                            original,
+                            replacement,
+                            justification: String::from("reviewed"),
+                            lint: String::from("clippy::bool_comparison"),
+                            dylint_library: None,
+                        };
+                        let overflow_matched = matches!(
+                            Rule::try_from(overflowed),
+                            Err(EquivalentError::SpanOverflow {
+                                id: observed_id,
+                                len,
+                                start: observed_start,
+                            }) if observed_start == overflow_start
+                                && len == expected_len
+                                && observed_id.as_inner() == "M1"
+                        );
+                        prop_assert!(overflow_matched);
+                    }
+                }
+
+                #[test]
+                fn rejects_unprefixed_clippy_lints(bad_lint in "[a-z][a-z0-9_]{0,8}") {
+                    let raw = RawRule {
+                        id: MutantId::try_new(String::from("M1")).expect("valid id"),
+                        file: SourcePath::try_new(String::from("src/lib.rs")).expect("path"),
+                        source_blob: GitBlobId::try_new("0".repeat(40)).expect("blob"),
+                        start: 7,
+                        original: String::from("abc"),
+                        replacement: String::from("aXc"),
+                        justification: String::from("reviewed"),
+                        lint: bad_lint,
+                        dylint_library: None,
+                    };
+
+                    let result = Rule::try_from(raw);
+
+                    prop_assert!(matches!(result, Err(EquivalentError::ExpectedClippyLint)));
+                }
+
+                #[test]
+                fn rejects_blank_dylint_libraries(
+                    lint in "[a-z][a-z0-9_]{0,8}",
+                    blank_lib in "[ \t\r\n]{0,6}",
+                ) {
+                    let raw = RawRule {
+                        id: MutantId::try_new(String::from("M1")).expect("valid id"),
+                        file: SourcePath::try_new(String::from("src/lib.rs")).expect("path"),
+                        source_blob: GitBlobId::try_new("0".repeat(40)).expect("blob"),
+                        start: 7,
+                        original: String::from("abc"),
+                        replacement: String::from("aXc"),
+                        justification: String::from("reviewed"),
+                        lint,
+                        dylint_library: Some(blank_lib),
+                    };
+
+                    let result = Rule::try_from(raw);
+
+                    prop_assert!(matches!(result, Err(EquivalentError::InvalidDylintLibrary)));
                 }
             }
         }
