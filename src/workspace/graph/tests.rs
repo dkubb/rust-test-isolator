@@ -680,3 +680,289 @@ mod is_non_workspace_manifest {
         ));
     }
 }
+
+mod non_production_rust_reason {
+    #![expect(
+        clippy::expect_used,
+        reason = "fixture Cargo metadata and virtual reads must resolve cleanly"
+    )]
+    use super::super::non_production_rust_reason;
+    use crate::workspace::WorkspaceError;
+    use serde_json::json;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn canonicalizes_existing_symlinked_workspace_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real_ws");
+        fs::create_dir_all(&real_root).expect("real_ws");
+        let link_root = tmp.path().join("link_ws");
+        symlink(&real_root, &link_root).expect("link_ws");
+        let canon_root = real_root.canonicalize().expect("canon_root");
+        let real_metadata = json!({
+            "workspace_members": ["demo"],
+            "packages": [{
+                "id": "demo",
+                "name": "demo",
+                "manifest_path": canon_root.join("Cargo.toml"),
+                "targets": [
+                    { "name": "demo", "kind": ["lib"], "src_path": canon_root.join("src/lib.rs") }
+                ]
+            }]
+        });
+        let empty_read = |_rel: &Path| Ok(None);
+        assert_eq!(
+            non_production_rust_reason(
+                &link_root,
+                Path::new("src/lib.rs"),
+                &real_metadata,
+                &empty_read,
+            )
+            .expect("symlinked real root resolves testable library"),
+            None
+        );
+    }
+
+    #[test]
+    fn classifies_aux_targets_ineligible_targets_standalone_packages_and_orphans() {
+        let root = Path::new("/graph_non_prod");
+        let metadata = json!({
+            "workspace_members": ["demo", "member"],
+            "packages": [
+                {
+                    "id": "demo",
+                    "name": "demo",
+                    "manifest_path": root.join("Cargo.toml"),
+                    "features": { "default": [], "extra": [] },
+                    "targets": [
+                        { "name": "build", "kind": ["custom-build"], "src_path": root.join("build.rs") },
+                        { "name": "demo", "kind": ["lib"], "src_path": root.join("src/lib.rs") },
+                        { "name": "gated", "kind": ["bin"], "required-features": ["extra"], "src_path": root.join("src/gated.rs") }
+                    ]
+                },
+                {
+                    "id": "member",
+                    "name": "member",
+                    "manifest_path": root.join("crates/member/Cargo.toml"),
+                    "targets": [
+                        { "name": "member", "kind": ["lib"], "src_path": root.join("crates/member/src/lib.rs") }
+                    ]
+                }
+            ]
+        });
+        let read = |rel: &Path| {
+            Ok((rel == Path::new("xtask/Cargo.toml")
+                || rel == Path::new("crates/member/Cargo.toml"))
+            .then(|| b"[package]\n".to_vec()))
+        };
+
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("build.rs"), &metadata, &read)
+                .expect("build.rs"),
+            Some("non-production Cargo target")
+        );
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("tests/smoke.rs"), &metadata, &read)
+                .expect("tests"),
+            Some("non-production Cargo target")
+        );
+        assert_eq!(
+            non_production_rust_reason(
+                root,
+                Path::new("crates/member/tests/smoke.rs"),
+                &metadata,
+                &read,
+            )
+            .expect("non-root member tests"),
+            Some("non-production Cargo target")
+        );
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("src/gated.rs"), &metadata, &read)
+                .expect("gated"),
+            Some("ineligible Cargo target")
+        );
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("src/lib.rs"), &metadata, &read)
+                .expect("testable lib"),
+            None
+        );
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("xtask/src/main.rs"), &metadata, &read)
+                .expect("xtask"),
+            Some("non-workspace Cargo package")
+        );
+        assert_eq!(
+            non_production_rust_reason(root, Path::new("src/orphan.rs"), &metadata, &read)
+                .expect("orphan"),
+            None
+        );
+        assert_eq!(
+            non_production_rust_reason(
+                root,
+                Path::new("crates/member/src/orphan.rs"),
+                &metadata,
+                &read,
+            )
+            .expect("member orphan ignores member Cargo.toml"),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_nonexistent_relative_workspace_root() {
+        let metadata = json!({
+            "workspace_members": [],
+            "packages": []
+        });
+        let read = |_rel: &Path| Ok(None);
+        let err = non_production_rust_reason(
+            Path::new("nonexistent_relative_workspace_root"),
+            Path::new("src/lib.rs"),
+            &metadata,
+            &read,
+        )
+        .expect_err("nonexistent relative root must return Io error");
+        assert!(matches!(err, WorkspaceError::Io(_)));
+
+        let bad_meta = json!({
+            "workspace_members": ["demo"],
+            "packages": [{
+                "id": "demo",
+                "name": "demo",
+                "manifest_path": "/graph_non_prod/Cargo.toml",
+            }]
+        });
+        let missing_targets = non_production_rust_reason(
+            Path::new("/graph_non_prod"),
+            Path::new("src/lib.rs"),
+            &bad_meta,
+            &read,
+        )
+        .expect_err("missing targets field must fail");
+        assert!(matches!(
+            missing_targets,
+            WorkspaceError::InvalidMetadataField { field: "targets" }
+        ));
+
+        let failing_read = |_rel: &Path| Err(WorkspaceError::Io(io::Error::other("read failed")));
+        let io_err = non_production_rust_reason(
+            Path::new("/graph_non_prod"),
+            Path::new("xtask/src/main.rs"),
+            &metadata,
+            &failing_read,
+        )
+        .expect_err("read closure error must propagate");
+        assert!(matches!(io_err, WorkspaceError::Io(_)));
+
+        let parent_err = non_production_rust_reason(
+            Path::new("/graph_non_prod"),
+            Path::new("../a.rs"),
+            &metadata,
+            &read,
+        )
+        .expect_err("parent component must fail");
+        assert!(matches!(
+            parent_err,
+            WorkspaceError::CapturedParentComponent { path } if path == Path::new("../a.rs")
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_package_and_target_metadata_fields() {
+        let read = |_rel: &Path| Ok(None);
+        let missing_cases = [
+            (
+                json!({
+                    "workspace_members": ["demo"],
+                    "packages": [{ "id": "demo", "name": "demo", "targets": [] }]
+                }),
+                "manifest_path",
+            ),
+            (
+                json!({
+                    "workspace_members": ["demo"],
+                    "packages": [{
+                        "id": "demo",
+                        "name": "demo",
+                        "manifest_path": "/graph_non_prod/Cargo.toml",
+                        "targets": [{ "name": "demo", "kind": ["lib"] }]
+                    }]
+                }),
+                "src_path",
+            ),
+        ];
+        for (bad, expected_key) in missing_cases {
+            let key_err = non_production_rust_reason(
+                Path::new("/graph_non_prod"),
+                Path::new("src/lib.rs"),
+                &bad,
+                &read,
+            )
+            .expect_err("missing metadata field must fail");
+            assert!(matches!(
+                key_err,
+                WorkspaceError::MissingMetadataField { key } if key == expected_key
+            ));
+        }
+        let invalid_cases = [
+            (
+                json!({
+                    "workspace_members": ["demo"],
+                    "packages": [{
+                        "id": "demo",
+                        "name": "demo",
+                        "manifest_path": "/graph_non_prod/Cargo.toml",
+                        "features": "not-an-object",
+                        "targets": []
+                    }]
+                }),
+                "features",
+            ),
+            (
+                json!({
+                    "workspace_members": ["demo"],
+                    "packages": [{
+                        "id": "demo",
+                        "name": "demo",
+                        "manifest_path": "/graph_non_prod/Cargo.toml",
+                        "targets": [{ "name": "demo", "src_path": "/graph_non_prod/src/lib.rs" }]
+                    }]
+                }),
+                "kind",
+            ),
+            (
+                json!({
+                    "workspace_members": ["demo"],
+                    "packages": [{
+                        "id": "demo",
+                        "name": "demo",
+                        "manifest_path": "/graph_non_prod/Cargo.toml",
+                        "targets": [{
+                            "name": "demo",
+                            "kind": ["lib"],
+                            "src_path": "/graph_non_prod/src/lib.rs",
+                            "required-features": "not-an-array"
+                        }]
+                    }]
+                }),
+                "required-features",
+            ),
+        ];
+        for (bad, expected_field) in invalid_cases {
+            let field_err = non_production_rust_reason(
+                Path::new("/graph_non_prod"),
+                Path::new("src/lib.rs"),
+                &bad,
+                &read,
+            )
+            .expect_err("invalid metadata field must fail");
+            assert!(matches!(
+                field_err,
+                WorkspaceError::InvalidMetadataField { field } if field == expected_field
+            ));
+        }
+    }
+}
