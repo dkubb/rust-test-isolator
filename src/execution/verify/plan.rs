@@ -1,6 +1,6 @@
 //! Validated Verus module- and function-scope planning and AST soundness classification.
 
-use super::{Campaign, Challenge};
+use super::{Campaign, Challenge, ExecutionError};
 use crate::foundation::{is_known_verus_wrapper_path, is_verus_wrapper};
 use crate::mutation::{Candidate, MutantId, MutationCampaign};
 use crate::parser::parse_file;
@@ -382,14 +382,39 @@ impl ScopeResolution {
     }
 }
 
-/// Compute the bounded Verus `--num-threads` count: `1` for single-function checks and
-/// `host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS)` for module or crate verification.
-pub(super) fn verus_num_threads(single_function: bool, host_parallelism: usize) -> NonZeroUsize {
-    if single_function {
-        return NonZeroUsize::MIN;
+/// Parse an optional `RTI_VERUS_THREADS` environment override, rejecting malformed or zero values.
+pub(super) fn parse_verus_threads(
+    raw: Option<&OsStr>,
+) -> Result<Option<NonZeroUsize>, ExecutionError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let text = value.to_string_lossy();
+    if text.is_empty() {
+        return Ok(None);
     }
-    NonZeroUsize::new(host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS))
-        .unwrap_or(NonZeroUsize::MIN)
+    text.parse::<NonZeroUsize>()
+        .map(Some)
+        .map_err(|_parse_err| ExecutionError::InvalidVerusThreads {
+            value: text.into_owned(),
+        })
+}
+
+/// Compute the bounded Verus `--num-threads` count: `1` for single-function checks and
+/// `host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS)` for module or crate verification,
+/// optionally capped (never raised) by `jobs`.
+pub(super) fn verus_num_threads(
+    single_function: bool,
+    host_parallelism: usize,
+    jobs: Option<NonZeroUsize>,
+) -> NonZeroUsize {
+    let base = if single_function {
+        1
+    } else {
+        host_parallelism.clamp(1, DEFAULT_MAX_VERUS_THREADS)
+    };
+    let bounded = jobs.map_or(base, |limit| base.min(limit.get()));
+    NonZeroUsize::new(bounded).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// Return the initial `(VerifyScope, recheck_crate_on_pass)` for one mutant from its resolved scope.
@@ -2460,18 +2485,52 @@ mod tests {
         }
     }
 
-    mod verus_num_threads {
-        //! Default Z3 solver thread bounds for single-function and multi-item scopes.
-        use super::super::{DEFAULT_MAX_VERUS_THREADS, verus_num_threads};
+    mod parse_verus_threads {
+        //! Parse unset, empty, positive, and malformed `RTI_VERUS_THREADS` values.
+        use super::super::{ExecutionError, parse_verus_threads};
+        use core::num::NonZeroUsize;
+        use std::ffi::OsStr;
 
         #[test]
-        fn bounds_solver_threads_by_scope_and_host_parallelism() {
-            assert_eq!(verus_num_threads(true, 0).get(), 1);
-            assert_eq!(verus_num_threads(true, 16).get(), 1);
-            assert_eq!(verus_num_threads(false, 0).get(), 1);
-            assert_eq!(verus_num_threads(false, 2).get(), 2);
+        fn parses_optional_positive_integers_and_rejects_invalid_values() {
+            assert_eq!(parse_verus_threads(None).expect("unset"), None);
             assert_eq!(
-                verus_num_threads(false, 32).get(),
+                parse_verus_threads(Some(OsStr::new(""))).expect("empty"),
+                None
+            );
+            assert_eq!(
+                parse_verus_threads(Some(OsStr::new("3"))).expect("positive"),
+                NonZeroUsize::new(3)
+            );
+            for bad in ["0", "-2", "abc", " 2 "] {
+                assert!(matches!(
+                    parse_verus_threads(Some(OsStr::new(bad))).expect_err("invalid"),
+                    ExecutionError::InvalidVerusThreads { value } if value == bad
+                ));
+            }
+        }
+    }
+
+    mod verus_num_threads {
+        //! Default Z3 solver thread bounds and non-raising `--jobs` cap.
+        use super::super::{DEFAULT_MAX_VERUS_THREADS, verus_num_threads};
+        use core::num::NonZeroUsize;
+
+        #[test]
+        fn bounds_solver_threads_and_caps_without_raising() {
+            assert_eq!(verus_num_threads(true, 0, None).get(), 1);
+            assert_eq!(verus_num_threads(true, 16, None).get(), 1);
+            assert_eq!(verus_num_threads(true, 16, NonZeroUsize::new(8)).get(), 1);
+            assert_eq!(verus_num_threads(false, 0, None).get(), 1);
+            assert_eq!(verus_num_threads(false, 2, None).get(), 2);
+            assert_eq!(
+                verus_num_threads(false, 32, None).get(),
+                DEFAULT_MAX_VERUS_THREADS
+            );
+            assert_eq!(verus_num_threads(false, 32, NonZeroUsize::new(2)).get(), 2);
+            assert_eq!(verus_num_threads(false, 2, NonZeroUsize::new(8)).get(), 2);
+            assert_eq!(
+                verus_num_threads(false, 32, NonZeroUsize::new(8)).get(),
                 DEFAULT_MAX_VERUS_THREADS
             );
         }
@@ -3926,25 +3985,57 @@ mod proptests {
         }
     }
 
+    mod parse_verus_threads {
+        #![expect(
+            clippy::unseparated_literal_suffix,
+            reason = "proptest range literals specify input widths"
+        )]
+        //! Any positive integer string parses to the matching `NonZeroUsize`.
+        use super::super::parse_verus_threads;
+        use crate::discovery::test_support::cases;
+        use core::num::NonZeroUsize;
+        use std::ffi::OsStr;
+        proptest::proptest! {
+            #![proptest_config(cases(8))]
+            #[test]
+            fn parses_generated_positive_integers(limit in 1usize..128usize) {
+                let raw = limit.to_string();
+                assert_eq!(
+                    parse_verus_threads(Some(OsStr::new(&raw)))
+                        .expect("valid positive")
+                        .map(NonZeroUsize::get),
+                    Some(limit)
+                );
+            }
+        }
+    }
+
     mod verus_num_threads {
         #![expect(
             clippy::unseparated_literal_suffix,
             reason = "proptest range literals specify input widths"
         )]
-        //! Solver threads are always bounded to `1` (single-function) or `1..=4` (module/crate).
+        //! Solver threads are bounded to `1` (single-function) or `1..=4` (module/crate) and capped by `jobs`.
         use super::super::{DEFAULT_MAX_VERUS_THREADS, verus_num_threads};
         use crate::discovery::test_support::cases;
+        use core::num::NonZeroUsize;
         use proptest::bool::ANY;
         proptest::proptest! {
             #![proptest_config(cases(8))]
             #[test]
-            fn bounds_generated_parallelism(single_function in ANY, host in 0usize..64usize) {
-                let threads = verus_num_threads(single_function, host).get();
-                let expected = if single_function {
+            fn bounds_generated_parallelism(
+                single_function in ANY,
+                host in 0usize..64usize,
+                cap in 0usize..16usize,
+            ) {
+                let jobs = NonZeroUsize::new(cap);
+                let threads = verus_num_threads(single_function, host, jobs).get();
+                let base = if single_function {
                     1
                 } else {
                     host.clamp(1, DEFAULT_MAX_VERUS_THREADS)
                 };
+                let expected = jobs.map_or(base, |limit| base.min(limit.get()));
                 assert_eq!(threads, expected);
             }
         }

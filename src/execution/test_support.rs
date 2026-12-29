@@ -17,8 +17,10 @@ use crate::discovery::test_support::{Stub, challenge, output};
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::test_support::write_test_executable;
 use crate::workspace::SourcePath;
+use core::num::NonZeroUsize;
 use core::slice;
 use serde_json::json;
+use std::ffi::OsStr;
 use std::{
     fs, io,
     os::unix::process::ExitStatusExt as _,
@@ -100,6 +102,14 @@ pub(super) fn results(name: &str) {
                         .any(|(actual, value)| actual == key && value == Some(expected.as_os_str()))
                 );
             }
+            let expected_threads = (mode == "proof").then_some(OsStr::new("2"));
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find_map(|(actual, value)| (actual == "RTI_VERUS_THREADS").then_some(value))
+                    .flatten(),
+                expected_threads
+            );
             let fork_verdict = match mode {
                 "proof" | "unlocated" | "native-proof" | "proof-exit-error" => "killed-by-proof",
                 "timeout" => "timeout",
@@ -138,11 +148,13 @@ pub(super) fn results(name: &str) {
             ))
         });
         let mut items = Vec::new();
+        let jobs = (mode == "proof").then(|| NonZeroUsize::new(2).expect("nonzero jobs"));
         let actual = run(
             &stub,
             &configured,
             &folder,
             slice::from_ref(&item),
+            jobs,
             &mut items,
         );
         if matches!(mode, "open" | "proof") {
@@ -230,6 +242,7 @@ fn early_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
         configured,
         &root.join("empty"),
         &[],
+        None,
         &mut observations,
     )
     .expect_err("empty selection must fail");
@@ -246,6 +259,7 @@ fn early_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
         configured,
         &stale_dir,
         slice::from_ref(item),
+        None,
         &mut observations,
     )
     .expect_err("stale receipt must fail");
@@ -281,6 +295,7 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
         configured,
         &bad_json,
         slice::from_ref(item),
+        None,
         &mut observations,
     )
     .expect_err("malformed stdout must fail");
@@ -305,6 +320,7 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
         configured,
         &bad_schema,
         slice::from_ref(item),
+        None,
         &mut observations,
     )
     .expect_err("unsupported schema version must fail");
@@ -328,6 +344,7 @@ fn report_rejection_cases(root: &Path, configured: &Path, item: &Challenge) {
         configured,
         &dup_dir,
         &[item.clone(), item.clone()],
+        None,
         &mut observations,
     )
     .expect_err("duplicate selected challenge must fail");
@@ -352,6 +369,7 @@ fn corroboration_rejection_cases(root: &Path, configured: &Path, item: &Challeng
         configured,
         &missing_dir,
         slice::from_ref(item),
+        None,
         &mut observations,
     )
     .expect_err("missing outcome must fail");
@@ -391,6 +409,7 @@ fn corroboration_rejection_cases(root: &Path, configured: &Path, item: &Challeng
         configured,
         &misattr_dir,
         slice::from_ref(item),
+        None,
         &mut observations,
     )
     .expect_err("misattributed receipt must fail");
@@ -457,6 +476,7 @@ fn mixed_results(root: &Path, name: &str) {
             &root.join("target"),
             &folder,
             &selected,
+            None,
             &mut retained,
         )
         .expect_err("run incomplete");

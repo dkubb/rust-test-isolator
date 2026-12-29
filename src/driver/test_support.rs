@@ -16,6 +16,7 @@ use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use core::error::Error;
+use core::num::NonZeroUsize;
 use core::str;
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, process::Command};
@@ -112,6 +113,7 @@ fn unexpected_evaluate(
     _: &Path,
     _: &Path,
     _: &[Challenge],
+    _: Option<NonZeroUsize>,
     _: &mut Vec<Observation>,
 ) -> Result<(), ExecutionError> {
     Err(ExecutionError::Io(io::Error::other(
@@ -191,6 +193,7 @@ fn evaluate(
     cargo_target: &Path,
     output: &Path,
     selected: &[Challenge],
+    _jobs: Option<NonZeroUsize>,
     observations: &mut Vec<Observation>,
 ) -> Result<(), ExecutionError> {
     if !cargo_target.is_absolute() {
@@ -255,6 +258,70 @@ fn evaluate(
         &serde_json::to_value(&result)?,
     )?;
     observations.push(result);
+    Ok(())
+}
+
+/// Verify that `Options.jobs` is forwarded unchanged into `tools.evaluate`.
+pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
+    use super::{Options, verify_with_options};
+
+    fn assert_jobs_three(
+        checkout: &Checkout,
+        cargo_target: &Path,
+        output: &Path,
+        selected: &[Challenge],
+        jobs: Option<NonZeroUsize>,
+        observations: &mut Vec<Observation>,
+    ) -> Result<(), ExecutionError> {
+        if jobs != NonZeroUsize::new(3) {
+            return Err(ExecutionError::Io(io::Error::other(format!(
+                "expected jobs=Some(3), got {jobs:?}"
+            ))));
+        }
+        evaluate(checkout, cargo_target, output, selected, jobs, observations)
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn check(x:u8)->bool{x > 3} pub fn other()->bool{true}\n",
+    )?;
+    fs::write(root.join("expected"), "check passed")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "original")?;
+    let tools = Verification {
+        inventory,
+        evaluate: assert_jobs_three,
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
+    };
+    let report = verify_with_options(
+        &single_fn("src/lib.rs", "check"),
+        Options {
+            coverage: false,
+            fail_fast: false,
+            jobs: NonZeroUsize::new(3),
+            mutate: true,
+        },
+        Ok(root),
+        &tools,
+    );
+    ensure!(
+        report.get("status").and_then(Value::as_str) == Some("passed"),
+        "{report}"
+    );
     Ok(())
 }
 
@@ -576,7 +643,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
             }
             Ok(items)
         },
-        evaluate: |checkout, _, output, _, observations| {
+        evaluate: |checkout, _, output, _, _, observations| {
             let log = Journal::open(output, checkout.tree().as_inner())?;
             let flipped = fs::read_to_string(checkout.root().join("expected"))?.ends_with("passed");
             let (prior, later) = if flipped {
@@ -627,7 +694,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
         "{contradictory}"
     );
     assert_replayed_events(contradictory)?;
-    verifier.evaluate = |checkout, _, output, _, observations| {
+    verifier.evaluate = |checkout, _, output, _, _, observations| {
         let log = Journal::open(output, checkout.tree().as_inner())?;
         let event = Observation {
             id: MutantId::try_new("first".to_owned()).map_err(io::Error::other)?,
@@ -665,7 +732,7 @@ fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
     fs::write(&document, "A mixed declaration and executable change")?;
     let incomplete = Verification {
         inventory: tools.inventory,
-        evaluate: |_, _, _, _, _| Ok(()),
+        evaluate: |_, _, _, _, _, _| Ok(()),
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
     };
     let report = run(None, Ok(root.to_owned()), &incomplete);
@@ -686,7 +753,7 @@ fn check_missing_result(root: &Path, tools: &Verification) -> TestResult {
     );
     ensure!(Journal::replay(journal.parent().context("missing run directory")?)? == Some(report));
     let missing_receipt = Verification {
-        evaluate: |_, _, _, selected, observations| {
+        evaluate: |_, _, _, selected, _, observations| {
             let [challenge] = selected else {
                 return Err(ExecutionError::Io(io::Error::other(
                     "expected one mutation",
@@ -730,8 +797,8 @@ fn check_unrestored(root: &Path, tools: &Verification) -> TestResult {
     fs::write(&document, "A documentation and executable change")?;
     let interrupted = Verification {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
-        evaluate: |checkout, target, dir, selected, observations| {
-            evaluate(checkout, target, dir, selected, observations)?;
+        evaluate: |checkout, target, dir, selected, jobs, observations| {
+            evaluate(checkout, target, dir, selected, jobs, observations)?;
             fs::write(
                 checkout
                     .root()
@@ -774,7 +841,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     let src = root.join("src/lib.rs");
     let original = fs::read(&src)?;
     let misleading = Verification {
-        evaluate: |_, _, _, _, _| {
+        evaluate: |_, _, _, _, _, _| {
             Err(ExecutionError::Io(io::Error::other(
                 "superseded: source was saved",
             )))
@@ -790,7 +857,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     fs::write(&document, "Document the selected change")?;
     let mutating = Verification {
         foundation: |_, _| Ok(vec!["cargo build".to_owned()]),
-        evaluate: |checkout, _, _, _, _| {
+        evaluate: |checkout, _, _, _, _, _| {
             fs::write(checkout.root().join("src/lib.rs"), SAVE)?;
             Err(ExecutionError::Io(io::Error::other("child also failed")))
         },
@@ -835,7 +902,7 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Te
     let source = root.join("src/lib.rs");
     let original = fs::read(&source)?;
     let interrupted = Verification {
-        evaluate: |checkout, _, dir, _, _| {
+        evaluate: |checkout, _, dir, _, _, _| {
             fs::write(checkout.root().join("src/lib.rs"), "// newer edit\n")?;
             fs::write(dir.join("events.jsonl"), "invalid journal\n")?;
             Err(ExecutionError::Io(io::Error::other("child also failed")))
@@ -859,8 +926,8 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Te
 )]
 fn check_interrupted_policy(root: &Path, tools: &Verification) -> TestResult {
     let interrupted = Verification {
-        evaluate: |checkout, target, output, selected, observations| {
-            evaluate(checkout, target, output, selected, observations)?;
+        evaluate: |checkout, target, output, selected, jobs, observations| {
+            evaluate(checkout, target, output, selected, jobs, observations)?;
             Err(ExecutionError::Io(io::Error::other(
                 "interrupted after ordinary tests",
             )))
@@ -923,7 +990,9 @@ lint = "clippy::bool_comparison"
             candidates.push(extra);
             Ok(candidates)
         },
-        evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("stop after selection"))),
+        evaluate: |_, _, _, _, _, _| {
+            Err(ExecutionError::Io(io::Error::other("stop after selection")))
+        },
         ..*tools
     };
     let selection = run(None, Ok(root.to_owned()), &additional_edit);
@@ -2934,6 +3003,7 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
         _cargo_target: &Path,
         output: &Path,
         selected: &[Challenge],
+        _jobs: Option<NonZeroUsize>,
         observations: &mut Vec<Observation>,
     ) -> Result<(), ExecutionError> {
         let _prev = PKG_EVALUATE_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -3031,6 +3101,7 @@ pub(super) fn batched_named_functions() -> TestResult {
         _cargo_target: &Path,
         output: &Path,
         selected: &[Challenge],
+        _jobs: Option<NonZeroUsize>,
         observations: &mut Vec<Observation>,
     ) -> Result<(), ExecutionError> {
         let _prev = EVALUATE_CALLS.fetch_add(1, Ordering::SeqCst);
