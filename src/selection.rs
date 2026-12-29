@@ -1407,6 +1407,54 @@ mod tests {
                 }) if identity == "bad::path::f"
             ));
         }
+
+        #[test]
+        fn rejects_unparseable_before_revision() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let valid = "pub fn alpha() -> u8 { 1 }\n";
+            let invalid = "pub fn alpha( {";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], invalid, valid, valid);
+
+            assert!(
+                matches!(&result, Err(SelectionError::Parse(_))),
+                "invalid before source must fail to parse, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_unparseable_after_revision() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let valid = "pub fn alpha() -> u8 { 1 }\n";
+            let invalid = "pub fn alpha( {";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], valid, invalid, valid);
+
+            assert!(
+                matches!(&result, Err(SelectionError::Parse(_))),
+                "invalid after source must fail to parse, got {result:?}"
+            );
+        }
+
+        #[test]
+        fn rejects_unparseable_working_revision() {
+            use super::super::{SelectionError, changed_functions};
+            use std::path::Path;
+
+            let valid = "pub fn alpha() -> u8 { 1 }\n";
+            let invalid = "pub fn alpha( {";
+
+            let result = changed_functions(Path::new("src/lib.rs"), &[], valid, valid, invalid);
+
+            assert!(
+                matches!(&result, Err(SelectionError::Parse(_))),
+                "invalid working source must fail to parse, got {result:?}"
+            );
+        }
     }
 
     /// Formatting, source preservation, and `{:#}` chain rendering for `SelectionError`.
@@ -1647,6 +1695,64 @@ mod proptests {
                     }) if identity == expected_bad_prefix_id
                 );
                 prop_assert!(bad_prefix_rejected);
+            }
+        }
+
+        proptest::proptest! {
+            #![proptest_config(cases())]
+
+            #[test]
+            fn rejects_generated_unparseable_before_revision(owner in "owner_[a-z]{1,6}") {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let invalid = format!("pub fn {owner}( {{");
+
+                let result =
+                    changed_functions(Path::new("src/lib.rs"), &[], &invalid, &valid, &valid);
+
+                prop_assert!(
+                    matches!(&result, Err(SelectionError::Parse(_))),
+                    "invalid before source must fail to parse, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_unparseable_after_revision(owner in "owner_[a-z]{1,6}") {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let invalid = format!("pub fn {owner}( {{");
+
+                let result =
+                    changed_functions(Path::new("src/lib.rs"), &[], &valid, &invalid, &valid);
+
+                prop_assert!(
+                    matches!(&result, Err(SelectionError::Parse(_))),
+                    "invalid after source must fail to parse, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_unparseable_working_revision(owner in "owner_[a-z]{1,6}") {
+                use super::super::{SelectionError, changed_functions};
+                use proptest::prop_assert;
+                use std::path::Path;
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let invalid = format!("pub fn {owner}( {{");
+
+                let result =
+                    changed_functions(Path::new("src/lib.rs"), &[], &valid, &valid, &invalid);
+
+                prop_assert!(
+                    matches!(&result, Err(SelectionError::Parse(_))),
+                    "invalid working source must fail to parse, got {result:?}"
+                );
             }
         }
     }
