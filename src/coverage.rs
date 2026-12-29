@@ -4596,7 +4596,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let run_dir = root.join("target/rti/run-test");
         fs::create_dir_all(&run_dir).expect("run dir");
-        let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let journal = Journal::create(&run_dir, checkout.tree()).expect("journal");
         let empty = super::ExternalShorthandTable::new();
         let summary = run(
             &checkout,
@@ -4735,7 +4735,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         ];
         let ff_dir = root.join("target/rti/run-fail-fast");
         fs::create_dir_all(&ff_dir).expect("fail-fast run dir");
-        let ff_journal = Journal::create(&ff_dir, &"0".repeat(40)).expect("fail-fast journal");
+        let ff_journal = Journal::create(&ff_dir, checkout.tree()).expect("fail-fast journal");
         let empty = super::ExternalShorthandTable::new();
         let ff_summary = run(
             &checkout,
@@ -4826,7 +4826,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let run_dir = root.join("target/rti/run-ext");
         fs::create_dir_all(&run_dir).expect("run dir");
-        let journal = Journal::create(&run_dir, &"0".repeat(40)).expect("journal");
+        let journal = Journal::create(&run_dir, checkout.tree()).expect("journal");
         let empty = super::ExternalShorthandTable::new();
         let summary = run(
             &checkout,
@@ -5022,7 +5022,7 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         let run_case = |label: &str, items: &[TargetItem<'_>], fail_fast| {
             let run_dir = root.join("target/rti").join(label);
             fs::create_dir_all(&run_dir).expect("run dir");
-            let tree = checkout.tree().as_inner();
+            let tree = checkout.tree();
             let journal = Journal::create(&run_dir, tree).expect("journal");
             let summary = run_tests(
                 &checkout,

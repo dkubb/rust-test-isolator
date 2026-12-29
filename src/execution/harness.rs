@@ -1531,7 +1531,7 @@ cat artifacts
             fs::write(package.join("names"), list).expect("list exact names");
             let output = root.join(mode);
             fs::create_dir_all(&output).expect("create evidence");
-            let journal = Journal::create(&output, tree.as_inner()).expect("create journal");
+            let journal = Journal::create(&output, &tree).expect("create journal");
             let campaign = Campaign {
                 tree: tree.clone(),
                 root: root.clone(),
@@ -1894,7 +1894,7 @@ cat artifacts
         };
         let out = root.join("run-ext");
         fs::create_dir_all(&out).expect("run dir");
-        let journal = Journal::create(&out, tree.as_inner()).expect("journal");
+        let journal = Journal::create(&out, &tree).expect("journal");
         let campaign = Campaign {
             root: root.clone(),
             tree,

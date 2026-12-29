@@ -112,7 +112,7 @@ where
         output: directory.clone(),
         selected: selected.to_owned(),
     };
-    let journal = Journal::open(&directory, campaign.tree.as_inner())?;
+    let journal = Journal::open(&directory, &campaign.tree)?;
     let mut edits = Vec::new();
     let config = write_config(&campaign.root, &directory)?;
     let mut command = runner(
@@ -437,7 +437,7 @@ fn oracle_with(
             package: package.to_owned(),
         });
     }
-    let journal = Journal::open(context, campaign.tree.as_inner())?;
+    let journal = Journal::open(context, &campaign.tree)?;
     let id = candidate.map(|item| item.candidate.id.as_inner().as_str());
     journal.record("oracle_started", id, &json!({"package":package}))?;
     let mut targets = BTreeSet::new();

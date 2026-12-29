@@ -20,6 +20,7 @@ mod journal {
     mod debug {
         mod fmt {
             use crate::Journal;
+            use crate::checkout::GitTreeId;
             use proptest::prelude::*;
             use proptest::test_runner::FileFailurePersistence;
             use std::fs;
@@ -32,11 +33,10 @@ mod journal {
                     ..ProptestConfig::default()
                 })]
                 #[test]
-                fn quotes_arbitrary_sources(suffix in any::<String>()) {
+                fn quotes_arbitrary_sources(source in any::<GitTreeId>()) {
                     let directory = tempdir()?;
                     let run = directory.path().join("run");
                     fs::create_dir_all(&run)?;
-                    let source = format!("tree/{suffix}");
                     let handle = Journal::create(&run, &source)?;
                     let path = run.join("events.jsonl");
                     let expected = format!("Journal {{ path: {path:?}, run: \"run\", working_tree: {source:?} }}");
@@ -46,8 +46,9 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant, report};
+    use super::super::test_support::{Run, mutant, report, tree_id};
     use crate::Journal;
+    use crate::checkout::GitTreeId;
     use proptest::prelude::*;
     use proptest::test_runner::FileFailurePersistence;
     use serde_json::{Value, json};
@@ -68,24 +69,19 @@ mod journal {
         proptest! {
             #![proptest_config(config())]
             #[test]
-            fn binds_any_nonempty_source(tree in ".{1,24}") {
+            fn binds_any_canonical_tree_id(tree in any::<GitTreeId>(), blank_name in " {1,16}") {
                 use std::{fs, io::ErrorKind};
                 let empty=tempfile::tempdir()?;
-                let blank_directory=empty.path().join(" ".repeat(tree.len()));
+                let blank_directory=empty.path().join(blank_name);
                 fs::create_dir_all(&blank_directory)?;
-                prop_assert_eq!(Journal::create(&blank_directory,"tree").unwrap_err().kind(),ErrorKind::InvalidData);
+                prop_assert_eq!(Journal::create(&blank_directory, &tree).unwrap_err().kind(),ErrorKind::InvalidData);
                 prop_assert_eq!(fs::read_dir(&blank_directory)?.count(),0);
                 fs::remove_dir(&blank_directory)?;
-                if tree.trim().is_empty() {
-                    prop_assert_eq!(Journal::create(empty.path(),&tree).unwrap_err().kind(),ErrorKind::InvalidData);
-                    prop_assert_eq!(fs::read_dir(empty.path())?.count(),0);
-                    return Ok(());
-                }
-                let run = Run::new(&tree)?;
+                let run = Run::new(tree.as_inner())?;
                 let rows = run.rows()?;
                 prop_assert_eq!(rows.len(), 1);
                 let header = &rows[0];
-                prop_assert_eq!(header["working_tree"].as_str(),Some(tree.as_str()));
+                prop_assert_eq!(header["working_tree"].as_str(),Some(tree.as_inner().as_str()));
                 prop_assert_eq!(header["run"].as_str(),run.dir.path().file_name().and_then(|n| n.to_str()));
                 prop_assert_eq!(header["kind"].as_str(),Some("run_started"));
                 prop_assert_eq!(header["sequence"].as_u64(),Some(0));
@@ -97,9 +93,6 @@ mod journal {
                 prop_assert_eq!(error.kind(),ErrorKind::AlreadyExists);
                 prop_assert_eq!(fs::read(run.dir.path().join("events.jsonl"))?, original);
                 prop_assert_eq!(fs::read_dir(run.dir.path())?.count(),1);
-                for blank in ["", "  ", "\t"] {
-                    prop_assert_eq!(Journal::create(empty.path(),blank).unwrap_err().kind(),ErrorKind::InvalidData);
-                }
                 prop_assert_eq!(fs::read_dir(empty.path())?.count(),0);
                 #[cfg(unix)]
                 {
@@ -122,10 +115,11 @@ mod journal {
             #[test]
             fn detects_truncated_and_replaced_headers(prefix in "[a-z]{0,40}") {
                 use std::{fs, io::ErrorKind};
+                let source = tree_id("source");
                 let run = Run::new("source")?;
                 for bytes in [format!("{prefix}{{"), format!("{prefix}{{\n"), String::new()] {
                     fs::write(run.dir.path().join("events.jsonl"), bytes)?;
-                    let err = Journal::open(run.dir.path(), "source").unwrap_err();
+                    let err = Journal::open(run.dir.path(), &source).unwrap_err();
                     prop_assert_eq!(err.kind(), ErrorKind::InvalidData);
                 }
             }
@@ -134,10 +128,15 @@ mod journal {
             #![proptest_config(config())]
             #[test]
             fn only_admits_an_intact_header(
-                tree in "[a-z]{1,16}", detail in any::<i32>(), blank in "[ \t]{1,16}",
+                tree in any::<GitTreeId>(), detail in any::<i32>(), blank in "[ \t]{1,16}",
             ) {
                 use std::io::ErrorKind;
-                let run = Run::new(&tree)?;
+                let other_tree = if tree.as_inner().starts_with('0') {
+                    GitTreeId::try_new("1".repeat(tree.as_inner().len())).unwrap()
+                } else {
+                    GitTreeId::try_new("0".repeat(tree.as_inner().len())).unwrap()
+                };
+                let run = Run::new(tree.as_inner())?;
                 let rows = run.rows()?;
                 let reopened = Journal::open(run.dir.path(), &tree)?;
                 reopened.record("joined", None, &json!(detail))?;
@@ -153,8 +152,9 @@ mod journal {
                     ("extra_field",json!(detail)),
                     ("working_tree", json!("")), ("kind", json!("joined")), ("details", json!(detail)),
                     ("working_tree", json!(blank)),
-                    ("working_tree", json!(format!("{tree}_other"))),
-                    ("mutant", json!(tree)), ("run", json!(format!("{}_other", rows[0]["run"]))), ("sequence", json!(1)),
+                    ("working_tree", json!("not-a-tree-id")),
+                    ("working_tree", json!(other_tree)),
+                    ("mutant", json!(tree.as_inner())), ("run", json!(format!("{}_other", rows[0]["run"]))), ("sequence", json!(1)),
                 ] {
                     let mut headers = rows.clone();
                     headers[0][field] = value;
@@ -383,9 +383,13 @@ mod journal {
                 for reserved in ["", "run_finished","mutant_result","run_started"] {
                     prop_assert!(run.log.record(reserved,None,&Value::Null).is_err());
                 }
+                let other_tree = tree_id("other");
                 for (key, new) in [
-                    ("working_tree", "other"), ("run", "other"),
-                    ("kind", "mutant_result"), ("kind", "run_finished"),
+                    ("working_tree", "other"),
+                    ("working_tree", other_tree.as_inner().as_str()),
+                    ("run", "other"),
+                    ("kind", "mutant_result"),
+                    ("kind", "run_finished"),
                 ] {
                     let mut changed = rows.clone(); changed.last_mut().unwrap()[key] = json!(new);
                     run.overwrite(&changed,"\n")?;
@@ -750,9 +754,15 @@ mod journal {
                 }
                 run.overwrite(&rows,"\n")?;
                 prop_assert_eq!(Journal::replay(run.dir.path())?,Some(terminal));
+                let other_tree = tree_id("alien-tree");
                 for (pos, key, value) in [
-                    (1, "kind", json!("run_started")), (1, "sequence", json!(3)), (1, "run", json!("alien")),
-                    (1, "working_tree", json!("alien")), (4, "mutant", json!("alien")), (5, "mutant", json!("alien")),
+                    (1, "kind", json!("run_started")),
+                    (1, "sequence", json!(3)),
+                    (1, "run", json!("alien")),
+                    (1, "working_tree", json!("alien")),
+                    (1, "working_tree", json!(other_tree)),
+                    (4, "mutant", json!("alien")),
+                    (5, "mutant", json!("alien")),
                 ] {
                     let mut broken = rows.clone(); broken[pos][key] = value;
                     run.overwrite(&broken,"\n")?;

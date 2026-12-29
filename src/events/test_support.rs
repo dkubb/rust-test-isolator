@@ -10,6 +10,8 @@
 )]
 
 use crate::Journal;
+use crate::checkout::GitTreeId;
+use core::fmt::Write as _;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
@@ -23,11 +25,30 @@ pub(super) struct Run {
     pub(super) log: Journal,
 }
 
+/// Derive a canonical [`GitTreeId`] from an existing tree ID or short fixture label.
+#[expect(
+    clippy::expect_used,
+    reason = "40 lowercase hexadecimal digits always form a valid GitTreeId"
+)]
+pub(super) fn tree_id(label: &str) -> GitTreeId {
+    if let Ok(parsed) = GitTreeId::try_new(label.to_owned()) {
+        return parsed;
+    }
+    let mut hex = String::with_capacity(40);
+    for byte in label.bytes().take(20) {
+        let _written = write!(hex, "{byte:02x}");
+    }
+    while hex.len() < 40 {
+        hex.push('0');
+    }
+    GitTreeId::try_new(hex).expect("canonical 40-hex fixture tree ID")
+}
+
 impl Run {
     /// Starts a fresh journal.
     pub(super) fn new(tree: &str) -> io::Result<Self> {
         let dir = tempdir()?;
-        let log = Journal::create(dir.path(), tree)?;
+        let log = Journal::create(dir.path(), &tree_id(tree))?;
         Ok(Self { dir, log })
     }
 
@@ -93,8 +114,7 @@ impl Run {
 
 /// A proposed report with an explicit source and per-mutant proof/test evidence.
 pub(super) fn report(tree: &str, status: &str, mutants: Value) -> Value {
-    let mut value =
-        json!({"working_tree":tree, "selection":"HEAD", "status":status, "foundation_checks":[]});
+    let mut value = json!({"working_tree":tree_id(tree), "selection":"HEAD", "status":status, "foundation_checks":[]});
     value["mutants"] = mutants;
     value
 }

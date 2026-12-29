@@ -931,7 +931,9 @@ mod test_support {
 
     /// Create a fresh verification journal in the disposable run directory.
     fn proof_journal(directory: &Path) -> Journal {
-        Journal::create(directory, &"0".repeat(40)).expect("fixture journal")
+        use crate::checkout::GitTreeId;
+        let tree = GitTreeId::try_new("0".repeat(40)).expect("canonical fixture tree ID");
+        Journal::create(directory, &tree).expect("fixture journal")
     }
 
     fn termination_status(failed: &str) {
