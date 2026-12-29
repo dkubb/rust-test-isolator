@@ -772,6 +772,34 @@ verus! {
                     assert_eq!(find_unseparated_sibling_mod_lines(source), vec![12]);
                 }
             }
+
+            mod visit_item_mod {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+
+                #[test]
+                fn checks_nested_inline_mods_and_ignores_external_and_non_mod_items() {
+                    let source = concat!(
+                        "mod external_root;\n",
+                        "mod outer {\n",
+                        "    mod external_child;\n",
+                        "    mod first {}\n",
+                        "    fn sep() {}\n",
+                        "    mod second {}\n",
+                        "    mod third {\n",
+                        "        mod leaf_a {}\n",
+                        "        mod leaf_b {}\n",
+                        "    }\n",
+                        "}\n",
+                    );
+                    assert_eq!(find_unseparated_sibling_mod_lines(source), vec![7, 9]);
+
+                    let separated = "mod outer {\n    mod alpha {}\n\n    mod beta {}\n}\n";
+                    assert_eq!(
+                        find_unseparated_sibling_mod_lines(separated),
+                        Vec::<usize>::new()
+                    );
+                }
+            }
         }
     }
 }
@@ -948,6 +976,41 @@ mod proptests {
                         prop_assert_eq!(find_unseparated_sibling_mod_lines(&bad), vec![expected]);
                         let good = format!(
                             "{prefix}verus! {{\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
+                        );
+                        prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
+                    }
+                }
+            }
+
+            mod visit_item_mod {
+                use crate::hygiene::find_unseparated_sibling_mod_lines;
+                use proptest::prelude::*;
+                use proptest::test_runner::Config;
+
+                const ZERO: usize = 0;
+                const FIVE: usize = 5;
+
+                proptest! {
+                    #![proptest_config(Config::with_cases(24))]
+                    #[test]
+                    fn flags_nested_inline_mods_and_ignores_external_and_non_mod_items(
+                        lead in ZERO..FIVE,
+                        outer in "outer_[a-z]{1,5}",
+                        first in "mod_[a-z]{1,6}",
+                        second in "mod_[a-z]{1,6}",
+                    ) {
+                        let prefix = "\n".repeat(lead);
+                        let bad = format!(
+                            "{prefix}mod ext_root;\nmod {outer} {{\n    mod ext_child;\n    mod {first} {{}}\n    fn sep() {{}}\n    mod {second} {{}}\n    mod third {{\n        mod leaf_a {{}}\n        mod leaf_b {{}}\n    }}\n}}\n"
+                        );
+                        let outer_violation = lead.checked_add(7).expect("bounded line");
+                        let inner_violation = lead.checked_add(9).expect("bounded line");
+                        prop_assert_eq!(
+                            find_unseparated_sibling_mod_lines(&bad),
+                            vec![outer_violation, inner_violation]
+                        );
+                        let good = format!(
+                            "{prefix}mod ext_root;\nmod {outer} {{\n    mod {first} {{}}\n\n    mod {second} {{}}\n}}\n"
                         );
                         prop_assert_eq!(find_unseparated_sibling_mod_lines(&good), Vec::<usize>::new());
                     }
