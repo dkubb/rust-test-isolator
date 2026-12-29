@@ -4827,6 +4827,22 @@ mod tests {
 
     /// Formatting, source preservation, and `{:#}` chain rendering for `FoundationError`.
     mod foundation_error {
+        mod runner {
+            use crate::foundation::FoundationError;
+            use std::io;
+
+            #[test]
+            fn wraps_error_in_cargo_runner_preserving_message_and_downcast() {
+                let err = FoundationError::runner(io::Error::other("cargo failed"));
+                assert_eq!(err.to_string(), "cargo failed");
+                assert!(matches!(
+                    err,
+                    FoundationError::CargoRunner(inner)
+                        if inner.downcast_ref::<io::Error>().is_some()
+                ));
+            }
+        }
+
         use super::super::{FoundationError, ParseError};
         use crate::artifacts::ArtifactsError;
         use core::error::Error as _;
@@ -5125,6 +5141,28 @@ mod proptests {
             #[test]
             fn target_identity(name in "tool[a-z]{1,10}") {
                 super::super::test_support::manifest_rules(&name);
+            }
+        }
+    }
+
+    mod foundation_error {
+        mod runner {
+            use crate::foundation::FoundationError;
+            use proptest::prelude::*;
+            use std::io;
+
+            proptest! {
+                #![proptest_config(crate::foundation::test_support::property_config(16))]
+                #[test]
+                fn preserves_arbitrary_error_messages(message in "[a-z0-9 _:-]{1,32}") {
+                    let err = FoundationError::runner(io::Error::other(message.clone()));
+                    prop_assert_eq!(err.to_string(), message);
+                    prop_assert!(matches!(
+                        err,
+                        FoundationError::CargoRunner(inner)
+                            if inner.downcast_ref::<io::Error>().is_some()
+                    ));
+                }
             }
         }
     }
