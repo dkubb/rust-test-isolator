@@ -52,3 +52,15 @@ tasks:
   git_head_revision: 9c713fa75604e21204cbc4f27e0ec8a97a0a31df
   gh_pull_request: dkubb/rust-test-isolator#78
   evidence: 'Rebase-merged PR #78 onto main as post-merge commits 93af04ed..9c713fa7 (4 atomic commits); added rules/ast-grep/no-non-exhaustive.yml and src/hygiene.rs guard.'
+- id: BASE-PR79
+  title: Remove anyhow dependency and fix Active::lock_recovery flock race
+  description: Migrate coverage, discovery, equivalent, nominal, execution, cli, driver, and main off anyhow to exhaustive thiserror enums, remove anyhow, and fix Active::lock_recovery with RAII RecoveryLock.
+  status: completed
+  assignee: https://github.com/dkubb
+  depends_on:
+  - BASE-PR78
+  git_branch: dkubb/refactor/remove-anyhow
+  git_base_revision: 9c713fa75604e21204cbc4f27e0ec8a97a0a31df
+  git_head_revision: 6dfba657355a940c6f880990ec14a15258b99673
+  gh_pull_request: dkubb/rust-test-isolator#79
+  evidence: 'Rebase-merged PR #79 onto main as post-merge commits 9c713fa7..6dfba657 (14 atomic commits); passed ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, and parallel workspace tests.'
