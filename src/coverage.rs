@@ -545,7 +545,7 @@ pub(crate) enum FunctionHit {
 
 impl FunctionHit {
     /// Whether the function executed at least once.
-    pub(crate) const fn is_hit(self) -> bool {
+    const fn is_hit(self) -> bool {
         matches!(self, Self::Hit)
     }
 
