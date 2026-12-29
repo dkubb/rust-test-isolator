@@ -14,6 +14,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Subprocess probe invoked via `--exact --ignored` by `Checkout::capture_attested` suites.
+#[test]
+#[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+fn assert_boundary_root_replacement_returns_superseded() {
+    use std::env;
+    let root = PathBuf::from(env::var_os("RTI_TEST_CAPTURE_ROOT").expect("capture root"));
+    let target = root.join("target");
+    let err = super::Checkout::capture_attested(&root, &target, &[])
+        .expect_err("root change during capture must fail boundary with Superseded");
+    assert_eq!(
+        err,
+        CheckoutFailure::Superseded(String::from("superseded: checkout root identity changed"))
+    );
+}
+
 /// Store generated replay inputs at the project's declared optional output.
 pub(super) fn cases(count: u32) -> Config {
     Config {
@@ -23,6 +38,16 @@ pub(super) fn cases(count: u32) -> Config {
         ))),
         ..Config::default()
     }
+}
+
+/// Locate the real `git` executable on the current `PATH` for subprocess wrapper fixtures.
+pub(super) fn resolve_real_git() -> PathBuf {
+    use std::env;
+    let path_var = env::var_os("PATH").expect("PATH must be set");
+    env::split_paths(&path_var)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git executable must exist on PATH")
 }
 
 /// Execute one checked fixture Git command and return its text response.
