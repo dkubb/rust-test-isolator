@@ -6691,6 +6691,80 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             }
         }
     }
+
+    mod bin_exe_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed package ID satisfies PackageId invariant"
+        )]
+        use super::super::bin_exe_env;
+        use crate::execution::PackageId;
+        use serde_json::json;
+
+        #[test]
+        fn collects_non_test_binary_executables_for_matching_package() {
+            let pkg = PackageId::try_new(String::from("demo-pkg")).expect("valid pkg id");
+            let records = vec![
+                json!({
+                    "reason": "build-script-executed",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["bin"], "name": "wrong-reason" },
+                    "executable": "/target/debug/wrong-reason",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["bin"], "name": "cli" },
+                    "executable": "/target/debug/cli",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["bin"], "name": "no-exe" },
+                    "executable": null,
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["bin"] },
+                    "executable": "/target/debug/nameless",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["lib"], "name": "demo" },
+                    "executable": "/target/debug/libdemo.rlib",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "demo-pkg",
+                    "profile": { "test": true },
+                    "target": { "kind": ["bin"], "name": "cli" },
+                    "executable": "/target/debug/deps/cli-test",
+                }),
+                json!({
+                    "reason": "compiler-artifact",
+                    "package_id": "other-pkg",
+                    "profile": { "test": false },
+                    "target": { "kind": ["bin"], "name": "other" },
+                    "executable": "/target/debug/other",
+                }),
+            ];
+            assert_eq!(bin_exe_env(&records, None), Vec::new());
+            assert_eq!(
+                bin_exe_env(&records, Some(&pkg)),
+                vec![(
+                    String::from("CARGO_BIN_EXE_cli"),
+                    String::from("/target/debug/cli"),
+                )]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7231,6 +7305,86 @@ mod proptests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    mod bin_exe_env {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated non-empty package IDs are valid"
+        )]
+        use super::super::bin_exe_env;
+        use crate::execution::PackageId;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(16))]
+            #[test]
+            fn formats_cargo_bin_exe_key_only_for_matching_non_test_binary(
+                pkg_raw in "[a-z]{2,8}",
+                bin_name in "[a-z][a-z0-9_-]{0,8}",
+            ) {
+                let pkg = PackageId::try_new(pkg_raw.clone()).expect("pkg id");
+                let exe = format!("/target/debug/{bin_name}");
+                let records = vec![
+                    json!({
+                        "reason": "build-script-executed",
+                        "package_id": pkg_raw,
+                        "profile": { "test": false },
+                        "target": { "kind": ["bin"], "name": format!("wrong_reason_{bin_name}") },
+                        "executable": format!("/target/debug/wrong_reason_{bin_name}"),
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "profile": { "test": false },
+                        "target": { "kind": ["bin"], "name": bin_name },
+                        "executable": exe,
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "profile": { "test": false },
+                        "target": { "kind": ["bin"], "name": bin_name },
+                        "executable": null,
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "profile": { "test": false },
+                        "target": { "kind": ["bin"] },
+                        "executable": "/target/debug/nameless",
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "profile": { "test": false },
+                        "target": { "kind": ["lib"], "name": bin_name },
+                        "executable": "/target/debug/lib.rlib",
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": pkg_raw,
+                        "profile": { "test": true },
+                        "target": { "kind": ["bin"], "name": bin_name },
+                        "executable": "/target/debug/deps/test-bin",
+                    }),
+                    json!({
+                        "reason": "compiler-artifact",
+                        "package_id": format!("{pkg_raw}-other"),
+                        "profile": { "test": false },
+                        "target": { "kind": ["bin"], "name": bin_name },
+                        "executable": "/target/debug/wrong",
+                    }),
+                ];
+                prop_assert_eq!(bin_exe_env(&records, None), Vec::new());
+                prop_assert_eq!(
+                    bin_exe_env(&records, Some(&pkg)),
+                    vec![(format!("CARGO_BIN_EXE_{bin_name}"), exe)]
+                );
             }
         }
     }
