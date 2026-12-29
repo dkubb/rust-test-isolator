@@ -43,7 +43,10 @@ use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::string::FromUtf8Error;
+use core::cmp::Ordering;
 use core::fmt;
+use core::iter;
+use core::mem;
 use core::num::NonZeroUsize;
 use core::str::{self, Utf8Error};
 use serde_json::{Value, json};
@@ -437,6 +440,53 @@ impl<'request> FunctionSelector<'request> {
     #[must_use]
     pub const fn identity(self) -> &'request str {
         self.identity
+    }
+}
+
+/// Non-empty, deduplicated set of explicit production function selectors in canonical `(file, identity)` order.
+///
+/// Maintains the invariant that `first < item` for every `item` in `rest`.
+/// No artificial upper bound is imposed on selector count because a workspace may legitimately
+/// batch any number of production functions in one invocation; OS argument limits bound CLI invocations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionSelectors<'request> {
+    /// Smallest selector in canonical `(file, identity)` order.
+    first: FunctionSelector<'request>,
+    /// Remaining strictly greater selectors in canonical `(file, identity)` order.
+    rest: BTreeSet<FunctionSelector<'request>>,
+}
+
+impl<'request> FunctionSelectors<'request> {
+    /// Construct a selector set containing one explicit function selector.
+    #[inline]
+    #[must_use]
+    pub const fn single(selector: FunctionSelector<'request>) -> Self {
+        Self {
+            first: selector,
+            rest: BTreeSet::new(),
+        }
+    }
+
+    /// Insert another selector, preserving canonical `(file, identity)` order.
+    ///
+    /// Returns `true` if the selector was newly added, or `false` if an identical
+    /// `(file, identity)` selector was already present.
+    #[inline]
+    pub fn insert(&mut self, selector: FunctionSelector<'request>) -> bool {
+        match selector.cmp(&self.first) {
+            Ordering::Equal => false,
+            Ordering::Less => {
+                let previous = mem::replace(&mut self.first, selector);
+                self.rest.insert(previous)
+            }
+            Ordering::Greater => self.rest.insert(selector),
+        }
+    }
+
+    /// Yield all selected functions in canonical `(file, identity)` order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = FunctionSelector<'request>> + '_ {
+        iter::once(self.first).chain(self.rest.iter().copied())
     }
 }
 
@@ -2522,6 +2572,80 @@ mod tests {
                 let selector = FunctionSelector::try_new("src/lib.rs", "Policy < R >::check")
                     .expect("valid selector");
                 assert_eq!(selector.identity(), "Policy < R >::check");
+            }
+        }
+    }
+
+    mod function_selectors {
+        mod single {
+            #![expect(clippy::expect_used, reason = "valid test fixture selector")]
+            use super::super::super::{FunctionSelector, FunctionSelectors};
+
+            #[test]
+            fn constructs_a_singleton_selector_set() {
+                let selector =
+                    FunctionSelector::try_new("src/lib.rs", "alpha").expect("valid selector");
+                let set = FunctionSelectors::single(selector);
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![selector]);
+            }
+        }
+
+        mod insert {
+            #![expect(clippy::expect_used, reason = "valid test fixture selectors")]
+            use super::super::super::{FunctionSelector, FunctionSelectors};
+
+            #[test]
+            fn rejects_duplicate_matching_first() {
+                let selector =
+                    FunctionSelector::try_new("src/lib.rs", "alpha").expect("valid selector");
+                let mut set = FunctionSelectors::single(selector);
+                assert!(!set.insert(selector));
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![selector]);
+            }
+
+            #[test]
+            fn inserts_smaller_selector_ahead_of_first() {
+                let high = FunctionSelector::try_new("src/lib.rs", "beta").expect("valid selector");
+                let low = FunctionSelector::try_new("src/lib.rs", "alpha").expect("valid selector");
+                let mut set = FunctionSelectors::single(high);
+                assert!(set.insert(low));
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![low, high]);
+            }
+
+            #[test]
+            fn inserts_greater_selector_into_rest() {
+                let low = FunctionSelector::try_new("src/a.rs", "alpha").expect("valid selector");
+                let high = FunctionSelector::try_new("src/b.rs", "beta").expect("valid selector");
+                let mut set = FunctionSelectors::single(low);
+                assert!(set.insert(high));
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![low, high]);
+            }
+
+            #[test]
+            fn rejects_duplicate_already_in_rest() {
+                let low = FunctionSelector::try_new("src/a.rs", "alpha").expect("valid selector");
+                let high = FunctionSelector::try_new("src/b.rs", "beta").expect("valid selector");
+                let mut set = FunctionSelectors::single(low);
+                let _seeded = set.insert(high);
+                assert!(!set.insert(high));
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![low, high]);
+            }
+        }
+
+        mod iter {
+            #![expect(clippy::expect_used, reason = "valid test fixture selectors")]
+            use super::super::super::{FunctionSelector, FunctionSelectors};
+
+            #[test]
+            fn yields_selectors_in_canonical_file_then_identity_order() {
+                let first = FunctionSelector::try_new("src/a.rs", "zeta").expect("valid selector");
+                let second =
+                    FunctionSelector::try_new("src/b.rs", "alpha").expect("valid selector");
+                let third = FunctionSelector::try_new("src/b.rs", "beta").expect("valid selector");
+                let mut set = FunctionSelectors::single(third);
+                let _added_first = set.insert(first);
+                let _added_second = set.insert(second);
+                assert_eq!(set.iter().collect::<Vec<_>>(), vec![first, second, third]);
             }
         }
     }
@@ -4764,6 +4888,110 @@ mod proptests {
                 ) {
                     let selector = FunctionSelector::try_new(&file, &identity).expect("valid selector");
                     prop_assert_eq!(selector.identity(), identity.as_str());
+                }
+            }
+        }
+    }
+
+    mod function_selectors {
+        mod single {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selector components are non-empty"
+            )]
+            use super::super::super::{FunctionSelector, FunctionSelectors};
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn preserves_the_single_selector(
+                    file in "src/[a-z]{1,6}\\.rs",
+                    identity in "[a-z]{1,6}::[a-z]{1,6}",
+                ) {
+                    let selector = FunctionSelector::try_new(&file, &identity).expect("valid selector");
+                    let set = FunctionSelectors::single(selector);
+                    prop_assert_eq!(set.iter().collect::<Vec<_>>(), vec![selector]);
+                }
+            }
+        }
+
+        mod insert {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selector components are non-empty"
+            )]
+            use super::super::super::{BTreeSet, FunctionSelector, FunctionSelectors};
+            use proptest::collection::vec as prop_vec;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn matches_btree_set_membership_and_rejects_first_and_rest_duplicates(
+                    first in ("src/[b-d]{1,3}\\.rs", "[a-d]{1,4}"),
+                    more in prop_vec(("src/[b-d]{1,3}\\.rs", "[a-d]{1,4}"), 0..6),
+                ) {
+                    let first_sel = FunctionSelector::try_new(&first.0, &first.1).expect("valid");
+                    let guaranteed_low = FunctionSelector::try_new("src/a.rs", "aaa").expect("valid");
+                    let guaranteed_high = FunctionSelector::try_new("src/z.rs", "zzz").expect("valid");
+                    let mut set = FunctionSelectors::single(first_sel);
+                    let mut reference = BTreeSet::from([first_sel]);
+                    for pair in &more {
+                        let sel = FunctionSelector::try_new(&pair.0, &pair.1).expect("valid");
+                        prop_assert_eq!(set.insert(sel), reference.insert(sel));
+                    }
+                    prop_assert_eq!(set.insert(guaranteed_low), reference.insert(guaranteed_low));
+                    prop_assert_eq!(set.insert(guaranteed_high), reference.insert(guaranteed_high));
+                    prop_assert!(!set.insert(guaranteed_low));
+                    prop_assert!(!set.insert(guaranteed_high));
+                    prop_assert!(!set.insert(first_sel));
+                    let observed: Vec<_> = set.iter().collect();
+                    let expected: Vec<_> = reference.into_iter().collect();
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
+        mod iter {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selector components are non-empty"
+            )]
+            use super::super::super::{BTreeSet, FunctionSelector, FunctionSelectors};
+            use proptest::collection::vec as prop_vec;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn yields_complete_sorted_unique_set_regardless_of_insertion_order(
+                    first in ("src/[a-d]{1,3}\\.rs", "[a-d]{1,4}"),
+                    more in prop_vec(("src/[a-d]{1,3}\\.rs", "[a-d]{1,4}"), 0..8),
+                ) {
+                    let first_sel = FunctionSelector::try_new(&first.0, &first.1).expect("valid");
+                    let extra_high = FunctionSelector::try_new("src/z.rs", "zzz").expect("valid");
+                    let mut forward = FunctionSelectors::single(first_sel);
+                    let mut reverse = FunctionSelectors::single(first_sel);
+                    let mut expected_set = BTreeSet::from([first_sel, extra_high]);
+                    for pair in &more {
+                        let sel = FunctionSelector::try_new(&pair.0, &pair.1).expect("valid");
+                        let _fwd = forward.insert(sel);
+                        let _ref = expected_set.insert(sel);
+                    }
+                    let _fwd_hi = forward.insert(extra_high);
+                    let _rev_hi = reverse.insert(extra_high);
+                    for pair in more.iter().rev() {
+                        let sel = FunctionSelector::try_new(&pair.0, &pair.1).expect("valid");
+                        let _rev = reverse.insert(sel);
+                    }
+                    let expected: Vec<_> = expected_set.into_iter().collect();
+                    prop_assert_eq!(&forward, &reverse);
+                    prop_assert_eq!(forward.iter().collect::<Vec<_>>(), expected.clone());
+                    prop_assert_eq!(reverse.iter().collect::<Vec<_>>(), expected);
                 }
             }
         }
