@@ -5,6 +5,7 @@
     reason = "borrow exactly one owner, challenge or observation from a slice"
 )]
 
+use super::alloc::sync::Arc;
 use super::{
     Candidate, Challenge, Checkout, DriverError, FunctionSelector, FunctionSelectors, Journal,
     Observation, Request, Verification, run,
@@ -14,7 +15,7 @@ use crate::execution::ExecutionError;
 use crate::foundation::FoundationError;
 use crate::mutation::{MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
-use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+use crate::{CheckEvidence, EditSpan, PropertyOutcome, SourceSubstitution, UnitOutcome};
 use core::error::Error;
 use core::num::NonZeroUsize;
 use core::str;
@@ -143,24 +144,35 @@ fn inventory(checkout: &Checkout) -> Result<Vec<Candidate>, DiscoveryError> {
         file: SourcePath::try_new("src/lib.rs".to_owned())
             .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         function: None,
-        start,
-        end,
-        original: ">".to_owned(),
-        replacement: ">=".to_owned(),
+        substitution: Arc::new(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(start, end)
+                    .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+                ">".to_owned(),
+                ">=".to_owned(),
+            )
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+        ),
     };
     let outside = source
         .find("true")
         .ok_or_else(|| other("missing second function"))?;
+    let outside_end = outside
+        .checked_add("true".len())
+        .ok_or_else(|| other("invalid second function span"))?;
     Ok(vec![
         Candidate {
             id: MutantId::try_new("other-function".to_owned())
                 .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
-            original: "true".into(),
-            replacement: "false".into(),
-            start: outside,
-            end: outside
-                .checked_add("true".len())
-                .ok_or_else(|| other("invalid second function span"))?,
+            substitution: Arc::new(
+                SourceSubstitution::try_new(
+                    EditSpan::try_new(outside, outside_end)
+                        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+                    "true".into(),
+                    "false".into(),
+                )
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+            ),
             ..candidate.clone()
         },
         Candidate {
@@ -558,8 +570,15 @@ fn check_malformed(root: &Path, tools: &Verification) -> TestResult {
                 .clone();
             invalid.id = MutantId::try_new("invalid-after-valid".to_owned())
                 .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?;
-            invalid.start = usize::MAX - 1;
-            invalid.end = usize::MAX;
+            invalid.substitution = Arc::new(
+                SourceSubstitution::try_new(
+                    EditSpan::try_new(usize::MAX - 1, usize::MAX)
+                        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+                    invalid.substitution.original().clone(),
+                    invalid.substitution.replacement().clone(),
+                )
+                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+            );
             listed.push(invalid);
             Ok(listed)
         },
@@ -620,6 +639,26 @@ fn assert_replayed_events(report: Value) -> TestResult {
     Ok(())
 }
 
+/// Clone `candidate` with a new mutant identifier and replacement text.
+fn with_replacement(
+    candidate: &Candidate,
+    id: &str,
+    replacement: &str,
+) -> Result<Candidate, DiscoveryError> {
+    let mut next = candidate.clone();
+    next.id = MutantId::try_new(id.to_owned())
+        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?;
+    next.substitution = Arc::new(
+        SourceSubstitution::try_new(
+            *candidate.substitution.span(),
+            candidate.substitution.original().clone(),
+            replacement.to_owned(),
+        )
+        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+    );
+    Ok(next)
+}
+
 /// A duplicate invalidates both versions of that ID; legitimate unrelated results retain order.
 #[expect(
     clippy::indexing_slicing,
@@ -634,12 +673,7 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
                 .ok_or_else(|| DiscoveryError::Io(io::Error::other("missing inventory fixture")))?
                 .clone();
             for (id, replacement) in [("first", "<="), ("last", "==")] {
-                items.push(Candidate {
-                    id: MutantId::try_new(id.to_owned())
-                        .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
-                    replacement: replacement.into(),
-                    ..candidate.clone()
-                });
+                items.push(with_replacement(&candidate, id, replacement)?);
             }
             Ok(items)
         },
@@ -980,14 +1014,11 @@ lint = "clippy::bool_comparison"
     let additional_edit = Verification {
         inventory: |checkout| {
             let mut candidates = inventory(checkout)?;
-            let mut extra = candidates
+            let base = candidates
                 .last()
                 .ok_or_else(|| DiscoveryError::Io(io::Error::other("missing source mutation")))?
                 .clone();
-            extra.id = MutantId::try_new("source-only".to_owned())
-                .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?;
-            extra.replacement = "<=".into();
-            candidates.push(extra);
+            candidates.push(with_replacement(&base, "source-only", "<=")?);
             Ok(candidates)
         },
         evaluate: |_, _, _, _, _, _| {
@@ -2963,10 +2994,15 @@ fn make_candidate(
         file: SourcePath::try_new(relative_path.to_owned())
             .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
         function: None,
-        start,
-        end,
-        original: needle.to_owned(),
-        replacement: replacement.to_owned(),
+        substitution: Arc::new(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(start, end)
+                    .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+                needle.to_owned(),
+                replacement.to_owned(),
+            )
+            .map_err(|err| DiscoveryError::Io(io::Error::other(err)))?,
+        ),
     })
 }
 

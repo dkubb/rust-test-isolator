@@ -6,7 +6,7 @@ use crate::artifacts::ArtifactsError;
 use crate::checkout::CheckoutError;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
-use crate::mutation::{CandidateError, MutantId};
+use crate::mutation::MutantId;
 use core::fmt;
 use core::num::TryFromIntError;
 use core::str::Utf8Error;
@@ -77,9 +77,6 @@ pub enum ExecutionError {
         /// Captured test standard output.
         stdout: String,
     },
-    /// Candidate validation or substitution building failed.
-    #[error(transparent)]
-    Candidate(#[from] CandidateError),
     /// Proxied `cargo-verus` inner Cargo invocation terminated without an exit code.
     #[error("Cargo was interrupted")]
     CargoInterrupted,

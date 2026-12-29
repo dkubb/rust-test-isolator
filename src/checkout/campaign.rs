@@ -993,7 +993,7 @@ pub(super) mod test_support {
     use std::os::fd::OwnedFd;
     use std::path::Path;
     use std::process::Stdio;
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
     use std::{io::ErrorKind, process, ptr, slice};
 
@@ -1009,12 +1009,14 @@ pub(super) mod test_support {
         Edit {
             id: MutantId::try_new(name.to_owned()).expect("valid fixture mutant ID"),
             path: SourcePath::try_new(path.to_owned()).expect("valid fixture source path"),
-            substitution: SourceSubstitution::try_new(
-                EditSpan::try_new(start, end).expect("valid fixture span"),
-                original.to_owned(),
-                replacement.to_owned(),
-            )
-            .expect("valid fixture substitution"),
+            substitution: Arc::new(
+                SourceSubstitution::try_new(
+                    EditSpan::try_new(start, end).expect("valid fixture span"),
+                    original.to_owned(),
+                    replacement.to_owned(),
+                )
+                .expect("valid fixture substitution"),
+            ),
         }
     }
 

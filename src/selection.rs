@@ -138,15 +138,13 @@ pub enum SelectionError {
         /// Selected function identity missing in working source.
         identity: String,
     },
-    /// Policy edit byte span was empty, inverted, out of bounds, or on a non-production target.
-    #[error("invalid production edit span {start}..{end} for {path}")]
+    /// Policy edit byte span was out of bounds or on a non-production target.
+    #[error("invalid production edit span {}..{} for {path}", span.start(), span.end())]
     InvalidEditSpan {
-        /// Exclusive byte offset.
-        end: usize,
         /// Source file path.
         path: SourcePath,
-        /// Inclusive byte offset.
-        start: usize,
+        /// Validated non-empty edit span rejected by production resolution.
+        span: EditSpan,
     },
     /// Indexed function declaration produced an invalid source-level function identity.
     #[error("invalid function identity {identity:?}")]
@@ -1162,9 +1160,8 @@ pub(crate) fn resolve_edit_at(
         || working.get(edit_span.range()).is_none()
     {
         return Err(SelectionError::InvalidEditSpan {
-            end: *edit_span.end(),
             path: relative,
-            start: *edit_span.start(),
+            span: edit_span,
         });
     }
     let index = external::parse(target.source(), &canonical, relative.as_path(), read)?;
@@ -1597,11 +1594,8 @@ mod tests {
                 .expect_err("out-of-bounds edit must fail");
             assert!(matches!(
                 err,
-                SelectionError::InvalidEditSpan {
-                    end: usize::MAX,
-                    path,
-                    start,
-                } if start == src.len() && path.as_path() == Path::new("src/lib.rs")
+                SelectionError::InvalidEditSpan { path, span }
+                    if span == oob && path.as_path() == Path::new("src/lib.rs")
             ));
         }
     }
@@ -4371,11 +4365,8 @@ mod test_support {
         assert!(matches!(
             resolve_edit(root, test_file, test, &fixture, fixture_span)
                 .expect_err("a test fixture helper cannot own an equivalent policy"),
-            super::SelectionError::InvalidEditSpan {
-                end: found_end,
-                path,
-                start: found_start,
-            } if path.as_path() == test_file && found_start == offset && found_end == fixture_end
+            super::SelectionError::InvalidEditSpan { path, span }
+                if path.as_path() == test_file && span == fixture_span
         ));
         assert!(resolve_edit(root, Path::new("../outside.rs"), prod, &source, edit_span).is_err());
         #[cfg(unix)]
@@ -4466,18 +4457,13 @@ mod test_support {
             (test_file, target, tests, one_two),
             (test_file, test_target, tests, one_two),
         ] {
-            let expected_start = *span.start();
-            let expected_end = *span.end();
             assert!(matches!(
                 resolve_edit_at(root, file, candidate, source, span, &read)
                     .expect_err("invalid captured production edit"),
                 super::SelectionError::InvalidEditSpan {
-                    end: found_end,
                     path: found_path,
-                    start: found_start,
-                } if found_path.as_path() == file
-                    && found_start == expected_start
-                    && found_end == expected_end
+                    span: found_span,
+                } if found_path.as_path() == file && found_span == span
             ));
         }
         let offset = module.find("helper").expect("helper");

@@ -383,25 +383,14 @@ mod changed {
                 }
             }
         }
-        let too_wide = candidate.end.checked_add(1).ok_or("fixture end overflow")?;
-        for bad_end in [candidate.start, too_wide] {
-            let mut invalid = candidate.clone();
-            invalid.end = bad_end;
-            ensure(
-                changed(
-                    trial.root(),
-                    Some(&document),
-                    None,
-                    None,
-                    from_ref(&invalid),
-                )
-                .is_err(),
-                "invalid end must fail",
-            )?;
-        }
         for original in ["aaa", "xyz"] {
             let mut invalid = candidate.clone();
-            original.clone_into(&mut invalid.original);
+            invalid.substitution =
+                super::super::alloc::sync::Arc::new(crate::SourceSubstitution::try_new(
+                    *candidate.substitution.span(),
+                    original.to_owned(),
+                    candidate.substitution.replacement().clone(),
+                )?);
             let forged = document.replace("abc", original);
             ensure(
                 changed(trial.root(), Some(&forged), None, None, from_ref(&invalid)).is_err(),
@@ -445,8 +434,13 @@ mod changed_at {
         let offsets: RangeInclusive<usize> = 6..=8;
         for offset in offsets {
             let mut candidate = trial.candidate().clone();
-            candidate.start = offset;
-            candidate.end = offset.checked_add(3).ok_or("bounded offset")?;
+            let end = offset.checked_add(3).ok_or("bounded offset")?;
+            candidate.substitution =
+                super::super::alloc::sync::Arc::new(crate::SourceSubstitution::try_new(
+                    crate::EditSpan::try_new(offset, end)?,
+                    candidate.substitution.original().clone(),
+                    candidate.substitution.replacement().clone(),
+                )?);
             let text = document.replace("start=7", &format!("start={offset}"));
             for (before, after) in [(None, Some(text.as_str())), (Some(text.as_str()), None)] {
                 fs::write(&source, &original)?;

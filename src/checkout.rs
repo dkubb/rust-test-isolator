@@ -44,6 +44,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
 pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
 pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
@@ -183,7 +184,7 @@ pub struct Edit {
     /// Repository-relative path named by that inventory.
     pub path: SourcePath,
     /// Verified non-empty, non-trivial byte substitution at the edit span.
-    pub substitution: SourceSubstitution,
+    pub substitution: Arc<SourceSubstitution>,
 }
 
 /// Resolve an existing Cargo cache, including a new suffix underneath a real directory.

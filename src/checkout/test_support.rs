@@ -13,6 +13,7 @@ use proptest::test_runner::{Config, FileFailurePersistence};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 /// Subprocess probe invoked via `--exact --ignored` by `Checkout::capture_attested` suites.
 #[test]
@@ -578,12 +579,14 @@ pub(super) fn command(name: &str) {
     let edit = super::Edit {
         id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
         path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
-        substitution: SourceSubstitution::try_new(
-            EditSpan::try_new(0, 8).expect("valid span"),
-            String::from("original"),
-            String::from("mutated"),
-        )
-        .expect("valid fixture substitution"),
+        substitution: Arc::new(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(0, 8).expect("valid span"),
+                String::from("original"),
+                String::from("mutated"),
+            )
+            .expect("valid fixture substitution"),
+        ),
     };
     let mut runner = super::campaign::test_support::invoke("omit-restore");
     runner
@@ -638,12 +641,14 @@ fn foreign_write(name: &str) {
     let edit = super::Edit {
         id: MutantId::try_new(mutant_id.clone()).expect("valid fixture mutant ID"),
         path: SourcePath::try_new("input".to_owned()).expect("valid fixture source path"),
-        substitution: SourceSubstitution::try_new(
-            EditSpan::try_new(0, 8).expect("valid span"),
-            String::from("original"),
-            String::from("mutated"),
-        )
-        .expect("valid fixture substitution"),
+        substitution: Arc::new(
+            SourceSubstitution::try_new(
+                EditSpan::try_new(0, 8).expect("valid span"),
+                String::from("original"),
+                String::from("mutated"),
+            )
+            .expect("valid fixture substitution"),
+        ),
     };
     let mut runner = super::campaign::test_support::invoke("foreign");
     runner

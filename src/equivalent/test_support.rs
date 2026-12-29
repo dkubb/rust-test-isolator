@@ -1,6 +1,8 @@
 //! Drive public policy checks against controlled Cargo JSON in a real temporary checkout.
 
+use super::alloc::sync::Arc;
 use super::{EquivalentError, baseline, check};
+use crate::SourceSubstitution;
 use crate::mutation::{Candidate, Challenge};
 use crate::test_support::write_test_executable;
 use core::error::Error;
@@ -212,7 +214,14 @@ impl Trial {
 
     /// Set the reviewed and actual replacement text for a single source.
     pub(super) fn substitute(&mut self, replacement: &str) -> TestResult {
-        replacement.clone_into(&mut self.challenge.candidate.replacement);
+        let current = &self.challenge.candidate.substitution;
+        if replacement != current.original() {
+            self.challenge.candidate.substitution = Arc::new(SourceSubstitution::try_new(
+                *current.span(),
+                current.original().clone(),
+                replacement.to_owned(),
+            )?);
+        }
         let policy = self.root().join(".rti-equivalents.toml");
         let document = fs::read_to_string(&policy)?
             .replace("replacement='aXc'", &format!("replacement='{replacement}'"));
@@ -222,14 +231,19 @@ impl Trial {
 
     /// Change both the asserted original and its claim while leaving the actual source in place.
     pub(super) fn claim_original(&mut self, original: &str) -> TestResult {
-        let previous = &self.challenge.candidate.original;
+        let current = &self.challenge.candidate.substitution;
+        let previous = current.original().clone();
         let policy = self.root().join(".rti-equivalents.toml");
         let document = fs::read_to_string(&policy)?.replace(
             &format!("original='{previous}'"),
             &format!("original='{original}'"),
         );
         fs::write(policy, document)?;
-        original.clone_into(&mut self.challenge.candidate.original);
+        self.challenge.candidate.substitution = Arc::new(SourceSubstitution::try_new(
+            *current.span(),
+            original.to_owned(),
+            current.replacement().clone(),
+        )?);
         Ok(())
     }
 

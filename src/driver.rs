@@ -28,7 +28,7 @@ use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
 use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
-use crate::mutation::{Candidate, CandidateError, Challenge, MutantId, MutationCampaign};
+use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::nominal::NominalError;
 use crate::selection::{self, Function, FunctionIdentity, SelectionError, SuiteKey, Target};
 use crate::workspace::{
@@ -151,9 +151,6 @@ enum DriverError {
         /// Workspace-relative file path.
         path: PathBuf,
     },
-    /// Candidate span or substitution validation failed.
-    #[error(transparent)]
-    Candidate(#[from] CandidateError),
     /// `cargo metadata` exited with a non-zero status.
     #[error("cargo metadata failed: {stderr}")]
     CargoMetadataFailed {
@@ -1565,10 +1562,10 @@ fn challenges(
     let edits = candidates
         .iter()
         .map(|candidate| {
-            let span = candidate.validate()?;
+            let span = *candidate.substitution.span();
             if let Some(working) = working_files.get(candidate.file.as_path())
                 && working.and_then(|bytes| bytes.get(span.range()))
-                    != Some(candidate.original.as_bytes())
+                    != Some(candidate.substitution.original().as_bytes())
             {
                 return Err(DriverError::MutationBytesMismatch {
                     file: candidate.file.clone(),
@@ -1648,19 +1645,12 @@ fn policy_owner(
     }
     let bytes = read(candidate.file.as_path())?.ok_or(DriverError::PolicySourceMissing)?;
     let working = str::from_utf8(&bytes)?;
-    let edit_span = EditSpan::new(candidate.start, candidate.end).ok_or_else(|| {
-        SelectionError::InvalidEditSpan {
-            end: candidate.end,
-            path: candidate.file.clone(),
-            start: candidate.start,
-        }
-    })?;
     let function = selection::resolve_edit_at(
         root,
         candidate.file.as_path(),
         &target,
         working,
-        edit_span,
+        *candidate.substitution.span(),
         &|path| read(path).map_err(SelectionError::source_read),
     )?;
     let campaign = if function.verus {
@@ -1824,8 +1814,8 @@ fn format_mutant_row(
         "id": observation.id,
         "file": candidate.file,
         "function": item.function,
-        "original": candidate.original,
-        "replacement": candidate.replacement,
+        "original": candidate.substitution.original(),
+        "replacement": candidate.substitution.replacement(),
         "outcome": outcome,
         "closed": observation.evidence.closed(),
         "evidence": observation.evidence,
@@ -1833,7 +1823,7 @@ fn format_mutant_row(
     });
     if let Some((line, column)) = sources
         .get(&candidate.file)
-        .and_then(|text| byte_offset_location(text, candidate.start))
+        .and_then(|text| byte_offset_location(text, *candidate.substitution.span().start()))
     {
         row["line"] = json!(line);
         row["column"] = json!(column);

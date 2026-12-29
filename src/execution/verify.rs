@@ -894,6 +894,8 @@ mod test_support {
     fn proof_challenge() -> Challenge {
         use crate::mutation::{MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{EditSpan, SourceSubstitution};
+        use std::sync::Arc;
         Challenge {
             candidate: Candidate {
                 id: MutantId::try_new("one".to_owned()).expect("valid fixture mutant ID"),
@@ -901,10 +903,14 @@ mod test_support {
                 package: PackageName::try_new("fixture".to_owned()).expect("fixture package"),
                 file: SourcePath::try_new("src/lib.rs".to_owned()).expect("fixture path"),
                 function: None,
-                start: 0,
-                end: 1,
-                original: "0".into(),
-                replacement: "1".into(),
+                substitution: Arc::new(
+                    SourceSubstitution::try_new(
+                        EditSpan::try_new(0, 1).expect("fixture span"),
+                        "0".into(),
+                        "1".into(),
+                    )
+                    .expect("fixture substitution"),
+                ),
             },
             external_property_prefixes: Vec::new(),
             external_property_target: None,
@@ -1062,8 +1068,8 @@ verification results:: 0 verified, 1 errors",
                 "code": {"code": code},
                 "spans": [{
                     "file_name": item.candidate.file,
-                    "byte_start": item.candidate.start,
-                    "byte_end": item.candidate.start.checked_add(item.candidate.replacement.len()).expect("bounded"),
+                    "byte_start": *item.candidate.substitution.span().start(),
+                    "byte_end": item.candidate.substitution.span().start().checked_add(item.candidate.substitution.replacement().len()).expect("bounded"),
                     "is_primary": true,
                     "expansion": null
                 }]
@@ -1379,6 +1385,8 @@ verification results:: 0 verified, 1 errors",
         use crate::checkout::GitTreeId;
         use crate::mutation::{MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{EditSpan, SourceSubstitution};
+        use std::sync::Arc;
 
         fs::create_dir_all(dir.join("src")).expect("src dir");
         fs::write(
@@ -1391,18 +1399,19 @@ verification results:: 0 verified, 1 errors",
             "version = 4\n\n[[package]]\nname = \"fx\"\nversion = \"0.1.0\"\n",
         )
         .expect("lock");
-        let lib_src = "pub mod sub;\nuse vstd::prelude::*;\nverus! {\npub fn root_fn(x: u8) -> u8 { x + 1 }\n}\n";
+        let lib_src = "pub mod sub;\nuse vstd::prelude::*;\nverus! {\npub fn root_fn(x: u8) -> u8 { x - 1 }\n}\n";
         let sub_src = concat!(
             "use vstd::prelude::*;\n",
             "verus! {\n",
-            "pub fn sub_fn(x: u8) -> u8 { x + 2 }\n",
-            "pub const fn sub_const(x: u8) -> u8 { x + 3 }\n",
+            "pub fn sub_fn(x: u8) -> u8 { x - 2 }\n",
+            "pub const fn sub_const(x: u8) -> u8 { x - 3 }\n",
             "}\n",
         );
         fs::write(dir.join("src/lib.rs"), lib_src).expect("lib.rs");
         fs::write(dir.join("src/sub.rs"), sub_src).expect("sub.rs");
-        let make = |id: &str, file: &str, src: &str, needle: &str| {
-            let start = src.find(needle).expect("needle");
+        let make = |id: &str, file: &str, src: &str, repl: &str, orig: &str| {
+            let start = src.find(repl).expect("needle");
+            let end = start.checked_add(orig.len()).expect("end");
             Challenge {
                 candidate: Candidate {
                     id: MutantId::try_new(id.to_owned()).expect("id"),
@@ -1410,10 +1419,14 @@ verification results:: 0 verified, 1 errors",
                     package: PackageName::try_new("fx".to_owned()).expect("pkg"),
                     file: SourcePath::try_new(file.to_owned()).expect("path"),
                     function: None,
-                    start,
-                    end: start.checked_add(needle.len()).expect("end"),
-                    original: needle.to_owned(),
-                    replacement: needle.to_owned(),
+                    substitution: Arc::new(
+                        SourceSubstitution::try_new(
+                            EditSpan::try_new(start, end).expect("span"),
+                            orig.to_owned(),
+                            repl.to_owned(),
+                        )
+                        .expect("substitution"),
+                    ),
                 },
                 external_property_prefixes: Vec::new(),
                 external_property_target: None,
@@ -1426,9 +1439,9 @@ verification results:: 0 verified, 1 errors",
                 verus_verified: true,
             }
         };
-        let root_item = make("M-root", "src/lib.rs", lib_src, "x + 1");
-        let sub_item = make("M-sub", "src/sub.rs", sub_src, "x + 2");
-        let const_item = make("M-const", "src/sub.rs", sub_src, "x + 3");
+        let root_item = make("M-root", "src/lib.rs", lib_src, "x - 1", "x + 1");
+        let sub_item = make("M-sub", "src/sub.rs", sub_src, "x - 2", "x + 2");
+        let const_item = make("M-const", "src/sub.rs", sub_src, "x - 3", "x + 3");
         let campaign = Campaign {
             tree: GitTreeId::try_new("2".repeat(40)).expect("tree"),
             root: dir.into(),

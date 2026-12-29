@@ -23,7 +23,7 @@
 #[cfg(test)]
 pub(crate) mod test_support;
 use crate::checkout::{Checkout, CheckoutError, Edit, GitTreeId};
-use crate::mutation::{Candidate, CandidateError, MutantId};
+use crate::mutation::{Candidate, CandidateError, MutantId, RawCandidate};
 use core::fmt;
 use core::num::NonZeroUsize;
 use std::collections::BTreeSet;
@@ -368,15 +368,18 @@ where
             diagnostic: diagnostic(&output),
         });
     }
-    let list: Vec<Candidate> = serde_json::from_slice(&output.stdout).map_err(|source| {
+    let raw_list: Vec<RawCandidate> = serde_json::from_slice(&output.stdout).map_err(|source| {
         DiscoveryError::InventoryParse {
             diagnostic: diagnostic(&output),
             source,
         }
     })?;
+    let list = raw_list
+        .into_iter()
+        .map(Candidate::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut ids = BTreeSet::new();
     for candidate in &list {
-        candidate.validate()?;
         if !ids.insert(&candidate.id) {
             return Err(DiscoveryError::DuplicateInventoryEntry {
                 id: candidate.id.clone(),
@@ -577,23 +580,31 @@ mod tests {
         )]
         fn rejects_invalid_ranges_after_a_valid_substitution() -> io::Result<()> {
             use super::super::{
-                Edit, inventory,
+                DiscoveryError, Edit, inventory,
                 test_support::{Stub, challenge},
             };
             use crate::checkout::CheckoutError;
-            use crate::mutation::{CandidateError, MutantId};
+            use crate::mutation::CandidateError;
             use serde_json::json;
             use std::process::Command;
 
             let dir = tempfile::tempdir()?;
-            let valid = challenge("edge").candidate;
+            let mut valid = challenge("edge").candidate;
+            valid.function = Some(String::from("SENTINEL_VALID_FRAGMENT"));
             let physical = dir.path().canonicalize()?;
-            for (start, end) in [(24, 24), (24, 0), (0, usize::MAX)] {
-                let mut invalid = valid.clone();
-                invalid.id =
-                    MutantId::try_new("VM-invalid".to_owned()).map_err(io::Error::other)?;
-                invalid.start = start;
-                invalid.end = end;
+            let invalid_ranges: [(usize, usize); 3] = [(24, 24), (24, 0), (0, usize::MAX)];
+            for (start, end) in invalid_ranges {
+                let invalid = json!({
+                    "campaign": "rust",
+                    "end": end,
+                    "file": "src/lib.rs",
+                    "function": "edge",
+                    "id": "VM-invalid",
+                    "original": ">",
+                    "package": "demo",
+                    "replacement": ">=",
+                    "start": start,
+                });
                 let payload = json!([valid, invalid]).to_string();
                 let child = Stub(dir.path(), |command: &mut Command, _: &[Edit]| {
                     assert_eq!(command.get_current_dir(), Some(physical.as_path()));
@@ -603,16 +614,20 @@ mod tests {
                         .output()
                         .map_err(CheckoutError::Io)
                 });
-                let error = inventory(&child);
+                let Err(error) = inventory(&child) else {
+                    return Err(io::Error::other("invalid range must fail"));
+                };
+                assert!(
+                    !error.to_string().contains("SENTINEL_VALID_FRAGMENT"),
+                    "typed candidate error must not leak sibling stdout: {error}"
+                );
                 assert!(matches!(
                     error,
-                    Err(super::super::DiscoveryError::Candidate(
-                        CandidateError::InvalidByteSpan {
-                            start: observed_start,
-                            end: observed_end,
-                            id,
-                        }
-                    )) if observed_start == start
+                    DiscoveryError::Candidate(CandidateError::InvalidByteSpan {
+                        start: observed_start,
+                        end: observed_end,
+                        id,
+                    }) if observed_start == start
                         && observed_end == end
                         && id.as_inner() == "VM-invalid"
                 ));
@@ -821,23 +836,40 @@ mod proptests {
             #![proptest_config(super::super::test_support::cases(3))]
             #[test] fn inventory_roundtrip(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::discovery(&name);}
             #[test] fn mixed_ranges(name in "[a-z]{1,12}", offset in 1..=u16::MAX) {
-                use super::super::{Edit, inventory, test_support::{Stub,challenge,output}};
-                use crate::mutation::MutantId;
+                use super::super::{DiscoveryError, Edit, inventory, test_support::{Stub,challenge,output}};
+                use crate::mutation::CandidateError;
                 use serde_json::json;
-                use std::io;
                 use std::process::Command;
 
                 let dir=tempfile::tempdir()?;
                 let valid=challenge(&name).candidate;
                 let start=usize::from(offset);
-                let mut malformed=valid.clone(); malformed.id=MutantId::try_new(format!("invalid-{name}")).map_err(io::Error::other)?;
+                let bad_id = format!("invalid-{name}");
                 for (left,right) in [(start,start),(start,0),(0,usize::MAX)] {
-                    malformed.start=left; malformed.end=right;
+                    let malformed = json!({
+                        "campaign": "rust",
+                        "end": right,
+                        "file": "src/lib.rs",
+                        "function": name,
+                        "id": bad_id,
+                        "original": ">",
+                        "package": "demo",
+                        "replacement": ">=",
+                        "start": left,
+                    });
                     let entries=json!([valid,malformed]);
                     let stub=Stub(dir.path(),|_: &mut Command,_: &[Edit]| Ok(output(0,&entries)));
-                    let error=inventory(&stub).err().map(|error| error.to_string());
-                    proptest::prop_assert_eq!(error,
-                        Some(format!("invalid byte span {left}..{right} for {}",malformed.id)));
+                    let matched = matches!(
+                        inventory(&stub),
+                        Err(DiscoveryError::Candidate(CandidateError::InvalidByteSpan {
+                            start: observed_start,
+                            end: observed_end,
+                            id,
+                        })) if observed_start == left
+                            && observed_end == right
+                            && *id.as_inner() == bad_id
+                    );
+                    proptest::prop_assert!(matched);
                 }
             }
         }

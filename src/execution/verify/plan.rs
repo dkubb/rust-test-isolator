@@ -1228,21 +1228,24 @@ pub(super) fn extract_scope(module_path: &ModulePath, source: &str, span: Range<
 /// Reconstruct the unmutated source bytes from `text` by reversing only the active `candidate`.
 /// Handles empty replacements and length-changing substitutions cleanly.
 pub(super) fn restore_original(text: &str, candidate: &Candidate) -> Option<String> {
-    let end = candidate.start.checked_add(candidate.replacement.len())?;
+    let start = *candidate.substitution.span().start();
+    let replacement = candidate.substitution.replacement();
+    let original = candidate.substitution.original();
+    let end = start.checked_add(replacement.len())?;
     let bytes = text.as_bytes();
-    if bytes.get(candidate.start..end) != Some(candidate.replacement.as_bytes()) {
+    if bytes.get(start..end) != Some(replacement.as_bytes()) {
         return None;
     }
-    let before = text.get(..candidate.start)?;
+    let before = text.get(..start)?;
     let after = text.get(end..)?;
     let mut restored = String::with_capacity(
         before
             .len()
-            .wrapping_add(candidate.original.len())
+            .wrapping_add(original.len())
             .wrapping_add(after.len()),
     );
     restored.push_str(before);
-    restored.push_str(&candidate.original);
+    restored.push_str(original);
     restored.push_str(after);
     Some(restored)
 }
@@ -1705,7 +1708,11 @@ pub(super) fn resolve_scopes(
             Some((module, baseline_text))
         });
         let scope = resolved.as_ref().map_or_else(Scope::crate_only, |entry| {
-            extract_scope(&entry.0, &entry.1, item.candidate.start..item.candidate.end)
+            extract_scope(
+                &entry.0,
+                &entry.1,
+                item.candidate.substitution.span().range(),
+            )
         });
         let _prev = scopes.insert(item.candidate.id.clone(), scope);
     }
@@ -2729,6 +2736,8 @@ mod tests {
         use super::super::restore_original;
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath};
+        use crate::{EditSpan, SourceSubstitution};
+        use std::sync::Arc;
 
         #[test]
         fn restores_equal_empty_and_length_changing_replacements() {
@@ -2738,10 +2747,14 @@ mod tests {
                 package: PackageName::try_new("pkg".to_owned()).expect("pkg"),
                 file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
                 function: None,
-                start,
-                end,
-                original: original.to_owned(),
-                replacement: replacement.to_owned(),
+                substitution: Arc::new(
+                    SourceSubstitution::try_new(
+                        EditSpan::try_new(start, end).expect("span"),
+                        original.to_owned(),
+                        replacement.to_owned(),
+                    )
+                    .expect("substitution"),
+                ),
             };
             assert_eq!(
                 restore_original("let ;", &make(4, 10, " + 100", "")).as_deref(),
@@ -2753,7 +2766,7 @@ mod tests {
             );
             assert_eq!(restore_original("let 0;", &make(4, 5, "1", "9999")), None);
             assert_eq!(
-                restore_original("x", &make(usize::MAX, usize::MAX, "x", "y")),
+                restore_original("x", &make(usize::MAX - 1, usize::MAX, "x", "yy")),
                 None
             );
         }
@@ -3219,10 +3232,12 @@ mod tests {
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
         use crate::test_support::write_test_executable;
         use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+        use crate::{EditSpan, SourceSubstitution};
         use std::env;
         use std::ffi::OsStr;
         use std::fs;
         use std::path::Path;
+        use std::sync::Arc;
 
         fn make_fixture_challenge(
             id: &str,
@@ -3232,6 +3247,7 @@ mod tests {
             repl: &str,
         ) -> Challenge {
             let start = src.find(needle).expect("needle");
+            let end = start.checked_add(needle.len()).expect("end");
             Challenge {
                 candidate: Candidate {
                     id: MutantId::try_new(id.to_owned()).expect("id"),
@@ -3239,10 +3255,14 @@ mod tests {
                     package: PackageName::try_new("fx".to_owned()).expect("pkg"),
                     file: SourcePath::try_new(file.to_owned()).expect("path"),
                     function: None,
-                    start,
-                    end: start.checked_add(needle.len()).expect("end"),
-                    original: needle.to_owned(),
-                    replacement: repl.to_owned(),
+                    substitution: Arc::new(
+                        SourceSubstitution::try_new(
+                            EditSpan::try_new(start, end).expect("span"),
+                            needle.to_owned(),
+                            repl.to_owned(),
+                        )
+                        .expect("substitution"),
+                    ),
                 },
                 external_property_prefixes: Vec::new(),
                 external_property_target: None,
@@ -4320,6 +4340,8 @@ mod proptests {
         use crate::discovery::test_support::cases;
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath};
+        use crate::{EditSpan, SourceSubstitution};
+        use std::sync::Arc;
         proptest::proptest! {
             #![proptest_config(cases(4))]
             #[test]
@@ -4331,16 +4353,21 @@ mod proptests {
             ) {
                 let original_doc = format!("{prefix}{orig}{suffix}");
                 let mutated_doc = format!("{prefix}{repl}{suffix}");
+                let end = prefix.len().checked_add(orig.len()).expect("bounded");
                 let candidate = Candidate {
                     id: MutantId::try_new("M1".to_owned()).expect("id"),
                     campaign: MutationCampaign::Exec,
                     package: PackageName::try_new("pkg".to_owned()).expect("pkg"),
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
                     function: None,
-                    start: prefix.len(),
-                    end: prefix.len().checked_add(orig.len()).expect("bounded"),
-                    original: orig,
-                    replacement: repl,
+                    substitution: Arc::new(
+                        SourceSubstitution::try_new(
+                            EditSpan::try_new(prefix.len(), end).expect("span"),
+                            orig,
+                            repl,
+                        )
+                        .expect("substitution"),
+                    ),
                 };
                 assert_eq!(restore_original(&mutated_doc, &candidate), Some(original_doc));
             }
@@ -4390,9 +4417,11 @@ mod proptests {
         use crate::execution::{Campaign, Challenge};
         use crate::mutation::{Candidate, MutantId, MutationCampaign};
         use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+        use crate::{EditSpan, SourceSubstitution};
         use std::env;
         use std::ffi::OsStr;
         use std::fs;
+        use std::sync::Arc;
         proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test]
@@ -4413,16 +4442,21 @@ mod proptests {
                 );
                 fs::write(dir.path().join("src/lib.rs"), &src).expect("src");
                 let start = src.find("x + 1").expect("body");
+                let end = start.checked_add(5).expect("end");
                 let candidate = Candidate {
                     id: MutantId::try_new("M1".to_owned()).expect("id"),
                     campaign: MutationCampaign::Exec,
                     package: PackageName::try_new("fx".to_owned()).expect("pkg"),
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
                     function: None,
-                    start,
-                    end: start.checked_add(5).expect("end"),
-                    original: "x + 1".to_owned(),
-                    replacement: "x - 1".to_owned(),
+                    substitution: Arc::new(
+                        SourceSubstitution::try_new(
+                            EditSpan::try_new(start, end).expect("span"),
+                            "x + 1".to_owned(),
+                            "x - 1".to_owned(),
+                        )
+                        .expect("substitution"),
+                    ),
                 };
                 let challenge = Challenge {
                     candidate: candidate.clone(),

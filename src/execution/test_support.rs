@@ -626,8 +626,30 @@ pub(super) fn callback(name: &str) {
                 other.candidate.file =
                     SourcePath::try_new("src/main.rs".to_owned()).expect("fixture path");
             }
-            "fragment" => other.candidate.original = "!".into(),
-            "patch" => other.candidate.replacement = "<".into(),
+            "fragment" => {
+                use crate::SourceSubstitution;
+                use std::sync::Arc;
+                other.candidate.substitution = Arc::new(
+                    SourceSubstitution::try_new(
+                        *other.candidate.substitution.span(),
+                        "!".into(),
+                        other.candidate.substitution.replacement().clone(),
+                    )
+                    .expect("fixture substitution"),
+                );
+            }
+            "patch" => {
+                use crate::SourceSubstitution;
+                use std::sync::Arc;
+                other.candidate.substitution = Arc::new(
+                    SourceSubstitution::try_new(
+                        *other.candidate.substitution.span(),
+                        other.candidate.substitution.original().clone(),
+                        "<".into(),
+                    )
+                    .expect("fixture substitution"),
+                );
+            }
             _ => {}
         }
         campaign.selected = vec![other];
@@ -802,8 +824,8 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
             "code": {"code": "E0308"},
             "spans": [{
                 "file_name": item.candidate.file,
-                "byte_start": item.candidate.start,
-                "byte_end": item.candidate.start.checked_add(item.candidate.replacement.len()).expect("bounded"),
+                "byte_start": *item.candidate.substitution.span().start(),
+                "byte_end": item.candidate.substitution.span().start().checked_add(item.candidate.substitution.replacement().len()).expect("bounded"),
                 "is_primary": true,
                 "expansion": null
             }]
