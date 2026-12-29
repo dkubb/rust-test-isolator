@@ -1970,6 +1970,39 @@ mod tests {
             drop((reacquired, inherited));
         }
     }
+
+    mod recovery_lock {
+        mod drop {
+            #![expect(clippy::expect_used, reason = "fixture lock file setup must succeed")]
+            use super::super::super::RecoveryLock;
+            use std::fs::OpenOptions;
+
+            #[test]
+            fn unlocks_file_descriptor_when_dropped_even_with_cloned_handle() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let lock_path = dir.path().join("in-place.lock");
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .expect("open lock");
+                file.try_lock().expect("acquire lock");
+                let inherited = file.try_clone().expect("clone fd");
+                let guard = RecoveryLock(file);
+                let probe = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .expect("open probe");
+                let _blocked = probe.try_lock().expect_err("held lock blocks probe");
+                drop(guard);
+                probe.try_lock().expect("drop unlocks even with cloned fd");
+                drop((probe, inherited));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2007,6 +2040,47 @@ mod proptests {
         proptest::proptest! {
         #![proptest_config(cases(2))]
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::protocol(&name); }
+        }
+    }
+
+    mod recovery_lock {
+        mod drop {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated lock filenames create valid temporary files"
+            )]
+            use super::super::super::RecoveryLock;
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+            use std::fs::OpenOptions;
+
+            proptest! {
+                #![proptest_config(cases(4))]
+                #[test]
+                fn releases_lock_on_drop_despite_inherited_descriptor(stem in "[a-z]{2,8}") {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join(format!("{stem}.lock"));
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .expect("open lock");
+                    file.try_lock().expect("lock");
+                    let inherited = file.try_clone().expect("clone fd");
+                    let guard = RecoveryLock(file);
+                    let probe = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                        .expect("open probe");
+                    prop_assert!(probe.try_lock().is_err());
+                    drop(guard);
+                    prop_assert!(probe.try_lock().is_ok());
+                    drop((probe, inherited));
+                }
+            }
         }
     }
 }
