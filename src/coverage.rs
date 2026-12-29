@@ -6806,6 +6806,67 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
         }
     }
+
+    mod build_script_linked_paths {
+        #![expect(
+            clippy::expect_used,
+            reason = "temporary target directory setup must succeed"
+        )]
+        use super::super::build_script_linked_paths;
+        use serde_json::json;
+        use std::fs;
+        use std::path::PathBuf;
+
+        #[test]
+        fn keeps_deduplicated_canonical_paths_inside_target_dir() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let target = dir.path().join("target");
+            let missing_target = dir.path().join("missing-target");
+            let native_dir = target.join("debug/build/demo/out/native_lib");
+            let bare_dir = target.join("debug/build/demo/out/bare_lib");
+            let missing_linked = target.join("debug/build/demo/out/absent");
+            let ignored_dir = target.join("debug/build/other/out/lib");
+            let outside_dir = dir.path().join("external");
+            fs::create_dir_all(&native_dir).expect("native dir");
+            fs::create_dir_all(&bare_dir).expect("bare dir");
+            fs::create_dir_all(&ignored_dir).expect("ignored dir");
+            fs::create_dir_all(&outside_dir).expect("outside dir");
+            let records = vec![
+                json!({
+                    "reason": "compiler-artifact",
+                    "linked_paths": [ignored_dir.display().to_string()],
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                }),
+                json!({
+                    "reason": "build-script-executed",
+                    "linked_paths": [
+                        false,
+                        "",
+                        "native=",
+                        missing_linked.display().to_string(),
+                        format!("native={}", native_dir.display()),
+                        bare_dir.display().to_string(),
+                        bare_dir.display().to_string(),
+                        outside_dir.display().to_string(),
+                    ],
+                }),
+            ];
+            assert_eq!(
+                build_script_linked_paths(&records, &missing_target),
+                Vec::<PathBuf>::new()
+            );
+            let found = build_script_linked_paths(&records, &target);
+            assert_eq!(
+                found,
+                vec![
+                    native_dir.canonicalize().expect("canonical native dir"),
+                    bare_dir.canonicalize().expect("canonical bare dir"),
+                ]
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7473,6 +7534,71 @@ mod proptests {
                 ];
                 prop_assert_eq!(build_script_env(&records, None), Vec::new());
                 prop_assert_eq!(build_script_env(&records, Some(&pkg)), vec![(key, val)]);
+            }
+        }
+    }
+
+    mod build_script_linked_paths {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated subdirectory names form valid temporary paths"
+        )]
+        use super::super::build_script_linked_paths;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+        use std::fs;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(8))]
+            #[test]
+            fn strips_kind_prefix_and_keeps_only_target_local_dirs(sub in "[a-z]{2,8}") {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let target = dir.path().join("target");
+                let missing_target = dir.path().join(format!("missing_{sub}"));
+                let native_linked = target.join(format!("native_{sub}"));
+                let bare_linked = target.join(format!("bare_{sub}"));
+                let wrong_reason_linked = target.join(format!("wrong_reason_{sub}"));
+                let absent_linked = target.join(format!("absent_{sub}"));
+                let outside = dir.path().join("outside");
+                fs::create_dir_all(&native_linked).expect("mkdir native linked");
+                fs::create_dir_all(&bare_linked).expect("mkdir bare linked");
+                fs::create_dir_all(&wrong_reason_linked).expect("mkdir wrong reason linked");
+                fs::create_dir_all(&outside).expect("mkdir outside");
+                let records = vec![
+                    json!({
+                        "reason": "compiler-artifact",
+                        "linked_paths": [wrong_reason_linked.display().to_string()],
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                    }),
+                    json!({
+                        "reason": "build-script-executed",
+                        "linked_paths": [
+                            false,
+                            "",
+                            "native=",
+                            absent_linked.display().to_string(),
+                            format!("native={}", native_linked.display()),
+                            bare_linked.display().to_string(),
+                            bare_linked.display().to_string(),
+                            outside.display().to_string(),
+                        ],
+                    }),
+                ];
+                prop_assert_eq!(
+                    build_script_linked_paths(&records, &missing_target),
+                    Vec::<PathBuf>::new()
+                );
+                prop_assert_eq!(
+                    build_script_linked_paths(&records, &target),
+                    vec![
+                        native_linked.canonicalize().expect("canonical native linked"),
+                        bare_linked.canonicalize().expect("canonical bare linked"),
+                    ]
+                );
             }
         }
     }
