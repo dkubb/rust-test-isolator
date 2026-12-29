@@ -79,10 +79,14 @@ tasks:
 - id: HYGIENE-MOD-SPACING
   title: Fix missing blank lines before sibling mod blocks and add hygiene guard
   description: 'Insert missing separating blank lines before adjacent sibling inline mod blocks across src/ (for example in src/artifacts.rs, src/checkout/campaign.rs, src/checkout/git.rs, src/checkout/watch.rs, and sibling modules) so zero unseparated sibling inline mod blocks remain, and add a deterministic structural hygiene check in src/hygiene.rs with positive and negative-control tests so adjacent sibling mod blocks without a blank line fail cargo test. Acceptance: zero unseparated sibling inline mod blocks across src/, negative-control tests prove detection, and ast-grep scan src, ast-grep test --skip-snapshot-tests, cargo fmt --all --check, cargo clippy --locked --workspace --all-targets --all-features -- -D warnings, RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items, cargo-verus verify --lib, and cargo test --locked --workspace --all-targets pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEA-PR80
+  git_branch: dkubb/fix/sibling-mod-spacing
+  git_base_revision: b9edbffa40db838bc6478ab438a6d8736f00e8fc
+  git_head_revision: c51b8bec5340eae8ce2a6f464c870ca6482e7b92
+  evidence: 'Rebased and merged PR #83 (b9edbffa..c51b8bec, 2 atomic commits) onto main after Sol, Opus, and Neon LGTM; hosted CI run 52467162674 passed 4/4 (140 blank-line fixes across 20 files + SiblingModSpacingFinder with 9 hygiene tests).'
 - id: OPS-CI
   title: Restore and harden GitHub Actions CI workflows
   description: 'Restore deterministic, explicitly version-pinned GitHub Actions workflows (no -latest runner or floating action tags; pin explicit action commits/versions and Rust/Verus toolchains) covering bounded PR gates (cargo fmt --all --check, ast-grep scan src, ast-grep test --skip-snapshot-tests, cargo clippy --locked --workspace --all-targets --all-features -- -D warnings, RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items, cargo test --locked --workspace --all-targets, and Verus verification where runner-supported) while keeping heavy coverage and mutation sweeps opt-in or scheduled. Acceptance: workflow files are pinned, deterministic, and green on GitHub Actions PR runs.'
