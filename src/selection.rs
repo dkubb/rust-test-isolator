@@ -32,7 +32,7 @@ use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
 };
-use core::{error::Error, fmt, ops::Range, str::Utf8Error};
+use core::{error::Error, fmt, num::NonZeroUsize, ops::Range, str::Utf8Error};
 use std::{
     io,
     path::{Path, PathBuf, StripPrefixError},
@@ -804,36 +804,219 @@ fn normalize_identity(raw: &str) -> String {
     out
 }
 
-/// Remove balanced `<...>` generic parameter lists attached to identifiers while keeping `<T as Trait>` paths.
-fn strip_type_generics(normalized: &str) -> String {
-    let mut out = String::with_capacity(normalized.len());
-    let mut depth: usize = 0;
-    let mut prev_word = false;
-    for ch in normalized.chars() {
-        if depth > 0 {
-            match ch {
-                '<' => {
-                    if let Some(next) = depth.checked_add(1) {
-                        depth = next;
-                    }
+/// Return the non-zero character length of a double-quoted string literal (`"..."`) or
+/// single-quoted character literal (`'x'`, `'\...'`) starting at `start`.
+///
+/// Returns `Ok(Some(len))` when a complete literal was matched, `Ok(None)` when `start` does
+/// not begin a literal (including lifetimes such as `'a`), and `Err(())` for an unterminated
+/// literal. Returning `NonZeroUsize` guarantees every caller advances strictly forward.
+fn skip_literal(chars: &[char], start: usize) -> Result<Option<NonZeroUsize>, ()> {
+    match chars.get(start) {
+        Some(&'"') => {
+            let mut len: usize = 1;
+            while let Some(&ch) = start.checked_add(len).and_then(|idx| chars.get(idx)) {
+                if ch == '\\' {
+                    len = len.checked_add(2).ok_or(())?;
+                } else if ch == '"' {
+                    return len
+                        .checked_add(1)
+                        .and_then(NonZeroUsize::new)
+                        .map(Some)
+                        .ok_or(());
+                } else {
+                    len = len.checked_add(1).ok_or(())?;
                 }
-                '>' => {
-                    if let Some(next) = depth.checked_sub(1) {
-                        depth = next;
-                    }
-                }
-                _ => {}
             }
-            continue;
+            Err(())
         }
-        if ch == '<' && prev_word {
-            depth = 1;
-            continue;
+        Some(&'\'') => {
+            if chars.get(start.wrapping_add(1)) == Some(&'\\') {
+                let mut len: usize = 3;
+                while let Some(&ch) = start.checked_add(len).and_then(|idx| chars.get(idx)) {
+                    if ch == '\'' {
+                        return len
+                            .checked_add(1)
+                            .and_then(NonZeroUsize::new)
+                            .map(Some)
+                            .ok_or(());
+                    }
+                    len = len.checked_add(1).ok_or(())?;
+                }
+                Err(())
+            } else if chars.get(start.wrapping_add(2)) == Some(&'\'') {
+                Ok(NonZeroUsize::new(3))
+            } else {
+                Ok(None)
+            }
         }
-        out.push(ch);
-        prev_word = ch.is_alphanumeric() || ch == '_';
+        _ => Ok(None),
     }
-    out
+}
+
+/// Return whether angle brackets and const-generic braces in `normalized` are balanced,
+/// ignoring `->` function arrows, string/char literals, and `<`/`>` inside `{...}` blocks.
+fn is_balanced_angles(normalized: &str) -> bool {
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut index: usize = 0;
+    let mut angle_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    while let Some(&ch) = chars.get(index) {
+        match skip_literal(&chars, index) {
+            Ok(Some(consumed)) => {
+                let Some(next) = index.checked_add(consumed.get()) else {
+                    return false;
+                };
+                index = next;
+                continue;
+            }
+            Err(()) => return false,
+            Ok(None) => {}
+        }
+        if ch == '{' {
+            let Some(next) = brace_depth.checked_add(1) else {
+                return false;
+            };
+            brace_depth = next;
+        } else if ch == '}' {
+            let Some(next) = brace_depth.checked_sub(1) else {
+                return false;
+            };
+            brace_depth = next;
+        } else if brace_depth == 0 && ch == '<' {
+            let Some(next) = angle_depth.checked_add(1) else {
+                return false;
+            };
+            angle_depth = next;
+        } else if brace_depth == 0
+            && ch == '>'
+            && index.checked_sub(1).and_then(|prev| chars.get(prev)) != Some(&'-')
+        {
+            let Some(next) = angle_depth.checked_sub(1) else {
+                return false;
+            };
+            angle_depth = next;
+        } else {
+            // Non-bracket characters, `->` arrows, and const-block operators do not alter generic depth.
+        }
+        let Some(next) = index.checked_add(1) else {
+            return false;
+        };
+        index = next;
+    }
+    angle_depth == 0 && brace_depth == 0
+}
+
+/// Advance past a balanced `<...>` generic argument list starting at `start`, ignoring `->`
+/// arrows, string/char literals, and `<`/`>` inside `{...}` const-generic blocks.
+fn skip_balanced_generic(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'<') {
+        return None;
+    }
+    let mut angle_depth: usize = 1;
+    let mut brace_depth: usize = 0;
+    let mut index = start.checked_add(1)?;
+    while let Some(&ch) = chars.get(index) {
+        if let Some(consumed) = skip_literal(chars, index).ok()? {
+            index = index.checked_add(consumed.get())?;
+            continue;
+        }
+        if ch == '{' {
+            brace_depth = brace_depth.checked_add(1)?;
+        } else if ch == '}' {
+            brace_depth = brace_depth.checked_sub(1)?;
+        } else if brace_depth == 0 && ch == '<' {
+            angle_depth = angle_depth.checked_add(1)?;
+        } else if brace_depth == 0
+            && ch == '>'
+            && index.checked_sub(1).and_then(|prev| chars.get(prev)) != Some(&'-')
+        {
+            angle_depth = angle_depth.checked_sub(1)?;
+            if angle_depth == 0 {
+                return index.checked_add(1);
+            }
+        } else {
+            // Non-bracket characters, `->` arrows, and const-block operators stay inside the generic list.
+        }
+        index = index.checked_add(1)?;
+    }
+    None
+}
+
+/// Match `query` against `candidate`, allowing omitted balanced `<...>` type generics
+/// while requiring balanced brackets and exact matches for all supplied generics, literals,
+/// and `{...}` const-generic blocks.
+fn matches_with_omitted_generics(candidate: &str, query: &str) -> bool {
+    if !is_balanced_angles(query) {
+        return false;
+    }
+    let cand_chars: Vec<char> = candidate.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut cand_idx: usize = 0;
+    let mut query_idx: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut prev_word = false;
+    while cand_idx < cand_chars.len() || query_idx < query_chars.len() {
+        if let Ok(Some(cand_len)) = skip_literal(&cand_chars, cand_idx) {
+            let Ok(Some(query_len)) = skip_literal(&query_chars, query_idx) else {
+                return false;
+            };
+            let (Some(next_cand), Some(next_query)) = (
+                cand_idx.checked_add(cand_len.get()),
+                query_idx.checked_add(query_len.get()),
+            ) else {
+                return false;
+            };
+            if cand_chars.get(cand_idx..next_cand) != query_chars.get(query_idx..next_query) {
+                return false;
+            }
+            cand_idx = next_cand;
+            query_idx = next_query;
+            prev_word = false;
+            continue;
+        }
+        if brace_depth == 0
+            && cand_chars.get(cand_idx) == Some(&'<')
+            && prev_word
+            && query_chars.get(query_idx) != Some(&'<')
+        {
+            let Some(next_cand) = skip_balanced_generic(&cand_chars, cand_idx) else {
+                return false;
+            };
+            cand_idx = next_cand;
+            prev_word = false;
+            continue;
+        }
+        let (Some(&cand_ch), Some(&query_ch)) =
+            (cand_chars.get(cand_idx), query_chars.get(query_idx))
+        else {
+            return false;
+        };
+        if cand_ch != query_ch {
+            return false;
+        }
+        if cand_ch == '{' {
+            let Some(next) = brace_depth.checked_add(1) else {
+                return false;
+            };
+            brace_depth = next;
+        } else if cand_ch == '}' {
+            let Some(next) = brace_depth.checked_sub(1) else {
+                return false;
+            };
+            brace_depth = next;
+        } else {
+            // Other matched characters do not change const-generic brace depth.
+        }
+        prev_word = cand_ch.is_alphanumeric() || cand_ch == '_';
+        let (Some(next_cand), Some(next_query)) =
+            (cand_idx.checked_add(1), query_idx.checked_add(1))
+        else {
+            return false;
+        };
+        cand_idx = next_cand;
+        query_idx = next_query;
+    }
+    true
 }
 
 /// Resolve an exact production identity using only the captured working source.
@@ -878,14 +1061,20 @@ pub(crate) fn named_function(
             });
         }
     }
-    let stripped_query = strip_type_generics(&normalized_query);
-    let stripped_matches: Vec<_> = index
-        .functions
-        .iter()
-        .filter(|&(key, _)| {
-            strip_type_generics(&normalize_identity(key.as_inner())) == stripped_query
-        })
-        .collect();
+    let stripped_matches: Vec<_> = if is_balanced_angles(&normalized_query) {
+        index
+            .functions
+            .iter()
+            .filter(|&(key, _)| {
+                matches_with_omitted_generics(
+                    &normalize_identity(key.as_inner()),
+                    &normalized_query,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     match stripped_matches.as_slice() {
         [(key, function)] => resolve(&relative, key, function, &index),
         [] => {
@@ -3098,6 +3287,169 @@ mod test_support {
         named_generics_and_hints(&root, child, parser, name);
     }
 
+    /// Verify balanced generic omission, `->` function arrows, partial omission, literals,
+    /// `{...}` const-generic blocks, and fail-closed rejection.
+    fn assert_generic_matching() {
+        use super::{is_balanced_angles, matches_with_omitted_generics, normalize_identity};
+
+        for valid in [
+            "Foo<fn() -> u8>::get",
+            "<fn(A) -> B as Tr<X>>::go",
+            "Tag<u8,{1<2}>::read",
+            "Tag<u8,{\"a{\".len()}>::read",
+            "Tag<u8,{\"\\\"{\".len()}>::read",
+            "Tag<u8,{\"a\\\"<b\".len()}>::read",
+            "Tag<u8,{'{'}>::read",
+            "Tag<'<'>::read",
+            "Tag<u8,{'<'}>::read",
+            "Tag<u8,{'\\''}>::read",
+            "Tag<u8,{'\\x3c'}>::read",
+            "Foo<'a,T>::get",
+        ] {
+            assert!(is_balanced_angles(&normalize_identity(valid)), "{valid}");
+        }
+        for invalid in [
+            "Policy<oops",
+            "<Fifo as Ranker::rank",
+            "Policy<R>>",
+            "Policy<R<S>::check",
+            "Tag<u8,{1>::read",
+            "Tag<u8,1}>::read",
+            "Tag<u8,{\"a>::read",
+            "Tag<u8,{'\\n>::read",
+        ] {
+            assert!(!is_balanced_angles(invalid), "{invalid}");
+        }
+        for (candidate, query) in [
+            ("Foo<fn() -> u8>::get", "Foo::get"),
+            ("<fn(A) -> B as Tr<X>>::go", "<fn(A) -> B as Tr>::go"),
+            (
+                "<Map<T> as core::ops::Index<()>>::index",
+                "<Map as core::ops::Index<()>>::index",
+            ),
+            ("Outer<Inner<T>>::call", "Outer::call"),
+            ("Box<T>", "Box"),
+            ("Type_<T>::get", "Type_::get"),
+            ("Foo<'a,T>::get", "Foo::get"),
+            ("Tag<u8,{\"a\\\"<b>\".len()}>::read", "Tag::read"),
+            ("Tag<u8,{\"a{\".len()}>::read", "Tag::read"),
+            ("Tag<u8,{1<2}>::read", "Tag::read"),
+            ("Tag<u8,{1<2}>::read", "Tag<u8,{1<2}>::read"),
+            ("Tag<'<'>::read", "Tag::read"),
+            ("Tag<u8,{'{'}>::read", "Tag::read"),
+            ("Tag<u8,{'<'}>::read", "Tag::read"),
+            ("Tag<u8,{'\\''}>::read", "Tag::read"),
+            ("Tag<u8,{'\\x3c'}>::read", "Tag::read"),
+            ("Tag<u8,{1}>::Outer<T>::read", "Tag<u8,{1}>::Outer::read"),
+        ] {
+            assert!(
+                matches_with_omitted_generics(
+                    &normalize_identity(candidate),
+                    &normalize_identity(query),
+                ),
+                "{candidate} vs {query}"
+            );
+        }
+        for (candidate, query) in [
+            (
+                "Tag<u8,{\"a<b>\".len()}>::read",
+                "Tag<u8,{\"a\".len()}>::read",
+            ),
+            (
+                "Tag<u8,{\"a\".len()}>::read",
+                "Tag<u8,{\"a<b>\".len()}>::read",
+            ),
+            ("Tag<\"a<b>\">::read", "Tag<\"a\">::read"),
+            ("Tag<u8,{a<b>}>::read", "Tag<u8,{a}>::read"),
+            ("Tag<u8,{'<'}>::read", "Tag<u8,{'>'}>::read"),
+            ("Tag<u8,{\"a\"}>::read", "Tag<u8,{1}>::read"),
+            ("a\"b\"<T>", "a\"b\""),
+            ("Tag<u8,{1>::read", "Tag::read"),
+            ("Tag<u8,1}>::read", "Tag::read"),
+            ("Tag<u8,{\"a>::read", "Tag::read"),
+            (
+                "<Map<T> as core::ops::Index<()>>::index",
+                "<Map<T> as core::ops::Index<u8>>::index",
+            ),
+            ("<Foo<R> as Tr<X>>::go", "<Foo<R> as Tr<Wrong>>::go"),
+            ("<fn(A) -> B as Tr<X>>::go", "<fn(A) -> B as Tr<Wrong>>::go"),
+            ("Policy<R>::check", "Policy<Wrong>::check"),
+            ("beta", "beta<oops"),
+            ("beta<oops", "beta<oops"),
+            ("alpha_extra", "alpha"),
+            ("module::<Foo as Bar>::go", "module::go"),
+            ("Policy<R>::check", "Policy<R>>"),
+            ("Policy<R>::check", "Policy<R>::check::extra"),
+            ("Policy<oops", "Policy"),
+        ] {
+            assert!(
+                !matches_with_omitted_generics(
+                    &normalize_identity(candidate),
+                    &normalize_identity(query),
+                ),
+                "{candidate} vs {query}"
+            );
+        }
+    }
+
+    /// Verify partial generic omission, function-pointer arrows, and fail-closed rejection via `named_function`.
+    fn assert_generic_queries(
+        root: &Path,
+        child: &Path,
+        parser: &super::Target,
+        name: &str,
+        compact: &str,
+        generic_source: &impl Fn(&Path) -> Result<Option<Vec<u8>>, super::SelectionError>,
+    ) {
+        use super::named_function;
+
+        assert_eq!(
+            named_function(
+                root,
+                child,
+                parser,
+                "parser::<Map as core::ops::Index<()>>::index",
+                generic_source,
+            )
+            .expect("partial generic omission resolves unambiguously")
+            .name,
+            "index"
+        );
+        assert_eq!(
+            named_function(
+                root,
+                child,
+                parser,
+                "parser::<Policy as Tr<u8>>::go",
+                generic_source,
+            )
+            .expect("partial generic omission on trait impl resolves unambiguously")
+            .name,
+            "go"
+        );
+        for malformed in [
+            format!("parser::Policy::{name}<oops"),
+            format!("parser::Policy<R>::{name}>"),
+            format!("parser::Policy<R<S>::{name}"),
+            format!("parser::Policy<Wrong>::{name}"),
+            String::from("parser::<Fifo as Ranker::rank"),
+            String::from("parser::<Policy<R> as Tr<Wrong>>::go"),
+            String::from("parser::<Map as core::ops::Index<u8>>::index"),
+        ] {
+            let rejected = named_function(root, child, parser, &malformed, generic_source)
+                .expect_err("malformed or mismatched generic query must fail closed");
+            assert!(matches!(
+                rejected,
+                super::SelectionError::UnknownProductionFunction {
+                    available,
+                    identity: found_identity,
+                    path,
+                } if found_identity == malformed && path == child && available.contains(compact)
+            ));
+        }
+        assert_generic_matching();
+    }
+
     /// Exercise generic-query normalization, unknown-function hints, and mismatched test-module hints.
     fn named_generics_and_hints(root: &Path, child: &Path, parser: &super::Target, name: &str) {
         use super::named_function;
@@ -3105,6 +3457,10 @@ mod test_support {
         let generic_source_text = format!(
             "pub struct Policy<R>(core::marker::PhantomData<R>); \
              impl<R> Policy<R> {{ pub fn {name}(&self) -> usize {{ 1 }} }} \
+             pub struct Map<T>(core::marker::PhantomData<T>); \
+             impl<T> core::ops::Index<()> for Map<T> {{ type Output = (); fn index(&self, (): ()) -> &() {{ &() }} }} \
+             pub trait Tr<X> {{ fn go(&self); }} \
+             impl<R> Tr<u8> for Policy<R> {{ fn go(&self) {{}} }} \
              pub trait Ranker {{ fn rank(&self); }} \
              pub struct Fifo; \
              impl Ranker for Fifo {{ fn rank(&self) {{}} }}"
@@ -3157,6 +3513,7 @@ mod test_support {
                 && available.contains(&compact)
                 && available.contains("parser::<Fifo as Ranker>::rank")
         ));
+        assert_generic_queries(root, child, parser, name, &compact, &generic_source);
 
         // A changed test module with no matching owner lists candidate public owners in that module.
         let before_mod = "pub fn expected_owner() -> u8 { 1 }\n#[cfg(test)] mod tests { mod wrong_name { #[test] fn a() {} } }\n";
