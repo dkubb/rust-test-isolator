@@ -1905,6 +1905,38 @@ pub(super) mod test_support {
         };
         assert!(matched, "{scenario}: {err}");
     }
+
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_run_bounded_returns_interrupted_on_sigterm() {
+        let sleep_secs = env::var("RTI_TEST_SLEEP_SECS").unwrap_or_else(|_| String::from("5"));
+        let budget_secs: u64 = env::var("RTI_TEST_BUDGET_SECS")
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(5);
+        let latched = arm_interrupts().expect("register interrupt handler");
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &process::id().to_string()])
+                .status()
+                .expect("send SIGTERM")
+                .success()
+        );
+        let start = Instant::now();
+        while !latched.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
+            thread::yield_now();
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep \"$1\"", "_", &sleep_secs]);
+        let outcome = super::run_bounded(
+            &mut cmd,
+            super::TimeoutBudget {
+                hard: Duration::from_secs(budget_secs),
+                idle: Duration::from_secs(budget_secs),
+            },
+        );
+        assert!(matches!(outcome, Err(super::CheckoutError::Interrupted)));
+    }
 }
 
 #[cfg(test)]
@@ -2099,6 +2131,146 @@ mod tests {
                 Err(other) => Some(format!("Err({other:?})")),
             };
             assert_eq!(unexpected, None, "expected Superseded tampering error");
+        }
+    }
+
+    mod run_bounded {
+        #![expect(
+            clippy::expect_used,
+            reason = "bounded shell fixtures must execute cleanly"
+        )]
+        use super::super::{CheckoutError, TimedOutput, TimeoutBudget, run_bounded};
+        use std::io::ErrorKind;
+        use std::process::Command;
+        use std::time::Duration;
+
+        #[test]
+        fn captures_output_on_normal_exit() {
+            const EXPECTED_CODE: i32 = 7;
+
+            let mut fast = Command::new("/bin/sh");
+            fast.args(["-c", "printf bounded-ok"]);
+            let exited = run_bounded(
+                &mut fast,
+                TimeoutBudget {
+                    hard: Duration::from_secs(5),
+                    idle: Duration::from_secs(5),
+                },
+            )
+            .expect("fast command succeeds");
+            assert!(matches!(
+                exited,
+                TimedOutput::Exited(output)
+                    if output.status.success() && output.stdout == b"bounded-ok"
+            ));
+
+            let mut failing = Command::new("/bin/sh");
+            failing.args(["-c", "printf err-detail >&2; exit 7"]);
+            let failed = run_bounded(
+                &mut failing,
+                TimeoutBudget {
+                    hard: Duration::from_secs(5),
+                    idle: Duration::from_secs(5),
+                },
+            )
+            .expect("nonzero command exits cleanly");
+            assert!(matches!(
+                failed,
+                TimedOutput::Exited(output)
+                    if output.status.code() == Some(EXPECTED_CODE) && output.stderr == b"err-detail"
+            ));
+
+            let mut missing = Command::new("/nonexistent-rti-bounded-binary");
+            let spawn_outcome = run_bounded(
+                &mut missing,
+                TimeoutBudget {
+                    hard: Duration::from_secs(5),
+                    idle: Duration::from_secs(5),
+                },
+            );
+            assert!(matches!(
+                spawn_outcome,
+                Err(CheckoutError::Io(io_err)) if io_err.kind() == ErrorKind::NotFound
+            ));
+        }
+
+        #[test]
+        fn terminates_on_idle_timeout_before_hard_deadline() {
+            let mut silent = Command::new("/bin/sh");
+            silent.args(["-c", "sleep 0.6"]);
+            let timed_out = run_bounded(
+                &mut silent,
+                TimeoutBudget {
+                    hard: Duration::from_secs(5),
+                    idle: Duration::from_millis(80),
+                },
+            )
+            .expect("idle timeout returns TimedOut");
+            assert!(matches!(
+                timed_out,
+                TimedOutput::TimedOut(output) if output.stdout.is_empty()
+            ));
+        }
+
+        #[test]
+        fn terminates_on_hard_timeout_despite_periodic_output() {
+            let mut noisy = Command::new("/bin/sh");
+            noisy.args([
+                "-c",
+                "i=0; while [ \"$i\" -lt 200 ]; do printf x; sleep 0.02; i=$((i + 1)); done",
+            ]);
+            let timed_out = run_bounded(
+                &mut noisy,
+                TimeoutBudget {
+                    hard: Duration::from_millis(160),
+                    idle: Duration::from_secs(5),
+                },
+            )
+            .expect("hard timeout returns TimedOut");
+            assert!(matches!(
+                timed_out,
+                TimedOutput::TimedOut(output) if !output.stdout.is_empty()
+            ));
+        }
+
+        #[test]
+        fn renews_idle_deadline_on_periodic_output_until_clean_exit() {
+            let mut steady = Command::new("/bin/sh");
+            steady.args([
+                "-c",
+                "i=0; while [ \"$i\" -lt 5 ]; do printf a; sleep 0.04; i=$((i + 1)); done",
+            ]);
+            let exited = run_bounded(
+                &mut steady,
+                TimeoutBudget {
+                    hard: Duration::from_secs(5),
+                    idle: Duration::from_millis(120),
+                },
+            )
+            .expect("steady periodic output must not hit idle timeout");
+            assert!(matches!(
+                exited,
+                TimedOutput::Exited(output)
+                    if output.status.success() && output.stdout == b"aaaaa"
+            ));
+        }
+
+        #[test]
+        fn returns_interrupted_when_signal_latched() {
+            use std::env;
+
+            const PROBE: &str = "checkout::campaign::test_support::assert_run_bounded_returns_interrupted_on_sigterm";
+            let out = Command::new(env::current_exe().expect("test binary"))
+                .args(["--exact", PROBE, "--ignored"])
+                .output()
+                .expect("run interrupted probe");
+            assert!(
+                out.status.success(),
+                "interrupted probe failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
         }
     }
 }
@@ -2326,6 +2498,195 @@ mod proptests {
                     TimedOutput::TimedOut(output) if output.stdout.starts_with(token.as_bytes())
                 );
                 prop_assert!(timed_ok);
+            }
+        }
+    }
+
+    mod run_bounded {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated ASCII payloads echo cleanly through /bin/sh"
+        )]
+        use super::super::{CheckoutError, TimedOutput, TimeoutBudget, run_bounded};
+        use crate::checkout::test_support::cases;
+        use proptest::prelude::*;
+        use std::io::ErrorKind;
+        use std::process::Command;
+        use std::time::Duration;
+
+        const MIN_EXIT_CODE: i32 = 1;
+        const MAX_EXIT_CODE: i32 = 20;
+        const MIN_SLEEP_SECS: u8 = 2;
+        const MAX_SLEEP_SECS: u8 = 6;
+        const MIN_BUDGET_SECS: u8 = 4;
+        const MAX_BUDGET_SECS: u8 = 8;
+
+        proptest! {
+            #![proptest_config(cases(3))]
+            #[test]
+            fn echoes_arbitrary_ascii_token_and_enforces_hard_deadline(
+                token in "[a-z0-9]{1,12}",
+            ) {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf '%s' \"$1\"", "_", &token]);
+                let outcome = run_bounded(
+                    &mut cmd,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(5),
+                        idle: Duration::from_secs(5),
+                    },
+                )
+                .expect("bounded run");
+                let matched = matches!(
+                    outcome,
+                    TimedOutput::Exited(output)
+                        if output.status.success() && output.stdout == token.as_bytes()
+                );
+                prop_assert!(matched);
+
+                let mut noisy = Command::new("/bin/sh");
+                noisy.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 200 ]; do printf '%s' \"$1\"; sleep 0.02; i=$((i + 1)); done",
+                    "_",
+                    &token,
+                ]);
+                let timed = run_bounded(
+                    &mut noisy,
+                    TimeoutBudget {
+                        hard: Duration::from_millis(140),
+                        idle: Duration::from_secs(5),
+                    },
+                )
+                .expect("hard timeout");
+                let timed_ok = matches!(
+                    timed,
+                    TimedOutput::TimedOut(output) if output.stdout.starts_with(token.as_bytes())
+                );
+                prop_assert!(timed_ok);
+            }
+
+            #[test]
+            fn terminates_on_idle_timeout_after_emitting_generated_token(
+                token in "[a-z0-9]{1,8}",
+            ) {
+                let mut stalling = Command::new("/bin/sh");
+                stalling.args(["-c", "printf '%s' \"$1\"; sleep 0.6", "_", &token]);
+                let outcome = run_bounded(
+                    &mut stalling,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(5),
+                        idle: Duration::from_millis(80),
+                    },
+                )
+                .expect("idle timeout returns TimedOut");
+                match outcome {
+                    TimedOutput::TimedOut(output) => {
+                        prop_assert_eq!(output.stdout, token.as_bytes());
+                    }
+                    TimedOutput::Exited(output) => {
+                        return Err(TestCaseError::fail(format!(
+                            "expected idle TimedOut with prefix {token:?}, got Exited({output:?})"
+                        )));
+                    }
+                }
+            }
+
+            #[test]
+            fn renews_idle_deadline_on_periodic_generated_token_until_exit(
+                token in "[a-z0-9]{1,8}",
+            ) {
+                let mut steady = Command::new("/bin/sh");
+                steady.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 5 ]; do printf '%s' \"$1\"; sleep 0.04; i=$((i + 1)); done",
+                    "_",
+                    &token,
+                ]);
+                let exited = run_bounded(
+                    &mut steady,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(5),
+                        idle: Duration::from_millis(120),
+                    },
+                )
+                .expect("steady periodic output must complete cleanly");
+                let expected = token.repeat(5);
+                let ok = matches!(
+                    exited,
+                    TimedOutput::Exited(output)
+                        if output.status.success() && output.stdout == expected.as_bytes()
+                );
+                prop_assert!(ok);
+            }
+
+            #[test]
+            fn captures_stderr_nonzero_exit_and_spawn_not_found(
+                err_token in "[a-z0-9]{1,12}",
+                exit_code in MIN_EXIT_CODE..=MAX_EXIT_CODE,
+                missing_name in "rti_missing_[a-z]{2,8}",
+            ) {
+                let mut failing = Command::new("/bin/sh");
+                failing.args([
+                    "-c",
+                    "printf '%s' \"$1\" >&2; exit \"$2\"",
+                    "_",
+                    &err_token,
+                    &exit_code.to_string(),
+                ]);
+                let outcome = run_bounded(
+                    &mut failing,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(5),
+                        idle: Duration::from_secs(5),
+                    },
+                )
+                .expect("nonzero command exits");
+                let matched_err = matches!(
+                    outcome,
+                    TimedOutput::Exited(output)
+                        if output.status.code() == Some(exit_code)
+                            && output.stderr == err_token.as_bytes()
+                );
+                prop_assert!(matched_err);
+
+                let mut missing = Command::new(format!("/{missing_name}"));
+                let spawn_outcome = run_bounded(
+                    &mut missing,
+                    TimeoutBudget {
+                        hard: Duration::from_secs(5),
+                        idle: Duration::from_secs(5),
+                    },
+                );
+                let is_not_found = matches!(
+                    spawn_outcome,
+                    Err(CheckoutError::Io(io_err)) if io_err.kind() == ErrorKind::NotFound
+                );
+                prop_assert!(is_not_found);
+            }
+
+            #[test]
+            fn returns_interrupted_when_signal_latched(
+                sleep_secs in MIN_SLEEP_SECS..=MAX_SLEEP_SECS,
+                budget_secs in MIN_BUDGET_SECS..=MAX_BUDGET_SECS,
+            ) {
+                use std::env;
+
+                const PROBE: &str =
+                    "checkout::campaign::test_support::assert_run_bounded_returns_interrupted_on_sigterm";
+                let out = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", PROBE, "--ignored"])
+                    .env("RTI_TEST_SLEEP_SECS", sleep_secs.to_string())
+                    .env("RTI_TEST_BUDGET_SECS", budget_secs.to_string())
+                    .output()
+                    .expect("run interrupted probe");
+                prop_assert!(
+                    out.status.success(),
+                    "interrupted probe failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+                prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
             }
         }
     }
