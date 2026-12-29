@@ -261,7 +261,9 @@ impl Watch {
         }
         matches!(
             kind,
-            EventKind::Modify(ModifyKind::Data(_)) | EventKind::Remove(_)
+            EventKind::Modify(ModifyKind::Data(_))
+                | EventKind::Access(AccessKind::Close(AccessMode::Write))
+                | EventKind::Remove(_)
         ) && (metadata.is_file() || metadata.file_type().is_symlink())
             && self.files.borrow().get(relative) == Some(&(metadata.dev(), metadata.ino()))
             && unchanged_parent()
@@ -315,7 +317,11 @@ impl Watch {
         }
         let retained = self.retained_setup(relative, path, kind);
         let retained_data = retained
-            && matches!(kind, EventKind::Modify(ModifyKind::Data(_)))
+            && matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Data(_))
+                    | EventKind::Access(AccessKind::Close(AccessMode::Write))
+            )
             && self.files.borrow().contains_key(relative);
         if retained && !retained_data {
             return Ok(());
@@ -1536,6 +1542,20 @@ mod tests {
         }
         /// Evidence for `check`.
         mod check {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture setup and watch checks must fail the test immediately"
+            )]
+            use super::super::super::{
+                AccessKind, AccessMode, CheckoutError, CheckoutFailure, Event, EventKind, FsClock,
+                Path, Watch, fs, git, mpsc,
+            };
+            use crate::checkout::test_support::Fixture;
+            use std::cell::{OnceCell, RefCell};
+            use std::io::Write as _;
+            use std::thread;
+            use std::time::{Duration, Instant};
+
             #[test]
             fn fails_closed_when_the_check_backlog_exceeds_its_budget() {
                 super::super::super::test_support::check_backlog();
@@ -1555,6 +1575,163 @@ mod tests {
             #[test]
             fn enforces_its_contract() {
                 super::super::super::test_support::events("file with spaces");
+            }
+
+            #[test]
+            fn accepts_historical_close_write_only_when_inode_and_bytes_predate_watch() {
+                let fixture = Fixture::create();
+                let state = fixture.paths.root.join("target");
+                fs::create_dir_all(&state).expect("target");
+                let markers = tempfile::tempdir_in(&state).expect("markers");
+                fixture.write("prior.txt", b"original");
+                let path = fixture.paths.root.join("prior.txt");
+                let parent = fs::symlink_metadata(&fixture.paths.root).expect("root metadata");
+                let parent_clock = FsClock::sample(&parent).expect("root clock");
+                let file_meta = fs::symlink_metadata(&path).expect("file metadata");
+                let file_clock = FsClock::sample(&file_meta).expect("file clock");
+                let stamp = tempfile::NamedTempFile::new_in(markers.path()).expect("clock marker");
+                let started = Instant::now();
+                let cutoff = loop {
+                    let meta = stamp.as_file().metadata().expect("marker metadata");
+                    let sampled = FsClock::sample(&meta).expect("marker clock");
+                    if parent_clock.predates(&sampled) && file_clock.predates(&sampled) {
+                        break sampled;
+                    }
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "filesystem clock did not advance"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                    fs::write(stamp.path(), b"tick").expect("advance marker clock");
+                };
+
+                let (tx, events) = mpsc::channel();
+                let watch = Watch {
+                    _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                    events,
+                    markers,
+                    paths: fixture.paths.clone(),
+                    root_identity: Watch::directory_identity(&fixture.paths.root)
+                        .expect("fixture root"),
+                    files: RefCell::default(),
+                    source_tree: OnceCell::new(),
+                    confirmed_write: RefCell::default(),
+                    registered_after: Some(cutoff),
+                    failed: RefCell::default(),
+                };
+                let tree = git::capture(&fixture.paths, |rel, meta| {
+                    watch.capture_file(rel, meta);
+                })
+                .expect("capture tree");
+                watch.bind_tree(&tree).expect("bind tree");
+
+                let close_write = EventKind::Access(AccessKind::Close(AccessMode::Write));
+                tx.send(Ok(Event::new(close_write).add_path(path.clone())))
+                    .expect("send historical close-write");
+                watch
+                    .check(None)
+                    .expect("historical close-write on unchanged pre-watch inode must pass");
+
+                let rewrite_started = Instant::now();
+                let cutoff_ref = watch.registered_after.as_ref().expect("cutoff");
+                loop {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                        .expect("reopen prior.txt")
+                        .write_all(b"original")
+                        .expect("rewrite identical bytes");
+                    let touched = fs::symlink_metadata(&path).expect("touched metadata");
+                    if !FsClock::sample(&touched)
+                        .expect("touched clock")
+                        .predates(cutoff_ref)
+                    {
+                        break;
+                    }
+                    assert!(
+                        rewrite_started.elapsed() < Duration::from_secs(2),
+                        "file clock did not reach registration cutoff"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                tx.send(Ok(Event::new(close_write).add_path(path)))
+                    .expect("send post-watch close-write");
+                let err = watch
+                    .check(None)
+                    .expect_err("post-registration close-write must supersede");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail == format!("superseded: unexpected {close_write:?} at prior.txt")
+                ));
+            }
+
+            #[test]
+            fn rejects_historical_close_write_when_bytes_differ_from_tree() {
+                let fixture = Fixture::create();
+                let state = fixture.paths.root.join("target");
+                fs::create_dir_all(&state).expect("target");
+                let markers = tempfile::tempdir_in(&state).expect("markers");
+                fixture.write("prior.txt", b"original");
+                let path = fixture.paths.root.join("prior.txt");
+                let tree = git::capture(&fixture.paths, |_, _| ()).expect("capture original tree");
+                fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
+                    .expect("reopen prior.txt in place")
+                    .write_all(b"modified")
+                    .expect("modify prior.txt before registration");
+                let parent = fs::symlink_metadata(&fixture.paths.root).expect("root metadata");
+                let parent_clock = FsClock::sample(&parent).expect("root clock");
+                let file_meta = fs::symlink_metadata(&path).expect("file metadata");
+                let file_clock = FsClock::sample(&file_meta).expect("file clock");
+                let stamp = tempfile::NamedTempFile::new_in(markers.path()).expect("clock marker");
+                let started = Instant::now();
+                let cutoff = loop {
+                    let meta = stamp.as_file().metadata().expect("marker metadata");
+                    let sampled = FsClock::sample(&meta).expect("marker clock");
+                    if parent_clock.predates(&sampled) && file_clock.predates(&sampled) {
+                        break sampled;
+                    }
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "filesystem clock did not advance"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                    fs::write(stamp.path(), b"tick").expect("advance marker clock");
+                };
+
+                let (tx, events) = mpsc::channel();
+                let watch = Watch {
+                    _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                    events,
+                    markers,
+                    paths: fixture.paths.clone(),
+                    root_identity: Watch::directory_identity(&fixture.paths.root)
+                        .expect("fixture root"),
+                    files: RefCell::default(),
+                    source_tree: OnceCell::new(),
+                    confirmed_write: RefCell::default(),
+                    registered_after: Some(cutoff),
+                    failed: RefCell::default(),
+                };
+                watch.capture_file(Path::new("prior.txt"), &file_meta);
+                watch.bind_tree(&tree).expect("bind original tree");
+
+                let close_write = EventKind::Access(AccessKind::Close(AccessMode::Write));
+                assert!(watch.retained_setup(Path::new("prior.txt"), &path, close_write));
+                tx.send(Ok(Event::new(close_write).add_path(path)))
+                    .expect("send historical close-write");
+                let err = watch
+                    .check(None)
+                    .expect_err("historical close-write with stale bytes must supersede");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail == format!("superseded: unexpected {close_write:?} at prior.txt")
+                ));
             }
         }
     }
@@ -1625,8 +1802,21 @@ mod proptests {
         }
         /// Evidence for `check`.
         mod check {
-            use crate::checkout::test_support::cases;
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture setup and watch checks must fail the property test immediately"
+            )]
+            use super::super::super::{
+                AccessKind, AccessMode, CheckoutError, CheckoutFailure, Event, EventKind, FsClock,
+                Path, Watch, fs, git, mpsc,
+            };
+            use crate::checkout::test_support::{Fixture, cases};
             use proptest::bool::ANY;
+            use std::cell::{OnceCell, RefCell};
+            use std::io::Write as _;
+            use std::thread;
+            use std::time::{Duration, Instant};
+
             proptest::proptest! {
             #![proptest_config(cases(2))]
             #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::super::test_support::events(&name); }
@@ -1638,6 +1828,167 @@ mod proptests {
                 super::super::super::test_support::replaced_root();
                 super::super::super::test_support::pathless_notifications();
             }
+            }
+            proptest::proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn accepts_generated_historical_close_write_only_when_unchanged(name in "[a-k]{1,8}") {
+                    let fixture = Fixture::create();
+                    let state = fixture.paths.root.join("target");
+                    fs::create_dir_all(&state).expect("target");
+                    let markers = tempfile::tempdir_in(&state).expect("markers");
+                    fixture.write(&name, b"seed");
+                    let path = fixture.paths.root.join(&name);
+                    let parent = fs::symlink_metadata(&fixture.paths.root).expect("root metadata");
+                    let parent_clock = FsClock::sample(&parent).expect("root clock");
+                    let file_meta = fs::symlink_metadata(&path).expect("file metadata");
+                    let file_clock = FsClock::sample(&file_meta).expect("file clock");
+                    let stamp = tempfile::NamedTempFile::new_in(markers.path()).expect("marker");
+                    let started = Instant::now();
+                    let cutoff = loop {
+                        let meta = stamp.as_file().metadata().expect("marker metadata");
+                        let sampled = FsClock::sample(&meta).expect("marker clock");
+                        if parent_clock.predates(&sampled) && file_clock.predates(&sampled) {
+                            break sampled;
+                        }
+                        assert!(
+                            started.elapsed() < Duration::from_secs(2),
+                            "filesystem clock did not advance"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                        fs::write(stamp.path(), b"tick").expect("advance marker clock");
+                    };
+
+                    let (tx, events) = mpsc::channel();
+                    let watch = Watch {
+                        _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                        events,
+                        markers,
+                        paths: fixture.paths.clone(),
+                        root_identity: Watch::directory_identity(&fixture.paths.root)
+                            .expect("fixture root"),
+                        files: RefCell::default(),
+                        source_tree: OnceCell::new(),
+                        confirmed_write: RefCell::default(),
+                        registered_after: Some(cutoff),
+                        failed: RefCell::default(),
+                    };
+                    let tree = git::capture(&fixture.paths, |rel, meta| {
+                        watch.capture_file(rel, meta);
+                    })
+                    .expect("capture tree");
+                    watch.bind_tree(&tree).expect("bind tree");
+
+                    let close_write = EventKind::Access(AccessKind::Close(AccessMode::Write));
+                    tx.send(Ok(Event::new(close_write).add_path(path.clone())))
+                        .expect("send historical close-write");
+                    watch
+                        .check(None)
+                        .expect("historical close-write on unchanged inode must pass");
+
+                    let stale_fixture = Fixture::create();
+                    let stale_state = stale_fixture.paths.root.join("target");
+                    fs::create_dir_all(&stale_state).expect("stale target");
+                    let stale_markers = tempfile::tempdir_in(&stale_state).expect("stale markers");
+                    stale_fixture.write(&name, b"seed");
+                    let stale_path = stale_fixture.paths.root.join(&name);
+                    let stale_tree = git::capture(&stale_fixture.paths, |_, _| ())
+                        .expect("capture stale original tree");
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&stale_path)
+                        .expect("reopen stale file in place")
+                        .write_all(b"changed")
+                        .expect("modify stale file before watch");
+                    let stale_parent =
+                        fs::symlink_metadata(&stale_fixture.paths.root).expect("stale root");
+                    let stale_parent_clock = FsClock::sample(&stale_parent).expect("stale clock");
+                    let stale_file_meta =
+                        fs::symlink_metadata(&stale_path).expect("stale file metadata");
+                    let stale_file_clock =
+                        FsClock::sample(&stale_file_meta).expect("stale file clock");
+                    let stale_stamp =
+                        tempfile::NamedTempFile::new_in(stale_markers.path()).expect("marker");
+                    let stale_started = Instant::now();
+                    let stale_cutoff = loop {
+                        let meta = stale_stamp.as_file().metadata().expect("marker metadata");
+                        let sampled = FsClock::sample(&meta).expect("marker clock");
+                        if stale_parent_clock.predates(&sampled)
+                            && stale_file_clock.predates(&sampled)
+                        {
+                            break sampled;
+                        }
+                        assert!(
+                            stale_started.elapsed() < Duration::from_secs(2),
+                            "filesystem clock did not advance"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                        fs::write(stale_stamp.path(), b"tick").expect("advance marker clock");
+                    };
+                    let (stale_tx, stale_events) = mpsc::channel();
+                    let stale_watch = Watch {
+                        _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
+                        events: stale_events,
+                        markers: stale_markers,
+                        paths: stale_fixture.paths.clone(),
+                        root_identity: Watch::directory_identity(&stale_fixture.paths.root)
+                            .expect("stale fixture root"),
+                        files: RefCell::default(),
+                        source_tree: OnceCell::new(),
+                        confirmed_write: RefCell::default(),
+                        registered_after: Some(stale_cutoff),
+                        failed: RefCell::default(),
+                    };
+                    stale_watch.capture_file(Path::new(&name), &stale_file_meta);
+                    stale_watch.bind_tree(&stale_tree).expect("bind stale tree");
+                    assert!(stale_watch.retained_setup(Path::new(&name), &stale_path, close_write));
+                    stale_tx
+                        .send(Ok(Event::new(close_write).add_path(stale_path)))
+                        .expect("send stale historical close-write");
+                    let stale_err = stale_watch
+                        .check(None)
+                        .expect_err("stale historical close-write must supersede");
+                    assert!(matches!(
+                        stale_err,
+                        CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                            if detail == format!("superseded: unexpected {close_write:?} at {name}")
+                    ));
+
+                    let rewrite_started = Instant::now();
+                    let cutoff_ref = watch.registered_after.as_ref().expect("cutoff");
+                    loop {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&path)
+                            .expect("reopen file")
+                            .write_all(b"seed")
+                            .expect("rewrite identical bytes");
+                        let touched = fs::symlink_metadata(&path).expect("touched metadata");
+                        if !FsClock::sample(&touched)
+                            .expect("touched clock")
+                            .predates(cutoff_ref)
+                        {
+                            break;
+                        }
+                        assert!(
+                            rewrite_started.elapsed() < Duration::from_secs(2),
+                            "file clock did not reach cutoff"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    tx.send(Ok(Event::new(close_write).add_path(path)))
+                        .expect("send post-watch close-write");
+                    let err = watch
+                        .check(None)
+                        .expect_err("post-watch close-write must supersede");
+                    assert!(matches!(
+                        err,
+                        CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                            if detail == format!("superseded: unexpected {close_write:?} at {name}")
+                    ));
+                }
             }
         }
     }
