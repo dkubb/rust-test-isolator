@@ -114,21 +114,17 @@ impl Candidate {
                 start: self.start,
             });
         };
-        crate::SourceSubstitution::try_new(
-            span,
-            self.original.as_bytes().to_vec(),
-            self.replacement.as_bytes().to_vec(),
-        )
-        .map_err(|error| match error {
-            crate::SourceSubstitutionError::Unchanged => CandidateError::Unchanged {
-                id: self.id.clone(),
-            },
-            crate::SourceSubstitutionError::WidthMismatch => CandidateError::InvalidByteSpan {
-                end: self.end,
-                id: self.id.clone(),
-                start: self.start,
-            },
-        })
+        crate::SourceSubstitution::try_new(span, self.original.clone(), self.replacement.clone())
+            .map_err(|error| match error {
+                crate::SourceSubstitutionError::Unchanged => CandidateError::Unchanged {
+                    id: self.id.clone(),
+                },
+                crate::SourceSubstitutionError::WidthMismatch => CandidateError::InvalidByteSpan {
+                    end: self.end,
+                    id: self.id.clone(),
+                    start: self.start,
+                },
+            })
     }
 
     /// Confirm that this substitution can be passed to the in-place runner.
@@ -244,8 +240,8 @@ mod tests {
                 let valid = candidate("S-1", MutationCampaign::Rust, 2, 4, "ab", "cd");
                 let sub = valid.substitution().expect("valid substitution");
                 assert_eq!(sub.span().range(), 2..4);
-                assert_eq!(sub.original(), b"ab");
-                assert_eq!(sub.replacement(), b"cd");
+                assert_eq!(sub.original(), "ab");
+                assert_eq!(sub.replacement(), "cd");
 
                 let unchanged_err = candidate("S-1", MutationCampaign::Rust, 2, 4, "ab", "ab")
                     .substitution()
@@ -412,8 +408,8 @@ mod proptests {
                         .substitution()
                         .expect("valid substitution");
                     prop_assert_eq!(ok.span().range(), start..end);
-                    prop_assert_eq!(ok.original(), original.as_bytes());
-                    prop_assert_eq!(ok.replacement(), changed.as_bytes());
+                    prop_assert_eq!(ok.original(), &original);
+                    prop_assert_eq!(ok.replacement(), &changed);
 
                     let unchanged = candidate(id.as_inner(), campaign, start, end, &original, &original);
                     prop_assert_eq!(

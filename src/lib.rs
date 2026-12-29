@@ -169,7 +169,7 @@ pub struct FunctionSpan {
     end: usize,
 }
 
-/// Non-empty, non-trivial byte substitution (`end - start == original.len()` and `original != replacement`).
+/// Non-empty, non-trivial UTF-8 substitution (`end - start == original.len()` and `original != replacement`).
 #[verin::model]
 #[verin::check(
     Unchanged,
@@ -191,10 +191,10 @@ pub struct FunctionSpan {
 pub struct SourceSubstitution {
     /// Half-open byte range replaced in the source file.
     span: EditSpan,
-    /// Exact original bytes expected across `span`.
-    original: Vec<u8>,
-    /// Replacement bytes differing from `original`.
-    replacement: Vec<u8>,
+    /// Exact original UTF-8 text expected across `span`.
+    original: String,
+    /// Replacement UTF-8 text differing from `original`.
+    replacement: String,
 }
 
 verin::verus! {
@@ -237,48 +237,73 @@ verin::verus! {
     }
 
     impl SourceSubstitution {
-        /// Specification predicate enforcing `original@ != replacement@`.
+        /// Specification predicate enforcing UTF-8 byte inequality between `original` and `replacement`.
         pub open spec fn spec_changed(
             _span: EditSpan,
-            original: Vec<u8>,
-            replacement: Vec<u8>,
+            original: String,
+            replacement: String,
         ) -> bool {
-            vstd::prelude::View::view(&original) != vstd::prelude::View::view(&replacement)
+            vstd::utf8::encode_utf8(vstd::prelude::View::view(&original))
+                != vstd::utf8::encode_utf8(vstd::prelude::View::view(&replacement))
         }
 
         /// Enforce `original != replacement` via Verus-verified [`verin::bytes_eq`].
         fn check_changed(
             _span: &EditSpan,
-            original: &[u8],
-            replacement: &[u8],
+            original: &str,
+            replacement: &str,
         ) -> (out: bool)
             ensures
-                out == (vstd::prelude::View::view(original) != vstd::prelude::View::view(replacement)),
+                out == (vstd::utf8::encode_utf8(vstd::prelude::View::view(original))
+                    != vstd::utf8::encode_utf8(vstd::prelude::View::view(replacement))),
         {
-            !verin::bytes_eq(original, replacement)
+            !verin::bytes_eq(original.as_bytes(), replacement.as_bytes())
         }
 
         /// Specification predicate enforcing `span.end - span.start == original.len()`.
         pub open spec fn spec_width(
             span: EditSpan,
-            original: Vec<u8>,
-            _replacement: Vec<u8>,
+            original: String,
+            _replacement: String,
         ) -> bool {
             vstd::prelude::SpecSub::spec_sub(span.bounds().1, span.bounds().0)
-                == vstd::prelude::View::view(&original).len()
+                == vstd::utf8::encode_utf8(vstd::prelude::View::view(&original)).len()
         }
 
         /// Enforce `span.end - span.start == original.len()`.
+        #[expect(
+            clippy::needless_as_bytes,
+            reason = "Verus proves exact byte length through slice::len without usize truncation"
+        )]
         fn check_width(
             span: &EditSpan,
-            original: &[u8],
-            _replacement: &[u8],
+            original: &str,
+            _replacement: &str,
         ) -> (out: bool)
             ensures
                 out == (vstd::prelude::SpecSub::spec_sub(span.bounds().1, span.bounds().0)
-                    == vstd::prelude::View::view(original).len()),
+                    == vstd::utf8::encode_utf8(vstd::prelude::View::view(original)).len()),
         {
-            span.end().checked_sub(*span.start()) == Some(original.len())
+            span.end().checked_sub(*span.start()) == Some(original.as_bytes().len())
+        }
+
+        /// Construct a verified UTF-8 substitution when the span width matches `original` and text changes.
+        ///
+        /// # Errors
+        /// Returns [`SourceSubstitutionError::Unchanged`] if `original == replacement` or
+        /// [`SourceSubstitutionError::WidthMismatch`] if `span.end - span.start != original.len()`.
+        #[inline]
+        pub fn new(
+            span: EditSpan,
+            original: String,
+            replacement: String,
+        ) -> (result: Result<Self, SourceSubstitutionError>)
+            ensures
+                result.is_ok()
+                    == (Self::spec_changed(span, original, replacement)
+                        && Self::spec_width(span, original, replacement)),
+        {
+            Self::try_new(span, original, replacement)
         }
     }
 
@@ -878,6 +903,48 @@ mod tests {
             ));
         }
     }
+
+    mod source_substitution {
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid test spans and substitutions must succeed"
+            )]
+            use super::super::super::{EditSpan, SourceSubstitution, SourceSubstitutionError};
+
+            #[test]
+            fn accepts_matching_multibyte_utf8_substitution() {
+                let span = EditSpan::try_new(3, 5).expect("3 < 5");
+
+                let sub = SourceSubstitution::new(span, String::from("\u{e9}"), String::from("e"))
+                    .expect("multibyte utf8 width matches 2 bytes");
+
+                assert_eq!(*sub.span(), span);
+                assert_eq!(sub.original(), "\u{e9}");
+                assert_eq!(sub.replacement(), "e");
+            }
+
+            #[test]
+            fn rejects_unchanged_utf8_substitution() {
+                let span = EditSpan::try_new(3, 5).expect("3 < 5");
+
+                let result =
+                    SourceSubstitution::new(span, String::from("\u{e9}"), String::from("\u{e9}"));
+
+                assert_eq!(result, Err(SourceSubstitutionError::Unchanged));
+            }
+
+            #[test]
+            fn rejects_mismatched_utf8_byte_width() {
+                let span = EditSpan::try_new(3, 4).expect("3 < 4");
+
+                let result =
+                    SourceSubstitution::new(span, String::from("\u{e9}"), String::from("e"));
+
+                assert_eq!(result, Err(SourceSubstitutionError::WidthMismatch));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1103,6 +1170,71 @@ mod proptests {
                     for (unit, property, expected) in cases {
                         prop_assert_eq!(killed_by_both_suites(unit, property), expected);
                     }
+                }
+            }
+        }
+    }
+
+    mod source_substitution {
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "bounded offsets and non-empty UTF-8 strings construct valid spans"
+            )]
+            use super::super::super::{EditSpan, SourceSubstitution, SourceSubstitutionError};
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn preserves_valid_utf8_text(
+                    offset in 0..=u16::MAX,
+                    original in ".{1,12}",
+                ) {
+                    let start = usize::from(offset);
+                    let end = start.checked_add(original.len()).expect("bounded end");
+                    let span = EditSpan::try_new(start, end).expect("nonempty span");
+                    let replacement = format!("{original}!");
+
+                    let sub = SourceSubstitution::new(span, original.clone(), replacement.clone())
+                        .expect("valid substitution");
+
+                    prop_assert_eq!(*sub.span(), span);
+                    prop_assert_eq!(sub.original(), &original);
+                    prop_assert_eq!(sub.replacement(), &replacement);
+                }
+
+                #[test]
+                fn rejects_unchanged_utf8_text(
+                    offset in 0..=u16::MAX,
+                    original in ".{1,12}",
+                ) {
+                    let start = usize::from(offset);
+                    let end = start.checked_add(original.len()).expect("bounded end");
+                    let span = EditSpan::try_new(start, end).expect("nonempty span");
+
+                    let result = SourceSubstitution::new(span, original.clone(), original);
+
+                    prop_assert_eq!(result, Err(SourceSubstitutionError::Unchanged));
+                }
+
+                #[test]
+                fn rejects_mismatched_span_width(
+                    offset in 0..=u16::MAX,
+                    original in ".{1,12}",
+                ) {
+                    let start = usize::from(offset);
+                    let wider_end = start
+                        .checked_add(original.len())
+                        .and_then(|end| end.checked_add(1))
+                        .expect("bounded wider end");
+                    let wider = EditSpan::try_new(start, wider_end).expect("wider span");
+                    let replacement = format!("{original}!");
+
+                    let result = SourceSubstitution::new(wider, original, replacement);
+
+                    prop_assert_eq!(result, Err(SourceSubstitutionError::WidthMismatch));
                 }
             }
         }

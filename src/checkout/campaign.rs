@@ -435,13 +435,16 @@ fn prepared<'source>(
     let original = git::blob(checkout.root(), checkout.tree(), edit.path.as_path())?
         .ok_or(CheckoutError::MissingCapturedMutationSource)?;
     let range = edit.substitution.span().range();
-    if original.get(range.clone()) != Some(edit.substitution.original().as_slice()) {
+    if original.get(range.clone()) != Some(edit.substitution.original().as_bytes()) {
         return Err(CheckoutError::InvalidEditSpanOrBytes {
             id: edit.id.clone(),
         });
     }
     let mut mutated = original.clone();
-    mutated.splice(range, edit.substitution.replacement().iter().copied());
+    mutated.splice(
+        range,
+        edit.substitution.replacement().as_bytes().iter().copied(),
+    );
     let metadata = fs::symlink_metadata(checkout.root().join(&edit.path))?;
     let active = Active {
         edit,
@@ -994,22 +997,22 @@ pub(super) mod test_support {
     use std::time::{Duration, Instant};
     use std::{io::ErrorKind, process, ptr, slice};
 
-    /// Construct a valid fixture edit from primitive span and byte slices.
+    /// Construct a valid fixture edit from primitive span and UTF-8 text slices.
     fn fixture_edit(
         name: &str,
         path: &str,
         start: usize,
         end: usize,
-        original: &[u8],
-        replacement: &[u8],
+        original: &str,
+        replacement: &str,
     ) -> Edit {
         Edit {
             id: MutantId::try_new(name.to_owned()).expect("valid fixture mutant ID"),
             path: SourcePath::try_new(path.to_owned()).expect("valid fixture source path"),
             substitution: SourceSubstitution::try_new(
                 EditSpan::try_new(start, end).expect("valid fixture span"),
-                original.to_vec(),
-                replacement.to_vec(),
+                original.to_owned(),
+                replacement.to_owned(),
             )
             .expect("valid fixture substitution"),
         }
@@ -1395,7 +1398,7 @@ pub(super) mod test_support {
                 .current_dir(&fixture.paths.root)
                 .env("RTI_TEST_DESCENDANT", socket)
                 .env("RTI_TEST_MUTANT", name);
-            let edit = fixture_edit(name, "input", 0, 1, &[0], &[1]);
+            let edit = fixture_edit(name, "input", 0, 1, "\0", "\x01");
             let edits = if scenario == "foreign-child" {
                 slice::from_ref(&edit)
             } else {
@@ -1558,7 +1561,7 @@ pub(super) mod test_support {
         fixture.write("input", b"original");
         fixture.write("replacement", name.as_bytes());
         let checkout = checkout(&fixture);
-        let edit = fixture_edit(name, "input", 0, 8, b"original", name.as_bytes());
+        let edit = fixture_edit(name, "input", 0, 8, "original", name);
         let mut active = prepared(&checkout, &edit).expect("prepare recovery witness");
         let input = fixture.paths.root.join("input");
         let replacement = fixture.paths.root.join("replacement");
@@ -1629,7 +1632,7 @@ pub(super) mod test_support {
         let fixture = Fixture::create();
         fixture.write("nested/input", b"original");
         let checkout = checkout(&fixture);
-        let edit = fixture_edit(name, "nested/input", 0, 8, b"original", name.as_bytes());
+        let edit = fixture_edit(name, "nested/input", 0, 8, "original", name);
         let active = prepared(&checkout, &edit).expect("prepare nested witness");
         let replacement = fixture.paths.root.join("target/replacement");
         fs::write(&replacement, b"original").expect("same-byte replacement");
@@ -1781,16 +1784,16 @@ pub(super) mod test_support {
         assert_eq!(
             SourceSubstitution::try_new(
                 EditSpan::try_new(0, 9).expect("valid span"),
-                b"original".to_vec(),
-                b"mutated".to_vec(),
+                String::from("original"),
+                String::from("mutated"),
             ),
             Err(SourceSubstitutionError::WidthMismatch)
         );
         assert_eq!(
             SourceSubstitution::try_new(
                 EditSpan::try_new(0, 8).expect("valid span"),
-                b"original".to_vec(),
-                b"original".to_vec(),
+                String::from("original"),
+                String::from("original"),
             ),
             Err(SourceSubstitutionError::Unchanged)
         );
@@ -1815,7 +1818,7 @@ pub(super) mod test_support {
             let fixture = Fixture::create();
             fixture.write("input", b"original");
             let snapshot = checkout(&fixture);
-            let mut edit = fixture_edit(name, "input", 0, 8, b"original", b"mutated");
+            let mut edit = fixture_edit(name, "input", 0, 8, "original", "mutated");
             let journal_dir = fixture.paths.root.join("target/campaign-journal");
             if scenario == "valid" {
                 fs::create_dir_all(&journal_dir).expect("create run directory");
@@ -1854,8 +1857,8 @@ pub(super) mod test_support {
                         if id.as_inner() == name
                 ));
                 let duplicate = [
-                    fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
-                    fixture_edit(name, "input", 0, 8, b"original", b"mutated"),
+                    fixture_edit(name, "input", 0, 8, "original", "mutated"),
+                    fixture_edit(name, "input", 0, 8, "original", "mutated"),
                 ];
                 assert!(matches!(
                     run_one(&duplicate).expect_err("duplicate identity"),
@@ -1863,7 +1866,7 @@ pub(super) mod test_support {
                         if id.as_inner() == name
                 ));
                 check_substitution_rejections();
-                let out_of_bounds = fixture_edit(name, "input", 0, 9, b"original!", b"mutated");
+                let out_of_bounds = fixture_edit(name, "input", 0, 9, "original!", "mutated");
                 assert!(matches!(
                     run_one(slice::from_ref(&out_of_bounds)).expect_err("invalid original span"),
                     super::CheckoutError::CampaignRecovered {
