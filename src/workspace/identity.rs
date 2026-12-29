@@ -1,5 +1,6 @@
 //! Validated Cargo workspace target identities and external test target sets.
 
+use super::TargetKind;
 use verin::Predicate;
 
 /// Error returned when a Cargo package name violates Cargo's Unicode XID naming rules.
@@ -99,6 +100,55 @@ impl ExternalTestTargets {
 #[verin::domain(non_empty, predicate(ValidPackageName), error_copy)]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PackageName(String);
+
+/// Canonical Cargo target identity `(package, kind, name)`.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "target key fields stay in (package, kind, name) order for derived Ord and new"
+)]
+pub struct TargetKey {
+    /// Cargo package owning the target.
+    package: PackageName,
+    /// Cargo target kind.
+    kind: TargetKind,
+    /// Cargo target name.
+    name: TargetName,
+}
+
+impl TargetKey {
+    /// Cargo target kind.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> &TargetKind {
+        &self.kind
+    }
+
+    /// Cargo target name.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &TargetName {
+        &self.name
+    }
+
+    /// Construct a canonical Cargo target identity from validated components.
+    #[inline]
+    #[must_use]
+    pub const fn new(package: PackageName, kind: TargetKind, name: TargetName) -> Self {
+        Self {
+            package,
+            kind,
+            name,
+        }
+    }
+
+    /// Cargo package owning the target.
+    #[inline]
+    #[must_use]
+    pub const fn package(&self) -> &PackageName {
+        &self.package
+    }
+}
 
 /// Non-empty single-line Unicode Cargo target name.
 ///
@@ -285,6 +335,90 @@ mod tests {
                 let mut unit_only = ExternalTestTargets::default();
                 unit_only.insert(ExternalTestTarget::Unit);
                 assert_eq!(unit_only.unit(), Some(ExternalTestTarget::Unit));
+            }
+        }
+    }
+
+    mod target_key {
+        mod kind {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+
+            #[test]
+            fn returns_owning_target_kind() {
+                let key = TargetKey::new(
+                    PackageName::try_new("alpha".to_owned()).expect("pkg"),
+                    TargetKind::ProcMacro,
+                    TargetName::try_new("alpha_macros".to_owned()).expect("name"),
+                );
+                assert_eq!(*key.kind(), TargetKind::ProcMacro);
+            }
+        }
+
+        mod name {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+
+            #[test]
+            fn returns_owning_target_name() {
+                let name = TargetName::try_new("caf\u{e9}-bin".to_owned()).expect("name");
+                let key = TargetKey::new(
+                    PackageName::try_new("caf\u{e9}".to_owned()).expect("pkg"),
+                    TargetKind::Bin,
+                    name.clone(),
+                );
+                assert_eq!(key.name(), &name);
+            }
+        }
+
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+
+            #[test]
+            fn preserves_package_kind_then_name_ordering() {
+                let pkg_a = PackageName::try_new("alpha".to_owned()).expect("pkg_a");
+                let pkg_b = PackageName::try_new("beta".to_owned()).expect("pkg_b");
+                let name_a = TargetName::try_new("aaa".to_owned()).expect("name_a");
+                let name_z = TargetName::try_new("zzz".to_owned()).expect("name_z");
+
+                // Package beats kind and name even when kind/name sort in the opposite direction.
+                let pkg_a_lib_z = TargetKey::new(pkg_a.clone(), TargetKind::Lib, name_z.clone());
+                let pkg_b_bin_a = TargetKey::new(pkg_b, TargetKind::Bin, name_a.clone());
+                assert!(pkg_a_lib_z < pkg_b_bin_a);
+
+                // Kind (`Bin < Lib`) beats name even when bin's name sorts after lib's name.
+                let bin_z = TargetKey::new(pkg_a.clone(), TargetKind::Bin, name_z);
+                let lib_a = TargetKey::new(pkg_a, TargetKind::Lib, name_a);
+                assert!(bin_z < lib_a);
+            }
+        }
+
+        mod package {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid fixture target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+
+            #[test]
+            fn returns_owning_package_name() {
+                let pkg = PackageName::try_new("caf\u{e9}".to_owned()).expect("pkg");
+                let key = TargetKey::new(
+                    pkg.clone(),
+                    TargetKind::Lib,
+                    TargetName::try_new("caf\u{e9}".to_owned()).expect("name"),
+                );
+                assert_eq!(key.package(), &pkg);
             }
         }
     }
@@ -550,6 +684,121 @@ mod proptests {
                         .contains(&ExternalTestTarget::Unit)
                         .then_some(ExternalTestTarget::Unit);
                     prop_assert_eq!(set.unit(), expected);
+                }
+            }
+        }
+    }
+
+    mod target_key {
+        mod kind {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn projects_supplied_kind(
+                    pkg in "p_[a-z]{1,6}",
+                    name in "t_[a-z]{1,6}",
+                    kind in any::<TargetKind>(),
+                ) {
+                    let key = TargetKey::new(
+                        PackageName::try_new(pkg).expect("pkg"),
+                        kind,
+                        TargetName::try_new(name).expect("name"),
+                    );
+                    prop_assert_eq!(*key.kind(), kind);
+                }
+            }
+        }
+
+        mod name {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn projects_supplied_target_name(
+                    pkg in "p_[a-z]{1,6}",
+                    raw_name in "t_[a-z]{1,6}",
+                    kind in any::<TargetKind>(),
+                ) {
+                    let name = TargetName::try_new(raw_name).expect("name");
+                    let key = TargetKey::new(
+                        PackageName::try_new(pkg).expect("pkg"),
+                        kind,
+                        name.clone(),
+                    );
+                    prop_assert_eq!(key.name(), &name);
+                }
+            }
+        }
+
+        mod new {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn preserves_lexicographic_priority(
+                    pkg_a in "a_[a-z]{1,5}",
+                    pkg_b in "b_[a-z]{1,5}",
+                    name_low in "a_[a-z]{1,5}",
+                    name_high in "z_[a-z]{1,5}",
+                ) {
+                    let first_pkg = PackageName::try_new(pkg_a).expect("pkg_a");
+                    let second_pkg = PackageName::try_new(pkg_b).expect("pkg_b");
+                    let low = TargetName::try_new(name_low).expect("name_low");
+                    let high = TargetName::try_new(name_high).expect("name_high");
+
+                    let left = TargetKey::new(first_pkg.clone(), TargetKind::Lib, high.clone());
+                    let right = TargetKey::new(second_pkg, TargetKind::Bin, low.clone());
+                    prop_assert!(left < right);
+
+                    let bin_high = TargetKey::new(first_pkg.clone(), TargetKind::Bin, high);
+                    let lib_low = TargetKey::new(first_pkg, TargetKind::Lib, low);
+                    prop_assert!(bin_high < lib_low);
+                }
+            }
+        }
+
+        mod package {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated valid target key components must construct cleanly"
+            )]
+            use super::super::super::{PackageName, TargetKey, TargetKind, TargetName};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+                #[test]
+                fn projects_supplied_package_name(
+                    raw_pkg in "p_[a-z]{1,6}",
+                    name in "t_[a-z]{1,6}",
+                    kind in any::<TargetKind>(),
+                ) {
+                    let pkg = PackageName::try_new(raw_pkg).expect("pkg");
+                    let key = TargetKey::new(
+                        pkg.clone(),
+                        kind,
+                        TargetName::try_new(name).expect("name"),
+                    );
+                    prop_assert_eq!(key.package(), &pkg);
                 }
             }
         }
