@@ -182,9 +182,9 @@ fn validate_report(
             diagnostic: diagnostic(report),
         });
     }
-    let mut pending: BTreeMap<_, _> = selected
+    let mut pending: BTreeMap<&MutantId, &Challenge> = selected
         .iter()
-        .map(|candidate| (candidate.candidate.id.as_inner().as_str(), candidate))
+        .map(|candidate| (&candidate.candidate.id, candidate))
         .collect();
     if pending.len() != selected.len() {
         return Err(ExecutionError::DuplicateChallenge);
@@ -196,12 +196,13 @@ fn validate_report(
         .ok_or(ExecutionError::MissingRunnerResults)?;
     for row in results {
         let mutant = row.get("mutant").ok_or(ExecutionError::MissingMutantId)?;
-        let id = mutant
+        let raw_id = mutant
             .get("id")
             .and_then(Value::as_str)
             .ok_or(ExecutionError::MissingMutantId)?;
-        let item = pending
-            .remove(id)
+        let item = MutantId::try_new(raw_id.to_owned())
+            .ok()
+            .and_then(|id| pending.remove(&id))
             .ok_or(ExecutionError::UnexpectedOrDuplicateResult)?;
         let actual = serde_json::from_value::<Candidate>(mutant.clone())?;
         if serde_json::to_value(actual)? != serde_json::to_value(&item.candidate)? {
@@ -408,10 +409,14 @@ fn oracle_with(
     let candidate = match phase {
         "baseline" => None,
         "mutant" => Some(
-            campaign
-                .selected
-                .iter()
-                .find(|candidate| candidate.candidate.id.as_inner() == key)
+            MutantId::try_new(key.to_owned())
+                .ok()
+                .and_then(|id| {
+                    campaign
+                        .selected
+                        .iter()
+                        .find(|candidate| candidate.candidate.id == id)
+                })
                 .ok_or(ExecutionError::UnexpectedMutationId)?,
         ),
         "auto" => auto_candidate(&campaign, key)?,
