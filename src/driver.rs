@@ -2694,6 +2694,108 @@ mod tests {
                 format!("expected StripPrefix error, got {}", result.is_ok()),
             )
         }
+
+        #[test]
+        fn rejects_non_utf8_before_source_in_nominal_check() -> TestResult {
+            use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n\xff")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let journal_dir = root.join("target/journal");
+            fs::create_dir_all(&journal_dir)?;
+            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let declarations = [PathBuf::from("src/lib.rs")];
+
+            let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::InvalidUtf8 { path, source }) if path == Path::new("src/lib.rs") && !source.to_string().is_empty()),
+                format!("expected InvalidUtf8 error, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn rejects_non_utf8_after_source_in_nominal_check() -> TestResult {
+            use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n\xff")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let journal_dir = root.join("target/journal");
+            fs::create_dir_all(&journal_dir)?;
+            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let declarations = [PathBuf::from("src/lib.rs")];
+
+            let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::InvalidUtf8 { path, source }) if path == Path::new("src/lib.rs") && !source.to_string().is_empty()),
+                format!("expected InvalidUtf8 error, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn rejects_changed_nominal_binding_in_nominal_check() -> TestResult {
+            use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub struct Before;\n")],
+                &[("src/lib.rs", b"pub struct After;\n")],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let journal_dir = root.join("target/journal");
+            fs::create_dir_all(&journal_dir)?;
+            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let declarations = [PathBuf::from("src/lib.rs")];
+
+            let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::Selection(_))),
+                format!("expected Selection nominal error, got {result:?}"),
+            )
+        }
+
+        #[test]
+        fn rejects_unwritable_journal_in_nominal_check() -> TestResult {
+            use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> u8 { 1 }\n")],
+                &[(
+                    "src/lib.rs",
+                    b"pub fn alpha() -> u8 { 1 }\npub struct Added;\n",
+                )],
+            )?;
+            let checkout = Checkout::capture(&root, &root.join("target"), &[])?;
+            let comparison = checkout.comparison(None)?;
+            let journal_dir = root.join("target/journal");
+            fs::create_dir_all(&journal_dir)?;
+            let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+            let events_path = journal_dir.join("events.jsonl");
+            fs::remove_file(&events_path)?;
+            fs::create_dir_all(&events_path)?;
+            let declarations = [PathBuf::from("src/lib.rs")];
+
+            let result = nominal_check(&checkout, &comparison, &declarations, &journal, &json!({}));
+
+            ensure_ok(
+                matches!(&result, Err(DriverError::Io(_))),
+                format!("expected Io journal error, got {result:?}"),
+            )
+        }
     }
 
     mod driver_error {
@@ -3206,6 +3308,163 @@ mod proptests {
                 let result = scope(&unnormalized, &comparison, &project);
 
                 prop_assert!(matches!(&result, Err(DriverError::StripPrefix(_))));
+            }
+
+            #[test]
+            fn rejects_generated_non_utf8_before_source_in_nominal_check(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+                use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let mut invalid = valid.as_bytes().to_vec();
+                invalid.push(u8::MAX);
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", &invalid)],
+                    &[("src/lib.rs", valid.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let declarations = [PathBuf::from("src/lib.rs")];
+
+                let result = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &declarations,
+                    &journal,
+                    &serde_json::json!({}),
+                );
+
+                prop_assert!(
+                    matches!(&result, Err(DriverError::InvalidUtf8 { path, source }) if path.as_os_str() == "src/lib.rs" && !source.to_string().is_empty()),
+                    "expected InvalidUtf8, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_non_utf8_after_source_in_nominal_check(
+                owner in "owner_[a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+                use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+                let valid = format!("pub fn {owner}() -> u8 {{ 1 }}\n");
+                let mut invalid = valid.as_bytes().to_vec();
+                invalid.push(u8::MAX);
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", valid.as_bytes())],
+                    &[("src/lib.rs", &invalid)],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let declarations = [PathBuf::from("src/lib.rs")];
+
+                let result = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &declarations,
+                    &journal,
+                    &serde_json::json!({}),
+                );
+
+                prop_assert!(
+                    matches!(&result, Err(DriverError::InvalidUtf8 { path, source }) if path.as_os_str() == "src/lib.rs" && !source.to_string().is_empty()),
+                    "expected InvalidUtf8, got {result:?}"
+                );
+            }
+
+            #[test]
+            fn rejects_generated_changed_nominal_binding_in_nominal_check(
+                suffix in "[A-Z][a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{
+                    DEFAULT_MANIFEST, arrange_git_repo, default_project,
+                };
+                use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+                let before = format!("pub struct Before{suffix};\n");
+                let after = format!("pub struct After{suffix};\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let declarations = [PathBuf::from("src/lib.rs")];
+
+                let result = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &declarations,
+                    &journal,
+                    &default_project(&root),
+                );
+
+                prop_assert!(matches!(&result, Err(DriverError::Selection(_))));
+            }
+
+            #[test]
+            fn rejects_generated_unwritable_journal_in_nominal_check(
+                suffix in "[A-Z][a-z]{1,6}",
+            ) {
+                use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+                use super::super::{Checkout, DriverError, Journal, nominal_check};
+
+                let before = "pub fn alpha() -> u8 { 1 }\n";
+                let after = format!("{before}pub struct Added{suffix};\n");
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", before.as_bytes())],
+                    &[("src/lib.rs", after.as_bytes())],
+                )
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let checkout = Checkout::capture(&root, &root.join("target"), &[])
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let comparison = checkout
+                    .comparison(None)
+                    .map_err(|err| TestCaseError::fail(err.to_string()))?;
+                let journal_dir = root.join("target/journal");
+                fs::create_dir_all(&journal_dir)?;
+                let journal = Journal::create(&journal_dir, checkout.tree().as_inner())?;
+                let events_path = journal_dir.join("events.jsonl");
+                fs::remove_file(&events_path)?;
+                fs::create_dir_all(&events_path)?;
+                let declarations = [PathBuf::from("src/lib.rs")];
+
+                let result = nominal_check(
+                    &checkout,
+                    &comparison,
+                    &declarations,
+                    &journal,
+                    &serde_json::json!({}),
+                );
+
+                prop_assert!(matches!(&result, Err(DriverError::Io(_))));
             }
         }
     }
