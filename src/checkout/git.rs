@@ -1566,6 +1566,20 @@ mod tests {
                 ));
             }
         }
+
+        mod new {
+            use super::super::super::TreeCache;
+            use std::path::Path;
+
+            #[test]
+            fn initializes_empty_lazy_entries_for_bound_root_and_oid() {
+                let root = Path::new("/repo");
+                let cache = TreeCache::new(root, String::from("abc123"));
+                assert_eq!(cache.root, root);
+                assert_eq!(cache.oid, "abc123");
+                assert!(cache.entries.get().is_none());
+            }
+        }
     }
 }
 
@@ -1828,6 +1842,28 @@ mod proptests {
                         if hash.as_inner() == &missing_oid && header.contains("missing")
                     );
                     prop_assert!(is_header_err);
+                }
+            }
+        }
+
+        mod new {
+            use super::super::super::TreeCache;
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+
+            proptest! {
+                #![proptest_config(cases(16))]
+                #[test]
+                fn stores_root_and_oid_with_uninitialized_entries(
+                    dir in "[a-z]{2,8}",
+                    oid in "[0-9a-f]{40}",
+                ) {
+                    let root = PathBuf::from(format!("/{dir}"));
+                    let cache = TreeCache::new(&root, oid.clone());
+                    prop_assert_eq!(cache.root, root.as_path());
+                    prop_assert_eq!(cache.oid.as_str(), oid.as_str());
+                    prop_assert!(cache.entries.get().is_none());
                 }
             }
         }
