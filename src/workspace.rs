@@ -358,6 +358,45 @@ mod tests {
     }
 
     mod workspace_error {
+        mod is_unclaimed_target {
+            use crate::workspace::WorkspaceError;
+            use std::path::PathBuf;
+
+            #[test]
+            fn matches_only_unowned_feature_gated_and_test_disabled_targets() {
+                assert!(
+                    WorkspaceError::UnownedSource {
+                        path: PathBuf::from("src/orphan.rs"),
+                    }
+                    .is_unclaimed_target()
+                );
+                assert!(
+                    WorkspaceError::TargetRequiresNonDefaultFeatures {
+                        name: String::from("feat"),
+                    }
+                    .is_unclaimed_target()
+                );
+                assert!(
+                    WorkspaceError::TargetDisablesTests {
+                        name: String::from("notest"),
+                    }
+                    .is_unclaimed_target()
+                );
+                assert!(
+                    !WorkspaceError::SourceOutsideWorkspace {
+                        path: PathBuf::from("../out.rs"),
+                    }
+                    .is_unclaimed_target()
+                );
+                assert!(
+                    !WorkspaceError::NonRegularPath {
+                        path: PathBuf::from("src/link.rs"),
+                    }
+                    .is_unclaimed_target()
+                );
+            }
+        }
+
         use super::super::{ParseError, WorkspaceError};
         use core::error::Error as _;
         use proc_macro2::Span;
@@ -437,6 +476,35 @@ mod proptests {
             fn resolves_each_declared_module_name(owner in "x[a-z]{1,8}") {
                 super::super::graph::test_support::target_graph(&owner);
                 super::super::graph::test_support::path_controls::live_path_controls(&owner);
+            }
+        }
+    }
+
+    mod workspace_error {
+        mod is_unclaimed_target {
+            use crate::workspace::WorkspaceError;
+            use crate::workspace::graph::test_support::cases;
+            use proptest::prelude::*;
+            use std::path::PathBuf;
+
+            proptest! {
+                #![proptest_config(cases())]
+                #[test]
+                fn classifies_unclaimed_variants_independently_of_path_and_target(
+                    name in "[a-z]{1,10}",
+                ) {
+                    let path = PathBuf::from(format!("src/{name}.rs"));
+                    let unowned = WorkspaceError::UnownedSource { path: path.clone() };
+                    let gated = WorkspaceError::TargetRequiresNonDefaultFeatures {
+                        name: name.clone(),
+                    };
+                    let disabled = WorkspaceError::TargetDisablesTests { name };
+                    let outside = WorkspaceError::SourceOutsideWorkspace { path };
+                    prop_assert!(unowned.is_unclaimed_target());
+                    prop_assert!(gated.is_unclaimed_target());
+                    prop_assert!(disabled.is_unclaimed_target());
+                    prop_assert!(!outside.is_unclaimed_target());
+                }
             }
         }
     }
