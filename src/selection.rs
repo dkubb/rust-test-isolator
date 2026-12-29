@@ -45,8 +45,9 @@ use crate::workspace::{TargetKey, WorkspaceError, regular_relative_path};
 use crate::{EditSpan, FunctionSpan, contains_edit};
 pub use identity::{
     BadFunctionIdentity, BadPrefixPath, BadTestPath, ClientPrefixes, ExternalShorthand,
-    FunctionIdentity, FunctionIdentityError, InventoryCompleteness, TestName, TestNameError,
-    TestPrefix, TestPrefixError, ValidFunctionIdentity, ValidPrefixPath, ValidTestPath,
+    FunctionIdentity, FunctionIdentityError, InventoryCompleteness, OwnerSuites, TestName,
+    TestNameError, TestPrefix, TestPrefixError, ValidFunctionIdentity, ValidPrefixPath,
+    ValidTestPath,
 };
 use index::{Definition, Index};
 
