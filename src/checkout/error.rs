@@ -742,6 +742,29 @@ mod tests {
             }
         }
     }
+
+    mod recovery_outcome {
+        mod display {
+            mod fmt {
+                use crate::checkout::{CheckoutError, RecoveryOutcome};
+
+                #[test]
+                fn renders_restored_not_attempted_and_failed_outcomes() {
+                    assert_eq!(
+                        RecoveryOutcome::Restored.to_string(),
+                        "; restored active mutant"
+                    );
+                    assert_eq!(RecoveryOutcome::NotAttempted.to_string(), "");
+                    let failed =
+                        RecoveryOutcome::Failed(Box::new(CheckoutError::RecoveryRecordMismatch));
+                    assert_eq!(
+                        failed.to_string(),
+                        "; recovery failed: recovery record does not match the restored source"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -786,6 +809,37 @@ mod proptests {
                     ];
                     for err in &non_recoverable {
                         prop_assert!(!err.is_recoverable(), "expected non-recoverable: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    mod recovery_outcome {
+        mod display {
+            mod fmt {
+                use crate::checkout::{CheckoutError, RecoveryOutcome, test_support::cases};
+                use proptest::prelude::*;
+                use std::io;
+
+                proptest! {
+                    #![proptest_config(cases(16))]
+                    #[test]
+                    fn prefixes_failed_cause_with_recovery_failed(
+                        detail in "[a-z0-9 :_-]{1,24}",
+                    ) {
+                        let outcome = RecoveryOutcome::Failed(Box::new(CheckoutError::Io(
+                            io::Error::other(detail.clone()),
+                        )));
+                        prop_assert_eq!(
+                            outcome.to_string(),
+                            format!("; recovery failed: {detail}")
+                        );
+                        prop_assert_eq!(RecoveryOutcome::NotAttempted.to_string(), "");
+                        prop_assert_eq!(
+                            RecoveryOutcome::Restored.to_string(),
+                            "; restored active mutant"
+                        );
                     }
                 }
             }
