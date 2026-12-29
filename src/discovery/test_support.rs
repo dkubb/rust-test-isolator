@@ -238,6 +238,9 @@ pub(super) fn real_checkout(name: &str) {
 
 /// Check executable path semantics with a caller directory distinct from the checkout.
 pub(super) fn program(name: &str) {
+    use core::num::NonZeroUsize;
+    use std::ffi::OsStr;
+
     let dir = tempfile::tempdir().expect("workspace");
     let root = dir.path();
     let config = root.join("check.toml");
@@ -250,9 +253,15 @@ pub(super) fn program(name: &str) {
             absolute(&relative).expect("caller-relative binary"),
         ),
     ] {
-        let command = runner(root, "list", &config, requested).expect("build native command");
+        let command =
+            runner(root, "list", &config, requested.clone(), None).expect("build native command");
         assert_eq!(command.get_program(), expected.as_os_str());
         assert_eq!(command.get_current_dir(), Some(root));
+        assert!(
+            !command
+                .get_envs()
+                .any(|(key, _)| key == OsStr::new("RTI_VERUS_THREADS"))
+        );
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             [
@@ -264,6 +273,11 @@ pub(super) fn program(name: &str) {
                 "--json".as_ref()
             ]
         );
+        let capped = runner(root, "run", &config, requested, NonZeroUsize::new(3))
+            .expect("build capped command");
+        assert!(capped.get_envs().any(|(key, val)| {
+            key == OsStr::new("RTI_VERUS_THREADS") && val == Some(OsStr::new("3"))
+        }));
     }
 }
 

@@ -43,6 +43,7 @@ use crate::checkout::{Edit, GitTreeId};
 use crate::discovery::{Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::{CheckEvidence, Journal};
+use core::num::NonZeroUsize;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,6 +95,7 @@ pub fn run<Supervisor>(
     cargo_target: &Path,
     output: &Path,
     selected: &[Challenge],
+    jobs: Option<NonZeroUsize>,
     observations: &mut Vec<Observation>,
 ) -> Result<(), ExecutionError>
 where
@@ -113,7 +115,13 @@ where
     let journal = Journal::open(&directory, campaign.tree.as_inner())?;
     let mut edits = Vec::new();
     let config = write_config(&campaign.root, &directory)?;
-    let mut command = runner(&campaign.root, "run", &config, env::var_os("RTI_MUTANTS"))?;
+    let mut command = runner(
+        &campaign.root,
+        "run",
+        &config,
+        env::var_os("RTI_MUTANTS"),
+        jobs,
+    )?;
     let (resolved_target, target) = artifacts::cargo_target(&campaign.root, cargo_target)?;
     journal.record(
         "cargo_target_selected",

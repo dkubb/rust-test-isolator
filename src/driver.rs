@@ -381,8 +381,14 @@ enum DriverError {
 }
 
 /// Evaluate one serial campaign against a captured checkout.
-type Evaluate =
-    fn(&Checkout, &Path, &Path, &[Challenge], &mut Vec<Observation>) -> Result<(), ExecutionError>;
+type Evaluate = fn(
+    &Checkout,
+    &Path,
+    &Path,
+    &[Challenge],
+    Option<NonZeroUsize>,
+    &mut Vec<Observation>,
+) -> Result<(), ExecutionError>;
 
 /// The three external verification operations used by a foreground run.
 #[derive(Clone, Copy, Debug)]
@@ -521,7 +527,7 @@ pub struct Options {
     pub coverage: bool,
     /// Stop evaluating further targets after the first coverage failure.
     pub fail_fast: bool,
-    /// Optional worker limit for parallel coverage evaluation.
+    /// Optional worker limit for parallel coverage evaluation and Verus Z3 verification threads.
     pub jobs: Option<NonZeroUsize>,
     /// Run mutation verification (enabled by default unless only `--coverage` is passed).
     pub mutate: bool,
@@ -2093,6 +2099,7 @@ fn run_mutations(
     scope: &Scope,
     changes: &[Change],
     policy_change: Option<&Change>,
+    jobs: Option<NonZeroUsize>,
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
@@ -2145,6 +2152,7 @@ fn run_mutations(
         cargo_target(project)?,
         dir,
         &selected,
+        jobs,
         &mut observations,
     );
     results(plan, observations, &sources, completion, report)
@@ -2253,6 +2261,7 @@ fn assess(
         &scope,
         changes,
         policy_change,
+        options.jobs,
         dir,
         journal,
         tools,
@@ -2752,7 +2761,7 @@ mod tests {
             let tools = Verification {
                 inventory: |_| Ok(Vec::new()),
                 foundation: |_, _| Ok(Vec::new()),
-                evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
+                evaluate: |_, _, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
             };
             let all_rep = verify_with_options(
                 &Request::AllFunctions,
@@ -2822,6 +2831,11 @@ mod tests {
         fn batches_multiple_named_functions_across_modes_and_targets()
         -> super::super::test_support::TestResult {
             super::super::test_support::batched_named_functions()
+        }
+
+        #[test]
+        fn forwards_jobs_option_to_mutation_evaluator() -> super::super::test_support::TestResult {
+            super::super::test_support::jobs_forwarded_to_evaluate()
         }
 
         #[test]
@@ -3170,7 +3184,7 @@ mod tests {
                     )))
                 },
                 foundation: |_, _| Ok(vec!["cargo check".to_owned()]),
-                evaluate: |_, _, _, _, _| {
+                evaluate: |_, _, _, _, _, _| {
                     Err(ExecutionError::Io(io::Error::other(
                         "unexpected mutation evaluation",
                     )))
@@ -5207,7 +5221,7 @@ mod proptests {
                 let tools = Verification {
                     inventory: |_| Ok(Vec::new()),
                     foundation: |_, _| Ok(Vec::new()),
-                    evaluate: |_, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
+                    evaluate: |_, _, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
                 };
                 let opts = Options {
                     coverage,

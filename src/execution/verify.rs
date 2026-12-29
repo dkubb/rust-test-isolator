@@ -557,11 +557,12 @@ pub(super) fn target(
         env::var_os("PATH").as_deref(),
     );
     let host_parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let jobs = plan::parse_verus_threads(env::var_os("RTI_VERUS_THREADS").as_deref())?;
     let (mut scope, mut recheck_crate_on_pass) =
         initial_scope(campaign, item, mutant, &cargo, journal)?;
     let mut attempt: usize = 0;
     loop {
-        let threads = plan::verus_num_threads(scope.is_single_function(), host_parallelism);
+        let threads = plan::verus_num_threads(scope.is_single_function(), host_parallelism, jobs);
         journal.record(
             "verification_attempt",
             mutant.then_some(item.candidate.id.as_inner().as_str()),

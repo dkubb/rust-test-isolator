@@ -147,6 +147,12 @@ pub enum ExecutionError {
         /// Captured runner exit status and output streams.
         diagnostic: String,
     },
+    /// `RTI_VERUS_THREADS` environment variable was set to a non-positive or malformed value.
+    #[error("invalid RTI_VERUS_THREADS value {value:?}; expected a positive integer")]
+    InvalidVerusThreads {
+        /// Raw lossy value read from `RTI_VERUS_THREADS`.
+        value: String,
+    },
     /// Filesystem or subprocess I/O failure.
     #[error(transparent)]
     Io(#[from] io::Error),

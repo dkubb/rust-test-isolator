@@ -25,6 +25,7 @@ pub(crate) mod test_support;
 use crate::checkout::{Checkout, CheckoutError, Edit, GitTreeId};
 use crate::mutation::{Candidate, CandidateError, MutantId};
 use core::fmt;
+use core::num::NonZeroUsize;
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -251,6 +252,7 @@ pub(crate) fn runner(
     action: &str,
     config: &Path,
     requested: Option<OsString>,
+    verus_threads: Option<NonZeroUsize>,
 ) -> Result<Command, DiscoveryError> {
     let path = PathBuf::from(requested.unwrap_or_else(|| "cargo-verus-mutants".into()));
     let program = if path
@@ -270,6 +272,9 @@ pub(crate) fn runner(
         .arg("--config")
         .arg(config)
         .arg("--json");
+    if let Some(limit) = verus_threads {
+        command.env("RTI_VERUS_THREADS", limit.to_string());
+    }
     Ok(command)
 }
 
@@ -355,7 +360,7 @@ where
     let temp = tempfile::tempdir_in(area)?;
     let config = write_config(&root, temp.path())?;
     let output = checkout.invoke_mutator(
-        &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"))?,
+        &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"), None)?,
         &[],
     )?;
     if !output.status.success() {
