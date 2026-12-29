@@ -37,6 +37,100 @@ mod index {
             super::super::super::test_support::keyword_source("item_fixture");
             super::super::super::test_support::module_roles("item_fixture");
         }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "valid Rust const-generic raw control and raw-escaped strings must index distinctly"
+        )]
+        fn keeps_const_generic_control_and_raw_escaped_identities_distinct() {
+            use serde_json::to_string;
+
+            let nl_source = "impl Tag<{ r\"a\nb\".len() }> { pub fn read() {} }\n\
+                             impl Tag<{ r\"a\\nb\".len() }> { pub fn read() {} }\n";
+            let nl_index = super::super::super::Index::parse(&[], nl_source)
+                .expect("raw newline and raw backslash-n must not collide");
+            let nl_keys: Vec<&str> = nl_index
+                .functions
+                .keys()
+                .map(|key| key.as_inner().as_str())
+                .collect();
+            assert_eq!(
+                nl_keys,
+                vec![
+                    "Tag < { r\"a\nb\" . len () } >::read",
+                    "Tag < { r\"a\\nb\" . len () } >::read",
+                ]
+            );
+            let nl_json: Vec<String> = nl_index
+                .functions
+                .keys()
+                .map(|key| to_string(key).expect("serialize JSON"))
+                .collect();
+            assert_eq!(
+                nl_json,
+                vec![
+                    "\"Tag < { r\\\"a\\nb\\\" . len () } >::read\"",
+                    "\"Tag < { r\\\"a\\\\nb\\\" . len () } >::read\"",
+                ]
+            );
+
+            let tab_source = "impl Tag<{ r\"a\tb\".len() }> { pub fn read() {} }\n\
+                              impl Tag<{ r\"a\\tb\".len() }> { pub fn read() {} }\n";
+            let tab_index = super::super::super::Index::parse(&[], tab_source)
+                .expect("raw tab and raw backslash-t must not collide");
+            let tab_keys: Vec<&str> = tab_index
+                .functions
+                .keys()
+                .map(|key| key.as_inner().as_str())
+                .collect();
+            assert_eq!(
+                tab_keys,
+                vec![
+                    "Tag < { r\"a\tb\" . len () } >::read",
+                    "Tag < { r\"a\\tb\" . len () } >::read",
+                ]
+            );
+            let tab_json: Vec<String> = tab_index
+                .functions
+                .keys()
+                .map(|key| to_string(key).expect("serialize JSON"))
+                .collect();
+            assert_eq!(
+                tab_json,
+                vec![
+                    "\"Tag < { r\\\"a\\tb\\\" . len () } >::read\"",
+                    "\"Tag < { r\\\"a\\\\tb\\\" . len () } >::read\"",
+                ]
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "valid Unicode Rust source must parse and index cleanly"
+        )]
+        fn indexes_unicode_functions_types_and_modules() {
+            let source = "\
+pub fn caf\u{e9}() -> u8 { 1 }
+pub struct Gr\u{f6}\u{df}e;
+impl Gr\u{f6}\u{df}e {
+    pub fn gr\u{f6}\u{df}e(&self) -> u8 { 2 }
+}
+pub mod na\u{ef}ve {
+    pub fn \u{03b1}\u{03b2}() -> u8 { 3 }
+}
+";
+            let index = super::super::super::Index::parse(&[], source)
+                .expect("Unicode identifiers must index cleanly");
+            assert!(index.functions.contains_key("caf\u{e9}"));
+            assert!(
+                index
+                    .functions
+                    .contains_key("Gr\u{f6}\u{df}e::gr\u{f6}\u{df}e")
+            );
+            assert!(index.functions.contains_key("na\u{ef}ve::\u{03b1}\u{03b2}"));
+        }
     }
 }
 

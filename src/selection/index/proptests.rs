@@ -44,6 +44,56 @@ mod index {
                 super::super::super::test_support::module_roles(&name);
             }
         }
+        proptest::proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "generated const-generic raw control and raw-escaped impls must index distinctly"
+            )]
+            fn keeps_const_generic_control_and_raw_escaped_owners_distinct(
+                owner in "Tag[A-Z][a-z]{1,4}",
+                method in "fn_[a-z]{1,5}",
+            ) {
+                let nl_source = format!(
+                    "impl {owner}<{{ r\"a\nb\".len() }}> {{ pub fn {method}() {{}} }}\n\
+                     impl {owner}<{{ r\"a\\nb\".len() }}> {{ pub fn {method}() {{}} }}\n"
+                );
+                let nl_index = super::super::super::Index::parse(&[], &nl_source)
+                    .expect("distinct const-generic raw newline and raw escape literals");
+                let nl_keys: Vec<&str> = nl_index
+                    .functions
+                    .keys()
+                    .map(|key| key.as_inner().as_str())
+                    .collect();
+                proptest::prop_assert_eq!(
+                    nl_keys,
+                    vec![
+                        format!("{owner} < {{ r\"a\nb\" . len () }} >::{method}"),
+                        format!("{owner} < {{ r\"a\\nb\" . len () }} >::{method}"),
+                    ]
+                );
+
+                let tab_source = format!(
+                    "impl {owner}<{{ r\"a\tb\".len() }}> {{ pub fn {method}() {{}} }}\n\
+                     impl {owner}<{{ r\"a\\tb\".len() }}> {{ pub fn {method}() {{}} }}\n"
+                );
+                let tab_index = super::super::super::Index::parse(&[], &tab_source)
+                    .expect("distinct const-generic raw tab and raw escape literals");
+                let tab_keys: Vec<&str> = tab_index
+                    .functions
+                    .keys()
+                    .map(|key| key.as_inner().as_str())
+                    .collect();
+                proptest::prop_assert_eq!(
+                    tab_keys,
+                    vec![
+                        format!("{owner} < {{ r\"a\tb\" . len () }} >::{method}"),
+                        format!("{owner} < {{ r\"a\\tb\" . len () }} >::{method}"),
+                    ]
+                );
+            }
+        }
     }
 }
 

@@ -25,7 +25,7 @@ use crate::execution::{
     ArtifactPackageIdError, LibtestStatus, PackageId, PackageIdError, has_result,
     parse_optional_package_id, result_body,
 };
-use crate::selection::{ExternalShorthandTable, TargetExternalCollisions};
+use crate::selection::{ExternalShorthandTable, FunctionIdentity, TargetExternalCollisions};
 use crate::workspace::{
     ExternalTestTarget, ExternalTestTargets, PackageName, TargetKey, TargetKind, TargetName,
 };
@@ -456,7 +456,7 @@ pub(crate) struct TargetItem<'item> {
     /// Workspace-relative source file.
     pub file: &'item Path,
     /// Full source-level identity.
-    pub identity: &'item str,
+    pub identity: &'item FunctionIdentity,
     /// Owning Cargo package name.
     pub package: &'item PackageName,
     /// Property test prefixes immediately above test leaf names.
@@ -3090,13 +3090,14 @@ fn check_proc_macro_span_collapse(
         return Ok(());
     }
     if let Some(entry) = collapsed.iter().find(|entry| {
-        !entry.line.inside(lines) && symbol_matches_identity(&entry.symbol, item.identity)
+        !entry.line.inside(lines)
+            && symbol_matches_identity(&entry.symbol, item.identity.as_inner())
     }) {
         return Err(CoverageError::ProcMacroSpanCollapse {
             collapsed_line: entry.line.as_usize(),
             end_line: *lines.end(),
             file: item.file.to_path_buf(),
-            identity: item.identity.to_owned(),
+            identity: item.identity.as_inner().to_owned(),
             start_line: *lines.start(),
             symbol: entry.symbol.clone(),
         });
@@ -3913,7 +3914,7 @@ fn item_external_collisions(
     base: &ExternalShorthandTable,
 ) -> ExternalShorthandTable {
     type TargetOwnerEntries<'item> =
-        BTreeMap<TargetKey, Vec<(&'item str, &'item str, &'item str, &'item str)>>;
+        BTreeMap<TargetKey, Vec<(&'item FunctionIdentity, &'item str, &'item str, &'item str)>>;
 
     let mut merged: ExternalShorthandTable = base.clone();
     let mut by_target: TargetOwnerEntries<'_> = BTreeMap::new();
@@ -3938,9 +3939,9 @@ fn item_external_collisions(
         }
     }
     for (target_key, owners) in by_target {
-        let mut unit_shorthands: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut prop_shorthands: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut all_canonicals: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut unit_shorthands: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
+        let mut prop_shorthands: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
+        let mut all_canonicals: BTreeMap<&str, BTreeSet<&FunctionIdentity>> = BTreeMap::new();
         let mut unit_canonicals: BTreeSet<&str> = BTreeSet::new();
         let mut prop_canonicals: BTreeSet<&str> = BTreeSet::new();
         for (identity, unit, prop, shorthand) in owners {
@@ -4531,12 +4532,15 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         let pkg = super::PackageName::try_new("cov_fixture".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("cov_fixture".to_owned()).expect("tgt");
+        let id_covered = super::FunctionIdentity::try_new("covered".to_owned()).expect("id");
+        let id_uncovered = super::FunctionIdentity::try_new("uncovered".to_owned()).expect("id");
+        let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
         let items = vec![
             TargetItem {
                 external_prefixes: &ext_covered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
-                identity: "covered",
+                identity: &id_covered,
                 package: &pkg,
                 property_prefixes: &prop_prefixes,
                 public: true,
@@ -4550,7 +4554,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 external_prefixes: &ext_uncovered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
-                identity: "uncovered",
+                identity: &id_uncovered,
                 package: &pkg,
                 property_prefixes: &missing_prop,
                 public: true,
@@ -4564,7 +4568,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
                 external_prefixes: &ext_covered,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("src/lib.rs"),
-                identity: "helper",
+                identity: &id_helper,
                 package: &pkg,
                 property_prefixes: &prop_prefixes,
                 public: false,
@@ -4657,11 +4661,12 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         external_targets.insert(ExternalTestTarget::Property);
         let pkg = super::PackageName::try_new("ext_cov".to_owned()).expect("pkg");
         let tgt = super::TargetName::try_new("ext_cov".to_owned()).expect("tgt");
+        let id = super::FunctionIdentity::try_new("ops::clamp_pos".to_owned()).expect("id");
         let items = vec![TargetItem {
             external_prefixes: &ext_prefixes,
             external_targets,
             file: Path::new("src/ops.rs"),
-            identity: "ops::clamp_pos",
+            identity: &id,
             package: &pkg,
             property_prefixes: &prop_prefixes,
             public: true,
@@ -4809,6 +4814,11 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
             summary
         };
 
+        let id_check = super::FunctionIdentity::try_new("check".to_owned()).expect("id");
+        let id_helper = super::FunctionIdentity::try_new("helper".to_owned()).expect("id");
+        let id_missing = super::FunctionIdentity::try_new("missing_prop".to_owned()).expect("id");
+        let id_broken = super::FunctionIdentity::try_new("broken".to_owned()).expect("id");
+
         let (check_u, check_p) = (
             vec!["tests::check::".to_owned()],
             vec!["proptests::check::".to_owned()],
@@ -4816,8 +4826,8 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         let passing = run_case(
             "run-agg-pass",
             &[
-                make("check", true, &check_u, &check_p),
-                make("helper", false, &check_u, &check_p),
+                make(&id_check, true, &check_u, &check_p),
+                make(&id_helper, false, &check_u, &check_p),
             ],
             false,
         );
@@ -4831,7 +4841,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         );
         let missing = run_case(
             "run-agg-missing",
-            &[make("missing_prop", true, &missing_u, &missing_p)],
+            &[make(&id_missing, true, &missing_u, &missing_p)],
             false,
         );
         assert!(!missing.passed, "{missing:?}");
@@ -4843,7 +4853,7 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
         );
         let broken = run_case(
             "run-agg-broken",
-            &[make("broken", true, &broken_u, &broken_p)],
+            &[make(&id_broken, true, &broken_u, &broken_p)],
             true,
         );
         assert!(!broken.passed, "{broken:?}");
@@ -5195,11 +5205,13 @@ mod tests {
             let empty_prefixes: Vec<String> = Vec::new();
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
+            let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
+                .expect("id");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
-                identity: "domain::GitOid::is_sha1",
+                identity: &id,
                 package: &pkg,
                 property_prefixes: &empty_prefixes,
                 public: true,
@@ -5257,11 +5269,13 @@ mod tests {
             let empty_prefixes: Vec<String> = Vec::new();
             let pkg = super::super::PackageName::try_new("symbiote-babl".to_owned()).expect("pkg");
             let tgt = super::super::TargetName::try_new("symbiote_babl".to_owned()).expect("tgt");
+            let id = super::super::FunctionIdentity::try_new("domain::GitOid::is_sha1".to_owned())
+                .expect("id");
             let item = TargetItem {
                 external_prefixes: &empty_prefixes,
                 external_targets: ExternalTestTargets::default(),
                 file: Path::new("crates/symbiote-babl/src/domain.rs"),
-                identity: "domain::GitOid::is_sha1",
+                identity: &id,
                 package: &pkg,
                 property_prefixes: &empty_prefixes,
                 public: true,
