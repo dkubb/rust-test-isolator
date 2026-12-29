@@ -76,3 +76,10 @@ tasks:
   git_head_revision: 0ed315775fb4d7ff550b93ef6d487b3ae428e1a7
   gh_pull_request: dkubb/rust-test-isolator#80
   evidence: 'Rebase-merged PR #80 onto main as post-merge commits 6dfba657..0ed31577 (14 atomic commits); passed ast-grep, fmt, clippy, rustdoc, cargo-verus verify --lib, and workspace tests.'
+- id: HYGIENE-MOD-SPACING
+  title: Fix missing blank lines before sibling mod blocks and add hygiene guard
+  description: 'Insert missing separating blank lines before adjacent sibling inline mod blocks across src/ (for example in src/artifacts.rs, src/checkout/campaign.rs, src/checkout/git.rs, src/checkout/watch.rs, and sibling modules) so zero unseparated sibling inline mod blocks remain, and add a deterministic structural hygiene check in src/hygiene.rs with positive and negative-control tests so adjacent sibling mod blocks without a blank line fail cargo test. Acceptance: zero unseparated sibling inline mod blocks across src/, negative-control tests prove detection, and ast-grep scan src, ast-grep test --skip-snapshot-tests, cargo fmt --all --check, cargo clippy --locked --workspace --all-targets --all-features -- -D warnings, RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --document-private-items, cargo-verus verify --lib, and cargo test --locked --workspace --all-targets pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - WAVEA-PR80
