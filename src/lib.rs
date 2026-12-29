@@ -888,6 +888,17 @@ mod tests {
                 assert_eq!(FunctionSpan::new(9, 8), None);
             }
         }
+
+        mod range {
+            #![expect(clippy::expect_used, reason = "fixed test span satisfies start < end")]
+            use crate::FunctionSpan;
+
+            #[test]
+            fn returns_half_open_byte_range() {
+                let span = FunctionSpan::new(3, 15).expect("valid function span");
+                assert_eq!(span.range(), 3..15);
+            }
+        }
     }
 }
 
@@ -1064,6 +1075,29 @@ mod proptests {
                 fn rejects_empty_and_inverted_bounds(end in ZERO..1000, delta in ZERO..500) {
                     let start = end.checked_add(delta).expect("bounded");
                     prop_assert_eq!(FunctionSpan::new(start, end), None);
+                }
+            }
+        }
+
+        mod range {
+            #![expect(
+                clippy::expect_used,
+                reason = "proptest strategies construct strictly ordered spans"
+            )]
+            use crate::FunctionSpan;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const ZERO: usize = 0;
+            const ONE: usize = 1;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_constructed_start_and_end(start in ZERO..1000, len in ONE..500) {
+                    let end = start.checked_add(len).expect("bounded");
+                    let span = FunctionSpan::new(start, end).expect("valid function span");
+                    prop_assert_eq!(span.range(), start..end);
                 }
             }
         }
