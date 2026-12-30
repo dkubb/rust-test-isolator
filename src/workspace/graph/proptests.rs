@@ -687,8 +687,8 @@ mod non_production_rust_reason {
         clippy::expect_used,
         reason = "generated identifiers form valid workspace paths"
     )]
-    use super::super::non_production_rust_reason;
     use super::super::test_support::cases;
+    use super::super::{NonProductionReason, non_production_rust_reason};
     use crate::workspace::WorkspaceError;
     use proptest::prelude::*;
     use serde_json::json;
@@ -767,12 +767,12 @@ mod non_production_rust_reason {
             prop_assert_eq!(
                 non_production_rust_reason(root, Path::new("build.rs"), &metadata, &read)
                     .expect("build.rs"),
-                Some("non-production Cargo target")
+                Some(NonProductionReason::NonProductionCargoTarget)
             );
             let gated_path = PathBuf::from(format!("src/gated_{stem}.rs"));
             prop_assert_eq!(
                 non_production_rust_reason(root, &gated_path, &metadata, &read).expect("gated"),
-                Some("ineligible Cargo target")
+                Some(NonProductionReason::IneligibleCargoTarget)
             );
             prop_assert_eq!(
                 non_production_rust_reason(root, Path::new("src/lib.rs"), &metadata, &read)
@@ -783,19 +783,19 @@ mod non_production_rust_reason {
                 let aux_path = PathBuf::from(format!("{aux}/{stem}.rs"));
                 prop_assert_eq!(
                     non_production_rust_reason(root, &aux_path, &metadata, &read).expect("aux"),
-                    Some("non-production Cargo target")
+                    Some(NonProductionReason::NonProductionCargoTarget)
                 );
                 let member_aux_path = PathBuf::from(format!("crates/member/{aux}/{stem}.rs"));
                 prop_assert_eq!(
                     non_production_rust_reason(root, &member_aux_path, &metadata, &read)
                         .expect("non-root member aux"),
-                    Some("non-production Cargo target")
+                    Some(NonProductionReason::NonProductionCargoTarget)
                 );
             }
             let pkg_path = PathBuf::from(format!("{standalone}/src/{stem}.rs"));
             prop_assert_eq!(
                 non_production_rust_reason(root, &pkg_path, &metadata, &read).expect("pkg"),
-                Some("non-workspace Cargo package")
+                Some(NonProductionReason::NonWorkspaceCargoPackage)
             );
             let orphan_path = PathBuf::from(format!("src/{stem}_orphan.rs"));
             prop_assert_eq!(
@@ -930,6 +930,36 @@ mod non_production_rust_reason {
                 .expect_err("nonexistent relative root fails");
             let is_io = matches!(err, WorkspaceError::Io(_));
             prop_assert!(is_io);
+        }
+    }
+}
+
+mod non_production_reason {
+    mod as_str {
+        use super::super::super::NonProductionReason;
+        use super::super::super::test_support::cases;
+        use proptest::prelude::*;
+
+        const REASONS: [NonProductionReason; 3] = [
+            NonProductionReason::IneligibleCargoTarget,
+            NonProductionReason::NonProductionCargoTarget,
+            NonProductionReason::NonWorkspaceCargoPackage,
+        ];
+
+        proptest! {
+            #![proptest_config(cases())]
+            #[test]
+            fn labels_are_non_empty_and_distinct(index in 0..REASONS.len()) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "proptest index is bounded by 0..REASONS.len()"
+                )]
+                let reason = REASONS[index];
+                prop_assert!(!reason.as_str().is_empty());
+                for (other_idx, other) in REASONS.iter().enumerate() {
+                    prop_assert_eq!(reason.as_str() == other.as_str(), index == other_idx);
+                }
+            }
         }
     }
 }

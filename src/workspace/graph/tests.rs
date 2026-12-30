@@ -686,7 +686,7 @@ mod non_production_rust_reason {
         clippy::expect_used,
         reason = "fixture Cargo metadata and virtual reads must resolve cleanly"
     )]
-    use super::super::non_production_rust_reason;
+    use super::super::{NonProductionReason, non_production_rust_reason};
     use crate::workspace::WorkspaceError;
     use serde_json::json;
     use std::fs;
@@ -762,12 +762,12 @@ mod non_production_rust_reason {
         assert_eq!(
             non_production_rust_reason(root, Path::new("build.rs"), &metadata, &read)
                 .expect("build.rs"),
-            Some("non-production Cargo target")
+            Some(NonProductionReason::NonProductionCargoTarget)
         );
         assert_eq!(
             non_production_rust_reason(root, Path::new("tests/smoke.rs"), &metadata, &read)
                 .expect("tests"),
-            Some("non-production Cargo target")
+            Some(NonProductionReason::NonProductionCargoTarget)
         );
         assert_eq!(
             non_production_rust_reason(
@@ -777,12 +777,12 @@ mod non_production_rust_reason {
                 &read,
             )
             .expect("non-root member tests"),
-            Some("non-production Cargo target")
+            Some(NonProductionReason::NonProductionCargoTarget)
         );
         assert_eq!(
             non_production_rust_reason(root, Path::new("src/gated.rs"), &metadata, &read)
                 .expect("gated"),
-            Some("ineligible Cargo target")
+            Some(NonProductionReason::IneligibleCargoTarget)
         );
         assert_eq!(
             non_production_rust_reason(root, Path::new("src/lib.rs"), &metadata, &read)
@@ -792,7 +792,7 @@ mod non_production_rust_reason {
         assert_eq!(
             non_production_rust_reason(root, Path::new("xtask/src/main.rs"), &metadata, &read)
                 .expect("xtask"),
-            Some("non-workspace Cargo package")
+            Some(NonProductionReason::NonWorkspaceCargoPackage)
         );
         assert_eq!(
             non_production_rust_reason(root, Path::new("src/orphan.rs"), &metadata, &read)
@@ -963,6 +963,28 @@ mod non_production_rust_reason {
                 field_err,
                 WorkspaceError::InvalidMetadataField { field } if field == expected_field
             ));
+        }
+    }
+}
+
+mod non_production_reason {
+    mod as_str {
+        use super::super::super::NonProductionReason;
+
+        #[test]
+        fn renders_stable_label_for_every_variant() {
+            assert_eq!(
+                NonProductionReason::IneligibleCargoTarget.as_str(),
+                "ineligible Cargo target"
+            );
+            assert_eq!(
+                NonProductionReason::NonProductionCargoTarget.as_str(),
+                "non-production Cargo target"
+            );
+            assert_eq!(
+                NonProductionReason::NonWorkspaceCargoPackage.as_str(),
+                "non-workspace Cargo package"
+            );
         }
     }
 }

@@ -35,8 +35,9 @@ use crate::workspace::{
     ExternalTestTargets, PackageName, PathError, SourcePath, TargetKey, TargetKind, WorkspaceError,
     all_production_targets_at,
     graph::{
-        external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
-        normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
+        NonProductionReason, external_test_targets, is_non_workspace_manifest,
+        non_production_rust_reason, normalize_relative, testable_target_sources,
+        workspace_member_packages, workspace_relative,
     },
 };
 use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};
@@ -917,7 +918,7 @@ enum SkipReason {
     /// Non-Rust auxiliary file outside strict Cargo/toolchain configuration.
     AuxiliaryNonRustFile,
     /// Non-production, ineligible, or non-workspace Rust source file.
-    NonProduction(&'static str),
+    NonProduction(NonProductionReason),
     /// Standalone `Cargo.toml` outside the active workspace member set.
     NonWorkspaceCargoManifest,
 }
@@ -927,7 +928,7 @@ impl SkipReason {
     const fn as_str(self) -> &'static str {
         match self {
             Self::AuxiliaryNonRustFile => "auxiliary non-Rust file",
-            Self::NonProduction(reason) => reason,
+            Self::NonProduction(reason) => reason.as_str(),
             Self::NonWorkspaceCargoManifest => "non-workspace Cargo manifest",
         }
     }
