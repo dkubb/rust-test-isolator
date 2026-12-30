@@ -222,6 +222,16 @@ impl Watch {
             && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(meta))
     }
 
+    /// Confirm that metadata matches a captured identity, or is a newly created permitted seed.
+    pub(super) fn permits_observed_identity(&self, relative: &Path, meta: &fs::Metadata) -> bool {
+        if self.matches_captured_identity(relative, meta) {
+            return true;
+        }
+        !self.files.borrow().contains_key(relative)
+            && self.paths.seeds.contains(relative)
+            && meta.is_file()
+    }
+
     /// Determine whether an ambiguous notification names the same captured file or symlink.
     fn same_captured(&self, relative: &Path, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|meta| self.matches_captured_identity(relative, &meta))
@@ -577,14 +587,14 @@ impl Watch {
 }
 
 #[cfg(test)]
-mod test_support {
+pub(super) mod test_support {
     #![expect(
         clippy::expect_used,
         reason = "fixture setup and expected responses must succeed"
     )]
     use super::{
-        Access, AccessKind, AccessMode, CreateKind, Event, EventKind, FenceMode, ModifyKind, Path,
-        Watch, fs, git, mpsc,
+        Access, AccessKind, AccessMode, CreateKind, Event, EventKind, FenceMode, InputPaths,
+        ModifyKind, Path, Watch, fs, git, mpsc,
     };
     use crate::checkout::test_support::Fixture;
     use notify::event::{DataChange, Flag, MetadataKind, RemoveKind, RenameMode};
@@ -594,17 +604,19 @@ mod test_support {
     use std::time::Instant;
     use std::{thread, time::Duration};
 
-    /// Supply explicit event kinds to the native watcher's queue.
-    pub(super) fn stream(fixture: &Fixture) -> (Watch, mpsc::Sender<notify::Result<Event>>) {
-        let state = fixture.paths.root.join("target");
+    /// Supply explicit event kinds to a watcher configured with explicit `InputPaths`.
+    pub(in crate::checkout) fn stream_for_paths(
+        paths: &InputPaths,
+    ) -> (Watch, mpsc::Sender<notify::Result<Event>>) {
+        let state = paths.root.join("target");
         fs::create_dir_all(&state).expect("target created");
         let (send, events) = mpsc::channel();
         let watch = Watch {
             _watcher: notify::recommended_watcher(|_| ()).expect("watcher"),
             events,
             markers: tempfile::tempdir_in(state).expect("markers"),
-            paths: fixture.paths.clone(),
-            root_identity: Watch::directory_identity(&fixture.paths.root).expect("fixture root"),
+            paths: paths.clone(),
+            root_identity: Watch::directory_identity(&paths.root).expect("fixture root"),
             files: RefCell::default(),
             source_tree: OnceCell::new(),
             confirmed_write: RefCell::default(),
@@ -612,6 +624,16 @@ mod test_support {
             failed: RefCell::default(),
         };
         (watch, send)
+    }
+
+    /// Return the directory where `Watch::fence` writes temporary boundary markers.
+    pub(in crate::checkout) fn markers_dir(watch: &Watch) -> PathBuf {
+        watch.markers.path().to_path_buf()
+    }
+
+    /// Supply explicit event kinds to the native watcher's queue.
+    pub(super) fn stream(fixture: &Fixture) -> (Watch, mpsc::Sender<notify::Result<Event>>) {
+        stream_for_paths(&fixture.paths)
     }
 
     /// Recording a source witness preserves its diagnostic and first cause.
@@ -1974,6 +1996,90 @@ mod tests {
                 assert!(!watch.matches_captured_identity(Path::new("src/link.rs"), &replaced_link));
             }
         }
+
+        /// Observed identity checks exempt only newly created regular permitted seeds.
+        mod permits_observed_identity {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture files, symlinks, and seeds must initialize cleanly"
+            )]
+            use super::super::super::InputPaths;
+            use crate::checkout::test_support::Fixture;
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn permits_captured_identities_and_new_regular_seeds_only() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+                let existing_seed = PathBuf::from("proptest-regressions/existing.txt");
+                let new_seed = PathBuf::from("proptest-regressions/new.txt");
+                let symlink_seed = PathBuf::from("proptest-regressions/link.txt");
+                let paths = InputPaths::resolve(
+                    &fixture.paths.root,
+                    Path::new("target"),
+                    &[
+                        existing_seed.clone(),
+                        new_seed.clone(),
+                        symlink_seed.clone(),
+                    ],
+                )
+                .expect("resolve seed paths");
+                let (watch, _send) = super::super::super::test_support::stream_for_paths(&paths);
+
+                let lib_path = fixture.paths.root.join("src/lib.rs");
+                let existing_path = fixture.paths.root.join(&existing_seed);
+                let lib_meta = fs::symlink_metadata(&lib_path).expect("lib metadata");
+                let existing_meta = fs::symlink_metadata(&existing_path).expect("seed metadata");
+                watch.capture_file(Path::new("src/lib.rs"), &lib_meta);
+                watch.capture_file(&existing_seed, &existing_meta);
+
+                assert!(watch.permits_observed_identity(Path::new("src/lib.rs"), &lib_meta));
+
+                // Pre-existing seed appended in-place retains its captured inode.
+                OpenOptions::new()
+                    .append(true)
+                    .open(&existing_path)
+                    .expect("open existing seed")
+                    .write_all(b"cc 2222\n")
+                    .expect("append existing seed");
+                let appended_meta = fs::symlink_metadata(&existing_path).expect("appended meta");
+                assert!(watch.permits_observed_identity(&existing_seed, &appended_meta));
+
+                // Pre-existing seed replaced via atomic rename loses its captured inode.
+                fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                let seed_swap = fixture.paths.root.join("target/seed_swap.txt");
+                fs::write(&seed_swap, b"cc 1111\ncc 2222\n").expect("write replacement seed");
+                fs::rename(&seed_swap, &existing_path).expect("swap existing seed inode");
+                let swapped_seed_meta =
+                    fs::symlink_metadata(&existing_path).expect("swapped seed meta");
+                assert!(!watch.permits_observed_identity(&existing_seed, &swapped_seed_meta));
+
+                // Newly created regular permitted seed is allowed, while symlink seed and non-seed are rejected.
+                fixture.write("proptest-regressions/new.txt", b"cc 3333\n");
+                let new_meta =
+                    fs::symlink_metadata(fixture.paths.root.join(&new_seed)).expect("new seed");
+                assert!(watch.permits_observed_identity(&new_seed, &new_meta));
+
+                let symlink_seed_path = fixture.paths.root.join(&symlink_seed);
+                symlink("new.txt", &symlink_seed_path).expect("create symlink seed");
+                let symlink_seed_meta =
+                    fs::symlink_metadata(&symlink_seed_path).expect("symlink seed meta");
+                assert!(!watch.permits_observed_identity(&symlink_seed, &symlink_seed_meta));
+
+                fixture.write("src/untracked.rs", b"pub fn extra() {}\n");
+                let untracked_meta =
+                    fs::symlink_metadata(fixture.paths.root.join("src/untracked.rs"))
+                        .expect("untracked meta");
+                assert!(
+                    !watch
+                        .permits_observed_identity(Path::new("src/untracked.rs"), &untracked_meta)
+                );
+            }
+        }
     }
 
     /// Unit tests for `FileIdentity`.
@@ -2481,6 +2587,100 @@ mod proptests {
                     prop_assert!(
                         !watch.matches_captured_identity(Path::new(&rel_link), &replaced_link)
                     );
+                }
+            }
+        }
+
+        /// Observed identity policy permits unchanged captured items and newly created regular seeds.
+        mod permits_observed_identity {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated relative names create valid fixture files and seeds"
+            )]
+            use super::super::super::InputPaths;
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::{Path, PathBuf};
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn enforces_captured_identity_and_new_regular_seed_exemption(
+                    stem in "[a-z]{2,8}",
+                    token in "[a-z0-9]{1,12}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel_file = format!("src/{stem}.rs");
+                    let rel_untracked = format!("src/{stem}_extra.rs");
+                    let existing_seed = PathBuf::from(format!("proptest-regressions/{stem}_old.txt"));
+                    let new_seed = PathBuf::from(format!("proptest-regressions/{stem}_new.txt"));
+                    let link_seed = PathBuf::from(format!("proptest-regressions/{stem}_link.txt"));
+                    fixture.write(&rel_file, b"pub fn ok() {}\n");
+                    fixture.write(
+                        &format!("proptest-regressions/{stem}_old.txt"),
+                        format!("cc {token}\n").as_bytes(),
+                    );
+                    let paths = InputPaths::resolve(
+                        &fixture.paths.root,
+                        Path::new("target"),
+                        &[existing_seed.clone(), new_seed.clone(), link_seed.clone()],
+                    )
+                    .expect("resolve paths");
+                    let (watch, _send) =
+                        super::super::super::test_support::stream_for_paths(&paths);
+                    let file_path = fixture.paths.root.join(&rel_file);
+                    let existing_path = fixture.paths.root.join(&existing_seed);
+                    let file_meta = fs::symlink_metadata(&file_path).expect("file meta");
+                    let existing_meta =
+                        fs::symlink_metadata(&existing_path).expect("existing seed meta");
+                    watch.capture_file(Path::new(&rel_file), &file_meta);
+                    watch.capture_file(&existing_seed, &existing_meta);
+
+                    prop_assert!(watch.permits_observed_identity(Path::new(&rel_file), &file_meta));
+
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&existing_path)
+                        .expect("open existing seed")
+                        .write_all(b"cc more\n")
+                        .expect("append existing seed");
+                    let appended_meta =
+                        fs::symlink_metadata(&existing_path).expect("appended meta");
+                    prop_assert!(watch.permits_observed_identity(&existing_seed, &appended_meta));
+
+                    fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                    let swap = fixture.paths.root.join("target/seed_swap.txt");
+                    fs::write(&swap, format!("cc {token}\ncc more\n")).expect("write swap");
+                    fs::rename(&swap, &existing_path).expect("swap existing seed");
+                    let swapped_meta = fs::symlink_metadata(&existing_path).expect("swapped meta");
+                    prop_assert!(!watch.permits_observed_identity(&existing_seed, &swapped_meta));
+
+                    fixture.write(
+                        &format!("proptest-regressions/{stem}_new.txt"),
+                        format!("cc {token}\n").as_bytes(),
+                    );
+                    let new_meta = fs::symlink_metadata(fixture.paths.root.join(&new_seed))
+                        .expect("new seed meta");
+                    prop_assert!(watch.permits_observed_identity(&new_seed, &new_meta));
+
+                    let link_seed_path = fixture.paths.root.join(&link_seed);
+                    symlink(format!("{stem}_new.txt"), &link_seed_path)
+                        .expect("create symlink seed");
+                    let link_seed_meta =
+                        fs::symlink_metadata(&link_seed_path).expect("symlink seed meta");
+                    prop_assert!(!watch.permits_observed_identity(&link_seed, &link_seed_meta));
+
+                    fixture.write(&rel_untracked, b"pub fn extra() {}\n");
+                    let untracked_meta =
+                        fs::symlink_metadata(fixture.paths.root.join(&rel_untracked))
+                            .expect("untracked meta");
+                    prop_assert!(!watch.permits_observed_identity(
+                        Path::new(&rel_untracked),
+                        &untracked_meta
+                    ));
                 }
             }
         }
