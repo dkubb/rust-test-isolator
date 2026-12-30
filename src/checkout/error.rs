@@ -550,9 +550,6 @@ pub enum CheckoutError {
         /// Rejected seed path.
         path: PathBuf,
     },
-    /// Unbounded campaign run unexpectedly returned `TimedOut`.
-    #[error("unexpected timeout without deadline")]
-    UnexpectedTimeoutWithoutDeadline,
     /// Lifecycle callback reported a phase name outside the closed `LifecyclePhase` set.
     #[error("unexpected {phase} for {id}")]
     UnknownLifecyclePhase {
