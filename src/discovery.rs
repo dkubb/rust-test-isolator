@@ -271,6 +271,15 @@ pub(crate) enum OraclePhase {
     /// Verify one explicitly named mutant identifier.
     #[verin(wire = "mutant")]
     Mutant,
+    /// Resolve the active ordinary Rust mutation in a worker sandbox or verify the worker baseline.
+    #[verin(wire = "worker-auto")]
+    WorkerAuto,
+    /// Verify the unmutated baseline inside a worker sandbox against persisted scopes.
+    #[verin(wire = "worker-baseline")]
+    WorkerBaseline,
+    /// Verify one explicitly named mutant identifier inside a worker sandbox with serialized suites.
+    #[verin(wire = "worker-mutant")]
+    WorkerMutant,
 }
 
 /// Prepare an invocation against this checkout and configuration.
@@ -325,8 +334,11 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
     let executable = env::current_exe()?;
     let callback = |phase: OraclePhase| -> Result<toml::Value, DiscoveryError> {
         let key = match phase {
-            OraclePhase::Auto | OraclePhase::Baseline => "{package}",
-            OraclePhase::Mutant => "{id}",
+            OraclePhase::Auto
+            | OraclePhase::Baseline
+            | OraclePhase::WorkerAuto
+            | OraclePhase::WorkerBaseline => "{package}",
+            OraclePhase::Mutant | OraclePhase::WorkerMutant => "{id}",
         };
         Ok(toml::Value::try_from(vec![
             executable.to_str().ok_or(DiscoveryError::NonUtf8RtiPath)?,

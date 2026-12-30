@@ -19,7 +19,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output};
+use std::process::{self, Command, ExitCode, Output};
 use std::thread;
 
 /// Exit status from Cargo when the selected compilation fails.
@@ -550,24 +550,52 @@ fn resolve_verus_threads(
     )
 }
 
+/// Execution role of a Verus target verification call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum VerificationRole {
+    /// Live-checkout unmutated baseline verification.
+    Baseline,
+    /// Single active mutant verification.
+    Mutant,
+    /// Isolated worker-clone unmutated baseline verification (distinct per-worker log path).
+    WorkerBaseline,
+}
+
+/// Resolve the distinct Verus log filename stem for `role`, isolating concurrent worker baselines.
+fn verification_log_key(campaign: &Campaign, item: &Challenge, role: VerificationRole) -> String {
+    match role {
+        VerificationRole::Mutant => item.candidate.id.as_inner().clone(),
+        VerificationRole::Baseline => format!(
+            "baseline.{}.{}.{}",
+            item.candidate.package, item.target_kind, item.target_name
+        ),
+        VerificationRole::WorkerBaseline => {
+            let tag = campaign
+                .root
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .map_or_else(|| format!("pid-{}", process::id()), str::to_owned);
+            format!(
+                "worker-baseline.{tag}.{}.{}.{}",
+                item.candidate.package, item.target_kind, item.target_name
+            )
+        }
+    }
+}
+
 /// Verify the selected target and retain a proof or structural failure for attribution.
 pub(super) fn target(
     campaign: &Campaign,
     item: &Challenge,
-    mutant: bool,
+    role: VerificationRole,
     verifier: &Path,
     verus_threads_override: Option<NonZeroUsize>,
     journal: &Journal,
     output: &mut impl Write,
 ) -> Result<TargetOutcome, ExecutionError> {
-    let key = if mutant {
-        item.candidate.id.as_inner().clone()
-    } else {
-        format!(
-            "baseline.{}.{}.{}",
-            item.candidate.package, item.target_kind, item.target_name
-        )
-    };
+    let mutant = matches!(role, VerificationRole::Mutant);
+    let key = verification_log_key(campaign, item, role);
     let path = campaign.output.join(format!("{key}.verus.log"));
     let cargo = cargo_program(env::var_os("CARGO"));
     let z3_path = resolve_sibling_z3(
@@ -1034,7 +1062,7 @@ verification results:: 0 verified, 1 errors",
             let error = target(
                 campaign,
                 item,
-                true,
+                super::VerificationRole::Mutant,
                 program,
                 None,
                 journal,
@@ -1102,7 +1130,7 @@ verification results:: 0 verified, 1 errors",
         let outcome = target(
             campaign,
             item,
-            true,
+            super::VerificationRole::Mutant,
             program,
             None,
             journal,
@@ -1122,7 +1150,7 @@ verification results:: 0 verified, 1 errors",
         let _baseline = target(
             campaign,
             item,
-            false,
+            super::VerificationRole::Baseline,
             program,
             None,
             journal,
@@ -1139,7 +1167,7 @@ verification results:: 0 verified, 1 errors",
         let _unexpected_exit = target(
             campaign,
             item,
-            true,
+            super::VerificationRole::Mutant,
             program,
             None,
             journal,
@@ -1387,40 +1415,67 @@ verification results:: 0 verified, 1 errors",
             missing_summary("verifier crashed"),
         ] {
             let diagnostic = with_target(message);
-            for mutant in [false, true] {
-                write_verifier_fixture(&program, summary, &diagnostic, code);
-                let mut output = Vec::new();
-                let got = target(
-                    &campaign,
-                    &item,
-                    mutant,
-                    &program,
-                    None,
-                    &journal,
-                    &mut output,
-                )
-                .ok();
-                assert_eq!(got, success.then_some(TargetOutcome::RunTests));
-                let marker =
-                    fs::read_to_string(dir.path().join("marker")).expect("active verifier marker");
-                assert!(!Path::new(&marker).exists());
-                let receipt = dir.path().join("one.json");
-                assert_eq!(receipt.exists(), mutant && proof);
-                if receipt.exists() {
-                    fs::remove_file(receipt).expect("clear previous fixture receipt");
-                }
-                let log = dir.path().join(if mutant {
-                    "one.verus.log"
-                } else {
-                    "baseline.fixture.lib.subject.verus.log"
-                });
-                assert_eq!(
-                    fs::read_to_string(log)
-                        .expect("retained verifier log")
-                        .trim_end(),
-                    format!("{summary}\n\n{diagnostic}").trim_end()
-                );
+            assert_proof_roles(
+                dir.path(),
+                &campaign,
+                &item,
+                &program,
+                &journal,
+                summary,
+                &diagnostic,
+                code,
+                success,
+                proof,
+            );
+        }
+    }
+
+    /// Exercise `Baseline`, `WorkerBaseline`, and `Mutant` verification roles against one fixture verdict.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper forwards fixture context and expected verdict booleans"
+    )]
+    fn assert_proof_roles(
+        dir: &Path,
+        campaign: &Campaign,
+        item: &Challenge,
+        program: &Path,
+        journal: &Journal,
+        summary: &str,
+        diagnostic: &str,
+        code: i32,
+        success: bool,
+        proof: bool,
+    ) {
+        for role in [
+            super::VerificationRole::Baseline,
+            super::VerificationRole::WorkerBaseline,
+            super::VerificationRole::Mutant,
+        ] {
+            let mutant = matches!(role, super::VerificationRole::Mutant);
+            write_verifier_fixture(program, summary, diagnostic, code);
+            let mut output = Vec::new();
+            let got = target(campaign, item, role, program, None, journal, &mut output).ok();
+            assert_eq!(got, success.then_some(TargetOutcome::RunTests));
+            let marker = fs::read_to_string(dir.join("marker")).expect("active verifier marker");
+            assert!(!Path::new(&marker).exists());
+            let receipt = dir.join("one.json");
+            assert_eq!(receipt.exists(), mutant && proof);
+            if receipt.exists() {
+                fs::remove_file(receipt).expect("clear previous fixture receipt");
             }
+            let key = super::verification_log_key(campaign, item, role);
+            assert_eq!(
+                key.starts_with("worker-baseline."),
+                matches!(role, super::VerificationRole::WorkerBaseline)
+            );
+            let log = dir.join(format!("{key}.verus.log"));
+            assert_eq!(
+                fs::read_to_string(log)
+                    .expect("retained verifier log")
+                    .trim_end(),
+                format!("{summary}\n\n{diagnostic}").trim_end()
+            );
         }
     }
 
@@ -1513,7 +1568,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &sub_item,
-                false,
+                super::VerificationRole::Baseline,
                 &program,
                 Some(NonZeroUsize::MIN),
                 &journal,
@@ -1526,7 +1581,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &sub_item,
-                false,
+                super::VerificationRole::Baseline,
                 &program,
                 Some(NonZeroUsize::new(2).expect("2")),
                 &journal,
@@ -1539,7 +1594,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &root_item,
-                true,
+                super::VerificationRole::Mutant,
                 &program,
                 None,
                 &journal,
@@ -1552,7 +1607,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &sub_item,
-                true,
+                super::VerificationRole::Mutant,
                 &program,
                 None,
                 &journal,
@@ -1602,7 +1657,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &const_item,
-                true,
+                super::VerificationRole::Mutant,
                 &program,
                 None,
                 &journal,
@@ -1639,7 +1694,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &sub_item,
-                true,
+                super::VerificationRole::Mutant,
                 &program,
                 None,
                 &journal,
@@ -1677,7 +1732,7 @@ verification results:: 0 verified, 1 errors",
         let err = target(
             &campaign,
             &item,
-            true,
+            super::VerificationRole::Mutant,
             &program,
             None,
             &journal,
@@ -1704,7 +1759,7 @@ verification results:: 0 verified, 1 errors",
         let err = target(
             &campaign,
             &sub_item,
-            true,
+            super::VerificationRole::Mutant,
             &program,
             None,
             &journal,
@@ -1746,7 +1801,7 @@ verification results:: 0 verified, 1 errors",
             target(
                 &campaign,
                 &sub_item,
-                false,
+                super::VerificationRole::Baseline,
                 &program,
                 None,
                 &journal,

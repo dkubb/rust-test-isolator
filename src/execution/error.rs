@@ -194,6 +194,12 @@ pub enum ExecutionError {
     /// Recovery record `in-place-original.json` lacked its `file` string.
     #[error("missing backup filename")]
     MissingBackupFilename,
+    /// Shared baseline scope file was absent when a parallel worker verified its baseline.
+    #[error("missing baseline scope for {id}")]
+    MissingBaselineScope {
+        /// Mutant identifier whose baseline scope file was missing.
+        id: MutantId,
+    },
     /// Spawned test subprocess lacked a piped stderr handle.
     #[error("missing child stderr pipe")]
     MissingChildStderrPipe,
@@ -406,6 +412,12 @@ pub enum ExecutionError {
     VerusVerificationFailed {
         /// Baseline or mutant verification key.
         key: String,
+    },
+    /// Unmutated worker clone test inventory disagreed with the persisted shared baseline scope.
+    #[error("worker clone baseline test inventory diverged for {id}")]
+    WorkerBaselineInventoryMismatch {
+        /// Mutant identifier whose worker baseline test inventory differed.
+        id: MutantId,
     },
 }
 
