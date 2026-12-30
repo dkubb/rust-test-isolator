@@ -76,6 +76,7 @@ fn main() -> cli::Invocation {
             )
         },
         |dir, request| Ok(execution::oracle(dir, request)?),
+        |dir| Ok(execution::parallel_coordinator(dir)?),
         || Ok(nominal::capture(&checkout::root()?)?.into_inner()),
     ))
 }

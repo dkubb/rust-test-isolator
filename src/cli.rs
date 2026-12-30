@@ -133,6 +133,9 @@ pub(super) enum CliError {
     /// Internal `__oracle` callback did not receive its three positional arguments.
     #[error("__oracle requires a run directory, phase and key")]
     OracleArgsRequired,
+    /// Internal `__parallel` coordinator did not receive its single run-directory argument.
+    #[error("__parallel requires a run directory")]
+    ParallelArgsRequired,
     /// CLI arguments violated the supported usage grammar.
     #[error(
         "expected rti [--json] [--verbose] [--jobs N] [--fail-fast] [--fast | [--coverage | --no-coverage] [--mutate | --no-mutate]] [COMMIT | A..B | A..], --function FILE QUALIFIED_NAME [--function FILE QUALIFIED_NAME ...], or --all-functions"
@@ -338,7 +341,7 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
     })
 }
 
-/// Dispatch an oracle or a foreground check against the caller's selected source.
+/// Dispatch an oracle, parallel coordinator, or foreground check against the caller's source.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "only the parent binary dispatches CLI requests"
@@ -348,6 +351,7 @@ pub(super) fn invoke(
     out: &mut impl io::Write,
     run: impl FnOnce(super::driver::Request<'_>, super::driver::ExecutionMode) -> Value,
     oracle: impl FnOnce(&Path, &OracleRequest) -> Result<(), CliError>,
+    parallel: impl FnOnce(&Path) -> Result<ExitCode, CliError>,
     capture: impl FnOnce() -> Result<String, CliError>,
 ) -> Result<ExitCode, CliError> {
     #[expect(
@@ -362,6 +366,12 @@ pub(super) fn invoke(
         }
         [entry, ..] if entry == "__oracle" => {
             return Err(CliError::OracleArgsRequired);
+        }
+        [entry, directory] if entry == "__parallel" => {
+            return parallel(Path::new(directory));
+        }
+        [entry, ..] if entry == "__parallel" => {
+            return Err(CliError::ParallelArgsRequired);
         }
         [entry] if entry == "--capture-parent" => {
             writeln!(out, "{}", capture()?)?;
@@ -599,6 +609,7 @@ mod test_support {
         pub(super) modes: Vec<ExecutionMode>,
         pub(super) oracle: Option<(String, super::OracleRequest)>,
         pub(super) output: String,
+        pub(super) parallel: Option<String>,
         pub(super) selections: Vec<Option<String>>,
     }
 
@@ -903,6 +914,7 @@ mod test_support {
         let mut modes = Vec::new();
         let mut selections = Vec::new();
         let mut oracle = None;
+        let mut parallel = None;
         let mut capture_called = false;
         let code = invoke(
             &arguments,
@@ -928,6 +940,18 @@ mod test_support {
                 oracle = Some((path.display().to_string(), request.clone()));
                 Ok(())
             },
+            |path: &Path| {
+                parallel = Some(path.display().to_string());
+                if report.is_null() {
+                    Err(CliError::Io(io::Error::other(
+                        "parallel coordinator failed",
+                    )))
+                } else if report.get("status").and_then(Value::as_str) == Some("survived") {
+                    Ok(ExitCode::FAILURE)
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            },
             || {
                 capture_called = true;
                 report
@@ -941,6 +965,7 @@ mod test_support {
             code,
             modes,
             output: String::from_utf8(out).expect("UTF-8 CLI output"),
+            parallel,
             selections,
             oracle,
         }
@@ -961,6 +986,32 @@ mod tests {
         #[test]
         fn prints_the_parent_receipt() {
             parent_receipt("0123456789abcdef");
+        }
+
+        #[test]
+        fn dispatches_internal_parallel_coordinator_and_rejects_bad_arity() {
+            use crate::cli::CliError;
+
+            let passed = request(&["__parallel", "/tmp/rti-run"], &sample("passed"));
+            assert_eq!(passed.code.expect("parallel pass"), ExitCode::SUCCESS);
+            assert_eq!(passed.parallel.as_deref(), Some("/tmp/rti-run"));
+            assert_eq!(
+                (passed.capture_called, passed.selections, passed.oracle),
+                (false, Vec::new(), None)
+            );
+            let survived = request(&["__parallel", "/tmp/rti-run"], &sample("survived"));
+            assert_eq!(survived.code.expect("parallel findings"), ExitCode::FAILURE);
+            assert_eq!(survived.parallel.as_deref(), Some("/tmp/rti-run"));
+            let failed = request(&["__parallel", "/tmp/rti-run"], &Value::Null);
+            let _io_err = failed.code.expect_err("parallel coordinator error");
+            assert_eq!(failed.parallel.as_deref(), Some("/tmp/rti-run"));
+            for bad in [&["__parallel"][..], &["__parallel", "/tmp/a", "extra"][..]] {
+                let rejected = request(bad, &sample("passed"));
+                let err = rejected.code.expect_err("bad __parallel arity rejected");
+                assert!(matches!(err, CliError::ParallelArgsRequired));
+                assert_eq!(err.to_string(), "__parallel requires a run directory");
+                assert_eq!(rejected.parallel, None);
+            }
         }
 
         #[test]
@@ -1540,6 +1591,30 @@ mod proptests {
                     prop_assert_eq!(response.code.expect("valid CLI flags"), ExitCode::SUCCESS);
                     prop_assert_eq!(response.modes, vec![expected]);
                 }
+            }
+
+            #[test]
+            fn dispatches_parallel_directory_and_rejects_bad_arity(
+                dir in "/[a-z0-9_-]{1,12}(/[a-z0-9_-]{1,12}){0,2}",
+                extra in "[a-z0-9_-]{1,10}",
+                survived in any::<bool>(),
+            ) {
+                use crate::cli::CliError;
+
+                let report = sample(if survived { "survived" } else { "passed" });
+                let ok = request(&["__parallel", &dir], &report);
+                prop_assert_eq!(
+                    ok.code.expect("valid __parallel dispatch"),
+                    if survived { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+                );
+                prop_assert_eq!(ok.parallel.as_deref(), Some(dir.as_str()));
+                prop_assert!(ok.selections.is_empty());
+                prop_assert!(ok.oracle.is_none());
+                let bad_extra = request(&["__parallel", &dir, &extra], &report);
+                let err = bad_extra.code.expect_err("extra __parallel arg rejected");
+                prop_assert!(matches!(err, CliError::ParallelArgsRequired));
+                prop_assert_eq!(err.to_string(), "__parallel requires a run directory");
+                prop_assert!(bad_extra.parallel.is_none());
             }
         }
     }
