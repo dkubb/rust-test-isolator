@@ -126,6 +126,13 @@ tasks:
   - OPS-CI
   git_branch: dkubb/fix/watcher-exit-race
   evidence: 'Rebased and merged PR #91 (b51f1fd0..9710d66b, 9 canonical atomic commits) onto main after Round 4 convergence (Opus LGTM, Fresh Neon LGTM with 0 findings, Sol verified all Round 3 fixes with 0 P0/0 P1); hosted CI run 52667987380 passed 4/4 (453 Verus verified, 100% 4-axis isolated coverage across all 9 helpers, 0 survivors, all 4 FIX-WATCHER-EXIT-RACE workarounds removed).'
+- id: FIX-RUN-BOUNDED-CHILD-LEAK
+  title: Fix child cleanup leak on supervision errors in campaign::run_bounded
+  description: 'Fix the pre-existing sibling child-process cleanup leak in campaign::run_bounded (src/checkout/campaign.rs) surfaced during PR #91 review: handle exited(&child) errors inside the supervision loop instead of returning early via ? before stop(&child) and reap(&mut child), combine supervision and reap errors via ProcessCleanupFailed (sharing a pure error-combining helper across campaign::run, campaign::run_with_timeout, and campaign::run_bounded), and run an independent sibling sweep across src/ for any remaining Command/Child supervision loops that can skip stop/reap on error. Acceptance: zero ? leaks bypassing stop/reap in run_bounded, direct unit and property tests covering supervision+reap error combination and child teardown, backtested sibling sweep evidence, atomic commits, and all repo verification gates pass.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - FIX-WATCHER-EXIT-RACE
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
