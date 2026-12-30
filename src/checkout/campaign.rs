@@ -480,12 +480,12 @@ struct Campaign<'source> {
     journal: Option<crate::Journal>,
 }
 
-/// Outcome of supervising a child process against the watcher, lifecycle socket, and optional deadline.
+/// Outcome of supervising a non-mutating child process against an idle and hard deadline.
 #[derive(Debug)]
 enum SuperviseOutcome {
     /// Child process exited before any deadline elapsed.
     Exited,
-    /// Optional execution deadline elapsed before the child exited.
+    /// Execution deadline elapsed before the child exited.
     TimedOut,
 }
 
@@ -624,19 +624,7 @@ impl Campaign<'_> {
     }
 
     /// Continuously process filesystem events and source lifecycle callbacks.
-    fn supervise(
-        &mut self,
-        listener: &UnixListener,
-        child: &Child,
-        budget: Option<TimeoutBudget>,
-        progress_file: Option<&fs::File>,
-    ) -> Result<SuperviseOutcome, CheckoutError> {
-        let now = Instant::now();
-        let hard_deadline = budget.and_then(|limit| now.checked_add(limit.hard()));
-        let mut idle_deadline = budget.and_then(|limit| now.checked_add(limit.idle()));
-        let mut last_bytes = progress_file
-            .and_then(|file| file.metadata().ok())
-            .map_or(0, |meta| meta.len());
+    fn supervise(&mut self, listener: &UnixListener, child: &Child) -> Result<(), CheckoutError> {
         loop {
             self.checkout
                 .watch
@@ -647,20 +635,7 @@ impl Campaign<'_> {
                 Err(err) => return Err(CheckoutError::Io(err)),
             }
             if exited(child)? {
-                return Ok(SuperviseOutcome::Exited);
-            }
-            if let (Some(limit), Some(file)) = (budget, progress_file)
-                && let Ok(meta) = file.metadata()
-                && meta.len() > last_bytes
-            {
-                last_bytes = meta.len();
-                idle_deadline = Instant::now().checked_add(limit.idle());
-            }
-            let current = Instant::now();
-            if hard_deadline.is_some_and(|limit| current >= limit)
-                || idle_deadline.is_some_and(|limit| current >= limit)
-            {
-                return Ok(SuperviseOutcome::TimedOut);
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -984,10 +959,97 @@ pub(super) fn run(
     command: &mut Command,
     edits: &[Edit],
 ) -> Result<Output, CheckoutError> {
-    match run_inner(checkout, command, edits, None)? {
-        TimedOutput::Exited(output) => Ok(output),
-        TimedOutput::TimedOut(_) => Err(CheckoutError::UnexpectedTimeoutWithoutDeadline),
+    command.env_remove("RTI_PARENT_EVIDENCE");
+    checkout.watch.boundary(None)?;
+    let journal = command
+        .get_envs()
+        .find(|(name, _)| *name == "RTI_RUN_DIR")
+        .and_then(|(_, value)| value)
+        .map(PathBuf::from)
+        .map(|dir| crate::Journal::open(&dir, checkout.tree()))
+        .transpose()?;
+    let mut pending = BTreeMap::new();
+    for edit in edits {
+        if checkout.paths.optional(edit.path.as_path()) || pending.insert(&edit.id, edit).is_some()
+        {
+            return Err(CheckoutError::InvalidOrDuplicateMutation {
+                id: edit.id.clone(),
+            });
+        }
     }
+    let dir = tempfile::Builder::new().prefix("rti-").tempdir_in("/tmp")?;
+    let socket = dir.path().join("hook");
+    let listener = UnixListener::bind(&socket)?;
+    listener.set_nonblocking(true)?;
+    let stdout = tempfile::tempfile()?;
+    let error_file = tempfile::tempfile()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout.try_clone()?))
+        .stderr(Stdio::from(error_file.try_clone()?));
+    if !edits.is_empty() {
+        command
+            .env("VERUS_MUTANTS_LIFECYCLE", env::current_exe()?)
+            .env(LIFECYCLE_SOCKET, &socket);
+    }
+    let mut child = command.process_group(0).spawn()?;
+    let mut campaign = Campaign {
+        checkout,
+        pending,
+        active: None,
+        journal,
+    };
+    let completed = campaign.supervise(&listener, &child);
+    drop(listener);
+    if completed.is_err() {
+        stop(&child);
+    }
+    let reaped = reap(&mut child);
+    if let Err(err) = completed {
+        let diagnostic = match reaped {
+            Ok(_) => err,
+            Err(cleanup) => CheckoutError::ProcessCleanupFailed {
+                cleanup: Box::new(cleanup),
+                err: Box::new(err),
+            },
+        };
+        let failure = recover_after_failure(checkout, campaign.active.as_ref(), diagnostic);
+        return checkout.watch.remember(Err(failure));
+    }
+    let status = checkout.watch.remember(reaped)?;
+    let stderr = checkout.watch.remember(bytes(error_file))?;
+    if let Some(active) = &campaign.active {
+        // The runner can exit before the source watcher delivers its last write.
+        checkout.watch.remember(active.confirm(
+            checkout,
+            SourceImage::EitherKnown,
+            "at runner exit",
+        ))?;
+        return checkout
+            .watch
+            .remember(Err(CheckoutError::CampaignIncompleteActive {
+                id: active.edit.id.clone(),
+                pending: campaign.pending.len(),
+                status: status.to_string(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            }));
+    }
+    if !campaign.pending.is_empty() {
+        return checkout
+            .watch
+            .remember(Err(CheckoutError::CampaignIncompleteBetweenEdits {
+                pending: campaign.pending.len(),
+                status: status.to_string(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            }));
+    }
+    let output = bytes(stdout);
+    checkout.watch.boundary(None)?;
+    Ok(Output {
+        status,
+        stdout: checkout.watch.remember(output)?,
+        stderr,
+    })
 }
 
 /// Run a non-mutating command under checkout supervision with an idle and hard timeout budget.
@@ -1123,124 +1185,6 @@ pub(crate) fn run_bounded(
             stderr: bytes(error_file)?,
         })),
     }
-}
-
-/// Supervise a spawned command with optional declared edits and optional timeout budget.
-#[expect(
-    clippy::too_many_lines,
-    reason = "process setup, supervision, reaping, and lifecycle verification form one atomic boundary"
-)]
-fn run_inner(
-    checkout: &Checkout,
-    command: &mut Command,
-    edits: &[Edit],
-    budget: Option<TimeoutBudget>,
-) -> Result<TimedOutput, CheckoutError> {
-    command.env_remove("RTI_PARENT_EVIDENCE");
-    checkout.watch.boundary(None)?;
-    let journal = command
-        .get_envs()
-        .find(|(name, _)| *name == "RTI_RUN_DIR")
-        .and_then(|(_, value)| value)
-        .map(PathBuf::from)
-        .map(|dir| crate::Journal::open(&dir, checkout.tree()))
-        .transpose()?;
-    let mut pending = BTreeMap::new();
-    for edit in edits {
-        if checkout.paths.optional(edit.path.as_path()) || pending.insert(&edit.id, edit).is_some()
-        {
-            return Err(CheckoutError::InvalidOrDuplicateMutation {
-                id: edit.id.clone(),
-            });
-        }
-    }
-    let dir = tempfile::Builder::new().prefix("rti-").tempdir_in("/tmp")?;
-    let socket = dir.path().join("hook");
-    let listener = UnixListener::bind(&socket)?;
-    listener.set_nonblocking(true)?;
-    let stdout = tempfile::tempfile()?;
-    let error_file = tempfile::tempfile()?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout.try_clone()?))
-        .stderr(Stdio::from(error_file.try_clone()?));
-    if !edits.is_empty() {
-        command
-            .env("VERUS_MUTANTS_LIFECYCLE", env::current_exe()?)
-            .env(LIFECYCLE_SOCKET, &socket);
-    }
-    let mut child = command.process_group(0).spawn()?;
-    let mut campaign = Campaign {
-        checkout,
-        pending,
-        active: None,
-        journal,
-    };
-    let completed = campaign.supervise(&listener, &child, budget, Some(&stdout));
-    drop(listener);
-    if !matches!(completed, Ok(SuperviseOutcome::Exited)) {
-        stop(&child);
-    }
-    let reaped = reap(&mut child);
-    match completed {
-        Err(err) => {
-            let diagnostic = match reaped {
-                Ok(_) => err,
-                Err(cleanup) => CheckoutError::ProcessCleanupFailed {
-                    cleanup: Box::new(cleanup),
-                    err: Box::new(err),
-                },
-            };
-            let failure = recover_after_failure(checkout, campaign.active.as_ref(), diagnostic);
-            return checkout.watch.remember(Err(failure));
-        }
-        Ok(SuperviseOutcome::TimedOut) => {
-            let status = checkout.watch.remember(reaped)?;
-            let stderr = checkout.watch.remember(bytes(error_file))?;
-            let output = bytes(stdout);
-            checkout.watch.boundary(None)?;
-            return Ok(TimedOutput::TimedOut(Output {
-                status,
-                stdout: checkout.watch.remember(output)?,
-                stderr,
-            }));
-        }
-        Ok(SuperviseOutcome::Exited) => {}
-    }
-    let status = checkout.watch.remember(reaped)?;
-    let stderr = checkout.watch.remember(bytes(error_file))?;
-    if campaign.active.is_some() || !campaign.pending.is_empty() {
-        if let Some(active) = &campaign.active {
-            // The runner can exit before the source watcher delivers its last write.
-            checkout.watch.remember(active.confirm(
-                checkout,
-                SourceImage::EitherKnown,
-                "at runner exit",
-            ))?;
-            return checkout
-                .watch
-                .remember(Err(CheckoutError::CampaignIncompleteActive {
-                    id: active.edit.id.clone(),
-                    pending: campaign.pending.len(),
-                    status: status.to_string(),
-                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                }));
-        }
-        return checkout
-            .watch
-            .remember(Err(CheckoutError::CampaignIncompleteBetweenEdits {
-                pending: campaign.pending.len(),
-                status: status.to_string(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            }));
-    }
-    let output = bytes(stdout);
-    checkout.watch.boundary(None)?;
-    Ok(TimedOutput::Exited(Output {
-        status,
-        stdout: checkout.watch.remember(output)?,
-        stderr,
-    }))
 }
 
 #[cfg(test)]
@@ -1581,14 +1525,14 @@ pub(super) mod test_support {
         let ordinary_file = fs::File::open(checkout.root().join("Cargo.toml")).expect("manifest");
         let invalid = UnixListener::from(OwnedFd::from(ordinary_file));
         let expected = invalid.accept().expect_err("file is not a socket");
-        let error = campaign.supervise(&invalid, &child, None, None);
+        let error = campaign.supervise(&invalid, &child);
         let folder = tempfile::tempdir_in("/tmp").expect("short socket directory");
         let listener = UnixListener::bind(folder.path().join(name)).expect("socket");
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
         campaign
-            .supervise(&listener, &child, None, None)
+            .supervise(&listener, &child)
             .expect("finished campaign");
         // Independent OS observation after the supervisor has noticed completion.
         let reserved = waitid(WaitId::Pid(pid), options);
