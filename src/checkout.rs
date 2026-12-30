@@ -607,6 +607,20 @@ impl Checkout {
         }
     }
 
+    /// Verify captured source inputs and drain the watcher after a supervised child stops.
+    pub(super) fn attest_post_run(&self) -> Result<(), CheckoutError> {
+        self.watch.check(None)?;
+        let observed = self.evaluate_observed_inputs();
+        let drained = self
+            .watch
+            .boundary(None)
+            .map_err(|err| self.watch.failure(crate::format_error_chain(&err)));
+        match Self::combine_boundary_and_observed(drained, observed) {
+            Ok(()) => Ok(()),
+            Err(failure) => Err(self.watch.record_failure(failure)),
+        }
+    }
+
     /// Drain pending writes and distinguish observed source changes from inconclusive checks.
     ///
     /// # Errors
@@ -1146,6 +1160,346 @@ mod tests {
             }
         }
 
+        /// Post-run attestation checks queued events, tree hashes, identities, and trailing fence.
+        mod attest_post_run {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture setup must succeed for attest_post_run checks"
+            )]
+            use crate::checkout::test_support::{
+                Fixture, with_silent_watch, with_silent_watch_on_marker,
+            };
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+            use std::slice;
+
+            #[test]
+            fn enforces_seed_policy_for_new_appended_swapped_and_truncated_seeds() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let existing_seed = PathBuf::from("proptest-regressions/existing.txt");
+                let new_seed = PathBuf::from("proptest-regressions/new.txt");
+                fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+                with_silent_watch(
+                    &fixture,
+                    &[existing_seed.clone(), new_seed],
+                    |snapshot, _send| {
+                        snapshot.attest_post_run().expect("unchanged tree passes");
+
+                        fixture.write("proptest-regressions/new.txt", b"cc 2222\n");
+                        snapshot.attest_post_run().expect("new seed passes");
+
+                        let existing_path = fixture.paths.root.join(&existing_seed);
+                        OpenOptions::new()
+                            .append(true)
+                            .open(&existing_path)
+                            .expect("open existing seed")
+                            .write_all(b"cc 3333\n")
+                            .expect("append existing seed");
+                        snapshot
+                            .attest_post_run()
+                            .expect("in-place append to existing seed passes");
+
+                        fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                        let seed_swap = fixture.paths.root.join("target/seed_swap.txt");
+                        fs::write(&seed_swap, b"cc 1111\ncc 3333\n")
+                            .expect("write replacement seed");
+                        fs::rename(&seed_swap, &existing_path).expect("swap existing seed inode");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("captured file identity")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                let trunc_fixture = Fixture::create();
+                trunc_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let trunc_seed = PathBuf::from("proptest-regressions/existing.txt");
+                trunc_fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+                with_silent_watch(
+                    &trunc_fixture,
+                    slice::from_ref(&trunc_seed),
+                    |snapshot, _send| {
+                        OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(trunc_fixture.paths.root.join(&trunc_seed))
+                            .expect("truncate seed")
+                            .write_all(b"")
+                            .expect("clear seed");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("existing.txt")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+            }
+
+            #[test]
+            fn detects_content_edit_deletion_and_symlink_inode_swap() {
+                let edit_fixture = Fixture::create();
+                edit_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                    edit_fixture.write("src/lib.rs", b"pub fn edited_ok() {}\n");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("src/lib.rs")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let delete_fixture = Fixture::create();
+                delete_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch(&delete_fixture, &[], |snapshot, _send| {
+                    fs::remove_file(delete_fixture.paths.root.join("src/lib.rs"))
+                        .expect("delete file");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("src/lib.rs")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let link_fixture = Fixture::create();
+                link_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let link_path = link_fixture.paths.root.join("src/link.rs");
+                symlink("lib.rs", &link_path).expect("create symlink");
+                with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                    fs::create_dir_all(link_fixture.paths.root.join("target")).expect("target dir");
+                    let link_swap = link_fixture.paths.root.join("target/link_swap.rs");
+                    symlink("lib.rs", &link_swap).expect("create swap symlink");
+                    fs::rename(&link_swap, &link_path).expect("swap symlink inode");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("captured file identity")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+            }
+
+            #[test]
+            fn drains_trailing_boundary_and_handles_capture_error_without_events() {
+                let trail_fixture = Fixture::create();
+                trail_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let trail_target = trail_fixture.paths.root.join("src/lib.rs");
+                with_silent_watch_on_marker(
+                    &trail_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 1 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(trail_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                let incomplete_fixture = Fixture::create();
+                incomplete_fixture.write("z.rs", b"pub fn z() {}\n");
+                incomplete_fixture.commit();
+                with_silent_watch(&incomplete_fixture, &[], |snapshot, _send| {
+                    let z_path = incomplete_fixture.paths.root.join("z.rs");
+                    fs::remove_file(&z_path).expect("remove z.rs");
+                    fs::create_dir_all(&z_path).expect("replace z.rs with dir");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                    ));
+                });
+            }
+
+            #[test]
+            fn preserves_queued_boundary_and_replacement_superseded_over_capture_error() {
+                let queued_fixture = Fixture::create();
+                queued_fixture.write("z.rs", b"pub fn z() {}\n");
+                queued_fixture.commit();
+                with_silent_watch(&queued_fixture, &[], |snapshot, send| {
+                    let z_path = queued_fixture.paths.root.join("z.rs");
+                    fs::remove_file(&z_path).expect("remove z.rs");
+                    fs::create_dir_all(&z_path).expect("replace z.rs with dir");
+                    send.send(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+                        DataChange::Content,
+                    )))
+                    .add_path(z_path)))
+                        .expect("queue superseded event");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let boundary_fixture = Fixture::create();
+                boundary_fixture.write("z.rs", b"pub fn z() {}\n");
+                boundary_fixture.commit();
+                let boundary_target = boundary_fixture.paths.root.join("z.rs");
+                with_silent_watch_on_marker(
+                    &boundary_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 1 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(boundary_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        let z_path = boundary_fixture.paths.root.join("z.rs");
+                        fs::remove_file(&z_path).expect("remove z.rs");
+                        fs::create_dir_all(&z_path).expect("replace z.rs with dir");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                let swapped_fixture = Fixture::create();
+                swapped_fixture.write("a.rs", b"pub fn a() {}\n");
+                swapped_fixture.write("z.rs", b"pub fn z() {}\n");
+                swapped_fixture.commit();
+                with_silent_watch(&swapped_fixture, &[], |snapshot, _send| {
+                    fs::create_dir_all(swapped_fixture.paths.root.join("target"))
+                        .expect("target dir");
+                    let a_swap = swapped_fixture.paths.root.join("target/a_swap.rs");
+                    fs::write(&a_swap, b"pub fn a() {}\n").expect("write a swap");
+                    fs::rename(&a_swap, swapped_fixture.paths.root.join("a.rs")).expect("swap a");
+                    let z_path = swapped_fixture.paths.root.join("z.rs");
+                    fs::remove_file(&z_path).expect("remove z.rs");
+                    fs::create_dir_all(&z_path).expect("replace z.rs with dir");
+                    assert!(matches!(
+                        snapshot.attest_post_run(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("a.rs")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+            }
+
+            #[test]
+            fn resolves_competing_boundary_and_observed_witnesses_before_latching() {
+                // Silent swap of src/lib.rs + delayed marker event for src/other.rs -> boundary Superseded wins and latches.
+                let race_fixture = Fixture::create();
+                race_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                race_fixture.write("src/other.rs", b"pub fn other() {}\n");
+                let other_target = race_fixture.paths.root.join("src/other.rs");
+                with_silent_watch_on_marker(
+                    &race_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 1 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(other_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        fs::create_dir_all(race_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let swap = race_fixture.paths.root.join("target/lib_swap.rs");
+                        fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                        fs::rename(&swap, race_fixture.paths.root.join("src/lib.rs"))
+                            .expect("swap lib.rs");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("other.rs")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("other.rs")
+                        ));
+                    },
+                );
+
+                // Silent swap of src/lib.rs + failed boundary (Incomplete) -> capture Superseded wins and upgrades latch.
+                let win_fixture = Fixture::create();
+                win_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch_on_marker(
+                    &win_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 1 {
+                            let _sent = sender.send(Err(notify::Error::generic("boundary failed")));
+                        }
+                    },
+                    |snapshot, _send| {
+                        fs::create_dir_all(win_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let swap = win_fixture.paths.root.join("target/win_swap.rs");
+                        fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                        fs::rename(&swap, win_fixture.paths.root.join("src/lib.rs"))
+                            .expect("swap lib.rs");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("captured file identity")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("captured file identity")
+                        ));
+                    },
+                );
+            }
+        }
+
         /// Combining validation and replacement outcomes preserves every Superseded witness.
         mod combine_observed_failure {
             use crate::checkout::{Checkout, CheckoutFailure};
@@ -1485,7 +1839,7 @@ mod tests {
             )]
             use crate::checkout::test_support::{Fixture, checkout};
             use crate::checkout::{
-                CheckoutError, CheckoutFailure, RecoveryOutcome, TimedOutput, TimeoutBudget, git,
+                CheckoutError, CheckoutFailure, TimedOutput, TimeoutBudget, git,
             };
             use std::path::Path;
             use std::process::Command;
@@ -1564,37 +1918,23 @@ mod tests {
                 let snapshot = checkout(&fixture);
                 let target_file = fixture.paths.root.join("src/lib.rs");
                 let mut cmd = Command::new("/bin/sh");
-                // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
-                // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
-                cmd.args([
-                    "-c",
-                    "i=0; while [ \"$i\" -lt 100 ]; do printf 'pub fn altered_%s() {}\\n' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
-                    "_",
-                ])
-                .arg(&target_file);
+                cmd.args(["-c", "printf 'pub fn altered() {}\\n' > \"$1\"", "_"])
+                    .arg(&target_file);
                 let outcome = snapshot.run_with_timeout(
                     &mut cmd,
                     TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
                 );
                 let unexpected = match outcome {
                     Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => None,
-                    Err(CheckoutError::CampaignRecovered {
-                        err,
-                        record,
-                        recovery: RecoveryOutcome::NotAttempted,
-                    }) if !record.as_os_str().is_empty()
-                        && matches!(
-                            err.as_ref(),
-                            CheckoutError::Failure(CheckoutFailure::Superseded(_))
-                        ) =>
-                    {
-                        None
-                    }
                     Ok(TimedOutput::Exited(out)) => Some(format!("Exited({out:?})")),
                     Ok(TimedOutput::TimedOut(out)) => Some(format!("TimedOut({out:?})")),
                     Err(other) => Some(format!("Err({other:?})")),
                 };
                 assert_eq!(unexpected, None, "expected Superseded tampering error");
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
             }
         }
 
@@ -2770,6 +3110,323 @@ mod proptests {
             }
         }
 
+        /// Post-run attestation preserves watcher, identity, seed, and content invariants.
+        mod attest_post_run {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated relative names create valid fixture files and symlinks"
+            )]
+            use crate::checkout::test_support::{
+                Fixture, cases, with_silent_watch, with_silent_watch_on_marker,
+            };
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+
+            proptest::proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn enforces_content_identity_seed_and_provenance_contracts(
+                    stem in "[a-z]{2,8}",
+                    token in "[a-z0-9]{1,12}",
+                ) {
+                    let rel = format!("src/{stem}.rs");
+                    let rel_link = format!("src/{stem}_link.rs");
+                    let existing_seed = PathBuf::from(format!("proptest-regressions/{stem}_old.txt"));
+                    let new_seed = PathBuf::from(format!("proptest-regressions/{stem}_new.txt"));
+
+                    // Seeds: new ok, in-place append ok, atomic swap Superseded.
+                    let seed_fixture = Fixture::create();
+                    seed_fixture.write(&rel, b"pub fn ok() {}\n");
+                    seed_fixture.write(
+                        &format!("proptest-regressions/{stem}_old.txt"),
+                        format!("cc {token}\n").as_bytes(),
+                    );
+                    with_silent_watch(
+                        &seed_fixture,
+                        &[existing_seed.clone(), new_seed],
+                        |snapshot, _send| {
+                            snapshot.attest_post_run().expect("unchanged passes");
+                            seed_fixture.write(
+                                &format!("proptest-regressions/{stem}_new.txt"),
+                                format!("cc {token}\n").as_bytes(),
+                            );
+                            snapshot.attest_post_run().expect("new seed passes");
+                            let existing_path = seed_fixture.paths.root.join(&existing_seed);
+                            OpenOptions::new()
+                                .append(true)
+                                .open(&existing_path)
+                                .expect("open existing seed")
+                                .write_all(b"cc next\n")
+                                .expect("append existing seed");
+                            snapshot.attest_post_run().expect("in-place append passes");
+                            fs::create_dir_all(seed_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = seed_fixture.paths.root.join("target/seed_swap.txt");
+                            fs::write(&swap, format!("cc {token}\ncc next\n")).expect("write swap");
+                            fs::rename(&swap, &existing_path).expect("swap seed inode");
+                            assert!(matches!(
+                                snapshot.attest_post_run(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                    if detail.contains("captured file identity")
+                            ));
+                            assert!(matches!(
+                                snapshot.check(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                            ));
+                        },
+                    );
+
+                    // Content edit, deletion, and equal-target symlink swap.
+                    let edit_fixture = Fixture::create();
+                    edit_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                        edit_fixture.write(&rel, format!("pub fn edited_{token}() {{}}\n").as_bytes());
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains(&rel)
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    });
+
+                    let del_fixture = Fixture::create();
+                    del_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch(&del_fixture, &[], |snapshot, _send| {
+                        fs::remove_file(del_fixture.paths.root.join(&rel)).expect("delete file");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains(&rel)
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    });
+
+                    let link_fixture = Fixture::create();
+                    link_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let link_path = link_fixture.paths.root.join(&rel_link);
+                    symlink(format!("{stem}.rs"), &link_path).expect("create symlink");
+                    with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                        fs::create_dir_all(link_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let swap = link_fixture.paths.root.join("target/link_swap.rs");
+                        symlink(format!("{stem}.rs"), &swap).expect("create swap link");
+                        fs::rename(&swap, &link_path).expect("swap symlink");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("captured file identity")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    });
+
+                    let queued_fixture = Fixture::create();
+                    queued_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let queued_target = queued_fixture.paths.root.join(&rel);
+                    with_silent_watch(&queued_fixture, &[], |snapshot, send| {
+                        let _sent = send.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(queued_target)));
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    });
+
+                    // Trailing boundary pin, capture error Incomplete, queued & boundary Superseded, and swap-before-error.
+                    let trail_fixture = Fixture::create();
+                    trail_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let trail_target = trail_fixture.paths.root.join(&rel);
+                    with_silent_watch_on_marker(
+                        &trail_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 1 {
+                                let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                    ModifyKind::Data(DataChange::Content),
+                                ))
+                                .add_path(trail_target.clone())));
+                            }
+                        },
+                        |snapshot, _send| {
+                            assert!(matches!(
+                                snapshot.attest_post_run(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                            ));
+                            assert!(matches!(
+                                snapshot.check(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                            ));
+                        },
+                    );
+
+                    let inc_fixture = Fixture::create();
+                    inc_fixture.write("z.rs", b"pub fn z() {}\n");
+                    inc_fixture.commit();
+                    with_silent_watch(&inc_fixture, &[], |snapshot, _send| {
+                        let z_path = inc_fixture.paths.root.join("z.rs");
+                        fs::remove_file(&z_path).expect("remove z");
+                        fs::create_dir_all(&z_path).expect("dir z");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                        ));
+                    });
+
+                    let boundary_fixture = Fixture::create();
+                    boundary_fixture.write("z.rs", b"pub fn z() {}\n");
+                    boundary_fixture.commit();
+                    let boundary_target = boundary_fixture.paths.root.join("z.rs");
+                    with_silent_watch_on_marker(
+                        &boundary_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 1 {
+                                let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                    ModifyKind::Data(DataChange::Content),
+                                ))
+                                .add_path(boundary_target.clone())));
+                            }
+                        },
+                        |snapshot, _send| {
+                            let z_path = boundary_fixture.paths.root.join("z.rs");
+                            fs::remove_file(&z_path).expect("remove z");
+                            fs::create_dir_all(&z_path).expect("dir z");
+                            assert!(matches!(
+                                snapshot.attest_post_run(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                            ));
+                            assert!(matches!(
+                                snapshot.check(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                            ));
+                        },
+                    );
+
+                    let swap_err_fixture = Fixture::create();
+                    swap_err_fixture.write("a.rs", b"pub fn a() {}\n");
+                    swap_err_fixture.write("z.rs", b"pub fn z() {}\n");
+                    swap_err_fixture.commit();
+                    with_silent_watch(&swap_err_fixture, &[], |snapshot, _send| {
+                        fs::create_dir_all(swap_err_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let a_swap = swap_err_fixture.paths.root.join("target/a_swap.rs");
+                        fs::write(&a_swap, b"pub fn a() {}\n").expect("write a swap");
+                        fs::rename(&a_swap, swap_err_fixture.paths.root.join("a.rs"))
+                            .expect("swap a");
+                        let z_path = swap_err_fixture.paths.root.join("z.rs");
+                        fs::remove_file(&z_path).expect("remove z");
+                        fs::create_dir_all(&z_path).expect("dir z");
+                        assert!(matches!(
+                            snapshot.attest_post_run(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("a.rs")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    });
+                }
+
+                #[test]
+                fn resolves_competing_boundary_and_observed_witnesses_before_latching(
+                    stem in "[a-z]{2,8}",
+                ) {
+                    let rel = format!("src/{stem}.rs");
+                    let rel_other = format!("src/{stem}_other.rs");
+
+                    let race_fixture = Fixture::create();
+                    race_fixture.write(&rel, b"pub fn ok() {}\n");
+                    race_fixture.write(&rel_other, b"pub fn other() {}\n");
+                    let other_target = race_fixture.paths.root.join(&rel_other);
+                    with_silent_watch_on_marker(
+                        &race_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 1 {
+                                let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                    ModifyKind::Data(DataChange::Content),
+                                ))
+                                .add_path(other_target.clone())));
+                            }
+                        },
+                        |snapshot, _send| {
+                            fs::create_dir_all(race_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = race_fixture.paths.root.join("target/lib_swap.rs");
+                            fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                            fs::rename(&swap, race_fixture.paths.root.join(&rel))
+                                .expect("swap rel");
+                            assert!(matches!(
+                                snapshot.attest_post_run(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                    if detail.contains(&rel_other)
+                            ));
+                            assert!(matches!(
+                                snapshot.check(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                    if detail.contains(&rel_other)
+                            ));
+                        },
+                    );
+
+                    let win_fixture = Fixture::create();
+                    win_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch_on_marker(
+                        &win_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 1 {
+                                let _sent =
+                                    sender.send(Err(notify::Error::generic("boundary failed")));
+                            }
+                        },
+                        |snapshot, _send| {
+                            fs::create_dir_all(win_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = win_fixture.paths.root.join("target/win_swap.rs");
+                            fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                            fs::rename(&swap, win_fixture.paths.root.join(&rel))
+                                .expect("swap rel");
+                            assert!(matches!(
+                                snapshot.attest_post_run(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                    if detail.contains("captured file identity")
+                            ));
+                            assert!(matches!(
+                                snapshot.check(),
+                                Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                    if detail.contains("captured file identity")
+                            ));
+                        },
+                    );
+                }
+            }
+        }
+
         /// Combining validation and replacement preserves every Superseded witness.
         mod combine_observed_failure {
             use crate::checkout::test_support::cases;
@@ -3108,7 +3765,7 @@ mod proptests {
             )]
             use crate::checkout::test_support::{Fixture, cases, checkout};
             use crate::checkout::{
-                CheckoutError, CheckoutFailure, RecoveryOutcome, TimedOutput, TimeoutBudget, git,
+                CheckoutError, CheckoutFailure, TimedOutput, TimeoutBudget, git,
             };
             use proptest::prelude::*;
             use std::path::PathBuf;
@@ -3149,30 +3806,20 @@ mod proptests {
                     prop_assert!(matched);
 
                     let mut tamper = Command::new("/bin/sh");
-                    // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
-                    // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
                     tamper
                         .args([
                             "-c",
-                            "i=0; while [ \"$i\" -lt 100 ]; do printf 'tampered_%s' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
+                            "printf 'pub fn edited_%s() {}\\n' \"$2\" > \"$1\"",
                             "_",
                         ])
-                        .arg(fixture.paths.root.join(&rel));
+                        .arg(fixture.paths.root.join(&rel))
+                        .arg(&token);
                     let tamper_outcome = snapshot.run_with_timeout(
                         &mut tamper,
                         TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
                     );
                     match tamper_outcome {
                         Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => {}
-                        Err(CheckoutError::CampaignRecovered {
-                            err,
-                            record,
-                            recovery: RecoveryOutcome::NotAttempted,
-                        }) if !record.as_os_str().is_empty()
-                            && matches!(
-                                err.as_ref(),
-                                CheckoutError::Failure(CheckoutFailure::Superseded(_))
-                            ) => {}
                         Ok(TimedOutput::Exited(out)) => {
                             return Err(TestCaseError::fail(format!(
                                 "expected Superseded tampering error, got Exited({out:?})"
@@ -3189,6 +3836,10 @@ mod proptests {
                             )));
                         }
                     }
+                    prop_assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
                 }
 
                 #[test]
