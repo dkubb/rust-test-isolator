@@ -1785,13 +1785,22 @@ vstd::prelude::verus! {
     }
 }
 
-/// Compute 1-based `(line, column)` for a UTF-8 byte offset within `source`.
-fn byte_offset_location(source: &str, offset: usize) -> Option<(usize, usize)> {
+/// 1-based line and character column computed from a UTF-8 byte offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SourceLocation {
+    /// 1-based line number within the source file.
+    line: NonZeroUsize,
+    /// 1-based character column within `line`.
+    column: NonZeroUsize,
+}
+
+/// Compute 1-based line and column for a UTF-8 byte offset within `source`.
+fn byte_offset_location(source: &str, offset: usize) -> Option<SourceLocation> {
     let prefix = source.get(..offset)?;
-    let line = prefix.matches('\n').count().checked_add(1)?;
+    let line = NonZeroUsize::MIN.checked_add(prefix.matches('\n').count())?;
     let line_tail = prefix.rsplit('\n').next().unwrap_or(prefix);
-    let column = line_tail.chars().count().checked_add(1)?;
-    Some((line, column))
+    let column = NonZeroUsize::MIN.checked_add(line_tail.chars().count())?;
+    Some(SourceLocation { line, column })
 }
 
 /// Build the JSON report row for one corroborated mutant observation.
@@ -1817,12 +1826,12 @@ fn format_mutant_row(
         "evidence": observation.evidence,
         "detail": observation.detail,
     });
-    if let Some((line, column)) = sources
+    if let Some(location) = sources
         .get(&candidate.file)
         .and_then(|text| byte_offset_location(text, *candidate.substitution.span().start()))
     {
-        row["line"] = json!(line);
-        row["column"] = json!(column);
+        row["line"] = json!(location.line.get());
+        row["column"] = json!(location.column.get());
     }
     if let Some((unit, property)) = suites {
         row["unit"] = json!(unit);
