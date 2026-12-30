@@ -120,10 +120,12 @@ tasks:
 - id: FIX-WATCHER-EXIT-RACE
   title: Fix missed checkout tampering just before subprocess exit
   description: 'Fix the macOS FSEvents race where a child subprocess modifies a captured source file immediately before exiting and Checkout::run_with_timeout / campaign::run_with_timeout returns Ok(Exited) instead of CheckoutFailure::Superseded (reproduced 1/16 without artificial sleep during PR #85 Round 2/3 adversarial review). Ensure post-exit boundary attestation reliably detects last-moment source edits without relying on sleep/loop workarounds, remove the temporary workarounds marked with FIX-WATCHER-EXIT-RACE comments in the tampering tests in src/checkout.rs and src/checkout/campaign.rs, and verify all repo gates pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - OPS-CI
+  git_branch: dkubb/fix/watcher-exit-race
+  evidence: 'Rebased and merged PR #91 (b51f1fd0..9710d66b, 9 canonical atomic commits) onto main after Round 4 convergence (Opus LGTM, Fresh Neon LGTM with 0 findings, Sol verified all Round 3 fixes with 0 P0/0 P1); hosted CI run 52667987380 passed 4/4 (453 Verus verified, 100% 4-axis isolated coverage across all 9 helpers, 0 survivors, all 4 FIX-WATCHER-EXIT-RACE workarounds removed).'
 - id: OPS-DAG-CHART
   title: Integrate dag-chart task DAG and AGENTS.md workflow rules
   description: 'Seed canonical plan.yaml at repository root with completed roadmap milestones and active/pending follow-up tasks, ignore *.yaml.lock in .gitignore, and add AGENTS.md documenting dag-chart workflow, atomic-changes commit rules, tiered verification commands, and repository invariants. Acceptance: revision-verified dag-chart validate, show, overview, list, and render (HTML and SVG) succeed with zero errors; rumdl check AGENTS.md, ast-grep scan src, ast-grep test --skip-snapshot-tests, and cargo fmt --all --check pass; atomic commits follow the closed 9-verb set and pass dag-chart git check-dates.'
