@@ -996,7 +996,72 @@ pub(super) fn run_with_timeout(
     command: &mut Command,
     budget: TimeoutBudget,
 ) -> Result<TimedOutput, CheckoutError> {
-    run_inner(checkout, command, &[], Some(budget))
+    command.env_remove("RTI_PARENT_EVIDENCE");
+    checkout.watch.boundary(None)?;
+    let stdout = tempfile::tempfile()?;
+    let error_file = tempfile::tempfile()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout.try_clone()?))
+        .stderr(Stdio::from(error_file.try_clone()?));
+    let mut child = command.process_group(0).spawn()?;
+    let now = Instant::now();
+    let hard_deadline = now.checked_add(budget.hard());
+    let mut idle_deadline = now.checked_add(budget.idle());
+    let mut last_bytes: u64 = 0;
+    let completed = loop {
+        if let Err(err) = checkout.watch.check(None) {
+            break Err(err);
+        }
+        match exited(&child) {
+            Ok(true) => break Ok(SuperviseOutcome::Exited),
+            Ok(false) => {}
+            Err(err) => break Err(err),
+        }
+        if let Ok(meta) = stdout.metadata()
+            && meta.len() > last_bytes
+        {
+            last_bytes = meta.len();
+            idle_deadline = Instant::now().checked_add(budget.idle());
+        }
+        let current = Instant::now();
+        if hard_deadline.is_some_and(|limit| current >= limit)
+            || idle_deadline.is_some_and(|limit| current >= limit)
+        {
+            break Ok(SuperviseOutcome::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    if !matches!(completed, Ok(SuperviseOutcome::Exited)) {
+        stop(&child);
+    }
+    let reaped = reap(&mut child);
+    let outcome = match completed {
+        Err(err) => {
+            let diagnostic = match reaped {
+                Ok(_) => err,
+                Err(cleanup) => CheckoutError::ProcessCleanupFailed {
+                    cleanup: Box::new(cleanup),
+                    err: Box::new(err),
+                },
+            };
+            return checkout.watch.remember(Err(diagnostic));
+        }
+        Ok(outcome) => outcome,
+    };
+    let status = checkout.watch.remember(reaped)?;
+    let stderr = bytes(error_file);
+    let output = bytes(stdout);
+    checkout.watch.boundary(None)?;
+    let captured = Output {
+        status,
+        stdout: checkout.watch.remember(output)?,
+        stderr: checkout.watch.remember(stderr)?,
+    };
+    Ok(match outcome {
+        SuperviseOutcome::Exited => TimedOutput::Exited(captured),
+        SuperviseOutcome::TimedOut => TimedOutput::TimedOut(captured),
+    })
 }
 
 /// Run a non-mutating command in its own process group with interrupt polling and idle/hard timeouts.
@@ -2357,9 +2422,15 @@ mod tests {
             reason = "supervised timeout fixture must initialize cleanly"
         )]
         use super::super::{TimedOutput, TimeoutBudget, run_with_timeout};
-        use crate::checkout::test_support::{Fixture, checkout};
+        use crate::checkout::test_support::{Fixture, checkout, with_silent_watch};
         use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
+        use notify::event::{DataChange, ModifyKind};
+        use notify::{Event, EventKind};
+        use std::fs;
+        use std::io::ErrorKind;
         use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
 
         #[test]
         fn captures_stdout_under_checkout_supervision() {
@@ -2436,6 +2507,143 @@ mod tests {
                 Err(other) => Some(format!("Err({other:?})")),
             };
             assert_eq!(unexpected, None, "expected Superseded tampering error");
+        }
+
+        #[test]
+        fn covers_timeouts_progress_and_spawn_without_os_events() {
+            let fixture = Fixture::create();
+            fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&fixture, &[], |snapshot, _send| {
+                // Spawn failure propagates Io(NotFound).
+                let mut missing = Command::new("/nonexistent-rti-supervised-binary");
+                let spawn_err = run_with_timeout(
+                    snapshot,
+                    &mut missing,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                )
+                .err()
+                .expect("missing executable must fail");
+                assert!(matches!(
+                    spawn_err,
+                    CheckoutError::Io(err) if err.kind() == ErrorKind::NotFound
+                ));
+
+                // Steady periodic output (~360ms total > 250ms idle) requires idle renewal to exit cleanly.
+                let mut steady = Command::new("/bin/sh");
+                steady.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 12 ]; do printf a; sleep 0.03; i=$((i + 1)); done",
+                ]);
+                let steady_out = run_with_timeout(
+                    snapshot,
+                    &mut steady,
+                    TimeoutBudget::try_new(250, 5_000).expect("valid budget"),
+                )
+                .expect("steady periodic output must not time out");
+                assert!(matches!(
+                    steady_out,
+                    TimedOutput::Exited(output)
+                        if output.status.success() && output.stdout == b"aaaaaaaaaaaa"
+                ));
+
+                // Hard timeout fires despite periodic output.
+                let mut noisy = Command::new("/bin/sh");
+                noisy.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 200 ]; do printf x; sleep 0.02; i=$((i + 1)); done",
+                ]);
+                let hard_out = run_with_timeout(
+                    snapshot,
+                    &mut noisy,
+                    TimeoutBudget::try_new(250, 250).expect("valid budget"),
+                )
+                .expect("hard timeout returns TimedOut");
+                assert!(matches!(
+                    hard_out,
+                    TimedOutput::TimedOut(output) if !output.stdout.is_empty()
+                ));
+
+                // Non-tampered idle-timeout control distinguishes TimedOut from Exited,
+                // verifies idle fires before hard, and confirms graceful SIGTERM delivery.
+                let mut idle_ctrl = Command::new("/bin/sh");
+                idle_ctrl.args([
+                    "-c",
+                    "trap 'printf term-caught; exit 0' TERM; printf 'written\\n'; sleep 30 & wait",
+                ]);
+                let idle_started = Instant::now();
+                let idle_out = run_with_timeout(
+                    snapshot,
+                    &mut idle_ctrl,
+                    TimeoutBudget::try_new(500, 5_000).expect("valid budget"),
+                )
+                .expect("idle timeout control returns TimedOut");
+                assert!(
+                    idle_started.elapsed() < Duration::from_secs(3),
+                    "idle timeout must fire well before the hard deadline",
+                );
+                assert!(matches!(
+                    idle_out,
+                    TimedOutput::TimedOut(output) if output.stdout == b"written\nterm-caught"
+                ));
+            });
+        }
+
+        #[test]
+        fn cancels_running_child_on_midflight_watch_event_without_os_events() {
+            let cancel_fixture = Fixture::create();
+            cancel_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let watched_path = cancel_fixture.paths.root.join("src/lib.rs");
+            fs::create_dir_all(cancel_fixture.paths.root.join("target")).expect("target dir");
+            let ready_file = cancel_fixture.paths.root.join("target/cancel-ready");
+            with_silent_watch(&cancel_fixture, &[], |snapshot, send| {
+                let sender = send.clone();
+                let target = watched_path.clone();
+                let ready = ready_file.clone();
+                let started = Instant::now();
+                let err = thread::scope(|scope| {
+                    let injector = scope.spawn(move || {
+                        let wait_start = Instant::now();
+                        while !ready.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(target)));
+                    });
+                    let mut sleeper = Command::new("/bin/sh");
+                    sleeper
+                        .args(["-c", "touch \"$1\" && exec sleep 30", "_"])
+                        .arg(&ready_file);
+                    let outcome = run_with_timeout(
+                        snapshot,
+                        &mut sleeper,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    );
+                    injector.join().expect("injector finished");
+                    outcome
+                })
+                .err()
+                .expect("mid-flight event must cancel child");
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "mid-flight cancellation must stop child well before timeout",
+                );
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                ));
+                let mut follow_up = Command::new("/bin/sh");
+                follow_up.args(["-c", "printf skipped"]);
+                assert!(matches!(
+                    run_with_timeout(
+                        snapshot,
+                        &mut follow_up,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    ),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
         }
     }
 
@@ -2721,10 +2929,16 @@ mod proptests {
             reason = "generated ASCII payloads echo cleanly under checkout supervision"
         )]
         use super::super::{TimedOutput, TimeoutBudget, run_with_timeout};
-        use crate::checkout::test_support::{Fixture, cases, checkout};
+        use crate::checkout::test_support::{Fixture, cases, checkout, with_silent_watch};
         use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
+        use notify::event::{DataChange, ModifyKind};
+        use notify::{Event, EventKind};
         use proptest::prelude::*;
+        use std::fs;
+        use std::io::ErrorKind;
         use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
 
         proptest! {
             #![proptest_config(cases(2))]
@@ -2846,6 +3060,144 @@ mod proptests {
                     TimedOutput::TimedOut(output) if output.stdout.starts_with(token.as_bytes())
                 );
                 prop_assert!(timed_ok);
+            }
+
+            #[test]
+            fn enforces_timeouts_spawn_and_midflight_cancel_without_os_events(
+                stem in "[a-z]{2,8}",
+                token in "[a-z0-9]{1,8}",
+            ) {
+                let rel = format!("src/{stem}.rs");
+                let fixture = Fixture::create();
+                fixture.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&fixture, &[], |snapshot, _send| {
+                    let mut missing = Command::new("/nonexistent-rti-prop-binary");
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut missing,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Io(err)) if err.kind() == ErrorKind::NotFound
+                    ));
+
+                    // ~360ms total (> 250ms idle) requires idle renewal to complete cleanly.
+                    let mut steady = Command::new("/bin/sh");
+                    steady.args([
+                        "-c",
+                        "i=0; while [ \"$i\" -lt 12 ]; do printf '%s' \"$1\"; sleep 0.03; i=$((i + 1)); done",
+                        "_",
+                        &token,
+                    ]);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut steady,
+                            TimeoutBudget::try_new(250, 5_000).expect("valid budget"),
+                        )
+                        .expect("steady periodic output must exit cleanly"),
+                        TimedOutput::Exited(output)
+                            if output.status.success() && output.stdout == token.repeat(12).as_bytes()
+                    ));
+
+                    let mut hard_cmd = Command::new("/bin/sh");
+                    hard_cmd.args([
+                        "-c",
+                        "i=0; while [ \"$i\" -lt 200 ]; do printf x; sleep 0.02; i=$((i + 1)); done",
+                    ]);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut hard_cmd,
+                            TimeoutBudget::try_new(250, 250).expect("valid budget"),
+                        )
+                        .expect("hard timeout must return TimedOut"),
+                        TimedOutput::TimedOut(output) if !output.stdout.is_empty()
+                    ));
+
+                    let mut idle_ctrl = Command::new("/bin/sh");
+                    idle_ctrl.args([
+                        "-c",
+                        "trap 'printf term-caught; exit 0' TERM; printf '%s\\n' \"$1\"; sleep 30 & wait",
+                        "_",
+                        &token,
+                    ]);
+                    let expected_ctrl = format!("{token}\nterm-caught");
+                    let idle_started = Instant::now();
+                    let idle_out = run_with_timeout(
+                        snapshot,
+                        &mut idle_ctrl,
+                        TimeoutBudget::try_new(500, 5_000).expect("valid budget"),
+                    )
+                    .expect("idle control must return TimedOut");
+                    assert!(
+                        idle_started.elapsed() < Duration::from_secs(3),
+                        "idle timeout must fire well before the hard deadline",
+                    );
+                    assert!(matches!(
+                        idle_out,
+                        TimedOutput::TimedOut(output) if output.stdout == expected_ctrl.as_bytes()
+                    ));
+                });
+
+                let cancel_fixture = Fixture::create();
+                cancel_fixture.write(&rel, b"pub fn ok() {}\n");
+                let cancel_target = cancel_fixture.paths.root.join(&rel);
+                fs::create_dir_all(cancel_fixture.paths.root.join("target")).expect("target dir");
+                let ready_file = cancel_fixture.paths.root.join("target/cancel-ready");
+                with_silent_watch(&cancel_fixture, &[], |snapshot, send| {
+                    let sender = send.clone();
+                    let target = cancel_target.clone();
+                    let ready = ready_file.clone();
+                    let started = Instant::now();
+                    let err = thread::scope(|scope| {
+                        let injector = scope.spawn(move || {
+                            let wait_start = Instant::now();
+                            while !ready.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(target)));
+                        });
+                        let mut sleeper = Command::new("/bin/sh");
+                        sleeper
+                            .args(["-c", "touch \"$1\" && exec sleep 30", "_"])
+                            .arg(&ready_file);
+                        let outcome = run_with_timeout(
+                            snapshot,
+                            &mut sleeper,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        );
+                        injector.join().expect("injector finished");
+                        outcome
+                    })
+                    .err()
+                    .expect("mid-flight event cancels child");
+                    assert!(
+                        started.elapsed() < Duration::from_secs(3),
+                        "mid-flight cancellation must stop child well before timeout",
+                    );
+                    assert!(matches!(
+                        err,
+                        CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                    let mut follow_up = Command::new("/bin/sh");
+                    follow_up.args(["-c", "printf skipped"]);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut follow_up,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
             }
         }
     }
