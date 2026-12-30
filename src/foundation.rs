@@ -1853,7 +1853,7 @@ pub fn classify_rust(
         module_directory,
         before,
         after,
-        selected,
+        &routed,
         &routed,
         all_functions_selected,
         false,
@@ -1881,7 +1881,7 @@ pub fn classify_verified_rust(
         module_directory,
         before,
         after,
-        selected,
+        &routed,
         &routed,
         all_functions_selected,
         true,
@@ -1900,7 +1900,7 @@ pub(crate) fn classify_source(
     module_directory: &Path,
     before: Option<&str>,
     after: Option<&str>,
-    selected: &[(&Path, &str)],
+    selected: &[&Path],
     routed: &[&Path],
     all_functions_selected: bool,
     verified: bool,
@@ -1914,7 +1914,7 @@ pub(crate) fn classify_source(
             .map(|attr| attr.to_token_stream().to_string())
             .collect::<Vec<_>>()
     };
-    let file_selected = selected.iter().any(|entry| entry.0 == path);
+    let file_selected = selected.contains(&path);
     if all_functions_selected
         && file_selected
         && attributes(&old) == attributes(&new)
@@ -4607,7 +4607,7 @@ mod test_support {
                 directory,
                 Some("use core::fmt;"),
                 Some("use core::fmt; use core::cmp;"),
-                &[(router, "")],
+                &[router],
                 &[router],
                 true,
                 false
