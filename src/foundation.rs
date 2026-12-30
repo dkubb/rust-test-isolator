@@ -40,6 +40,23 @@ enum BareVerusImport {
     Vstd,
 }
 
+/// Whether the current source file owns selected executable functions in this diff.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FileSelection {
+    /// Existing file with independently selected executable owners.
+    Existing {
+        /// Whether the owning package runs Verus verification.
+        verified: bool,
+    },
+    /// Newly introduced file with independently selected executable owners.
+    New {
+        /// Whether the owning package runs Verus verification.
+        verified: bool,
+    },
+    /// File has no directly selected executable owners in this diff.
+    Unselected,
+}
+
 /// Failure classifying declarations or running project qualification checks.
 #[derive(Debug, thiserror::Error)]
 #[expect(
@@ -277,14 +294,10 @@ struct ResidualScan {
 struct Routing<'source> {
     /// Where the Cargo-resolved parent module looks up external children.
     directory: &'source Path,
-    /// Whether the current source owns independently selected executable code.
-    file_selected: bool,
-    /// Whether the complete file was newly introduced with checked functions.
-    new_executables: bool,
     /// Selected executable source paths and newly qualified router modules reaching them.
     routed: &'source [&'source Path],
-    /// Whether the selected source belongs to the package that will actually run Verus.
-    verified: bool,
+    /// Whether this source file owns selected executable code and Verus verification.
+    selection: FileSelection,
 }
 
 /// Module-level import and shadow state for `vstd::prelude::verus!` and `verin::verus!`.
@@ -385,6 +398,34 @@ impl WrapperBindings {
     fn observe_use(&mut self, import: &verus_syn::ItemUse) {
         let mut prefix = Vec::new();
         self.observe_tree(&import.tree, &mut prefix, import.attrs.is_empty());
+    }
+}
+
+impl FileSelection {
+    /// Whether the file was newly introduced with checked executable functions.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "only the file-introduction variant matters here"
+    )]
+    const fn has_new_executables(self) -> bool {
+        matches!(self, Self::New { .. })
+    }
+
+    /// Whether the file has directly selected executable owners in this diff.
+    #[expect(
+        clippy::rest_pattern_accessible_field,
+        reason = "both existing and new selected files own executables"
+    )]
+    const fn is_selected(self) -> bool {
+        matches!(self, Self::Existing { .. } | Self::New { .. })
+    }
+
+    /// Whether the file has selected executable owners in a Verus-verified package.
+    const fn is_verified_selected(self) -> bool {
+        matches!(
+            self,
+            Self::Existing { verified: true } | Self::New { verified: true }
+        )
     }
 }
 
@@ -509,10 +550,10 @@ impl Routing<'_> {
                     && self.module_selected(&module.ident.to_string())
             }
             Item::Use(import) if import.attrs.iter().all(declaration_attribute) => {
-                !verus && self.new_executables
+                !verus && self.selection.has_new_executables()
             }
             Item::ExternCrate(extern_crate) => {
-                self.new_executables
+                self.selection.has_new_executables()
                     && extern_crate.attrs.is_empty()
                     && matches!(extern_crate.vis, verus_syn::Visibility::Inherited)
                     && extern_crate.rename.is_none()
@@ -524,14 +565,16 @@ impl Routing<'_> {
                 declaration.visit_type(&constant.ty);
                 !declaration.unsupported
                     && constant.ensures.is_none()
-                    && self.new_executables
+                    && self.selection.has_new_executables()
                     && constant.attrs.iter().all(declaration_attribute)
                     && constant.expr.as_deref().is_some_and(literal)
                     && constant.block.is_none()
             }
-            Item::Trait(contract) => self.new_executables && required_signatures(contract),
+            Item::Trait(contract) => {
+                self.selection.has_new_executables() && required_signatures(contract)
+            }
             Item::Impl(block) => {
-                self.file_selected && block.trait_.is_none() && covered_impl_header(block)
+                self.selection.is_selected() && block.trait_.is_none() && covered_impl_header(block)
             }
             _ => false,
         }
@@ -1550,7 +1593,7 @@ fn residual(
             .filter(|attr| {
                 !((attr.path().is_ident("doc") && declaration_attribute(attr))
                     || (!verus
-                        && routing.is_some_and(|scope| scope.new_executables)
+                        && routing.is_some_and(|scope| scope.selection.has_new_executables())
                         && (test_module_lint(attr) || new_file_style_lint(attr))))
             })
             .map(residual_file_attr),
@@ -1578,7 +1621,7 @@ fn residual(
         if prior.is_none()
             && routing.is_some_and(|scope| {
                 scope.covered(item, verus)
-                    || (verus && scope.verified && scope.file_selected && checked_spec_impl(item))
+                    || (verus && scope.selection.is_verified_selected() && checked_spec_impl(item))
             })
         {
             if matches!(item, Item::Mod(_)) {
@@ -1587,8 +1630,8 @@ fn residual(
             continue;
         }
         // Aliases can redirect calls from unchanged functions and have no runtime body of their own.
-        let new_owned_alias =
-            matches!(item, Item::Type(_)) && routing.is_some_and(|scope| scope.new_executables);
+        let new_owned_alias = matches!(item, Item::Type(_))
+            && routing.is_some_and(|scope| scope.selection.has_new_executables());
         if matches!(item, Item::Enum(_) | Item::Struct(_)) || new_owned_alias {
             let mut declaration = Declaration {
                 allow_feature_cfg: matches!(item, Item::Enum(_) | Item::Struct(_)),
@@ -1850,12 +1893,17 @@ pub(crate) fn classify_source(
     {
         return Ok(false);
     }
+    let selection = if !file_selected {
+        FileSelection::Unselected
+    } else if before.is_none() {
+        FileSelection::New { verified }
+    } else {
+        FileSelection::Existing { verified }
+    };
     let routing = Routing {
-        verified,
-        file_selected,
         directory: module_directory,
         routed,
-        new_executables: before.is_none() && file_selected,
+        selection,
     };
     let mut previous = PreviousDeclarations::default();
     let original = residual(&old, &mut previous, None, false)?;
