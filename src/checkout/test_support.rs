@@ -455,7 +455,7 @@ pub(super) fn compare(name: &str) {
     assert_eq!(changes.len(), 1);
     let change = changes.first().expect("one change");
     assert_eq!(change.path, Path::new(name));
-    assert_eq!(change.before.as_deref(), Some(b"original".as_slice()));
+    assert_eq!(change.content.before(), Some(b"original".as_slice()));
     assert_eq!(change.working.as_deref(), Some(b"dirty".as_slice()));
 }
 

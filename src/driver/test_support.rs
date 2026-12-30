@@ -1261,6 +1261,7 @@ pub(super) fn nominal_drift() -> TestResult {
 /// Exercise accepted and rejected presence transitions without invoking Git for every generated input.
 pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> TestResult {
     use super::{Change, checked_rust_source};
+    use crate::checkout::DiffContent;
 
     let path = Path::new(path_name).with_extension("rs");
     let original = record.map_or_else(String::new, |name| format!("pub struct {name};\n"));
@@ -1268,8 +1269,14 @@ pub(super) fn nominal_presence(path_name: &str, record: Option<&str>) -> TestRes
     let declaration = format!("{original}pub struct UnexpectedNominal;\n");
     let change = |after: Option<&str>, working: Option<&str>| Change {
         path: path.clone(),
-        before: None,
-        after: after.map(|text| text.as_bytes().to_vec()),
+        content: after.map_or_else(
+            || DiffContent::Deleted {
+                before: original.as_bytes().to_vec(),
+            },
+            |text| DiffContent::Added {
+                after: text.as_bytes().to_vec(),
+            },
+        ),
         working: working.map(|text| text.as_bytes().to_vec()),
     };
     let matching = change(Some(&original), Some(&edited));

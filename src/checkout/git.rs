@@ -11,7 +11,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str;
 
 use super::{
-    Change, CheckoutError, CheckoutFailure, GitBlobId, GitTreeId, InputPaths, git_command as git,
+    Change, CheckoutError, CheckoutFailure, DiffContent, GitBlobId, GitTreeId, InputPaths,
+    git_command as git,
 };
 
 /// Regular Git file permission mode (`100644` vs `100755`).
@@ -816,6 +817,17 @@ pub(super) fn same_input(
     }
 }
 
+/// Decode a Git diff entry's endpoint bytes into a non-empty [`DiffContent`].
+pub(super) fn decode_diff_content(
+    path: &Path,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+) -> Result<DiffContent, CheckoutError> {
+    DiffContent::try_new(before, after).ok_or_else(|| CheckoutError::EmptyDiffEntry {
+        path: path.to_owned(),
+    })
+}
+
 /// Return committed and actual working bytes separately for each selected path.
 pub(super) fn compare<'checkout>(
     inputs: &'checkout InputPaths,
@@ -849,10 +861,11 @@ pub(super) fn compare<'checkout>(
             None => after_source.clone(),
             Some(working_cache) => working_cache.blob(blobs, path)?,
         };
+        let before_source = before_tree.blob(blobs, path)?;
+        let content = decode_diff_content(path, before_source, after_source)?;
         changes.push(Change {
             path: path.to_owned(),
-            before: before_tree.blob(blobs, path)?,
-            after: after_source,
+            content,
             working,
         });
     }
@@ -1312,7 +1325,7 @@ pub(super) mod test_support {
             change(None)
                 .expect("unborn diff")
                 .iter()
-                .any(|entry| entry.path == Path::new(name) && entry.before.is_none())
+                .any(|entry| entry.path == Path::new(name) && entry.content.before().is_none())
         );
         fixture.commit();
         assert!(matches!(
@@ -1328,7 +1341,7 @@ pub(super) mod test_support {
                 .expect("root commit")
                 .iter()
                 .any(|entry| entry.path == Path::new(name)
-                    && entry.after.as_deref() == Some(b"one".as_slice()))
+                    && entry.content.after() == Some(b"one".as_slice()))
         );
         fixture.write(name, b"two");
         fixture.commit();
@@ -1342,7 +1355,7 @@ pub(super) mod test_support {
             .changes;
         assert_eq!(latest.len(), 1);
         assert_eq!(
-            latest.first().expect("one selected path").before.as_deref(),
+            latest.first().expect("one selected path").content.before(),
             Some(b"one".as_slice())
         );
         let historical = compare(&fixture.paths, &working, &blobs, Some("HEAD^..HEAD"))
@@ -1351,8 +1364,8 @@ pub(super) mod test_support {
         assert_eq!(historical.len(), 1);
         let entry = historical.first().expect("selected change");
         assert_eq!(entry.path, Path::new(name));
-        assert_eq!(entry.before.as_deref(), Some(b"one".as_slice()));
-        assert_eq!(entry.after.as_deref(), Some(b"two".as_slice()));
+        assert_eq!(entry.content.before(), Some(b"one".as_slice()));
+        assert_eq!(entry.content.after(), Some(b"two".as_slice()));
         assert_eq!(entry.working.as_deref(), Some(bytes));
         let open_ended = compare(&fixture.paths, &working, &blobs, Some("HEAD^.."))
             .expect("open-ended range to working tree")
@@ -1360,9 +1373,24 @@ pub(super) mod test_support {
         assert_eq!(open_ended.len(), 1);
         let open_entry = open_ended.first().expect("open-ended change");
         assert_eq!(open_entry.path, Path::new(name));
-        assert_eq!(open_entry.before.as_deref(), Some(b"one".as_slice()));
-        assert_eq!(open_entry.after.as_deref(), Some(bytes));
+        assert_eq!(open_entry.content.before(), Some(b"one".as_slice()));
+        assert_eq!(open_entry.content.after(), Some(bytes));
         assert_eq!(open_entry.working.as_deref(), Some(bytes));
+        symlink("target-a", root.join("retargeted-link")).expect("initial symlink");
+        fixture.commit();
+        let before_link = git(root, &["rev-parse", "HEAD"]);
+        fs::remove_file(root.join("retargeted-link")).expect("remove initial symlink");
+        symlink("target-b", root.join("retargeted-link")).expect("retargeted symlink");
+        fixture.commit();
+        let after_link = git(root, &["rev-parse", "HEAD"]);
+        assert_ne!(before_link, after_link);
+        let link_range = format!("{before_link}..{after_link}");
+        assert!(matches!(
+            compare(&fixture.paths, &working, &blobs, Some(&link_range))
+                .expect_err("retargeted symlink must fail on right-hand after tree first"),
+            CheckoutError::UnsupportedGitObject { oid, path }
+                if oid == after_link && path == Path::new("retargeted-link")
+        ));
         comparison_errors(root, change);
     }
 
@@ -1516,6 +1544,45 @@ mod tests {
         #[test]
         fn separates_selected_and_working_contents() {
             super::super::test_support::comparisons("item [one]", b"\0raw\r\n");
+        }
+    }
+
+    /// Exercise `decode_diff_content` across every endpoint pair and the empty error case.
+    mod decode_diff_content {
+        #![expect(
+            clippy::expect_used,
+            reason = "non-empty endpoint pairs must decode cleanly"
+        )]
+        use super::super::{CheckoutError, DiffContent, decode_diff_content};
+        use std::path::Path;
+
+        #[test]
+        fn decodes_non_empty_pairs_and_rejects_empty_diff_entry() {
+            let path = Path::new("src/lib.rs");
+            assert_eq!(
+                decode_diff_content(path, None, Some(b"new".to_vec())).expect("added"),
+                DiffContent::Added {
+                    after: b"new".to_vec(),
+                }
+            );
+            assert_eq!(
+                decode_diff_content(path, Some(b"old".to_vec()), None).expect("deleted"),
+                DiffContent::Deleted {
+                    before: b"old".to_vec(),
+                }
+            );
+            assert_eq!(
+                decode_diff_content(path, Some(b"old".to_vec()), Some(b"new".to_vec()))
+                    .expect("modified"),
+                DiffContent::Modified {
+                    before: b"old".to_vec(),
+                    after: b"new".to_vec(),
+                }
+            );
+            assert!(matches!(
+                decode_diff_content(path, None, None).expect_err("empty diff entry"),
+                CheckoutError::EmptyDiffEntry { path: rejected } if rejected == path
+            ));
         }
     }
 
@@ -2608,6 +2675,41 @@ mod proptests {
             #![proptest_config(cases(3))]
             #[test] fn separates_selected_and_working_contents(name in "item_[a-z ]{0,8}", bytes in vec(ANY,0..12)) {
                 super::super::test_support::comparisons(&name,&bytes);
+            }
+        }
+    }
+
+    /// Property tests for `decode_diff_content`.
+    mod decode_diff_content {
+        use super::super::{CheckoutError, decode_diff_content};
+        use crate::checkout::test_support::cases;
+        use proptest::{collection::vec, num::u8::ANY, option, prelude::*};
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(cases(32))]
+            #[test]
+            fn rejects_only_missing_endpoints_and_preserves_bytes(
+                rel in "[a-z]{1,8}/[a-z]{1,8}\\.rs",
+                before in option::of(vec(ANY, 0..16)),
+                after in option::of(vec(ANY, 0..16)),
+            ) {
+                let path = PathBuf::from(&rel);
+                match decode_diff_content(&path, before.clone(), after.clone()) {
+                    Ok(content) => {
+                        prop_assert_eq!(content.before(), before.as_deref());
+                        prop_assert_eq!(content.after(), after.as_deref());
+                    }
+                    Err(CheckoutError::EmptyDiffEntry { path: rejected }) => {
+                        prop_assert!(before.is_none() && after.is_none());
+                        prop_assert_eq!(rejected, path);
+                    }
+                    Err(other) => {
+                        return Err(TestCaseError::fail(format!(
+                            "unexpected error decoding diff content: {other}"
+                        )));
+                    }
+                }
             }
         }
     }
