@@ -257,6 +257,14 @@ struct PreviousDeclarations {
     serde_names: alloc::collections::BTreeMap<String, Vec<(String, String)>>,
 }
 
+/// Retained syntax entry pairing its canonical token key with a human-readable diagnostic label.
+struct ResidualEntry {
+    /// Human-readable label (kind, identifier, and 1-based line number) for diagnostics.
+    label: String,
+    /// Canonical token stream string used for equality comparison.
+    tokens: String,
+}
+
 /// Context for additions whose executable owners were independently selected in this diff.
 struct Routing<'source> {
     /// Where the Cargo-resolved parent module looks up external children.
@@ -1384,36 +1392,36 @@ fn residual_item_label(item: &Item) -> String {
 }
 
 /// Summarize the mismatched residual entries between the prior and current snapshots.
-fn summarize_residual_diff(original: &[(String, String)], current: &[(String, String)]) -> String {
+fn summarize_residual_diff(original: &[ResidualEntry], current: &[ResidualEntry]) -> String {
     const LIMIT: usize = 5;
     let mut remaining_prior: BTreeMap<&str, usize> = BTreeMap::new();
     for entry in original {
-        let count = remaining_prior.entry(entry.0.as_str()).or_insert(0);
+        let count = remaining_prior.entry(entry.tokens.as_str()).or_insert(0);
         *count = count.wrapping_add(1);
     }
     let mut remaining_current: BTreeMap<&str, usize> = BTreeMap::new();
     for entry in current {
-        let count = remaining_current.entry(entry.0.as_str()).or_insert(0);
+        let count = remaining_current.entry(entry.tokens.as_str()).or_insert(0);
         *count = count.wrapping_add(1);
     }
     let mut details = Vec::new();
     for entry in current {
-        if let Some(count) = remaining_prior.get_mut(entry.0.as_str())
+        if let Some(count) = remaining_prior.get_mut(entry.tokens.as_str())
             && let Some(next) = count.checked_sub(1)
         {
             *count = next;
             continue;
         }
-        details.push(entry.1.clone());
+        details.push(entry.label.clone());
     }
     for entry in original {
-        if let Some(count) = remaining_current.get_mut(entry.0.as_str())
+        if let Some(count) = remaining_current.get_mut(entry.tokens.as_str())
             && let Some(next) = count.checked_sub(1)
         {
             *count = next;
             continue;
         }
-        details.push(format!("removed {}", entry.1));
+        details.push(format!("removed {}", entry.label));
     }
     if details.is_empty() {
         return "reordered declarations".to_owned();
@@ -1429,26 +1437,26 @@ fn summarize_residual_diff(original: &[(String, String)], current: &[(String, St
         )
 }
 
-/// Format a retained file-level inner attribute as a token key and human-readable label.
-fn residual_file_attr(attr: &Attribute) -> (String, String) {
-    (
-        attr.to_token_stream().to_string(),
-        format!(
+/// Format a retained file-level inner attribute as a residual entry.
+fn residual_file_attr(attr: &Attribute) -> ResidualEntry {
+    ResidualEntry {
+        label: format!(
             "#![{}] (line {})",
             attr.path().to_token_stream(),
             attr.span().start().line
         ),
-    )
+        tokens: attr.to_token_stream().to_string(),
+    }
 }
 
-/// Collapse retained items inside a `verus!` wrapper into one residual token/label pair.
-fn residual_verus_entry(nested: &[(String, String)]) -> (String, String) {
-    let nested_tokens: Vec<&str> = nested.iter().map(|entry| entry.0.as_str()).collect();
-    let nested_labels: Vec<&str> = nested.iter().map(|entry| entry.1.as_str()).collect();
-    (
-        format!("verus!{nested_tokens:?}"),
-        format!("verus! {{ {} }}", nested_labels.join(", ")),
-    )
+/// Collapse retained items inside a `verus!` wrapper into one residual entry.
+fn residual_verus_entry(nested: &[ResidualEntry]) -> ResidualEntry {
+    let nested_tokens: Vec<&str> = nested.iter().map(|entry| entry.tokens.as_str()).collect();
+    let nested_labels: Vec<&str> = nested.iter().map(|entry| entry.label.as_str()).collect();
+    ResidualEntry {
+        label: format!("verus! {{ {} }}", nested_labels.join(", ")),
+        tokens: format!("verus!{nested_tokens:?}"),
+    }
 }
 
 /// Reject Serde naming, derived-order, or implicit-discriminant drift against prior declarations.
@@ -1519,13 +1527,16 @@ fn residual(
     routing: Option<&Routing<'_>>,
     verus: bool,
     mounted: &mut bool,
-) -> Result<Vec<(String, String)>, FoundationError> {
-    let mut retained: Vec<(String, String)> = file
+) -> Result<Vec<ResidualEntry>, FoundationError> {
+    let mut entries: Vec<ResidualEntry> = file
         .shebang
         .iter()
-        .map(|shebang| (shebang.clone(), "shebang".to_owned()))
+        .map(|shebang| ResidualEntry {
+            label: "shebang".to_owned(),
+            tokens: shebang.clone(),
+        })
         .collect();
-    retained.extend(
+    entries.extend(
         file.attrs
             .iter()
             .filter(|attr| {
@@ -1542,7 +1553,7 @@ fn residual(
                 .map_err(FoundationError::VerusMacroParse)?;
             let nested = residual(&inner, previous, routing, true, mounted)?;
             if !nested.is_empty() {
-                retained.push(residual_verus_entry(&nested));
+                entries.push(residual_verus_entry(&nested));
             }
             continue;
         }
@@ -1579,9 +1590,12 @@ fn residual(
                 continue;
             }
         }
-        retained.push((tokens, residual_item_label(item)));
+        entries.push(ResidualEntry {
+            label: residual_item_label(item),
+            tokens,
+        });
     }
-    Ok(retained)
+    Ok(entries)
 }
 
 /// A ghost view may read fields from its receiver without introducing a hidden computation.
@@ -1835,15 +1849,15 @@ pub(crate) fn classify_source(
         new_executables: before.is_none() && file_selected,
     };
     let mut previous = PreviousDeclarations::default();
-    let mut discarded = false;
-    let original = residual(&old, &mut previous, None, false, &mut discarded)?;
+    let mut original_mounted = false;
+    let original = residual(&old, &mut previous, None, false, &mut original_mounted)?;
     previous.collect(old.items, false)?;
     let mut mounted = false;
     let current = residual(&new, &mut previous, Some(&routing), false, &mut mounted)?;
     if original
         .iter()
-        .map(|entry| &entry.0)
-        .eq(current.iter().map(|entry| &entry.0))
+        .map(|entry| &entry.tokens)
+        .eq(current.iter().map(|entry| &entry.tokens))
     {
         Ok(mounted)
     } else {
