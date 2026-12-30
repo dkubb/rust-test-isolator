@@ -40,8 +40,9 @@ pub use verify::verus_cargo_proxy;
 
 use crate::artifacts;
 use crate::checkout::{Edit, GitTreeId};
-use crate::discovery::{RunnerAction, Supervision, diagnostic, runner, write_config};
+use crate::discovery::{OraclePhase, RunnerAction, Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
+use crate::workspace::PackageName;
 use crate::{CheckEvidence, Journal};
 use core::num::NonZeroUsize;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,47 @@ const RUNNER_PASS: i32 = 0;
 const RUNNER_FINDINGS: i32 = 1;
 /// JSON protocol version understood by this adapter.
 const REPORT_VERSION: u64 = 1;
+
+/// Parsed `__oracle` callback payload pairing each phase with its domain key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OracleRequest {
+    /// Resolve the active ordinary Rust mutation in `package`.
+    Auto(PackageName),
+    /// Verify the unmutated baseline for `package`.
+    Baseline(PackageName),
+    /// Verify one explicitly named mutant identifier.
+    Mutant(MutantId),
+}
+
+impl OracleRequest {
+    /// Parse raw `__oracle` CLI phase and key strings into a typed request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::UnknownOraclePhase`] for an unrecognized phase,
+    /// [`ExecutionError::UnknownPackage`] for an invalid package name, or
+    /// [`ExecutionError::UnexpectedMutationId`] for an invalid mutant identifier.
+    #[inline]
+    pub fn parse(phase: &str, key: &str) -> Result<Self, ExecutionError> {
+        match OraclePhase::parse(phase).map_err(|_err| ExecutionError::UnknownOraclePhase {
+            phase: phase.to_owned(),
+        })? {
+            OraclePhase::Auto => PackageName::try_new(key.to_owned())
+                .map(Self::Auto)
+                .map_err(|_err| ExecutionError::UnknownPackage {
+                    package: key.to_owned(),
+                }),
+            OraclePhase::Baseline => PackageName::try_new(key.to_owned())
+                .map(Self::Baseline)
+                .map_err(|_err| ExecutionError::UnknownPackage {
+                    package: key.to_owned(),
+                }),
+            OraclePhase::Mutant => MutantId::try_new(key.to_owned())
+                .map(Self::Mutant)
+                .map_err(|_err| ExecutionError::UnexpectedMutationId),
+        }
+    }
+}
 
 /// Evidence returned for one restored mutant.
 #[derive(Debug, Deserialize, Serialize)]
@@ -576,6 +618,54 @@ mod tests {
             );
         }
     }
+
+    mod oracle_request {
+        //! Boundary unit tests for `OracleRequest` parsing.
+
+        mod parse {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture keys are valid domain identifiers or expected errors"
+            )]
+            use super::super::super::{ExecutionError, OracleRequest};
+            use crate::mutation::MutantId;
+            use crate::workspace::PackageName;
+
+            #[test]
+            fn parses_each_phase_and_rejects_unknown_phase_or_invalid_key() {
+                let pkg = PackageName::try_new(String::from("demo")).expect("package");
+                let mutant = MutantId::try_new(String::from("M-1")).expect("mutant");
+                assert_eq!(
+                    OracleRequest::parse("auto", "demo").expect("auto"),
+                    OracleRequest::Auto(pkg.clone())
+                );
+                assert_eq!(
+                    OracleRequest::parse("baseline", "demo").expect("baseline"),
+                    OracleRequest::Baseline(pkg)
+                );
+                assert_eq!(
+                    OracleRequest::parse("mutant", "M-1").expect("mutant"),
+                    OracleRequest::Mutant(mutant)
+                );
+                assert!(matches!(
+                    OracleRequest::parse("unknown", "demo").expect_err("unknown phase"),
+                    ExecutionError::UnknownOraclePhase { phase } if phase == "unknown"
+                ));
+                assert!(matches!(
+                    OracleRequest::parse("auto", "").expect_err("invalid auto package"),
+                    ExecutionError::UnknownPackage { package } if package.is_empty()
+                ));
+                assert!(matches!(
+                    OracleRequest::parse("baseline", "bad/pkg").expect_err("invalid baseline pkg"),
+                    ExecutionError::UnknownPackage { package } if package == "bad/pkg"
+                ));
+                assert!(matches!(
+                    OracleRequest::parse("mutant", "bad/id").expect_err("invalid mutant"),
+                    ExecutionError::UnexpectedMutationId
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +685,69 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(3))]
             #[test] fn identifies_applied_mutation(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::callback(&name);}
+        }
+    }
+
+    mod oracle_request {
+        //! Property tests for `OracleRequest` parsing.
+
+        mod parse {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated identifiers satisfy domain regexes"
+            )]
+            use super::super::super::{ExecutionError, OraclePhase, OracleRequest};
+            use crate::mutation::MutantId;
+            use crate::workspace::PackageName;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(super::super::super::test_support::cases(32))]
+                #[test]
+                fn round_trips_valid_requests_and_rejects_invalid_phases_or_keys(
+                    pkg in "[a-z][a-z0-9_-]{0,12}",
+                    mutant in "[A-Za-z0-9-]{1,12}",
+                    bad_phase in "other_[a-z]{1,8}",
+                    bad_key in "[a-z]{1,6}/[a-z]{1,6}",
+                ) {
+                    let expected_pkg = PackageName::try_new(pkg.clone()).expect("package");
+                    let expected_mutant = MutantId::try_new(mutant.clone()).expect("mutant");
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::Auto.as_str(), &pkg).expect("auto"),
+                        OracleRequest::Auto(expected_pkg.clone())
+                    );
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::Baseline.as_str(), &pkg)
+                            .expect("baseline"),
+                        OracleRequest::Baseline(expected_pkg)
+                    );
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::Mutant.as_str(), &mutant)
+                            .expect("mutant"),
+                        OracleRequest::Mutant(expected_mutant)
+                    );
+                    let phase_err = matches!(
+                        OracleRequest::parse(&bad_phase, &pkg),
+                        Err(ExecutionError::UnknownOraclePhase { phase }) if phase == bad_phase
+                    );
+                    prop_assert!(phase_err);
+                    let auto_err = matches!(
+                        OracleRequest::parse("auto", &bad_key),
+                        Err(ExecutionError::UnknownPackage { package }) if package == bad_key
+                    );
+                    prop_assert!(auto_err);
+                    let baseline_err = matches!(
+                        OracleRequest::parse("baseline", &bad_key),
+                        Err(ExecutionError::UnknownPackage { package }) if package == bad_key
+                    );
+                    prop_assert!(baseline_err);
+                    let mutant_err = matches!(
+                        OracleRequest::parse("mutant", &bad_key),
+                        Err(ExecutionError::UnexpectedMutationId)
+                    );
+                    prop_assert!(mutant_err);
+                }
+            }
         }
     }
 }
