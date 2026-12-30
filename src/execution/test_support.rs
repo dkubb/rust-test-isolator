@@ -817,7 +817,126 @@ pub(super) fn callback(name: &str) {
         after_count > before_count,
         "oracle must append events to campaign.output"
     );
+    worker_oracle_phases(root, &folder, &cargo, &verifier, &campaign);
     structure_oracle(root, &folder, &cargo, &campaign);
+}
+
+/// Exercise `worker-baseline`, `worker-auto`, and `worker-mutant` verification and fail-closed errors.
+fn worker_oracle_phases(
+    root: &Path,
+    folder: &Path,
+    cargo: &Path,
+    verifier: &Path,
+    existing: &Campaign,
+) {
+    let rust_item = existing.selected.last().expect("rust challenge").clone();
+    let rust_id = rust_item.candidate.id.clone();
+    let rust_campaign = Campaign {
+        root: existing.root.clone(),
+        tree: existing.tree.clone(),
+        output: existing.output.clone(),
+        selected: vec![rust_item],
+    };
+    let worker_ctx = folder.join("worker-ctx");
+    fs::create_dir_all(&worker_ctx).expect("worker ctx");
+    fs::write(
+        worker_ctx.join("campaign.json"),
+        serde_json::to_vec(&rust_campaign).expect("worker campaign"),
+    )
+    .expect("write worker campaign");
+    let worker_baseline =
+        super::OracleRequest::parse("worker-baseline", "demo").expect("worker-baseline");
+    let worker_auto = super::OracleRequest::parse("worker-auto", "demo").expect("worker-auto");
+    let worker_mutant =
+        super::OracleRequest::parse("worker-mutant", rust_id.as_inner()).expect("worker-mutant");
+    // Missing persisted scope fails closed with typed MissingBaselineScope.
+    let missing = oracle_with(
+        &worker_ctx,
+        &worker_baseline,
+        cargo,
+        verifier,
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("missing scope must fail closed");
+    assert_eq!(
+        missing.to_string(),
+        format!("missing baseline scope for {rust_id}")
+    );
+    assert!(matches!(
+        missing,
+        ExecutionError::MissingBaselineScope { id } if id == rust_id
+    ));
+    assert_eq!(
+        ExecutionError::WorkerBaselineInventoryMismatch {
+            id: rust_id.clone()
+        }
+        .to_string(),
+        format!("worker clone baseline test inventory diverged for {rust_id}")
+    );
+    // Worker-baseline with a Verus-verified shard runs Verus inside the worker clone too.
+    let verus_ctx = folder.join("worker-verus-ctx");
+    fs::create_dir_all(&verus_ctx).expect("verus worker ctx");
+    fs::write(
+        verus_ctx.join("campaign.json"),
+        serde_json::to_vec(existing).expect("verus worker campaign"),
+    )
+    .expect("write verus worker campaign");
+    fs::write(folder.join("invoked"), "").expect("reset log");
+    oracle_with(
+        &verus_ctx,
+        &worker_baseline,
+        cargo,
+        verifier,
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("verus worker-baseline must execute verifier in clone");
+    assert_eq!(
+        fs::read_to_string(folder.join("invoked"))
+            .expect("invoked log")
+            .trim_end(),
+        "verifier"
+    );
+    // Worker-auto with no active backup triggers worker-baseline (invoking cargo build in clone).
+    let backup = root.join("target/verus-mutants/in-place-original.json");
+    let saved_backup = fs::read(&backup).expect("read backup");
+    fs::remove_file(&backup).expect("clear backup");
+    fs::write(
+        folder.join(format!("{rust_id}.scope.json")),
+        br#"{"unit":[],"property":[]}"#,
+    )
+    .expect("seed scope");
+    fs::write(folder.join("invoked"), "").expect("reset log");
+    oracle_with(
+        &worker_ctx,
+        &worker_auto,
+        cargo,
+        verifier,
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("worker-auto baseline must build target in worker clone");
+    assert_eq!(
+        fs::read_to_string(folder.join("invoked"))
+            .expect("invoked log")
+            .trim_end(),
+        "cargo"
+    );
+    // Active backup under worker-auto and explicit worker-mutant both dispatch to mutant check.
+    fs::write(&backup, &saved_backup).expect("restore backup");
+    for req in [&worker_auto, &worker_mutant] {
+        fs::write(folder.join("invoked"), "").expect("reset log");
+        oracle_with(&worker_ctx, req, cargo, verifier, None, &mut Vec::new())
+            .expect_err("worker mutant invokes cargo");
+        assert_eq!(
+            fs::read_to_string(folder.join("invoked"))
+                .expect("invoked log")
+                .trim_end(),
+            "cargo"
+        );
+    }
+    fs::remove_file(folder.join(format!("{rust_id}.scope.json"))).expect("clean scope");
 }
 
 /// Exercise `exec` structural type rejection through `oracle_with` and `corroborate`.

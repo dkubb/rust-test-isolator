@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -26,6 +26,45 @@ use std::time::Instant;
 
 /// Default per-test timeout (seconds) when evaluating a mutated test executable.
 const DEFAULT_TEST_TIMEOUT_SECS: NonZeroU64 = NonZeroU64::new(10).expect("10 > 0");
+/// Campaign-wide exclusive lockfile serializing libtest execution across parallel workers.
+const SUITE_EXEC_LOCK: &str = "suite-exec.lock";
+
+/// Whether mutant test suite execution runs directly or serialized via the campaign lock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SuiteExecution {
+    /// Execute suites immediately without cross-worker locking (serial `--jobs 1` mode).
+    Direct,
+    /// Hold the campaign-wide `suite-exec.lock` around test execution (parallel workers).
+    Serialized,
+}
+
+/// Dispatch mode for [`check`], eliminating boolean blindness across baseline and mutant phases.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CheckMode<'challenge> {
+    /// Build and run original tests in the live checkout and persist `{id}.scope.json`.
+    FullBaseline,
+    /// Build and evaluate one applied mutant, serializing libtest execution when requested.
+    Mutant {
+        /// Active challenge being evaluated.
+        item: &'challenge Challenge,
+        /// Whether libtest execution must hold `suite-exec.lock`.
+        suites: SuiteExecution,
+    },
+    /// Verify the unmutated worker clone matches `{id}.scope.json` and passes scoped baseline tests.
+    WorkerBaseline,
+}
+
+/// Acquire the campaign-wide exclusive lock serializing libtest execution across parallel workers.
+fn acquire_suite_lock(output: &Path) -> Result<File, ExecutionError> {
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(output.join(SUITE_EXEC_LOCK))?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
 
 /// Conventional exit status for a libtest assertion failure.
 const FAILED_TEST: i32 = 101;
@@ -954,6 +993,7 @@ fn check_mutant(
     cargo: &Path,
     campaign: &Campaign,
     item: &Challenge,
+    suites: SuiteExecution,
     journal: &Journal,
 ) -> Result<(), ExecutionError> {
     let id = &item.candidate.id;
@@ -1014,8 +1054,13 @@ fn check_mutant(
     )?;
     let unit_binary = ext_unit_bin.as_ref().unwrap_or(&binary);
     let prop_binary = ext_prop_bin.as_ref().unwrap_or(&binary);
-    let (unit, property) =
-        run_mutant_suites(campaign, id, unit_binary, prop_binary, &scope, journal)?;
+    let (unit, property) = {
+        let _suite_lock = match suites {
+            SuiteExecution::Direct => None,
+            SuiteExecution::Serialized => Some(acquire_suite_lock(&campaign.output)?),
+        };
+        run_mutant_suites(campaign, id, unit_binary, prop_binary, &scope, journal)?
+    };
     let equivalent_rule = if unit.failure.is_none() && property.failure.is_none() {
         equivalent::check(&campaign.root, cargo, &campaign.output, item)?
     } else {
@@ -1050,18 +1095,208 @@ fn check_mutant(
     )
 }
 
-/// Run original checks or both independent suites against one applied mutant.
+/// Run original checks, worker-clone baseline verification, or both independent mutant suites.
 pub(super) fn check(
     cargo: &Path,
     campaign: &Campaign,
     selected: &[&Challenge],
-    mutant: Option<&Challenge>,
+    mode: CheckMode<'_>,
     journal: &Journal,
 ) -> Result<(), ExecutionError> {
-    if let Some(item) = mutant {
-        return check_mutant(cargo, campaign, item, journal);
+    match mode {
+        CheckMode::FullBaseline => baseline(cargo, campaign, selected, journal),
+        CheckMode::Mutant { item, suites } => check_mutant(cargo, campaign, item, suites, journal),
+        CheckMode::WorkerBaseline => worker_baseline(cargo, campaign, selected, journal),
     }
-    baseline(cargo, campaign, selected, journal)
+}
+
+/// Lazily build an external `[[test]]` binary inside a worker clone and record tests to verify.
+struct WorkerExternalBaseline {
+    /// Compiled unmutated external test binary inside the worker clone.
+    binary: Binary,
+    /// Complete listed test names in the worker's unmutated external binary.
+    listed: BTreeSet<TestName>,
+    /// Union of scoped tests to verify on this external binary.
+    tests: BTreeSet<TestName>,
+}
+
+/// Resolve one suite's test names inside a worker clone against a persisted baseline target.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker suite verification binds Cargo, campaign, challenge, listings, external cache, and journal"
+)]
+fn resolve_worker_suite(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+    prod_list: &BTreeSet<TestName>,
+    suite_class: SuiteClass,
+    persisted_target: Option<ExternalTestTarget>,
+    externals: &mut BTreeMap<ExternalTestTarget, WorkerExternalBaseline>,
+    prod_tests: &mut BTreeSet<TestName>,
+    journal: &Journal,
+) -> Result<BTreeSet<TestName>, ExecutionError> {
+    use std::collections::btree_map::Entry;
+    let (prefixes, expected_target, external_scope) = match suite_class {
+        SuiteClass::Unit => (
+            item.unit_prefixes.as_slice(),
+            ExternalTestTarget::Unit,
+            item.external_unit.as_ref(),
+        ),
+        SuiteClass::Property => (
+            item.property_prefixes.as_slice(),
+            ExternalTestTarget::Property,
+            item.external_property.as_ref(),
+        ),
+    };
+    let Some(ext_target) = persisted_target else {
+        let matched = matching_names(prod_list, prefixes);
+        prod_tests.extend(matched.iter().cloned());
+        return Ok(matched);
+    };
+    let Some(scope) = external_scope.filter(|_| ext_target == expected_target) else {
+        return Err(ExecutionError::InvalidPersistedSuiteScope {
+            id: item.candidate.id.clone(),
+            suite: suite_class,
+        });
+    };
+    let entry = match externals.entry(ext_target) {
+        Entry::Occupied(occupied) => occupied.into_mut(),
+        Entry::Vacant(vacant) => {
+            let binary = build_original(
+                &campaign.root,
+                cargo,
+                item,
+                BuildTarget::ExternalTest(ext_target),
+                OriginalBuildMode::LintCapped,
+                journal,
+            )?;
+            let listed = listing(&binary)?;
+            vacant.insert(WorkerExternalBaseline {
+                binary,
+                listed,
+                tests: BTreeSet::new(),
+            })
+        }
+    };
+    let matched = if scope.prefixes().is_empty() {
+        matching_names(&entry.listed, prefixes)
+    } else {
+        matching_names(&entry.listed, scope.prefixes())
+    };
+    entry.tests.extend(matched.iter().cloned());
+    Ok(matched)
+}
+
+/// Verify one Cargo target group's unmutated inventory and passing baseline tests inside a worker clone.
+fn worker_baseline_target_group(
+    cargo: &Path,
+    campaign: &Campaign,
+    items: &[&Challenge],
+    journal: &Journal,
+) -> Result<(), ExecutionError> {
+    use core::iter;
+    let first = items
+        .first()
+        .copied()
+        .ok_or(ExecutionError::EmptySelectedTarget)?;
+    let mut persisted = Vec::with_capacity(items.len());
+    for item in items {
+        let id = &item.candidate.id;
+        let scope_path = campaign.output.join(format!("{id}.scope.json"));
+        if !scope_path.try_exists()? {
+            return Err(ExecutionError::MissingBaselineScope { id: id.clone() });
+        }
+        let expected: Names = serde_json::from_slice(&fs::read(scope_path)?)?;
+        persisted.push((*item, expected));
+    }
+    let prod_target = BuildTarget::Production(first.target_kind, &first.target_name);
+    let binary = build_original(
+        &campaign.root,
+        cargo,
+        first,
+        prod_target,
+        OriginalBuildMode::LintCapped,
+        journal,
+    )?;
+    let prod_list = listing(&binary)?;
+    let mut prod_tests = BTreeSet::new();
+    let mut externals: BTreeMap<ExternalTestTarget, WorkerExternalBaseline> = BTreeMap::new();
+    for (item, expected) in persisted {
+        let id = &item.candidate.id;
+        if campaign
+            .output
+            .join(format!("{id}.policy-original.json"))
+            .try_exists()?
+        {
+            equivalent::baseline(&campaign.root, cargo, &campaign.output, item)?;
+        }
+        let unit = resolve_worker_suite(
+            cargo,
+            campaign,
+            item,
+            &prod_list,
+            SuiteClass::Unit,
+            expected.unit_target,
+            &mut externals,
+            &mut prod_tests,
+            journal,
+        )?;
+        let property = resolve_worker_suite(
+            cargo,
+            campaign,
+            item,
+            &prod_list,
+            SuiteClass::Property,
+            expected.property_target,
+            &mut externals,
+            &mut prod_tests,
+            journal,
+        )?;
+        let observed = Names {
+            unit,
+            property,
+            unit_target: expected.unit_target,
+            property_target: expected.property_target,
+        };
+        if observed != expected {
+            return Err(ExecutionError::WorkerBaselineInventoryMismatch { id: id.clone() });
+        }
+    }
+    let _suite_lock = acquire_suite_lock(&campaign.output)?;
+    for (bin, tests) in iter::once((&binary, &prod_tests)).chain(
+        externals
+            .values()
+            .map(|entry| (&entry.binary, &entry.tests)),
+    ) {
+        baseline_tests(bin, tests)?;
+        journal.record(
+            "worker_baseline_tests_passed",
+            None,
+            &json!({"package": first.candidate.package, "artifact": bin.path, "tests": tests}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Verify unmutated baseline test inventory and passing execution across every target in a worker shard.
+fn worker_baseline(
+    cargo: &Path,
+    campaign: &Campaign,
+    selected: &[&Challenge],
+    journal: &Journal,
+) -> Result<(), ExecutionError> {
+    let mut targets: BTreeMap<_, Vec<&Challenge>> = BTreeMap::new();
+    for item in selected {
+        targets
+            .entry((&item.target_kind, &item.target_name))
+            .or_default()
+            .push(item);
+    }
+    for items in targets.into_values() {
+        worker_baseline_target_group(cargo, campaign, &items, journal)?;
+    }
+    Ok(())
 }
 
 /// Cached strict and capped original build for one external `[[test]]` binary.
@@ -1303,7 +1538,10 @@ mod test_support {
         reason = "failed fixture setup or execution must fail this test"
     )]
     //! Isolate Cargo and libtest with executable adapters; keep the real journal and Git input tree.
-    use super::{Campaign, Challenge, CheckEvidence, Journal, Path, check, fs, json};
+    use super::{
+        Campaign, Challenge, CheckEvidence, CheckMode, Journal, Path, SuiteExecution, check, fs,
+        json,
+    };
     use crate::execution::{Candidate, Observation};
     use crate::mutation::{ExternalSuiteScope, MutantId, MutationCampaign};
     use crate::selection::TestPrefix;
@@ -1626,8 +1864,14 @@ cat artifacts
                     _ => "miss",
                 };
                 fs::write(package.join("mode"), outcome).expect("configure original test outcome");
-                let err = check(&program, &campaign, &[&item], None, &journal)
-                    .expect_err("failing original stops the run");
+                let err = check(
+                    &program,
+                    &campaign,
+                    &[&item],
+                    CheckMode::FullBaseline,
+                    &journal,
+                )
+                .expect_err("failing original stops the run");
                 assert_baseline_rejection(mode, &err);
                 continue;
             }
@@ -1639,9 +1883,25 @@ cat artifacts
                 "miss"
             };
             fs::write(package.join("mode"), original).expect("healthy original");
-            check(&program, &campaign, &[&item], None, &journal).expect("original accepted");
+            check(
+                &program,
+                &campaign,
+                &[&item],
+                CheckMode::FullBaseline,
+                &journal,
+            )
+            .expect("original accepted");
             fs::write(package.join("mode"), mode).expect("set mutant behavior");
-            let outcome = check(&program, &campaign, &[&item], Some(&item), &journal);
+            let outcome = check(
+                &program,
+                &campaign,
+                &[&item],
+                CheckMode::Mutant {
+                    item: &item,
+                    suites: SuiteExecution::Direct,
+                },
+                &journal,
+            );
             if matches!(
                 mode,
                 "row"
@@ -1930,8 +2190,17 @@ cat artifacts
             serde_json::to_vec(&swapped).expect("encode swapped scope"),
         )
         .expect("write swapped scope");
-        let swapped_err = check(cargo, campaign, &[loaded], Some(loaded), journal)
-            .expect_err("swapped persisted unit_target must be rejected");
+        let swapped_err = check(
+            cargo,
+            campaign,
+            &[loaded],
+            CheckMode::Mutant {
+                item: loaded,
+                suites: SuiteExecution::Direct,
+            },
+            journal,
+        )
+        .expect_err("swapped persisted unit_target must be rejected");
         assert!(matches!(
             swapped_err,
             super::ExecutionError::InvalidPersistedSuiteScope {
@@ -1947,7 +2216,10 @@ cat artifacts
             cargo,
             campaign,
             &[&without_external_unit],
-            Some(&without_external_unit),
+            CheckMode::Mutant {
+                item: &without_external_unit,
+                suites: SuiteExecution::Direct,
+            },
             journal,
         )
         .expect_err("persisted external target without declared challenge scope must fail");
@@ -1958,6 +2230,76 @@ cat artifacts
                 suite: super::SuiteClass::Unit,
             } if id.as_inner() == "ext-1"
         ));
+    }
+
+    /// Exercise worker-clone baseline verification, inventory drift rejection, and serialized mutant suites.
+    fn assert_worker_and_mutant_checks(
+        cargo: &Path,
+        root: &Path,
+        campaign: &Campaign,
+        loaded: &Challenge,
+        out: &Path,
+        journal: &Journal,
+    ) {
+        check(
+            cargo,
+            campaign,
+            &[loaded],
+            CheckMode::WorkerBaseline,
+            journal,
+        )
+        .expect("worker baseline verifies unmutated external target inventory and tests");
+        let scope_path = out.join("ext-1.scope.json");
+        let saved_scope = fs::read(&scope_path).expect("read saved scope");
+        fs::write(
+            &scope_path,
+            br#"{"unit":[],"property":[],"unit_target":"unit","property_target":"property"}"#,
+        )
+        .expect("write drifted scope");
+        let drift_err = check(
+            cargo,
+            campaign,
+            &[loaded],
+            CheckMode::WorkerBaseline,
+            journal,
+        )
+        .expect_err("drifted worker baseline inventory must fail closed");
+        assert!(matches!(
+            drift_err,
+            super::ExecutionError::WorkerBaselineInventoryMismatch { id } if id.as_inner() == "ext-1"
+        ));
+        fs::write(&scope_path, &saved_scope).expect("restore saved scope");
+        assert_corrupted_scope_rejected(cargo, campaign, loaded, journal);
+        // Apply mutant (`x > 0` => `true`), which leaves `x` unused under `[lints.rust] unused = "deny"`,
+        // and confirm both external suites still compile and kill the mutant independently.
+        fs::write(
+            root.join("src/ops.rs"),
+            "pub fn is_pos(x: i32) -> bool { true }\n",
+        )
+        .expect("mutated source");
+        check(
+            cargo,
+            campaign,
+            &[loaded],
+            CheckMode::Mutant {
+                item: loaded,
+                suites: SuiteExecution::Serialized,
+            },
+            journal,
+        )
+        .expect("external mutant check");
+        assert!(
+            out.join(super::SUITE_EXEC_LOCK).exists(),
+            "serialized worker execution must create suite-exec.lock"
+        );
+        let recorded: Observation = serde_json::from_slice(
+            &fs::read(out.join("ext-1.json")).expect("recorded observation"),
+        )
+        .expect("parse observation");
+        assert_eq!(
+            recorded.evidence,
+            CheckEvidence::Suites(super::UnitOutcome::Killed, super::PropertyOutcome::Killed)
+        );
     }
 
     /// Exercise real Cargo builds and mutant execution against standalone external `tests/unit`
@@ -2044,26 +2386,15 @@ cat artifacts
         );
         let loaded = campaign.selected.first().expect("loaded challenge");
         let cargo = Path::new("cargo");
-        check(cargo, &campaign, &[loaded], None, &journal).expect("external baseline");
-
-        assert_corrupted_scope_rejected(cargo, &campaign, loaded, &journal);
-
-        // Apply mutant (`x > 0` => `true`), which leaves `x` unused under `[lints.rust] unused = "deny"`,
-        // and confirm both external suites still compile and kill the mutant independently.
-        fs::write(
-            root.join("src/ops.rs"),
-            "pub fn is_pos(x: i32) -> bool { true }\n",
+        check(
+            cargo,
+            &campaign,
+            &[loaded],
+            CheckMode::FullBaseline,
+            &journal,
         )
-        .expect("mutated source");
-        check(cargo, &campaign, &[loaded], Some(loaded), &journal).expect("external mutant check");
-        let recorded: Observation = serde_json::from_slice(
-            &fs::read(out.join("ext-1.json")).expect("recorded observation"),
-        )
-        .expect("parse observation");
-        assert_eq!(
-            recorded.evidence,
-            CheckEvidence::Suites(super::UnitOutcome::Killed, super::PropertyOutcome::Killed)
-        );
+        .expect("external baseline");
+        assert_worker_and_mutant_checks(cargo, &root, &campaign, loaded, &out, &journal);
     }
 }
 

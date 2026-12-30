@@ -71,6 +71,12 @@ pub enum OracleRequest {
     Baseline(PackageName),
     /// Verify one explicitly named mutant identifier.
     Mutant(MutantId),
+    /// Resolve the active ordinary Rust mutation in a worker sandbox or verify the worker baseline.
+    WorkerAuto(PackageName),
+    /// Verify the unmutated baseline inside a worker sandbox for `package`.
+    WorkerBaseline(PackageName),
+    /// Verify one explicitly named mutant identifier inside a worker sandbox.
+    WorkerMutant(MutantId),
 }
 
 impl OracleRequest {
@@ -83,22 +89,27 @@ impl OracleRequest {
     /// [`ExecutionError::UnexpectedMutationId`] for an invalid mutant identifier.
     #[inline]
     pub fn parse(phase: &str, key: &str) -> Result<Self, ExecutionError> {
+        let parse_pkg = |constructor: fn(PackageName) -> Self| {
+            PackageName::try_new(key.to_owned())
+                .map(constructor)
+                .map_err(|_err| ExecutionError::UnknownPackage {
+                    package: key.to_owned(),
+                })
+        };
+        let parse_mutant = |constructor: fn(MutantId) -> Self| {
+            MutantId::try_new(key.to_owned())
+                .map(constructor)
+                .map_err(|_err| ExecutionError::UnexpectedMutationId)
+        };
         match OraclePhase::parse(phase).map_err(|_err| ExecutionError::UnknownOraclePhase {
             phase: phase.to_owned(),
         })? {
-            OraclePhase::Auto => PackageName::try_new(key.to_owned())
-                .map(Self::Auto)
-                .map_err(|_err| ExecutionError::UnknownPackage {
-                    package: key.to_owned(),
-                }),
-            OraclePhase::Baseline => PackageName::try_new(key.to_owned())
-                .map(Self::Baseline)
-                .map_err(|_err| ExecutionError::UnknownPackage {
-                    package: key.to_owned(),
-                }),
-            OraclePhase::Mutant => MutantId::try_new(key.to_owned())
-                .map(Self::Mutant)
-                .map_err(|_err| ExecutionError::UnexpectedMutationId),
+            OraclePhase::Auto => parse_pkg(Self::Auto),
+            OraclePhase::Baseline => parse_pkg(Self::Baseline),
+            OraclePhase::Mutant => parse_mutant(Self::Mutant),
+            OraclePhase::WorkerAuto => parse_pkg(Self::WorkerAuto),
+            OraclePhase::WorkerBaseline => parse_pkg(Self::WorkerBaseline),
+            OraclePhase::WorkerMutant => parse_mutant(Self::WorkerMutant),
         }
     }
 }
@@ -442,6 +453,89 @@ pub fn oracle(context: &Path, request: &OracleRequest) -> Result<(), ExecutionEr
     )
 }
 
+/// Resolved action dispatched by [`oracle_with`], separating live baseline, worker baseline, and mutant evaluation.
+enum OracleAction<'campaign> {
+    /// Full unmutated baseline inside the live checkout.
+    FullBaseline {
+        /// Selected Cargo package name.
+        package: &'campaign str,
+    },
+    /// Evaluation of one active mutant challenge.
+    Mutant {
+        /// Active challenge being evaluated.
+        candidate: &'campaign Challenge,
+        /// Selected Cargo package name.
+        package: &'campaign str,
+        /// Whether libtest suite execution must hold `suite-exec.lock`.
+        suites: harness::SuiteExecution,
+    },
+    /// Unmutated baseline verification inside an isolated worker clone.
+    WorkerBaseline {
+        /// Selected Cargo package name.
+        package: &'campaign str,
+    },
+}
+
+impl<'campaign> OracleAction<'campaign> {
+    /// Resolve one parsed [`OracleRequest`] against `campaign` into a concrete execution action.
+    fn resolve(
+        campaign: &'campaign Campaign,
+        request: &'campaign OracleRequest,
+    ) -> Result<Self, ExecutionError> {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow parsed request payload cleanly without ref patterns"
+        )]
+        match request {
+            OracleRequest::Baseline(package) => Ok(Self::FullBaseline {
+                package: package.as_str(),
+            }),
+            OracleRequest::WorkerBaseline(package) => Ok(Self::WorkerBaseline {
+                package: package.as_str(),
+            }),
+            OracleRequest::Mutant(id) | OracleRequest::WorkerMutant(id) => {
+                let found = campaign
+                    .selected
+                    .iter()
+                    .find(|candidate| candidate.candidate.id == *id)
+                    .ok_or(ExecutionError::UnexpectedMutationId)?;
+                let suites = if matches!(request, OracleRequest::WorkerMutant(_)) {
+                    harness::SuiteExecution::Serialized
+                } else {
+                    harness::SuiteExecution::Direct
+                };
+                Ok(Self::Mutant {
+                    candidate: found,
+                    package: found.candidate.package.as_str(),
+                    suites,
+                })
+            }
+            OracleRequest::Auto(package) => Ok(auto_candidate(campaign, package.as_str())?
+                .map_or_else(
+                    || Self::FullBaseline {
+                        package: package.as_str(),
+                    },
+                    |found| Self::Mutant {
+                        candidate: found,
+                        package: found.candidate.package.as_str(),
+                        suites: harness::SuiteExecution::Direct,
+                    },
+                )),
+            OracleRequest::WorkerAuto(package) => Ok(auto_candidate(campaign, package.as_str())?
+                .map_or_else(
+                    || Self::WorkerBaseline {
+                        package: package.as_str(),
+                    },
+                    |found| Self::Mutant {
+                        candidate: found,
+                        package: found.candidate.package.as_str(),
+                        suites: harness::SuiteExecution::Serialized,
+                    },
+                )),
+        }
+    }
+}
+
 /// Dispatch the fork callback against explicit Cargo and verifier executables.
 fn oracle_with(
     context: &Path,
@@ -452,28 +546,34 @@ fn oracle_with(
     output: &mut impl Write,
 ) -> Result<(), ExecutionError> {
     let campaign: Campaign = serde_json::from_slice(&fs::read(context.join("campaign.json"))?)?;
-    #[expect(
-        clippy::pattern_type_mismatch,
-        reason = "borrow parsed request payload cleanly without ref patterns"
-    )]
-    let (candidate, package) = match request {
-        OracleRequest::Baseline(package) => (None, package.as_str()),
-        OracleRequest::Mutant(id) => {
-            let found = campaign
-                .selected
-                .iter()
-                .find(|candidate| candidate.candidate.id == *id)
-                .ok_or(ExecutionError::UnexpectedMutationId)?;
-            (Some(found), found.candidate.package.as_str())
-        }
-        OracleRequest::Auto(package) => {
-            let found = auto_candidate(&campaign, package.as_str())?;
-            (
-                found,
-                found.map_or(package.as_str(), |item| item.candidate.package.as_str()),
-            )
-        }
-    };
+    let (candidate, package, verify_role, check_mode) =
+        match OracleAction::resolve(&campaign, request)? {
+            OracleAction::FullBaseline { package } => (
+                None,
+                package,
+                verify::VerificationRole::Baseline,
+                harness::CheckMode::FullBaseline,
+            ),
+            OracleAction::WorkerBaseline { package } => (
+                None,
+                package,
+                verify::VerificationRole::WorkerBaseline,
+                harness::CheckMode::WorkerBaseline,
+            ),
+            OracleAction::Mutant {
+                candidate,
+                package,
+                suites,
+            } => (
+                Some(candidate),
+                package,
+                verify::VerificationRole::Mutant,
+                harness::CheckMode::Mutant {
+                    item: candidate,
+                    suites,
+                },
+            ),
+        };
     let selected: Vec<_> = campaign
         .selected
         .iter()
@@ -502,7 +602,7 @@ fn oracle_with(
             let checked = verify::target(
                 &campaign,
                 item,
-                candidate.is_some(),
+                verify_role,
                 verifier,
                 verus_threads_override,
                 &journal,
@@ -516,7 +616,7 @@ fn oracle_with(
             }
         }
     }
-    harness::check(cargo, &campaign, &selected, candidate, &journal)
+    harness::check(cargo, &campaign, &selected, check_mode, &journal)
 }
 
 #[cfg(test)]
@@ -637,34 +737,41 @@ mod tests {
             fn parses_each_phase_and_rejects_unknown_phase_or_invalid_key() {
                 let pkg = PackageName::try_new(String::from("demo")).expect("package");
                 let mutant = MutantId::try_new(String::from("M-1")).expect("mutant");
-                assert_eq!(
-                    OracleRequest::parse("auto", "demo").expect("auto"),
-                    OracleRequest::Auto(pkg.clone())
-                );
-                assert_eq!(
-                    OracleRequest::parse("baseline", "demo").expect("baseline"),
-                    OracleRequest::Baseline(pkg)
-                );
-                assert_eq!(
-                    OracleRequest::parse("mutant", "M-1").expect("mutant"),
-                    OracleRequest::Mutant(mutant)
-                );
+                for (phase, expected) in [
+                    ("auto", OracleRequest::Auto(pkg.clone())),
+                    ("baseline", OracleRequest::Baseline(pkg.clone())),
+                    ("worker-auto", OracleRequest::WorkerAuto(pkg.clone())),
+                    ("worker-baseline", OracleRequest::WorkerBaseline(pkg)),
+                ] {
+                    assert_eq!(OracleRequest::parse(phase, "demo").expect(phase), expected);
+                }
+                for (phase, expected) in [
+                    ("mutant", OracleRequest::Mutant(mutant.clone())),
+                    ("worker-mutant", OracleRequest::WorkerMutant(mutant)),
+                ] {
+                    assert_eq!(OracleRequest::parse(phase, "M-1").expect(phase), expected);
+                }
                 assert!(matches!(
                     OracleRequest::parse("unknown", "demo").expect_err("unknown phase"),
                     ExecutionError::UnknownOraclePhase { phase } if phase == "unknown"
                 ));
-                assert!(matches!(
-                    OracleRequest::parse("auto", "").expect_err("invalid auto package"),
-                    ExecutionError::UnknownPackage { package } if package.is_empty()
-                ));
-                assert!(matches!(
-                    OracleRequest::parse("baseline", "bad/pkg").expect_err("invalid baseline pkg"),
-                    ExecutionError::UnknownPackage { package } if package == "bad/pkg"
-                ));
-                assert!(matches!(
-                    OracleRequest::parse("mutant", "bad/id").expect_err("invalid mutant"),
-                    ExecutionError::UnexpectedMutationId
-                ));
+                for (phase, bad) in [
+                    ("auto", ""),
+                    ("baseline", "bad/pkg"),
+                    ("worker-auto", "bad/pkg"),
+                    ("worker-baseline", "bad/pkg"),
+                ] {
+                    assert!(matches!(
+                        OracleRequest::parse(phase, bad).expect_err("invalid package"),
+                        ExecutionError::UnknownPackage { package } if package == bad
+                    ));
+                }
+                for phase in ["mutant", "worker-mutant"] {
+                    assert!(matches!(
+                        OracleRequest::parse(phase, "bad/id").expect_err("invalid mutant"),
+                        ExecutionError::UnexpectedMutationId
+                    ));
+                }
             }
         }
     }
@@ -721,33 +828,47 @@ mod proptests {
                     prop_assert_eq!(
                         OracleRequest::parse(OraclePhase::Baseline.as_str(), &pkg)
                             .expect("baseline"),
-                        OracleRequest::Baseline(expected_pkg)
+                        OracleRequest::Baseline(expected_pkg.clone())
+                    );
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::WorkerAuto.as_str(), &pkg)
+                            .expect("worker-auto"),
+                        OracleRequest::WorkerAuto(expected_pkg.clone())
+                    );
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::WorkerBaseline.as_str(), &pkg)
+                            .expect("worker-baseline"),
+                        OracleRequest::WorkerBaseline(expected_pkg)
                     );
                     prop_assert_eq!(
                         OracleRequest::parse(OraclePhase::Mutant.as_str(), &mutant)
                             .expect("mutant"),
-                        OracleRequest::Mutant(expected_mutant)
+                        OracleRequest::Mutant(expected_mutant.clone())
+                    );
+                    prop_assert_eq!(
+                        OracleRequest::parse(OraclePhase::WorkerMutant.as_str(), &mutant)
+                            .expect("worker-mutant"),
+                        OracleRequest::WorkerMutant(expected_mutant)
                     );
                     let phase_err = matches!(
                         OracleRequest::parse(&bad_phase, &pkg),
                         Err(ExecutionError::UnknownOraclePhase { phase }) if phase == bad_phase
                     );
                     prop_assert!(phase_err);
-                    let auto_err = matches!(
-                        OracleRequest::parse("auto", &bad_key),
-                        Err(ExecutionError::UnknownPackage { package }) if package == bad_key
-                    );
-                    prop_assert!(auto_err);
-                    let baseline_err = matches!(
-                        OracleRequest::parse("baseline", &bad_key),
-                        Err(ExecutionError::UnknownPackage { package }) if package == bad_key
-                    );
-                    prop_assert!(baseline_err);
-                    let mutant_err = matches!(
-                        OracleRequest::parse("mutant", &bad_key),
-                        Err(ExecutionError::UnexpectedMutationId)
-                    );
-                    prop_assert!(mutant_err);
+                    for pkg_phase in ["auto", "baseline", "worker-auto", "worker-baseline"] {
+                        let pkg_err = matches!(
+                            OracleRequest::parse(pkg_phase, &bad_key),
+                            Err(ExecutionError::UnknownPackage { package }) if package == bad_key
+                        );
+                        prop_assert!(pkg_err);
+                    }
+                    for mutant_phase in ["mutant", "worker-mutant"] {
+                        let mutant_err = matches!(
+                            OracleRequest::parse(mutant_phase, &bad_key),
+                            Err(ExecutionError::UnexpectedMutationId)
+                        );
+                        prop_assert!(mutant_err);
+                    }
                 }
             }
         }
