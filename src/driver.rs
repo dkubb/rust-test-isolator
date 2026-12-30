@@ -519,6 +519,43 @@ pub enum Request<'request> {
     Functions(FunctionSelectors<'request>),
 }
 
+/// Execution phases and worker settings selected for a foreground run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionMode {
+    /// Run isolated per-function LLVM branch coverage, optionally followed by mutation verification.
+    Coverage {
+        /// Stop evaluating further targets after the first coverage failure.
+        fail_fast: bool,
+        /// Optional worker limit for parallel coverage evaluation, and for Verus solver threads when `then_mutate` is enabled.
+        jobs: Option<NonZeroUsize>,
+        /// Run mutation verification after coverage passes.
+        then_mutate: bool,
+    },
+    /// Run a fast aggregate pass of selected unit and property tests without coverage or mutation.
+    FastTests {
+        /// Stop evaluating further targets after the first test failure.
+        fail_fast: bool,
+        /// Optional worker limit for parallel test execution.
+        jobs: Option<NonZeroUsize>,
+    },
+    /// Run mutation verification without prior coverage measurement.
+    MutationOnly {
+        /// Optional worker limit capping Verus Z3 verification threads.
+        jobs: Option<NonZeroUsize>,
+    },
+}
+
+impl Default for ExecutionMode {
+    #[inline]
+    fn default() -> Self {
+        Self::Coverage {
+            fail_fast: false,
+            jobs: None,
+            then_mutate: true,
+        }
+    }
+}
+
 /// Execution phases requested for a foreground run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Options {
@@ -2757,6 +2794,24 @@ mod tests {
                 let _added_first = set.insert(first);
                 let _added_second = set.insert(second);
                 assert_eq!(set.iter().collect::<Vec<_>>(), vec![first, second, third]);
+            }
+        }
+    }
+
+    mod execution_mode {
+        mod default {
+            use super::super::super::ExecutionMode;
+
+            #[test]
+            fn defaults_to_coverage_then_mutation() {
+                assert_eq!(
+                    ExecutionMode::default(),
+                    ExecutionMode::Coverage {
+                        fail_fast: false,
+                        jobs: None,
+                        then_mutate: true,
+                    }
+                );
             }
         }
     }
@@ -5300,6 +5355,29 @@ mod proptests {
                     prop_assert_eq!(&forward, &reverse);
                     prop_assert_eq!(forward.iter().collect::<Vec<_>>(), expected.clone());
                     prop_assert_eq!(reverse.iter().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    mod execution_mode {
+        mod default {
+            use super::super::super::ExecutionMode;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 8, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn always_enables_coverage_and_mutation(_seed in any::<u8>()) {
+                    prop_assert_eq!(
+                        ExecutionMode::default(),
+                        ExecutionMode::Coverage {
+                            fail_fast: false,
+                            jobs: None,
+                            then_mutate: true,
+                        }
+                    );
                 }
             }
         }
