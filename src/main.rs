@@ -50,8 +50,8 @@ fn main() -> cli::Invocation {
     cli::Invocation(cli::invoke(
         &args,
         &mut io::stdout(),
-        |request, options| {
-            let root = if options.mutate {
+        |request, mode| {
+            let root = if mode.runs_mutation() {
                 discovery::preflight()
                     .map_err(|err| format_error_chain(&err))
                     .and_then(|_| checkout::root().map_err(|err| format_error_chain(&err)))
@@ -60,7 +60,7 @@ fn main() -> cli::Invocation {
             };
             driver::verify_with_options(
                 &request,
-                options,
+                mode,
                 root,
                 &driver::Verification {
                     inventory: discovery::inventory,

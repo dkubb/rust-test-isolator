@@ -605,7 +605,7 @@ impl Default for Options {
 ///
 /// A complete run reports `passed` or `survived`. An `incomplete` run can retain
 /// confirmed evidence. A `superseded` run discards evidence invalidated by a source edit.
-/// Call [`verify_with_options`] with [`Options::default()`] to run both coverage and mutation.
+/// Call [`verify_with_options`] with [`ExecutionMode::default()`] to run both coverage and mutation.
 #[inline]
 #[must_use]
 pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
@@ -614,25 +614,20 @@ pub fn run(reference: Option<&str>, root: Result<PathBuf, String>, tools: &Verif
 
 /// Verify a Git comparison or named functions using mutation-only compatibility options.
 ///
-/// For coverage + mutation (matching [`Options::default()`] and the CLI default) or fast
+/// For coverage + mutation (matching [`ExecutionMode::default()`] and the CLI default) or fast
 /// test-only mode, call [`verify_with_options`] directly.
 #[inline]
 #[must_use]
 pub fn verify(request: &Request<'_>, root: Result<PathBuf, String>, tools: &Verification) -> Value {
     verify_with_options(
         request,
-        Options {
-            coverage: false,
-            fail_fast: false,
-            jobs: None,
-            mutate: true,
-        },
+        ExecutionMode::MutationOnly { jobs: None },
         root,
         tools,
     )
 }
 
-/// Verify a requested scope with explicit coverage and mutation phase selection.
+/// Verify a requested scope with explicit execution phase selection.
 #[inline]
 #[must_use]
 #[expect(
@@ -642,7 +637,7 @@ pub fn verify(request: &Request<'_>, root: Result<PathBuf, String>, tools: &Veri
 )]
 pub fn verify_with_options(
     request: &Request<'_>,
-    options: Options,
+    mode: ExecutionMode,
     root: Result<PathBuf, String>,
     tools: &Verification,
 ) -> Value {
@@ -684,7 +679,7 @@ pub fn verify_with_options(
     }
     if let Err(error) = root
         .map_err(DriverError::CheckoutRoot)
-        .and_then(|path| foreground(&path.canonicalize()?, request, options, tools, &mut report))
+        .and_then(|path| foreground(&path.canonicalize()?, request, mode, tools, &mut report))
     {
         report["mutants"] = json!([]);
         report["foundation_checks"] = json!([]);
@@ -859,7 +854,7 @@ fn project_regression_paths(
 fn foreground(
     root: &Path,
     request: &Request<'_>,
-    options: Options,
+    mode: ExecutionMode,
     tools: &Verification,
     report: &mut Value,
 ) -> Result<(), DriverError> {
@@ -892,7 +887,7 @@ fn foreground(
         }
         checkout.check()?;
         assess(
-            &checkout, &project, request, options, &dir, &journal, tools, report,
+            &checkout, &project, request, mode, &dir, &journal, tools, report,
         )
     });
     let attested = checkout.finish_attested();
@@ -2143,7 +2138,8 @@ fn run_coverage(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
-    options: Options,
+    jobs: Option<NonZeroUsize>,
+    fail_fast: bool,
     journal: &Journal,
 ) -> Result<coverage::Summary, DriverError> {
     let external_by_package = package_external_tests(project, scope)?;
@@ -2155,8 +2151,8 @@ fn run_coverage(
         Some(project),
         &items,
         &shorthand_table,
-        options.jobs,
-        options.fail_fast,
+        jobs,
+        fail_fast,
         journal,
     )?)
 }
@@ -2166,7 +2162,8 @@ fn run_tests_only(
     checkout: &Checkout,
     project: &Value,
     scope: &Scope,
-    options: Options,
+    jobs: Option<NonZeroUsize>,
+    fail_fast: bool,
     journal: &Journal,
 ) -> Result<coverage::TestSummary, DriverError> {
     let external_by_package = package_external_tests(project, scope)?;
@@ -2178,8 +2175,8 @@ fn run_tests_only(
         Some(project),
         &items,
         &shorthand_table,
-        options.jobs,
-        options.fail_fast,
+        jobs,
+        fail_fast,
         journal,
     )?)
 }
@@ -2268,7 +2265,7 @@ fn assess(
     checkout: &Checkout,
     project: &Value,
     request: &Request<'_>,
-    options: Options,
+    mode: ExecutionMode,
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
@@ -2323,7 +2320,7 @@ fn assess(
     let policy_change = changes
         .iter()
         .find(|change| change.path == Path::new(".rti-equivalents.toml"));
-    if policy_change.is_some() && !options.mutate {
+    if policy_change.is_some() && !mode.runs_mutation() {
         return Err(DriverError::PolicyChangedWithoutMutate);
     }
     if scope.owners.is_empty() && policy_change.is_none() {
@@ -2333,31 +2330,39 @@ fn assess(
         report["status"] = json!("passed");
         return Ok(());
     }
-    if !options.coverage && !options.mutate {
-        let summary = run_tests_only(checkout, project, &scope, options, journal)?;
-        report["tests"] = summary.report;
-        report["status"] = json!(if summary.passed { "passed" } else { "failed" });
-        return Ok(());
-    }
-    if options.coverage {
-        let summary = run_coverage(checkout, project, &scope, options, journal)?;
-        report["coverage"] = json!(summary.rows);
-        if !options.mutate || !summary.all_passed {
-            report["status"] = json!(if summary.all_passed {
-                "passed"
-            } else {
-                "survived"
-            });
+    let mutation_jobs = match mode {
+        ExecutionMode::FastTests { fail_fast, jobs } => {
+            let summary = run_tests_only(checkout, project, &scope, jobs, fail_fast, journal)?;
+            report["tests"] = summary.report;
+            report["status"] = json!(if summary.passed { "passed" } else { "failed" });
             return Ok(());
         }
-    }
+        ExecutionMode::Coverage {
+            fail_fast,
+            jobs,
+            then_mutate,
+        } => {
+            let summary = run_coverage(checkout, project, &scope, jobs, fail_fast, journal)?;
+            report["coverage"] = json!(summary.rows);
+            if !then_mutate || !summary.all_passed {
+                report["status"] = json!(if summary.all_passed {
+                    "passed"
+                } else {
+                    "survived"
+                });
+                return Ok(());
+            }
+            jobs
+        }
+        ExecutionMode::MutationOnly { jobs } => jobs,
+    };
     run_mutations(
         checkout,
         project,
         &scope,
         changes,
         policy_change,
-        options.jobs,
+        mutation_jobs,
         dir,
         journal,
         tools,
@@ -2896,7 +2901,7 @@ mod tests {
             reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
         )]
         use super::super::{
-            FunctionSelector, FunctionSelectors, Options, Request, Verification,
+            ExecutionMode, FunctionSelector, FunctionSelectors, Request, Verification,
             verify_with_options,
         };
         use crate::execution::ExecutionError;
@@ -2912,11 +2917,10 @@ mod tests {
             };
             let all_rep = verify_with_options(
                 &Request::AllFunctions,
-                Options {
-                    coverage: true,
+                ExecutionMode::Coverage {
                     fail_fast: false,
                     jobs: None,
-                    mutate: false,
+                    then_mutate: false,
                 },
                 Err("missing repo".to_owned()),
                 &tools,
@@ -2926,7 +2930,7 @@ mod tests {
 
             let diff_rep = verify_with_options(
                 &Request::Diff(Some("HEAD")),
-                Options::default(),
+                ExecutionMode::default(),
                 Err("missing repo".to_owned()),
                 &tools,
             );
@@ -2936,7 +2940,7 @@ mod tests {
                 &Request::Functions(FunctionSelectors::single(
                     FunctionSelector::try_new("src/lib.rs", "demo").expect("valid selector"),
                 )),
-                Options::default(),
+                ExecutionMode::default(),
                 Err("missing repo".to_owned()),
                 &tools,
             );
@@ -2954,7 +2958,7 @@ mod tests {
             ));
             let batch_rep = verify_with_options(
                 &Request::Functions(batch),
-                Options::default(),
+                ExecutionMode::default(),
                 Err("missing repo".to_owned()),
                 &tools,
             );
@@ -5496,7 +5500,7 @@ mod proptests {
             reason = "test assertions construct valid fixture selectors and inspect named keys on report objects"
         )]
         use super::super::{
-            FunctionSelector, FunctionSelectors, Options, Request, Verification,
+            ExecutionMode, FunctionSelector, FunctionSelectors, Request, Verification,
             verify_with_options,
         };
         use proptest::prelude::*;
@@ -5518,21 +5522,27 @@ mod proptests {
                     foundation: |_, _| Ok(Vec::new()),
                     evaluate: |_, _, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
                 };
-                let opts = Options {
-                    coverage,
-                    fail_fast: false,
-                    jobs: None,
-                    mutate,
+                let mode = match (coverage, mutate) {
+                    (true, then_mutate) => ExecutionMode::Coverage {
+                        fail_fast: false,
+                        jobs: None,
+                        then_mutate,
+                    },
+                    (false, false) => ExecutionMode::FastTests {
+                        fail_fast: false,
+                        jobs: None,
+                    },
+                    (false, true) => ExecutionMode::MutationOnly { jobs: None },
                 };
-                let all_rep = verify_with_options(&Request::AllFunctions, opts, Err("no repo".to_owned()), &tools);
+                let all_rep = verify_with_options(&Request::AllFunctions, mode, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&all_rep["scope_request"]["kind"], "all-functions");
-                let diff_rep = verify_with_options(&Request::Diff(Some(&name)), opts, Err("no repo".to_owned()), &tools);
+                let diff_rep = verify_with_options(&Request::Diff(Some(&name)), mode, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(&diff_rep["selection"], name.as_str());
                 let fn_rep = verify_with_options(
                     &Request::Functions(FunctionSelectors::single(
                         FunctionSelector::try_new("src/lib.rs", &name).expect("valid selector"),
                     )),
-                    opts,
+                    mode,
                     Err("no repo".to_owned()),
                     &tools,
                 );
@@ -5548,7 +5558,7 @@ mod proptests {
                 prop_assert!(inserted);
                 let multi_rep = verify_with_options(
                     &Request::Functions(multi),
-                    opts,
+                    mode,
                     Err("no repo".to_owned()),
                     &tools,
                 );

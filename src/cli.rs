@@ -176,8 +176,8 @@ enum OutputMode {
 /// Parsed foreground CLI flags and scope request.
 #[derive(Debug)]
 struct ParsedArgs<'args> {
-    /// Execution options forwarded to the driver.
-    options: super::driver::Options,
+    /// Execution mode forwarded to the driver.
+    mode: super::driver::ExecutionMode,
     /// Foreground stdout rendering format.
     output: OutputMode,
     /// Scope selected by the caller.
@@ -254,7 +254,7 @@ fn parse_function_arg<'args>(
 
 /// Parse foreground CLI flags and selection arguments.
 fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
-    use super::driver::{Options, Request};
+    use super::driver::{ExecutionMode, Request};
 
     let mut json = false;
     let mut verbose = false;
@@ -317,18 +317,22 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
     }
     let coverage = coverage_flag.unwrap_or_else(|| mutate_flag != Some(true));
     let mutate = mutate_flag.unwrap_or_else(|| coverage_flag != Some(true));
+    let mode = match (coverage, mutate) {
+        (true, then_mutate) => ExecutionMode::Coverage {
+            fail_fast,
+            jobs,
+            then_mutate,
+        },
+        (false, false) => ExecutionMode::FastTests { fail_fast, jobs },
+        (false, true) => ExecutionMode::MutationOnly { jobs },
+    };
     let output = if json {
         OutputMode::Json
     } else {
         OutputMode::Human { verbose }
     };
     Ok(ParsedArgs {
-        options: Options {
-            coverage,
-            fail_fast,
-            jobs,
-            mutate,
-        },
+        mode,
         output,
         request: selection.unwrap_or(Request::Diff(None)),
     })
@@ -342,7 +346,7 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
 pub(super) fn invoke(
     args: &[String],
     out: &mut impl io::Write,
-    run: impl FnOnce(super::driver::Request<'_>, super::driver::Options) -> Value,
+    run: impl FnOnce(super::driver::Request<'_>, super::driver::ExecutionMode) -> Value,
     oracle: impl FnOnce(&Path, &str, &str) -> Result<(), CliError>,
     capture: impl FnOnce() -> Result<String, CliError>,
 ) -> Result<ExitCode, CliError> {
@@ -376,7 +380,7 @@ pub(super) fn invoke(
         _ => {}
     }
     let parsed = parse_run_args(args)?;
-    let report = run(parsed.request, parsed.options);
+    let report = run(parsed.request, parsed.mode);
     match parsed.output {
         OutputMode::Json => {
             serde_json::to_writer(&mut *out, &report)?;
@@ -581,6 +585,7 @@ mod test_support {
         reason = "only the sibling suites inspect these observations"
     )]
     use super::{CliError, invoke};
+    use crate::driver::ExecutionMode;
     use proptest::test_runner::{Config, FileFailurePersistence};
     use serde_json::{Value, json};
     use std::io;
@@ -590,6 +595,7 @@ mod test_support {
     pub(super) struct Response {
         pub(super) capture_called: bool,
         pub(super) code: Result<ExitCode, CliError>,
+        pub(super) modes: Vec<ExecutionMode>,
         pub(super) oracle: Option<(String, String, String)>,
         pub(super) output: String,
         pub(super) selections: Vec<Option<String>>,
@@ -893,13 +899,15 @@ mod test_support {
 
         let arguments: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let mut out = Vec::new();
+        let mut modes = Vec::new();
         let mut selections = Vec::new();
         let mut oracle = None;
         let mut capture_called = false;
         let code = invoke(
             &arguments,
             &mut out,
-            |request, _options| {
+            |request, mode| {
+                modes.push(mode);
                 selections.push(match request {
                     Request::AllFunctions => Some("all-functions".to_owned()),
                     Request::Diff(reference) => reference.map(str::to_owned),
@@ -930,6 +938,7 @@ mod test_support {
         Response {
             capture_called,
             code,
+            modes,
             output: String::from_utf8(out).expect("UTF-8 CLI output"),
             selections,
             oracle,
@@ -1122,21 +1131,69 @@ mod tests {
         #[test]
         fn resolves_coverage_and_mutate_flag_matrix() {
             use super::super::parse_run_args;
+            use crate::driver::ExecutionMode;
+            use core::num::NonZeroUsize;
             let parse = |args: &[&str]| {
                 let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-                let parsed = parse_run_args(&owned).expect("valid CLI flags");
-                (parsed.options.coverage, parsed.options.mutate)
+                parse_run_args(&owned).expect("valid CLI flags").mode
             };
-            assert_eq!(parse(&[]), (true, true));
-            assert_eq!(parse(&["--coverage"]), (true, false));
-            assert_eq!(parse(&["--no-mutate"]), (true, false));
-            assert_eq!(parse(&["--coverage", "--no-mutate"]), (true, false));
-            assert_eq!(parse(&["--mutate"]), (false, true));
-            assert_eq!(parse(&["--no-coverage"]), (false, true));
-            assert_eq!(parse(&["--no-coverage", "--mutate"]), (false, true));
-            assert_eq!(parse(&["--coverage", "--mutate"]), (true, true));
-            assert_eq!(parse(&["--no-coverage", "--no-mutate"]), (false, false));
-            assert_eq!(parse(&["--fast"]), (false, false));
+            let cov_and_mut = ExecutionMode::Coverage {
+                fail_fast: false,
+                jobs: None,
+                then_mutate: true,
+            };
+            let cov_only = ExecutionMode::Coverage {
+                fail_fast: false,
+                jobs: None,
+                then_mutate: false,
+            };
+            let fast = ExecutionMode::FastTests {
+                fail_fast: false,
+                jobs: None,
+            };
+            assert_eq!(parse(&[]), cov_and_mut);
+            assert_eq!(parse(&["--coverage"]), cov_only);
+            assert_eq!(parse(&["--no-mutate"]), cov_only);
+            assert_eq!(parse(&["--coverage", "--no-mutate"]), cov_only);
+            let mutate_only = ExecutionMode::MutationOnly { jobs: None };
+            assert_eq!(parse(&["--mutate"]), mutate_only);
+            assert_eq!(parse(&["--no-coverage"]), mutate_only);
+            assert_eq!(parse(&["--no-coverage", "--mutate"]), mutate_only);
+            assert_eq!(parse(&["--coverage", "--mutate"]), cov_and_mut);
+            assert_eq!(parse(&["--no-coverage", "--no-mutate"]), fast);
+            assert_eq!(parse(&["--fast"]), fast);
+
+            let three = NonZeroUsize::new(3);
+            let passed = sample("passed");
+            for (args, expected) in [
+                (
+                    &["--jobs", "3", "--fail-fast"][..],
+                    ExecutionMode::Coverage {
+                        fail_fast: true,
+                        jobs: three,
+                        then_mutate: true,
+                    },
+                ),
+                (
+                    &["--fast", "--jobs", "3", "--fail-fast"][..],
+                    ExecutionMode::FastTests {
+                        fail_fast: true,
+                        jobs: three,
+                    },
+                ),
+                (
+                    &["--mutate", "--jobs", "3"][..],
+                    ExecutionMode::MutationOnly { jobs: three },
+                ),
+            ] {
+                assert_eq!(parse(args), expected);
+                let invoked = request(args, &passed);
+                assert_eq!(
+                    invoked.code.expect("valid CLI invocation"),
+                    ExitCode::SUCCESS
+                );
+                assert_eq!(invoked.modes, vec![expected]);
+            }
 
             for invalid in [
                 &["--fast", "--fast"][..],
@@ -1318,6 +1375,8 @@ mod proptests {
     mod invoke {
         use crate::cli::CliError;
         use crate::cli::test_support::{cases, explicit, parent_receipt, request, sample};
+        use crate::driver::ExecutionMode;
+        use core::num::NonZeroUsize;
         use proptest::prelude::*;
         use serde_json::Value;
         use std::process::ExitCode;
@@ -1403,6 +1462,59 @@ mod proptests {
                     let invalid=request(&args,&Value::Null);
                     prop_assert!(invalid.code.is_err());
                     prop_assert_eq!((invalid.selections,invalid.oracle),(Vec::new(),None));
+                }
+            }
+
+            #[test]
+            fn routes_generated_execution_modes(
+                jobs in NonZeroUsize::MIN.get()..=8,
+                fail_fast in any::<bool>(),
+            ) {
+                let expected_jobs = NonZeroUsize::new(jobs);
+                let jobs_text = jobs.to_string();
+                let passed = sample("passed");
+                for (flags, supports_fail_fast, expected) in [
+                    (
+                        vec!["--jobs", jobs_text.as_str()],
+                        true,
+                        ExecutionMode::Coverage {
+                            fail_fast,
+                            jobs: expected_jobs,
+                            then_mutate: true,
+                        },
+                    ),
+                    (
+                        vec!["--coverage", "--jobs", jobs_text.as_str()],
+                        true,
+                        ExecutionMode::Coverage {
+                            fail_fast,
+                            jobs: expected_jobs,
+                            then_mutate: false,
+                        },
+                    ),
+                    (
+                        vec!["--mutate", "--jobs", jobs_text.as_str()],
+                        false,
+                        ExecutionMode::MutationOnly {
+                            jobs: expected_jobs,
+                        },
+                    ),
+                    (
+                        vec!["--fast", "--jobs", jobs_text.as_str()],
+                        true,
+                        ExecutionMode::FastTests {
+                            fail_fast,
+                            jobs: expected_jobs,
+                        },
+                    ),
+                ] {
+                    let mut args = flags;
+                    if fail_fast && supports_fail_fast {
+                        args.push("--fail-fast");
+                    }
+                    let response = request(&args, &passed);
+                    prop_assert_eq!(response.code.expect("valid CLI flags"), ExitCode::SUCCESS);
+                    prop_assert_eq!(response.modes, vec![expected]);
                 }
             }
         }
