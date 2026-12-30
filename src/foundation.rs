@@ -233,6 +233,18 @@ impl FoundationError {
     }
 }
 
+/// Nominal declaration kind whose derived ordering changed.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum NominalDeclKind {
+    /// Nominal `enum` declaration.
+    #[verin(wire = "enum")]
+    Enum,
+    /// Nominal `struct` declaration.
+    #[verin(wire = "struct")]
+    Struct,
+}
+
 /// A nominal type may also occupy the value namespace through its constructor.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NominalNamespace {
