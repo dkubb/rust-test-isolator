@@ -1017,7 +1017,7 @@ pub(super) fn run(
         return checkout.watch.remember(Err(failure));
     }
     let status = checkout.watch.remember(reaped)?;
-    let stderr = checkout.watch.remember(bytes(error_file))?;
+    let error_bytes = bytes(error_file);
     if let Some(active) = &campaign.active {
         // The runner can exit before the source watcher delivers its last write.
         checkout.watch.remember(active.confirm(
@@ -1025,6 +1025,7 @@ pub(super) fn run(
             SourceImage::EitherKnown,
             "at runner exit",
         ))?;
+        let stderr = checkout.watch.remember(error_bytes)?;
         return checkout
             .watch
             .remember(Err(CheckoutError::CampaignIncompleteActive {
@@ -1035,6 +1036,8 @@ pub(super) fn run(
             }));
     }
     if !campaign.pending.is_empty() {
+        checkout.attest_post_run()?;
+        let stderr = checkout.watch.remember(error_bytes)?;
         return checkout
             .watch
             .remember(Err(CheckoutError::CampaignIncompleteBetweenEdits {
@@ -1044,11 +1047,11 @@ pub(super) fn run(
             }));
     }
     let output = bytes(stdout);
-    checkout.watch.boundary(None)?;
+    checkout.attest_post_run()?;
     Ok(Output {
         status,
         stdout: checkout.watch.remember(output)?,
-        stderr,
+        stderr: checkout.watch.remember(error_bytes)?,
     })
 }
 
@@ -1211,7 +1214,7 @@ pub(super) mod test_support {
     use std::{io::ErrorKind, process, ptr, slice};
 
     /// Construct a valid fixture edit from primitive span and UTF-8 text slices.
-    fn fixture_edit(
+    pub(super) fn fixture_edit(
         name: &str,
         path: &str,
         start: usize,
@@ -2325,6 +2328,151 @@ mod tests {
                 .expect("drop must unlock flock despite duplicated open file description");
             drop((reacquired, inherited));
         }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+        fn attests_normal_exit_without_os_events() {
+            use super::super::run;
+            use crate::checkout::test_support::{
+                Fixture, with_silent_watch, with_silent_watch_on_marker,
+            };
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::process::Command;
+
+            let clean_fixture = Fixture::create();
+            clean_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&clean_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf clean-ok"]);
+                let out = run(snapshot, &mut cmd, &[]).expect("clean run");
+                assert!(out.status.success());
+                assert_eq!(out.stdout, b"clean-ok");
+            });
+
+            let edit_fixture = Fixture::create();
+            edit_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf 'altered' > \"$1\"", "_"])
+                    .arg(edit_fixture.paths.root.join("src/lib.rs"));
+                let err = run(snapshot, &mut cmd, &[]).expect_err("silent content edit must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("src/lib.rs")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+
+            let swap_fixture = Fixture::create();
+            swap_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&swap_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "cp \"$1\" \"$2\" && mv \"$2\" \"$1\"", "_"])
+                    .arg(swap_fixture.paths.root.join("src/lib.rs"))
+                    .arg(swap_fixture.paths.root.join("target/replaced.rs"));
+                let err = run(snapshot, &mut cmd, &[]).expect_err("same-byte swap must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("captured file identity")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+
+            let trail_fixture = Fixture::create();
+            trail_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let trail_target = trail_fixture.paths.root.join("src/lib.rs");
+            with_silent_watch_on_marker(
+                &trail_fixture,
+                &[],
+                move |marker_index, _marker, sender| {
+                    if marker_index == 2 {
+                        let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(trail_target.clone())));
+                    }
+                },
+                |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf clean"]);
+                    let err = run(snapshot, &mut cmd, &[])
+                        .expect_err("trailing post-run boundary event must fail");
+                    assert!(matches!(
+                        err,
+                        CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                },
+            );
+        }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+        fn attests_incomplete_between_edits_without_os_events() {
+            use super::super::run;
+            use super::super::test_support::fixture_edit;
+            use crate::checkout::test_support::{Fixture, with_silent_watch};
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use std::process::Command;
+            use std::slice;
+
+            let clean_fixture = Fixture::create();
+            clean_fixture.write("input", b"original");
+            clean_fixture.write("other.rs", b"pub fn other() {}\n");
+            with_silent_watch(&clean_fixture, &[], |snapshot, _send| {
+                let edit = fixture_edit("pending-clean", "input", 0, 8, "original", "mutated");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf early-exit"]);
+                let err = run(snapshot, &mut cmd, slice::from_ref(&edit))
+                    .expect_err("early exit with pending edits must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::CampaignIncompleteBetweenEdits {
+                        pending: 1,
+                        status,
+                        stderr,
+                    } if !status.is_empty() && stderr.is_empty()
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                ));
+            });
+
+            let tamper_fixture = Fixture::create();
+            tamper_fixture.write("input", b"original");
+            tamper_fixture.write("other.rs", b"pub fn other() {}\n");
+            with_silent_watch(&tamper_fixture, &[], |snapshot, _send| {
+                let edit = fixture_edit("pending-tamper", "input", 0, 8, "original", "mutated");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "printf 'tampered' > \"$1\"", "_"])
+                    .arg(tamper_fixture.paths.root.join("other.rs"));
+                let err = run(snapshot, &mut cmd, slice::from_ref(&edit))
+                    .expect_err("silent tamper before early exit must fail Superseded");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("other.rs")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+        }
     }
 
     mod recovery_lock {
@@ -3061,10 +3209,153 @@ mod proptests {
 
     /// Evidence for `run`.
     mod run {
-        use crate::checkout::test_support::cases;
-        proptest::proptest! {
-        #![proptest_config(cases(2))]
-        #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::protocol(&name); }
+        #![expect(
+            clippy::expect_used,
+            reason = "generated fixture names and edits construct valid checkouts"
+        )]
+        use super::super::run;
+        use super::super::test_support::fixture_edit;
+        use crate::checkout::test_support::{
+            Fixture, cases, with_silent_watch, with_silent_watch_on_marker,
+        };
+        use crate::checkout::{CheckoutError, CheckoutFailure};
+        use notify::event::{DataChange, ModifyKind};
+        use notify::{Event, EventKind};
+        use proptest::prelude::*;
+        use std::process::Command;
+        use std::slice;
+
+        proptest! {
+            #![proptest_config(cases(2))]
+            #[test]
+            fn preserves_its_contract(name in "[a-k]{1,9}") {
+                super::super::test_support::protocol(&name);
+            }
+
+            #[test]
+            fn attests_normal_and_between_edits_exits_without_os_events(
+                stem in "[a-z]{2,8}",
+                token in "[a-z0-9]{1,8}",
+                mutant in "[a-k]{2,8}",
+            ) {
+                let rel = format!("src/{stem}.rs");
+                let edited = format!("pub fn edited_{token}() {{}}\n");
+
+                let clean_fixture = Fixture::create();
+                clean_fixture.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&clean_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf '%s' \"$1\"", "_", &token]);
+                    let out = run(snapshot, &mut cmd, &[]).expect("clean run");
+                    assert!(out.status.success());
+                    assert_eq!(out.stdout, token.as_bytes());
+                });
+
+                let edit_fixture = Fixture::create();
+                edit_fixture.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf '%s' \"$2\" > \"$1\"", "_"])
+                        .arg(edit_fixture.paths.root.join(&rel))
+                        .arg(&edited);
+                    assert!(matches!(
+                        run(snapshot, &mut cmd, &[]),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains(&rel)
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let swap_fixture = Fixture::create();
+                swap_fixture.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&swap_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "cp \"$1\" \"$2\" && mv \"$2\" \"$1\"", "_"])
+                        .arg(swap_fixture.paths.root.join(&rel))
+                        .arg(swap_fixture.paths.root.join("target/replaced.rs"));
+                    assert!(matches!(
+                        run(snapshot, &mut cmd, &[]),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("captured file identity")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let trail_fixture = Fixture::create();
+                trail_fixture.write(&rel, b"pub fn ok() {}\n");
+                let trail_target = trail_fixture.paths.root.join(&rel);
+                with_silent_watch_on_marker(
+                    &trail_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(trail_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        let mut cmd = Command::new("/bin/sh");
+                        cmd.args(["-c", "printf clean"]);
+                        assert!(matches!(
+                            run(snapshot, &mut cmd, &[]),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                let pending_clean = Fixture::create();
+                pending_clean.write("input", b"original");
+                pending_clean.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&pending_clean, &[], |snapshot, _send| {
+                    let edit = fixture_edit(&mutant, "input", 0, 8, "original", "mutated");
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf early"]);
+                    assert!(matches!(
+                        run(snapshot, &mut cmd, slice::from_ref(&edit)),
+                        Err(CheckoutError::CampaignIncompleteBetweenEdits {
+                            pending: 1,
+                            status,
+                            stderr,
+                        }) if !status.is_empty() && stderr.is_empty()
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                    ));
+                });
+
+                let pending_tamper = Fixture::create();
+                pending_tamper.write("input", b"original");
+                pending_tamper.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&pending_tamper, &[], |snapshot, _send| {
+                    let edit = fixture_edit(&mutant, "input", 0, 8, "original", "mutated");
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf '%s' \"$2\" > \"$1\"", "_"])
+                        .arg(pending_tamper.paths.root.join(&rel))
+                        .arg(&edited);
+                    assert!(matches!(
+                        run(snapshot, &mut cmd, slice::from_ref(&edit)),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains(&rel)
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+            }
         }
     }
 
