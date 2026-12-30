@@ -40,7 +40,7 @@ pub use verify::verus_cargo_proxy;
 
 use crate::artifacts;
 use crate::checkout::{Edit, GitTreeId};
-use crate::discovery::{Supervision, diagnostic, runner, write_config};
+use crate::discovery::{RunnerAction, Supervision, diagnostic, runner, write_config};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::{CheckEvidence, Journal};
 use core::num::NonZeroUsize;
@@ -118,7 +118,7 @@ where
     let config = write_config(&campaign.root, &directory)?;
     let mut command = runner(
         &campaign.root,
-        "run",
+        RunnerAction::Run,
         &config,
         env::var_os("RTI_MUTANTS"),
         jobs,
