@@ -1025,6 +1025,7 @@ pub(super) fn run(
             SourceImage::EitherKnown,
             "at runner exit",
         ))?;
+        checkout.watch.boundary(Some(active.access()))?;
         let stderr = checkout.watch.remember(error_bytes)?;
         return checkout
             .watch
@@ -2473,6 +2474,94 @@ mod tests {
                 ));
             });
         }
+
+        #[test]
+        #[expect(clippy::expect_used, reason = "fixture setup must succeed")]
+        fn attests_incomplete_active_boundary_without_os_events() {
+            use super::super::run;
+            use super::super::test_support::{fixture_edit, invoke};
+            use crate::checkout::test_support::{Fixture, with_silent_watch_on_marker};
+            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::slice;
+
+            let foreign_fixture = Fixture::create();
+            foreign_fixture.write("input", b"original");
+            foreign_fixture.write("other.rs", b"pub fn other() {}\n");
+            let foreign_target = foreign_fixture.paths.root.join("other.rs");
+            with_silent_watch_on_marker(
+                &foreign_fixture,
+                &[],
+                move |marker_index, _marker, sender| {
+                    // Markers: #1 pre-spawn, #2 prepare, #3-#4 applied double-fence, #5 post-exit.
+                    if marker_index == 5 {
+                        let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(foreign_target.clone())));
+                    }
+                },
+                |snapshot, _send| {
+                    let edit = fixture_edit("active-foreign", "input", 0, 8, "original", "mutated");
+                    let mut cmd = invoke("exit-active");
+                    cmd.current_dir(&foreign_fixture.paths.root)
+                        .env("RTI_TEST_MUTANT", "active-foreign");
+                    let err = run(snapshot, &mut cmd, slice::from_ref(&edit)).expect_err(
+                        "foreign event at post-exit active boundary must fail Superseded",
+                    );
+                    assert!(matches!(
+                        err,
+                        CheckoutError::Failure(CheckoutFailure::Superseded(_))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                },
+            );
+
+            let active_fixture = Fixture::create();
+            active_fixture.write("input", b"original");
+            active_fixture.write("other.rs", b"pub fn other() {}\n");
+            let active_target = active_fixture.paths.root.join("input");
+            with_silent_watch_on_marker(
+                &active_fixture,
+                &[],
+                move |marker_index, _marker, sender| {
+                    if marker_index == 5 {
+                        let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(active_target.clone())));
+                    }
+                },
+                |snapshot, _send| {
+                    let edit = fixture_edit("active-self", "input", 0, 8, "original", "mutated");
+                    let mut cmd = invoke("exit-active");
+                    cmd.current_dir(&active_fixture.paths.root)
+                        .env("RTI_TEST_MUTANT", "active-self");
+                    let err = run(snapshot, &mut cmd, slice::from_ref(&edit)).expect_err(
+                        "delayed event on active mutated file must preserve incomplete active",
+                    );
+                    assert!(matches!(
+                        err,
+                        CheckoutError::CampaignIncompleteActive {
+                            id,
+                            pending: 0,
+                            status,
+                            stderr,
+                        } if id.as_inner() == "active-self"
+                            && !status.is_empty()
+                            && stderr.is_empty()
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                    ));
+                },
+            );
+        }
     }
 
     mod recovery_lock {
@@ -3214,7 +3303,7 @@ mod proptests {
             reason = "generated fixture names and edits construct valid checkouts"
         )]
         use super::super::run;
-        use super::super::test_support::fixture_edit;
+        use super::super::test_support::{fixture_edit, invoke};
         use crate::checkout::test_support::{
             Fixture, cases, with_silent_watch, with_silent_watch_on_marker,
         };
@@ -3355,6 +3444,83 @@ mod proptests {
                         Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
                     ));
                 });
+            }
+
+            #[test]
+            fn attests_incomplete_active_boundary_without_os_events(
+                stem in "[a-z]{2,8}",
+                mutant in "[a-k]{2,8}",
+            ) {
+                let rel = format!("src/{stem}.rs");
+
+                let foreign_fixture = Fixture::create();
+                foreign_fixture.write("input", b"original");
+                foreign_fixture.write(&rel, b"pub fn ok() {}\n");
+                let foreign_target = foreign_fixture.paths.root.join(&rel);
+                with_silent_watch_on_marker(
+                    &foreign_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 5 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(foreign_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        let edit = fixture_edit(&mutant, "input", 0, 8, "original", "mutated");
+                        let mut cmd = invoke("exit-active");
+                        cmd.current_dir(&foreign_fixture.paths.root)
+                            .env("RTI_TEST_MUTANT", &mutant);
+                        assert!(matches!(
+                            run(snapshot, &mut cmd, slice::from_ref(&edit)),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                let active_fixture = Fixture::create();
+                active_fixture.write("input", b"original");
+                active_fixture.write(&rel, b"pub fn ok() {}\n");
+                let active_target = active_fixture.paths.root.join("input");
+                with_silent_watch_on_marker(
+                    &active_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 5 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(active_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        let edit = fixture_edit(&mutant, "input", 0, 8, "original", "mutated");
+                        let mut cmd = invoke("exit-active");
+                        cmd.current_dir(&active_fixture.paths.root)
+                            .env("RTI_TEST_MUTANT", &mutant);
+                        assert!(matches!(
+                            run(snapshot, &mut cmd, slice::from_ref(&edit)),
+                            Err(CheckoutError::CampaignIncompleteActive {
+                                id,
+                                pending: 0,
+                                status,
+                                stderr,
+                            }) if id.as_inner() == &mutant
+                                && !status.is_empty()
+                                && stderr.is_empty()
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Incomplete(_)))
+                        ));
+                    },
+                );
             }
         }
     }
