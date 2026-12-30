@@ -2,6 +2,71 @@
 
 use core::num::NonZeroUsize;
 
+vstd::prelude::verus! {
+    /// Compute `(workers, per_worker_verus_threads)` for a parallel campaign when both `jobs >= 2`
+    /// and `selected_count >= 2`, guaranteeing `2 <= workers <= jobs`, `workers <= selected_count`,
+    /// `threads >= 1`, and `workers * threads <= jobs`.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        clippy::integer_division,
+        clippy::integer_division_remainder_used,
+        reason = "Verus proves workers >= 2, threads >= 1, and workers * threads <= jobs"
+    )]
+    const fn parallel_budget(jobs: usize, selected_count: usize) -> (budget: Option<(usize, usize)>)
+        ensures
+            match budget {
+                None => {
+                    vstd::prelude::SpecOrd::spec_le(jobs, 1_usize)
+                        || vstd::prelude::SpecOrd::spec_le(selected_count, 1_usize)
+                }
+                Some((workers, threads)) => {
+                    vstd::prelude::SpecOrd::spec_ge(workers, 2_usize)
+                        && vstd::prelude::SpecOrd::spec_le(workers, jobs)
+                        && vstd::prelude::SpecOrd::spec_le(workers, selected_count)
+                        && vstd::prelude::SpecOrd::spec_ge(threads, 1_usize)
+                        && vstd::prelude::SpecOrd::spec_le(
+                            vstd::prelude::SpecMul::spec_mul(workers, threads),
+                            jobs,
+                        )
+                }
+            },
+    {
+        if jobs <= 1 || selected_count <= 1 {
+            return None;
+        }
+        let workers = if jobs < selected_count {
+            jobs
+        } else {
+            selected_count
+        };
+        let threads = jobs / workers;
+        assert(vstd::prelude::SpecOrd::spec_ge(workers, 2_usize));
+        assert(vstd::prelude::SpecOrd::spec_le(workers, jobs));
+        assert(vstd::prelude::SpecOrd::spec_ge(threads, 1_usize)) by (nonlinear_arith)
+            requires
+                vstd::prelude::SpecOrd::spec_ge(workers, 2_usize),
+                vstd::prelude::SpecOrd::spec_le(workers, jobs),
+                threads == vstd::prelude::SpecEuclideanOrRealDiv::spec_euclidean_or_real_div(
+                    jobs,
+                    workers,
+                ),
+        ;
+        assert(vstd::prelude::SpecOrd::spec_le(
+            vstd::prelude::SpecMul::spec_mul(workers, threads),
+            jobs,
+        )) by (nonlinear_arith)
+            requires
+                vstd::prelude::SpecOrd::spec_ge(workers, 2_usize),
+                vstd::prelude::SpecOrd::spec_le(workers, jobs),
+                threads == vstd::prelude::SpecEuclideanOrRealDiv::spec_euclidean_or_real_div(
+                    jobs,
+                    workers,
+                ),
+        ;
+        Some((workers, threads))
+    }
+}
+
 /// Validated concurrency budget for a parallel mutation campaign.
 ///
 /// Guarantees `workers >= 2`, `workers <= jobs`, `verus_threads >= 1`, and
@@ -59,6 +124,43 @@ impl ParallelBudget {
     #[must_use]
     pub const fn workers(self) -> NonZeroUsize {
         self.workers
+    }
+}
+
+/// Execution schedule chosen for a mutation campaign.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Schedule {
+    /// Execute mutations across isolated scratch clones and per-worker target directories.
+    Parallel(ParallelBudget),
+    /// Execute mutations serially in place inside the live checkout with zero clone overhead.
+    Serial {
+        /// Optional Verus solver thread bound forwarded to `RTI_VERUS_THREADS`.
+        verus_threads: Option<NonZeroUsize>,
+    },
+}
+
+impl Schedule {
+    /// Select a serial or bounded parallel mutation schedule from `--jobs` and the selected mutant count.
+    #[inline]
+    #[must_use]
+    pub fn from_jobs(jobs: Option<NonZeroUsize>, selected_count: usize) -> Self {
+        let Some(limit) = jobs else {
+            return Self::Serial {
+                verus_threads: None,
+            };
+        };
+        parallel_budget(limit.get(), selected_count)
+            .and_then(|(workers, threads)| {
+                let workers_nz = NonZeroUsize::new(workers)?;
+                let threads_nz = NonZeroUsize::new(threads)?;
+                ParallelBudget::try_new(limit, selected_count, workers_nz, threads_nz)
+            })
+            .map_or(
+                Self::Serial {
+                    verus_threads: Some(limit),
+                },
+                Self::Parallel,
+            )
     }
 }
 
@@ -156,11 +258,81 @@ mod tests {
             }
         }
     }
+
+    mod schedule {
+        //! Boundary unit tests for `Schedule::from_jobs`.
+
+        mod from_jobs {
+            #![expect(
+                clippy::expect_used,
+                reason = "constant positive counts construct valid NonZeroUsize inputs"
+            )]
+
+            use super::super::super::{ParallelBudget, Schedule};
+            use core::num::NonZeroUsize;
+
+            fn nz(value: usize) -> NonZeroUsize {
+                NonZeroUsize::new(value).expect("positive")
+            }
+
+            #[test]
+            fn selects_serial_for_unset_single_job_or_single_mutant() {
+                assert_eq!(
+                    Schedule::from_jobs(None, 0),
+                    Schedule::Serial {
+                        verus_threads: None
+                    }
+                );
+                assert_eq!(
+                    Schedule::from_jobs(None, 8),
+                    Schedule::Serial {
+                        verus_threads: None
+                    }
+                );
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(1)), 8),
+                    Schedule::Serial {
+                        verus_threads: Some(nz(1))
+                    }
+                );
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(4)), 0),
+                    Schedule::Serial {
+                        verus_threads: Some(nz(4))
+                    }
+                );
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(4)), 1),
+                    Schedule::Serial {
+                        verus_threads: Some(nz(4))
+                    }
+                );
+            }
+
+            #[test]
+            fn bounds_workers_and_total_verus_threads_for_parallel_campaigns() {
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(4)), 10),
+                    Schedule::Parallel(
+                        ParallelBudget::try_new(nz(4), 10, nz(4), nz(1)).expect("v")
+                    )
+                );
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(4)), 2),
+                    Schedule::Parallel(ParallelBudget::try_new(nz(4), 2, nz(2), nz(2)).expect("v"))
+                );
+                assert_eq!(
+                    Schedule::from_jobs(Some(nz(8)), 3),
+                    Schedule::Parallel(ParallelBudget::try_new(nz(8), 3, nz(3), nz(2)).expect("v"))
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod proptests {
-    //! Universal scheduling invariants.
+    //! Universal scheduling invariants across generated job and mutant counts.
 
     mod parallel_budget {
         //! Property checks for `ParallelBudget` constructors and accessors.
@@ -299,6 +471,82 @@ mod proptests {
                     let budget =
                         ParallelBudget::try_new(jobs, workers_raw, workers, threads).expect("valid");
                     prop_assert_eq!(budget.verus_threads(), threads);
+                }
+            }
+        }
+    }
+
+    mod schedule {
+        //! Property checks for `Schedule::from_jobs`.
+
+        mod from_jobs {
+            #![expect(
+                clippy::expect_used,
+                reason = "proptest range guarantees positive job counts"
+            )]
+
+            use super::super::super::{ParallelBudget, Schedule};
+            use core::num::NonZeroUsize;
+            use proptest::option;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const MIN_JOBS: usize = 1;
+            const MAX_JOBS: usize = 64;
+            const ZERO: usize = 0;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(64))]
+
+                #[test]
+                fn preserves_serial_fallback_and_total_z3_concurrency_bound(
+                    jobs_opt in option::of(MIN_JOBS..=MAX_JOBS),
+                    selected_count in ZERO..=MAX_JOBS,
+                ) {
+                    let jobs = jobs_opt.map(|n| NonZeroUsize::new(n).expect("positive jobs"));
+                    let plan = Schedule::from_jobs(jobs, selected_count);
+                    match jobs {
+                        None => {
+                            prop_assert_eq!(plan, Schedule::Serial { verus_threads: None });
+                        }
+                        Some(limit) if limit.get() <= 1 || selected_count <= 1 => {
+                            prop_assert_eq!(
+                                plan,
+                                Schedule::Serial {
+                                    verus_threads: Some(limit),
+                                }
+                            );
+                        }
+                        Some(limit) => {
+                            let expected_workers = limit.get().min(selected_count);
+                            let expected_threads = limit
+                                .get()
+                                .checked_div(expected_workers)
+                                .expect("workers >= 2");
+                            let expected = ParallelBudget::try_new(
+                                limit,
+                                selected_count,
+                                NonZeroUsize::new(expected_workers).expect("positive workers"),
+                                NonZeroUsize::new(expected_threads).expect("positive threads"),
+                            )
+                            .expect("valid schedule budget");
+                            prop_assert_eq!(plan, Schedule::Parallel(expected));
+                            if let Schedule::Parallel(budget) = plan {
+                                prop_assert_eq!(budget.jobs(), limit);
+                                prop_assert!(budget.workers().get() >= 2);
+                                prop_assert!(budget.workers().get() <= limit.get());
+                                prop_assert!(budget.workers().get() <= selected_count);
+                                prop_assert!(budget.verus_threads().get() >= 1);
+                                prop_assert!(
+                                    budget
+                                        .workers()
+                                        .get()
+                                        .checked_mul(budget.verus_threads().get())
+                                        .is_some_and(|total| total <= limit.get())
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

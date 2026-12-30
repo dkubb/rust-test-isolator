@@ -37,7 +37,7 @@ pub(crate) use harness::{
     ArtifactPackageIdError, LibtestStatus, has_result, parse_optional_package_id, result_body,
 };
 pub use harness::{PackageId, PackageIdError};
-pub use parallel::ParallelBudget;
+pub use parallel::{ParallelBudget, Schedule};
 pub use verify::verus_cargo_proxy;
 
 use crate::artifacts;
