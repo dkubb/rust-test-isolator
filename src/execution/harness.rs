@@ -447,19 +447,27 @@ fn extract_binary(
     )
 }
 
+/// Build policy for compiling an unmutated original Cargo target.
+#[derive(Clone, Copy)]
+enum OriginalBuildMode {
+    /// Compile with the project's full lint policy.
+    Strict,
+    /// Compile with the same lint cap used to attribute mutant test outcomes.
+    LintCapped,
+}
+
 /// Build an unmutated baseline Cargo target (strict or lint-capped).
 fn build_original(
     root: &Path,
     cargo: &Path,
     item: &Challenge,
     target: BuildTarget<'_>,
-    strict: bool,
+    policy: OriginalBuildMode,
     journal: &Journal,
 ) -> Result<Binary, ExecutionError> {
-    let mode = if strict {
-        Mode::StrictOriginal
-    } else {
-        Mode::TestOriginal
+    let mode = match policy {
+        OriginalBuildMode::Strict => Mode::StrictOriginal,
+        OriginalBuildMode::LintCapped => Mode::TestOriginal,
     };
     let (mut command, target_name, expected_kind) =
         prepare_build_command(root, cargo, item.candidate.package.as_inner(), target, mode);
@@ -1076,9 +1084,22 @@ fn ensure_external_baseline<'cache>(
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
             let build_target = BuildTarget::ExternalTest(ext_target);
-            let strict_binary =
-                build_original(&campaign.root, cargo, item, build_target, true, journal)?;
-            let binary = build_original(&campaign.root, cargo, item, build_target, false, journal)?;
+            let strict_binary = build_original(
+                &campaign.root,
+                cargo,
+                item,
+                build_target,
+                OriginalBuildMode::Strict,
+                journal,
+            )?;
+            let binary = build_original(
+                &campaign.root,
+                cargo,
+                item,
+                build_target,
+                OriginalBuildMode::LintCapped,
+                journal,
+            )?;
             for original in [&strict_binary, &binary] {
                 checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
             }
@@ -1163,8 +1184,22 @@ fn baseline_target_group(
         .copied()
         .ok_or(ExecutionError::EmptySelectedTarget)?;
     let prod_target = BuildTarget::Production(first.target_kind, &first.target_name);
-    let strict_binary = build_original(&campaign.root, cargo, first, prod_target, true, journal)?;
-    let binary = build_original(&campaign.root, cargo, first, prod_target, false, journal)?;
+    let strict_binary = build_original(
+        &campaign.root,
+        cargo,
+        first,
+        prod_target,
+        OriginalBuildMode::Strict,
+        journal,
+    )?;
+    let binary = build_original(
+        &campaign.root,
+        cargo,
+        first,
+        prod_target,
+        OriginalBuildMode::LintCapped,
+        journal,
+    )?;
     for original in [&strict_binary, &binary] {
         checkout::validate_test_inputs(&campaign.root, &campaign.tree, &original.path)?;
     }
