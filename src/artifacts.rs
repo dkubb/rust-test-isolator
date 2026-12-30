@@ -246,6 +246,15 @@ impl DepfileState {
     }
 }
 
+/// Whether Cargo reused a local artifact from cache or freshly compiled it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArtifactFreshness {
+    /// Reused from Cargo's build cache (`fresh: true`).
+    Cached,
+    /// Compiled during this invocation (`fresh: false`).
+    Rebuilt,
+}
+
 /// Resolved dep-info state and companion outputs for a compiled Cargo artifact.
 struct ArtifactDepfile {
     /// Presence and rule target of the artifact's `.d` dependency file.
@@ -263,8 +272,8 @@ pub(crate) struct LocalArtifact {
     pub extra_outputs: Vec<PathBuf>,
     /// All output filenames emitted by Cargo for this artifact.
     pub filenames: Vec<PathBuf>,
-    /// Whether Cargo reused this artifact from cache without recompiling.
-    pub fresh: bool,
+    /// Whether Cargo reused this artifact from cache or rebuilt it.
+    pub freshness: ArtifactFreshness,
     /// Owning package manifest path (`Cargo.toml`) inside the checkout.
     pub manifest_path: PathBuf,
 }
@@ -610,10 +619,15 @@ pub(crate) fn local_artifacts(
         if !canonical_manifest.starts_with(&checkout) {
             continue;
         }
-        let fresh = row
+        let freshness = if row
             .get("fresh")
             .and_then(serde_json::Value::as_bool)
-            .ok_or(ArtifactsError::ArtifactFreshnessMissing)?;
+            .ok_or(ArtifactsError::ArtifactFreshnessMissing)?
+        {
+            ArtifactFreshness::Cached
+        } else {
+            ArtifactFreshness::Rebuilt
+        };
         let paths = row
             .get("filenames")
             .ok_or(ArtifactsError::ArtifactFilenamesMissing)?
@@ -633,7 +647,7 @@ pub(crate) fn local_artifacts(
             depfile: resolved.depfile,
             extra_outputs: resolved.extra_outputs,
             filenames,
-            fresh,
+            freshness,
             manifest_path: canonical_manifest,
         });
     }
@@ -1544,7 +1558,7 @@ mod tests {
             clippy::expect_used,
             reason = "fixture manifests and artifact JSON records must initialize cleanly"
         )]
-        use super::super::{ArtifactsError, DepfileState, local_artifacts};
+        use super::super::{ArtifactFreshness, ArtifactsError, DepfileState, local_artifacts};
         use serde_json::json;
         use std::fs;
         use std::path::PathBuf;
@@ -1612,7 +1626,7 @@ mod tests {
             let locals = local_artifacts(&root, &records).expect("local artifacts");
             assert_eq!(locals.len(), 3);
             let first = locals.first().expect("first local artifact");
-            assert!(first.fresh);
+            assert_eq!(first.freshness, ArtifactFreshness::Cached);
             assert_eq!(
                 first.depfile,
                 DepfileState::Present {
@@ -1625,14 +1639,14 @@ mod tests {
             assert_eq!(first.manifest_path, canon_manifest);
 
             let second = locals.get(1).expect("second local artifact");
-            assert!(!second.fresh);
+            assert_eq!(second.freshness, ArtifactFreshness::Rebuilt);
             assert_eq!(second.depfile, DepfileState::Missing(missing_dep));
             assert_eq!(second.filenames, vec![missing_rlib]);
             assert_eq!(second.extra_outputs, Vec::<PathBuf>::new());
             assert_eq!(second.manifest_path, canon_manifest);
 
             let third = locals.get(2).expect("third local artifact");
-            assert!(!third.fresh);
+            assert_eq!(third.freshness, ArtifactFreshness::Rebuilt);
             assert_eq!(
                 third.depfile,
                 DepfileState::Present {
@@ -2242,7 +2256,7 @@ mod proptests {
             clippy::expect_used,
             reason = "generated crate names form valid temporary artifact fixtures"
         )]
-        use super::super::{ArtifactsError, DepfileState, local_artifacts};
+        use super::super::{ArtifactFreshness, ArtifactsError, DepfileState, local_artifacts};
         use proptest::prelude::*;
         use proptest::test_runner::{Config, FileFailurePersistence};
         use serde_json::json;
@@ -2315,6 +2329,11 @@ mod proptests {
                 let locals = local_artifacts(&root, &records).expect("locals");
                 prop_assert_eq!(locals.len(), 2);
                 let first = locals.first().expect("rlib artifact");
+                let expected_freshness = if fresh {
+                    ArtifactFreshness::Cached
+                } else {
+                    ArtifactFreshness::Rebuilt
+                };
                 let expected_rlib_dep = if rlib_dep_exists {
                     DepfileState::Present {
                         depfile: expected_dep.clone(),
@@ -2323,7 +2342,7 @@ mod proptests {
                 } else {
                     DepfileState::Missing(expected_dep)
                 };
-                prop_assert_eq!(first.fresh, fresh);
+                prop_assert_eq!(first.freshness, expected_freshness);
                 prop_assert_eq!(&first.depfile, &expected_rlib_dep);
                 prop_assert_eq!(&first.filenames, &vec![rlib]);
                 prop_assert_eq!(&first.extra_outputs, &Vec::<PathBuf>::new());
@@ -2338,7 +2357,7 @@ mod proptests {
                 } else {
                     DepfileState::Missing(hashed_dep)
                 };
-                prop_assert!(!second.fresh);
+                prop_assert_eq!(second.freshness, ArtifactFreshness::Rebuilt);
                 prop_assert_eq!(&second.depfile, &expected_bin_dep);
                 prop_assert_eq!(&second.filenames, &vec![top_bin]);
                 prop_assert_eq!(&second.extra_outputs, &vec![hashed_bin]);
