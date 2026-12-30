@@ -7,6 +7,7 @@ use crate::checkout::CheckoutError;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
 use crate::mutation::MutantId;
+use crate::workspace::PackageName;
 use core::fmt;
 use core::num::TryFromIntError;
 use core::str::Utf8Error;
@@ -77,6 +78,14 @@ pub enum ExecutionError {
         /// Captured test standard output.
         stdout: String,
     },
+    /// Shared baseline verification timed out before completing.
+    #[error("shared baseline for {package} timed out after {timeout_secs}s")]
+    BaselineTimedOut {
+        /// Package whose baseline exceeded its timeout.
+        package: PackageName,
+        /// Timeout duration in seconds.
+        timeout_secs: u64,
+    },
     /// Proxied `cargo-verus` inner Cargo invocation terminated without an exit code.
     #[error("Cargo was interrupted")]
     CargoInterrupted,
@@ -138,6 +147,9 @@ pub enum ExecutionError {
     /// Cargo compiler-artifact record supplied a non-string `package_id` JSON value.
     #[error("cargo artifact returned a non-string package_id")]
     InvalidArtifactPackageId,
+    /// Persisted parallel execution plan violated worker or solver thread invariants.
+    #[error("invalid parallel execution plan")]
+    InvalidParallelPlan,
     /// Persisted `{id}.scope.json` external suite target conflicted with the challenge's scope.
     #[error("persisted {suite} suite scope for {id} conflicts with challenge target")]
     InvalidPersistedSuiteScope {
@@ -280,6 +292,23 @@ pub enum ExecutionError {
         diagnostic: String,
         /// Cargo package name.
         package: String,
+    },
+    /// Parallel mutation coordinator received an interruption signal.
+    #[error("parallel mutation campaign interrupted")]
+    ParallelCancelled,
+    /// Isolated mutation worker observed an invalid or incomplete lifecycle transition.
+    #[error("worker {worker} lifecycle failed: {detail}")]
+    ParallelLifecycle {
+        /// Diagnostic describing the lifecycle mismatch.
+        detail: String,
+        /// Zero-based worker index.
+        worker: usize,
+    },
+    /// Background thread executing one isolated mutation worker panicked.
+    #[error("mutation worker {worker} panicked")]
+    ParallelWorkerPanicked {
+        /// Zero-based worker index.
+        worker: usize,
     },
     /// Native runner exit status disagreed with the aggregate proof-kill outcomes.
     #[error("runner exit disagrees with reported mutation outcomes")]
