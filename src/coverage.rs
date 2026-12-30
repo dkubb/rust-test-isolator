@@ -1786,7 +1786,7 @@ fn validate_local_artifacts(
     // Verify that generated `$OUT_DIR` files were produced by an attested build-script run and
     // have not been tampered with before or after their producer ran.
     let any_fresh_build_script = locals.iter().any(|local| {
-        local.fresh
+        local.freshness == artifacts::ArtifactFreshness::Cached
             && local.filenames.iter().any(|path| {
                 path.file_stem().is_some_and(|stem| {
                     stem == "build-script-build" || stem == "build_script_build"
@@ -1861,7 +1861,7 @@ fn validate_local_artifacts(
         }
         let mtime_nanos = file_mtime_nanos(depfile)?;
         let key = depfile.to_string_lossy().into_owned();
-        if local.fresh {
+        if local.freshness == artifacts::ArtifactFreshness::Cached {
             let matched = cache.entries.get(&key).is_some_and(|entry| {
                 entry.mtime_nanos == mtime_nanos
                     && entry.inputs == inputs
