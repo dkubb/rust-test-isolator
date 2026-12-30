@@ -47,7 +47,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 pub use campaign::{LIFECYCLE_SOCKET, LifecyclePhase, lifecycle_callback};
-pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
+pub(crate) use campaign::{TimedOutput, TimeoutBudget, arm_interrupts, run_bounded};
 #[expect(
     clippy::module_name_repetitions,
     reason = "CheckoutError is the public module error type"
@@ -443,7 +443,7 @@ impl Checkout {
 
     /// Read the working tree while the observer is already registered.
     fn begin_capture(root: &Path, target: &Path, seeds: &[PathBuf]) -> Result<Self, CheckoutError> {
-        campaign::arm_interrupts()?;
+        arm_interrupts()?;
         let paths = InputPaths::resolve(root, target, seeds)?;
         let mut state = paths.root.clone();
         for directory in ["target", "verus-mutants"] {
