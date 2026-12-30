@@ -433,13 +433,28 @@ impl Watch {
         )))
     }
 
+    /// Latch a classified checkout failure at its observation site.
+    ///
+    /// Preserves the first `Superseded` witness; a confirmed `Superseded`
+    /// witness upgrades an earlier latched `Incomplete` failure.
+    pub(super) fn record_failure(&self, failure: CheckoutFailure) -> CheckoutError {
+        let mut latched = self.failed.borrow_mut();
+        let replace = match (&*latched, &failure) {
+            (None, _) | (Some(CheckoutFailure::Incomplete(_)), CheckoutFailure::Superseded(_)) => {
+                true
+            }
+            (Some(CheckoutFailure::Superseded(_)), _)
+            | (Some(CheckoutFailure::Incomplete(_)), CheckoutFailure::Incomplete(_)) => false,
+        };
+        if replace {
+            *latched = Some(failure.clone());
+        }
+        CheckoutError::Failure(failure)
+    }
+
     /// Latch a source violation at its observation site.
     pub(super) fn superseded(&self, detail: String) -> CheckoutError {
-        let failure = CheckoutFailure::Superseded(detail);
-        self.failed
-            .borrow_mut()
-            .get_or_insert_with(|| failure.clone());
-        CheckoutError::Failure(failure)
+        self.record_failure(CheckoutFailure::Superseded(detail))
     }
 
     /// Recover the first observation's provenance, including errors unrelated to source writes.
@@ -2080,6 +2095,56 @@ mod tests {
                 );
             }
         }
+
+        /// Recording classified failures preserves the first Superseded witness and promotes over Incomplete.
+        mod record_failure {
+            use super::super::super::{CheckoutError, CheckoutFailure};
+            use crate::checkout::test_support::Fixture;
+
+            #[test]
+            fn promotes_superseded_over_incomplete_and_keeps_first_witness_within_class() {
+                let fixture = Fixture::create();
+                let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                let first_inc = CheckoutFailure::Incomplete(String::from("first incomplete"));
+                let second_inc = CheckoutFailure::Incomplete(String::from("second incomplete"));
+                let promoted = CheckoutFailure::Superseded(String::from("confirmed superseded"));
+                let trailing_sup = CheckoutFailure::Superseded(String::from("later superseded"));
+                assert!(matches!(
+                    watch.record_failure(first_inc.clone()),
+                    CheckoutError::Failure(observed) if observed == first_inc
+                ));
+                assert_eq!(watch.failure(String::from("fallback")), first_inc);
+                assert!(matches!(
+                    watch.record_failure(second_inc.clone()),
+                    CheckoutError::Failure(observed) if observed == second_inc
+                ));
+                assert_eq!(watch.failure(String::from("fallback")), first_inc);
+                assert!(matches!(
+                    watch.record_failure(promoted.clone()),
+                    CheckoutError::Failure(observed) if observed == promoted
+                ));
+                assert_eq!(watch.failure(String::from("fallback")), promoted);
+                assert!(matches!(
+                    watch.record_failure(trailing_sup.clone()),
+                    CheckoutError::Failure(observed) if observed == trailing_sup
+                ));
+                assert_eq!(watch.failure(String::from("fallback")), promoted);
+
+                let (fresh, _send_fresh) = super::super::super::test_support::stream(&fixture);
+                let initial_sup = CheckoutFailure::Superseded(String::from("first superseded"));
+                let trailing_inc = CheckoutFailure::Incomplete(String::from("later incomplete"));
+                assert!(matches!(
+                    fresh.record_failure(initial_sup.clone()),
+                    CheckoutError::Failure(observed) if observed == initial_sup
+                ));
+                assert_eq!(fresh.failure(String::from("fallback")), initial_sup);
+                assert!(matches!(
+                    fresh.record_failure(trailing_inc.clone()),
+                    CheckoutError::Failure(observed) if observed == trailing_inc
+                ));
+                assert_eq!(fresh.failure(String::from("fallback")), initial_sup);
+            }
+        }
     }
 
     /// Unit tests for `FileIdentity`.
@@ -2681,6 +2746,53 @@ mod proptests {
                         Path::new(&rel_untracked),
                         &untracked_meta
                     ));
+                }
+            }
+        }
+
+        /// Recording classified failures returns each error, promotes Superseded over Incomplete,
+        /// and keeps the first witness within each class.
+        mod record_failure {
+            use super::super::super::{CheckoutError, CheckoutFailure};
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn returns_each_failure_and_promotes_only_incomplete_to_superseded(
+                    first_superseded in any::<bool>(),
+                    second_superseded in any::<bool>(),
+                    first in "[a-z0-9 _:-]{1,24}",
+                    second in "[a-z0-9 _:-]{1,24}",
+                ) {
+                    let fixture = Fixture::create();
+                    let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                    let initial = if first_superseded {
+                        CheckoutFailure::Superseded(first)
+                    } else {
+                        CheckoutFailure::Incomplete(first)
+                    };
+                    let follow_up = if second_superseded {
+                        CheckoutFailure::Superseded(second)
+                    } else {
+                        CheckoutFailure::Incomplete(second)
+                    };
+                    prop_assert!(matches!(
+                        watch.record_failure(initial.clone()),
+                        CheckoutError::Failure(observed) if observed == initial
+                    ));
+                    prop_assert_eq!(&watch.failure(String::from("fallback")), &initial);
+                    prop_assert!(matches!(
+                        watch.record_failure(follow_up.clone()),
+                        CheckoutError::Failure(observed) if observed == follow_up
+                    ));
+                    let expected = if !first_superseded && second_superseded {
+                        &follow_up
+                    } else {
+                        &initial
+                    };
+                    prop_assert_eq!(&watch.failure(String::from("fallback")), expected);
                 }
             }
         }
