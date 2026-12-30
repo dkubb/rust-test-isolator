@@ -14,11 +14,39 @@ use super::{
     Change, CheckoutError, CheckoutFailure, GitBlobId, GitTreeId, InputPaths, git_command as git,
 };
 
+/// Regular Git file permission mode (`100644` vs `100755`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitFileMode {
+    /// Executable regular file (`100755`).
+    Executable,
+    /// Non-executable regular file (`100644`).
+    Regular,
+}
+
+impl GitFileMode {
+    /// Format as a Git tree entry mode string (`"100644"` or `"100755"`).
+    const fn as_git_mode(self) -> &'static str {
+        match self {
+            Self::Executable => "100755",
+            Self::Regular => "100644",
+        }
+    }
+
+    /// Classify a Unix permission bitmask into its Git regular file mode.
+    const fn from_unix_mode(mode: u32) -> Self {
+        if mode & 0o111 != 0 {
+            Self::Executable
+        } else {
+            Self::Regular
+        }
+    }
+}
+
 /// A Git tree entry admitted during capture or read from a tree snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TreeEntry {
-    /// Ordinary executable (`true` = `100755`) or non-executable (`100644`) file blob.
-    Regular(bool, GitBlobId),
+    /// Ordinary executable (`100755`) or non-executable (`100644`) file blob.
+    Regular(GitFileMode, GitBlobId),
     /// Symbolic link entry (`120000`) whose blob holds the raw link target bytes.
     Symlink(GitBlobId),
     /// Directory (`040000`), submodule (`160000`), or other non-blob Git entry.
@@ -203,14 +231,14 @@ impl<'checkout> TreeCache<'checkout> {
         path: &Path,
         checked_dirs: &mut HashSet<PathBuf>,
     ) -> Result<Option<GitBlobId>, CheckoutError> {
-        let Some(TreeEntry::Regular(executable, hash)) = self.entries()?.get(path) else {
+        let Some(TreeEntry::Regular(mode, hash)) = self.entries()?.get(path) else {
             return Ok(None);
         };
         let file = self.root.join(path);
         let metadata = fs::symlink_metadata(&file)?;
         if !metadata.is_file()
             || !parent_is_canonical(self.root, path, checked_dirs)?
-            || *executable != (metadata.permissions().mode() & 0o111 != 0)
+            || *mode != GitFileMode::from_unix_mode(metadata.permissions().mode())
         {
             return Ok(None);
         }
@@ -400,9 +428,14 @@ fn parse_tree_record(record: &[u8]) -> Result<(PathBuf, TreeEntry), CheckoutErro
     let name = rest.get(1..).ok_or(CheckoutError::GitTreePathMissing)?;
     let fields: Vec<_> = str::from_utf8(header)?.split_whitespace().collect();
     let entry = match fields.as_slice() {
-        [mode @ ("100644" | "100755"), "blob", hash] => {
-            TreeEntry::Regular(*mode == "100755", GitBlobId::try_new((*hash).to_owned())?)
-        }
+        ["100644", "blob", hash] => TreeEntry::Regular(
+            GitFileMode::Regular,
+            GitBlobId::try_new((*hash).to_owned())?,
+        ),
+        ["100755", "blob", hash] => TreeEntry::Regular(
+            GitFileMode::Executable,
+            GitBlobId::try_new((*hash).to_owned())?,
+        ),
         ["120000", "blob", hash] => TreeEntry::Symlink(GitBlobId::try_new((*hash).to_owned())?),
         _ => TreeEntry::Unsupported,
     };
@@ -562,11 +595,7 @@ pub(super) fn capture(
             });
         }
         observed(path, &metadata);
-        let mode = if metadata.permissions().mode() & 0o111 != 0 {
-            "100755"
-        } else {
-            "100644"
-        };
+        let mode = GitFileMode::from_unix_mode(metadata.permissions().mode()).as_git_mode();
         files.push((path, mode));
     }
     let mut entries = Vec::new();
@@ -764,8 +793,10 @@ pub(super) fn same_input(
         return Ok(false);
     }
     match recorded {
-        TreeEntry::Regular(executable, hash) => {
-            if !metadata.is_file() || executable != (metadata.permissions().mode() & 0o111 != 0) {
+        TreeEntry::Regular(mode, hash) => {
+            if !metadata.is_file()
+                || mode != GitFileMode::from_unix_mode(metadata.permissions().mode())
+            {
                 return Ok(false);
             }
             let bytes = fs::read(&file)?;
@@ -870,18 +901,18 @@ pub(super) fn validate_outputs(
             entry(&inputs.root, before.as_inner(), path).map_err(incomplete)?,
             entry(&inputs.root, after.as_inner(), path).map_err(incomplete)?,
         ) {
-            (None, Some(TreeEntry::Regular(true, _))) => {
+            (None, Some(TreeEntry::Regular(GitFileMode::Executable, _))) => {
                 return Err(CheckoutFailure::Superseded(format!(
                     "superseded: new regression seed is executable at {}",
                     path.display()
                 )));
             }
-            (None, Some(TreeEntry::Regular(false, _))) => true,
+            (None, Some(TreeEntry::Regular(GitFileMode::Regular, _))) => true,
             (
-                Some(TreeEntry::Regular(was_executable, original)),
-                Some(TreeEntry::Regular(executable, persisted)),
+                Some(TreeEntry::Regular(before_mode, original)),
+                Some(TreeEntry::Regular(after_mode, persisted)),
             ) => {
-                if was_executable != executable {
+                if before_mode != after_mode {
                     return Err(CheckoutFailure::Superseded(format!(
                         "superseded: executable mode of regression seeds changed at {}",
                         path.display()
