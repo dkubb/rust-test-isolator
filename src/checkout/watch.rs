@@ -22,6 +22,15 @@ pub(super) enum Access<'source> {
     Checking(&'source Path, &'source [u8]),
 }
 
+/// Mode of a filesystem watcher marker barrier.
+#[derive(Clone, Copy)]
+enum FenceMode<'source> {
+    /// Initial watcher registration barrier before source capture begins.
+    Registration,
+    /// Post-registration source-check barrier with optional active mutation access.
+    SourceCheck(Option<Access<'source>>),
+}
+
 /// A comparable change time on one filesystem.
 #[derive(Debug)]
 struct FsClock {
@@ -163,7 +172,7 @@ impl Watch {
             registered_after: Some(registered_after),
             failed: RefCell::default(),
         };
-        watch.fence(None, true)?;
+        watch.fence(FenceMode::Registration)?;
         watch.check_root()?;
         Ok(watch)
     }
@@ -479,15 +488,15 @@ impl Watch {
         // within one notification batch. Creating a second marker only after the
         // first arrives puts it in a subsequent batch, still inside this window.
         if matches!(access, Some(Access::Write(_))) {
-            self.remember(self.fence(access, false))?;
+            self.remember(self.fence(FenceMode::SourceCheck(access)))?;
         }
-        self.remember(self.fence(access, false))?;
+        self.remember(self.fence(FenceMode::SourceCheck(access)))?;
         *self.confirmed_write.borrow_mut() = None;
         Ok(())
     }
 
     /// Wait for a unique marker in the same watched checkout.
-    fn fence(&self, access: Option<Access<'_>>, starting: bool) -> Result<(), CheckoutError> {
+    fn fence(&self, mode: FenceMode<'_>) -> Result<(), CheckoutError> {
         const ATTEMPTS: usize = 5;
         let mut markers = Vec::with_capacity(ATTEMPTS);
         for _ in 0..ATTEMPTS {
@@ -503,14 +512,13 @@ impl Watch {
             let deadline = Instant::now()
                 .checked_add(Duration::from_secs(2))
                 .ok_or(CheckoutError::WatchBoundaryDeadlineOverflow)?;
-            if self.await_marker(access, starting, &markers, deadline)? {
+            if self.await_marker(mode, &markers, deadline)? {
                 return Ok(());
             }
         }
-        let phase = if starting {
-            "registration"
-        } else {
-            "source check"
+        let phase = match mode {
+            FenceMode::Registration => "registration",
+            FenceMode::SourceCheck(_) => "source check",
         };
         Err(CheckoutError::WatchBoundaryNoMarker { phase })
     }
@@ -518,8 +526,7 @@ impl Watch {
     /// Drain all delivered events while waiting for one distinct marker.
     fn await_marker(
         &self,
-        access: Option<Access<'_>>,
-        starting: bool,
+        mode: FenceMode<'_>,
         markers: &[tempfile::NamedTempFile],
         deadline: Instant,
     ) -> Result<bool, CheckoutError> {
@@ -543,24 +550,27 @@ impl Watch {
                     return Err(CheckoutError::WatchBoundaryDisconnected);
                 }
             };
-            let reached = if starting {
-                // FSEvents may deliver writes from before registration. The source
-                // capture starts only after the first marker has been observed.
-                let delivered = event?;
-                if delivered.need_rescan() {
-                    return Err(CheckoutError::WatchLostEvents);
+            match mode {
+                FenceMode::Registration => {
+                    // FSEvents may deliver writes from before registration. The source
+                    // capture starts only after the first marker has been observed.
+                    let delivered = event?;
+                    if delivered.need_rescan() {
+                        return Err(CheckoutError::WatchLostEvents);
+                    }
+                    if markers
+                        .iter()
+                        .any(|marker| delivered.paths.iter().any(|path| path == marker.path()))
+                    {
+                        return Ok(true);
+                    }
                 }
-                markers
-                    .iter()
-                    .any(|marker| delivered.paths.iter().any(|path| path == marker.path()))
-            } else {
-                self.remember(self.observe(event, access, markers))?
-            };
-            if reached {
-                if !starting {
-                    self.check(access)?;
+                FenceMode::SourceCheck(access) => {
+                    if self.remember(self.observe(event, access, markers))? {
+                        self.check(access)?;
+                        return Ok(true);
+                    }
                 }
-                return Ok(true);
             }
         }
     }
@@ -573,8 +583,8 @@ mod test_support {
         reason = "fixture setup and expected responses must succeed"
     )]
     use super::{
-        Access, AccessKind, AccessMode, CreateKind, Event, EventKind, ModifyKind, Path, Watch, fs,
-        git, mpsc,
+        Access, AccessKind, AccessMode, CreateKind, Event, EventKind, FenceMode, ModifyKind, Path,
+        Watch, fs, git, mpsc,
     };
     use crate::checkout::test_support::Fixture;
     use notify::event::{DataChange, Flag, MetadataKind, RemoveKind, RenameMode};
@@ -1008,7 +1018,7 @@ mod test_support {
         let marker = tempfile::NamedTempFile::new_in(watch.markers.path()).expect("unique marker");
         assert!(matches!(
             watch
-                .await_marker(None, false, &[marker], Instant::now())
+                .await_marker(FenceMode::SourceCheck(None), &[marker], Instant::now())
                 .expect_err("backlog exceeds the deadline drain"),
             super::CheckoutError::WatchBoundaryBacklogExceeded
         ));
@@ -1250,7 +1260,7 @@ mod test_support {
             .expect("unrelated startup event");
         assert!(
             !startup_watch
-                .await_marker(None, true, from_ref(&marker), Instant::now())
+                .await_marker(FenceMode::Registration, from_ref(&marker), Instant::now())
                 .expect("unrelated startup event")
         );
         let deadline = Instant::now()
@@ -1270,7 +1280,7 @@ mod test_support {
             .expect("trailing pre-registration write");
         assert!(
             startup_watch
-                .await_marker(None, true, from_ref(&marker), deadline)
+                .await_marker(FenceMode::Registration, from_ref(&marker), deadline)
                 .expect("startup marker reached")
         );
         let (active_watch, active_tx) = stream(&fixture);
@@ -1288,7 +1298,11 @@ mod test_support {
             .expect("trailing foreign write after marker");
         assert!(matches!(
             active_watch
-                .await_marker(None, false, from_ref(&active_marker), deadline)
+                .await_marker(
+                    FenceMode::SourceCheck(None),
+                    from_ref(&active_marker),
+                    deadline,
+                )
                 .expect_err("trailing foreign write must fail after marker"),
             super::CheckoutError::Failure(super::CheckoutFailure::Superseded(detail)) if detail.contains("foreign")
         ));
