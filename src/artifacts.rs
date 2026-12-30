@@ -385,7 +385,7 @@ fn artifact_depfile_and_target(
                 let file = entry
                     .map_err(|source| ArtifactsError::DirEntryRead { source })?
                     .path();
-                if file.extension().is_some_and(|ext| ext == "d") {
+                if file.extension().is_some_and(|ext| ext == "d") && file.is_file() {
                     candidates.push(file);
                 }
             }
@@ -1543,6 +1543,30 @@ mod tests {
             assert_eq!(third.filenames, vec![top_bin]);
             assert_eq!(third.extra_outputs, vec![hashed_bin]);
             assert_eq!(third.manifest_path, canon_manifest);
+        }
+
+        #[test]
+        fn rejects_build_script_depfile_directory_as_ambiguous() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().join("repo");
+            let build_dir = root.join("target/debug/build/demo-0123");
+            fs::create_dir_all(build_dir.join("spurious.d")).expect("spurious .d dir");
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").expect("manifest");
+            let build_bin = build_dir.join("build-script-build");
+            fs::write(&build_bin, b"build-script").expect("build script");
+            assert!(matches!(
+                local_artifacts(
+                    &root,
+                    &[json!({
+                        "reason": "compiler-artifact",
+                        "manifest_path": root.join("Cargo.toml"),
+                        "fresh": false,
+                        "filenames": [build_bin],
+                    })],
+                )
+                .expect_err("directory ending in .d must not be admitted as a depfile"),
+                ArtifactsError::BuildScriptDepfileAmbiguous { dir } if dir == build_dir
+            ));
         }
 
         #[test]
