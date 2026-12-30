@@ -216,12 +216,15 @@ impl Watch {
         })
     }
 
+    /// Confirm that metadata describes the captured regular file or symlink identity at `relative`.
+    pub(super) fn matches_captured_identity(&self, relative: &Path, meta: &fs::Metadata) -> bool {
+        (meta.is_file() || meta.file_type().is_symlink())
+            && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(meta))
+    }
+
     /// Determine whether an ambiguous notification names the same captured file or symlink.
     fn same_captured(&self, relative: &Path, path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|meta| {
-            (meta.is_file() || meta.file_type().is_symlink())
-                && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(&meta))
-        })
+        fs::symlink_metadata(path).is_ok_and(|meta| self.matches_captured_identity(relative, &meta))
     }
 
     /// Bind working-source metadata after the private index is complete.
@@ -295,8 +298,7 @@ impl Watch {
             EventKind::Modify(ModifyKind::Data(_))
                 | EventKind::Access(AccessKind::Close(AccessMode::Write))
                 | EventKind::Remove(_)
-        ) && (metadata.is_file() || metadata.file_type().is_symlink())
-            && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(&metadata))
+        ) && self.matches_captured_identity(relative, &metadata)
             && unchanged_parent()
     }
 
@@ -1919,6 +1921,59 @@ mod tests {
                 );
             }
         }
+
+        /// Captured file identity checks require matching device, inode, and file or symlink kind.
+        mod matches_captured_identity {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture files and symlinks must initialize cleanly"
+            )]
+            use crate::checkout::test_support::Fixture;
+            use std::fs;
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
+
+            #[test]
+            fn accepts_captured_file_and_symlink_and_rejects_replacements_uncaptured_and_dir() {
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                fixture.write("src/other.rs", b"pub fn other() {}\n");
+                let link_path = fixture.paths.root.join("src/link.rs");
+                symlink("lib.rs", &link_path).expect("create symlink");
+                let dir_path = fixture.paths.root.join("src");
+
+                let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                let lib_path = fixture.paths.root.join("src/lib.rs");
+                let lib_meta = fs::symlink_metadata(&lib_path).expect("lib metadata");
+                let link_meta = fs::symlink_metadata(&link_path).expect("link metadata");
+                let dir_meta = fs::symlink_metadata(&dir_path).expect("dir metadata");
+                let other_meta = fs::symlink_metadata(fixture.paths.root.join("src/other.rs"))
+                    .expect("other metadata");
+
+                watch.capture_file(Path::new("src/lib.rs"), &lib_meta);
+                watch.capture_file(Path::new("src/link.rs"), &link_meta);
+                watch.capture_file(Path::new("src"), &dir_meta);
+
+                assert!(watch.matches_captured_identity(Path::new("src/lib.rs"), &lib_meta));
+                assert!(watch.matches_captured_identity(Path::new("src/link.rs"), &link_meta));
+                assert!(!watch.matches_captured_identity(Path::new("src"), &dir_meta));
+                assert!(!watch.matches_captured_identity(Path::new("src/other.rs"), &other_meta));
+
+                fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                let replacement = fixture.paths.root.join("target/replacement.rs");
+                fs::write(&replacement, b"pub fn ok() {}\n").expect("write replacement");
+                fs::rename(&replacement, &lib_path).expect("replace file inode");
+                let replaced_meta = fs::symlink_metadata(&lib_path).expect("replaced metadata");
+                assert!(!watch.matches_captured_identity(Path::new("src/lib.rs"), &replaced_meta));
+
+                let link_replacement = fixture.paths.root.join("target/replacement_link.rs");
+                symlink("lib.rs", &link_replacement).expect("create equal-target replacement link");
+                fs::rename(&link_replacement, &link_path).expect("replace symlink inode");
+                let replaced_link =
+                    fs::symlink_metadata(&link_path).expect("replaced symlink metadata");
+                assert!(!watch.matches_captured_identity(Path::new("src/link.rs"), &replaced_link));
+            }
+        }
     }
 
     /// Unit tests for `FileIdentity`.
@@ -2355,6 +2410,76 @@ mod proptests {
                     prop_assert_eq!(
                         watch.failure(format!("{second}_again")),
                         CheckoutFailure::Superseded(first)
+                    );
+                }
+            }
+        }
+
+        /// Captured identity matching holds for unchanged files and symlinks and rejects replacements or directories.
+        mod matches_captured_identity {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated relative names create valid fixture files and symlinks"
+            )]
+            use crate::checkout::test_support::{Fixture, cases};
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::symlink;
+            use std::path::Path;
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn matches_only_unchanged_captured_files_and_symlinks(
+                    stem in "[a-z]{2,8}",
+                    body in "[a-z0-9 ]{1,16}",
+                ) {
+                    let fixture = Fixture::create();
+                    let rel_file = format!("src/{stem}.rs");
+                    let rel_link = format!("src/{stem}_link.rs");
+                    let rel_other = format!("src/{stem}_other.rs");
+                    fixture.write(&rel_file, body.as_bytes());
+                    fixture.write(&rel_other, body.as_bytes());
+                    let file_path = fixture.paths.root.join(&rel_file);
+                    let link_path = fixture.paths.root.join(&rel_link);
+                    symlink(format!("{stem}.rs"), &link_path).expect("create symlink");
+                    let dir_path = fixture.paths.root.join("src");
+
+                    let (watch, _send) = super::super::super::test_support::stream(&fixture);
+                    let file_meta = fs::symlink_metadata(&file_path).expect("file metadata");
+                    let link_meta = fs::symlink_metadata(&link_path).expect("link metadata");
+                    let dir_meta = fs::symlink_metadata(&dir_path).expect("dir metadata");
+                    let other_meta = fs::symlink_metadata(fixture.paths.root.join(&rel_other))
+                        .expect("other metadata");
+
+                    watch.capture_file(Path::new(&rel_file), &file_meta);
+                    watch.capture_file(Path::new(&rel_link), &link_meta);
+                    watch.capture_file(Path::new("src"), &dir_meta);
+
+                    prop_assert!(watch.matches_captured_identity(Path::new(&rel_file), &file_meta));
+                    prop_assert!(watch.matches_captured_identity(Path::new(&rel_link), &link_meta));
+                    prop_assert!(!watch.matches_captured_identity(Path::new("src"), &dir_meta));
+                    prop_assert!(
+                        !watch.matches_captured_identity(Path::new(&rel_other), &other_meta)
+                    );
+
+                    fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                    let replacement = fixture.paths.root.join("target/replaced.rs");
+                    fs::write(&replacement, body.as_bytes()).expect("write replacement");
+                    fs::rename(&replacement, &file_path).expect("swap file inode");
+                    let replaced_meta = fs::symlink_metadata(&file_path).expect("replaced meta");
+                    prop_assert!(
+                        !watch.matches_captured_identity(Path::new(&rel_file), &replaced_meta)
+                    );
+
+                    let link_replacement = fixture.paths.root.join("target/replaced_link.rs");
+                    symlink(format!("{stem}.rs"), &link_replacement)
+                        .expect("create replacement symlink");
+                    fs::rename(&link_replacement, &link_path).expect("swap symlink inode");
+                    let replaced_link =
+                        fs::symlink_metadata(&link_path).expect("replaced symlink meta");
+                    prop_assert!(
+                        !watch.matches_captured_identity(Path::new(&rel_link), &replaced_link)
                     );
                 }
             }
