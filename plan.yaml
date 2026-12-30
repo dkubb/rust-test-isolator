@@ -182,10 +182,12 @@ tasks:
 - id: WAVEB-MODE-SCOPE
   title: 'Step 4 Wave B: compress mode/scope state space and prune dead features'
   description: 'Compress loosely coupled mode/scope booleans and Option combinations into closed sum types and validated models across workspace modules (including src/driver.rs, src/cli.rs, src/execution.rs, src/discovery.rs, src/checkout.rs, src/checkout/campaign.rs, src/coverage.rs, src/artifacts.rs, src/foundation.rs, and src/workspace/graph.rs): ExecutionMode, OutputMode, OraclePhase/OracleRequest, RunnerAction, LifecyclePhase, GitFileMode, FileIdentity, FenceMode, TimeoutBudget (enforcing 0 < idle <= hard), DiffContent, CargoTargetDirs, DepfileState, ParentShadow, FileSelection, ResidualEntry, VerificationSummary, and SourceLocation. Prune dead features, unused parameters (such as unused tuple slots in src/foundation.rs classify_* helpers), and unreachable states uncovered during compression. Acceptance: zero dead or unreachable states in refactored surfaces, CLI/JSON contracts preserved or explicitly approved, atomic commits, and all repo verification gates pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-DOMAIN-TYPES
+  git_branch: dkubb/refactor/wave-b-mode-scope
+  evidence: 'Rebased and merged PR #90 (13fe266a..74ee4849, 42 atomic commits) onto main after Round 4 unanimous 3/3 LGTM (Sol LGTM, Opus LGTM, Fresh Neon LGTM with 0 findings); hosted CI run 52664858272 passed 4/4 (453 Verus verified + live_verus_soundness, 16/16 new functions 100% 4-axis isolated coverage, 33/33 viable mutants caught independently in both unit and property suites across 22 core owners with explicit coordinator exceptions recorded in PR #90).'
 - id: WAVEC-TYPED-REPORT
   title: 'Step 4 Wave C: replace untyped JSON run report with typed RunReport and Status'
   description: 'Promote events::Status (#[verin::closed_set] with Verus-proved Status::permits in src/events.rs) and build a typed internal RunReport in src/driver.rs instead of mutating untyped serde_json::Value. Pass typed RunReport directly to cli::invoke (src/cli.rs), serialize to JSON only at the public egress boundary, remove impossible DriverError::{InvalidReportMutantList, InvalidScope} variants, and eliminate raw status string re-parsing in src/cli.rs while preserving exact driver::run evidence semantics (retaining confirmed evidence on incomplete runs per driver::test_support::check_attribution and discarding invalidated evidence on superseded runs per driver::test_support::check_superseded). Acceptance: exact JSON wire keys and exit codes (0/1/2) preserved, Verus proofs and verin invariants pass with zero escapes, atomic commits, and all repo verification gates pass.'
