@@ -265,6 +265,14 @@ struct ResidualEntry {
     tokens: String,
 }
 
+/// Outcome of scanning a source file for residual syntax not covered by selected owners.
+struct ResidualScan {
+    /// Residual syntax entries retained in source order.
+    entries: Vec<ResidualEntry>,
+    /// Whether any covered external `mod` declaration was encountered.
+    mounted: bool,
+}
+
 /// Context for additions whose executable owners were independently selected in this diff.
 struct Routing<'source> {
     /// Where the Cargo-resolved parent module looks up external children.
@@ -1526,8 +1534,8 @@ fn residual(
     previous: &mut PreviousDeclarations,
     routing: Option<&Routing<'_>>,
     verus: bool,
-    mounted: &mut bool,
-) -> Result<Vec<ResidualEntry>, FoundationError> {
+) -> Result<ResidualScan, FoundationError> {
+    let mut mounted = false;
     let mut entries: Vec<ResidualEntry> = file
         .shebang
         .iter()
@@ -1551,9 +1559,10 @@ fn residual(
         if let Some(wrapper) = verus_macro(item) {
             let inner = verus_syn::parse2::<File>(wrapper.tokens.clone())
                 .map_err(FoundationError::VerusMacroParse)?;
-            let nested = residual(&inner, previous, routing, true, mounted)?;
-            if !nested.is_empty() {
-                entries.push(residual_verus_entry(&nested));
+            let nested = residual(&inner, previous, routing, true)?;
+            mounted |= nested.mounted;
+            if !nested.entries.is_empty() {
+                entries.push(residual_verus_entry(&nested.entries));
             }
             continue;
         }
@@ -1573,7 +1582,7 @@ fn residual(
             })
         {
             if matches!(item, Item::Mod(_)) {
-                *mounted = true;
+                mounted = true;
             }
             continue;
         }
@@ -1595,7 +1604,7 @@ fn residual(
             tokens,
         });
     }
-    Ok(entries)
+    Ok(ResidualScan { entries, mounted })
 }
 
 /// A ghost view may read fields from its receiver without introducing a hidden computation.
@@ -1849,19 +1858,18 @@ pub(crate) fn classify_source(
         new_executables: before.is_none() && file_selected,
     };
     let mut previous = PreviousDeclarations::default();
-    let mut original_mounted = false;
-    let original = residual(&old, &mut previous, None, false, &mut original_mounted)?;
+    let original = residual(&old, &mut previous, None, false)?;
     previous.collect(old.items, false)?;
-    let mut mounted = false;
-    let current = residual(&new, &mut previous, Some(&routing), false, &mut mounted)?;
+    let current = residual(&new, &mut previous, Some(&routing), false)?;
     if original
+        .entries
         .iter()
         .map(|entry| &entry.tokens)
-        .eq(current.iter().map(|entry| &entry.tokens))
+        .eq(current.entries.iter().map(|entry| &entry.tokens))
     {
-        Ok(mounted)
+        Ok(current.mounted)
     } else {
-        let details = summarize_residual_diff(&original, &current);
+        let details = summarize_residual_diff(&original.entries, &current.entries);
         Err(FoundationError::UnsupportedDeclaration {
             details,
             path: path.to_path_buf(),
