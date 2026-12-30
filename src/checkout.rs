@@ -53,7 +53,7 @@ pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
     reason = "CheckoutError is the public module error type"
 )]
 pub use error::CheckoutError;
-pub use error::RecoveryOutcome;
+pub use error::{RecoveryOutcome, WatchBoundaryPhase};
 pub use oid::{GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
 
 /// Why the captured working source could not be attested.

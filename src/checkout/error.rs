@@ -30,6 +30,18 @@ pub enum RecoveryOutcome {
     Restored,
 }
 
+/// Phase during which a filesystem watcher boundary marker timed out.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum WatchBoundaryPhase {
+    /// Initial watcher registration barrier before source capture begins.
+    #[verin(wire = "registration")]
+    Registration,
+    /// Source-check barrier draining filesystem events around a check or mutation step.
+    #[verin(wire = "source check")]
+    SourceCheck,
+}
+
 impl Display for RecoveryOutcome {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
