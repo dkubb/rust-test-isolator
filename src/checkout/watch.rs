@@ -53,11 +53,30 @@ impl FsClock {
     }
 }
 
+/// Device and inode identity distinguishing one physical filesystem object from replacement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileIdentity {
+    /// Device identifier hosting the inode.
+    dev: u64,
+    /// Inode number on `dev`.
+    ino: u64,
+}
+
+impl FileIdentity {
+    /// Capture device and inode from standard filesystem metadata.
+    pub(super) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
 /// File identity and clocks sampled before confirming a runner write.
 #[derive(Debug, Eq, PartialEq)]
 struct WriteStamp {
     /// Device and inode of the checked file.
-    identity: (u64, u64),
+    identity: FileIdentity,
     /// Seconds and nanoseconds of the last inode change.
     changed: (i64, i64),
     /// Seconds and nanoseconds of the last contents modification.
@@ -68,7 +87,7 @@ impl WriteStamp {
     /// Capture file identity and timestamps from one metadata sample.
     fn sample(file: &fs::Metadata) -> Self {
         Self {
-            identity: (file.dev(), file.ino()),
+            identity: FileIdentity::from_metadata(file),
             changed: (file.ctime(), file.ctime_nsec()),
             modified: (file.mtime(), file.mtime_nsec()),
         }
@@ -87,9 +106,9 @@ pub(super) struct Watch {
     /// Paths and output exemptions used for each event.
     paths: InputPaths,
     /// Device and inode of the directory watched at registration.
-    root_identity: (u64, u64),
+    root_identity: FileIdentity,
     /// Original device and inode distinguish the native watcher's retained create flag from replacement.
-    files: RefCell<BTreeMap<PathBuf, (u64, u64)>>,
+    files: RefCell<BTreeMap<PathBuf, FileIdentity>>,
     /// Original Git input tree for disambiguating metadata-only notifications.
     source_tree: OnceCell<GitTreeId>,
     /// Last runner write confirmed on each mutated file.
@@ -166,24 +185,25 @@ impl Watch {
     }
 
     /// Read the identity of a real directory at the specified path.
-    fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    fn directory_identity(path: &Path) -> Option<FileIdentity> {
         let metadata = fs::symlink_metadata(path).ok()?;
         metadata
             .is_dir()
-            .then_some((metadata.dev(), metadata.ino()))
+            .then(|| FileIdentity::from_metadata(&metadata))
     }
 
     /// Record native identity during the same walk used to construct the input tree.
     pub(super) fn capture_file(&self, path: &Path, meta: &fs::Metadata) {
         self.files
             .borrow_mut()
-            .insert(path.to_owned(), (meta.dev(), meta.ino()));
+            .insert(path.to_owned(), FileIdentity::from_metadata(meta));
     }
 
     /// Determine whether a create flag names the same on-disk regular file captured at startup.
     fn same_file(&self, relative: &Path, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|meta| {
-            meta.is_file() && self.files.borrow().get(relative) == Some(&(meta.dev(), meta.ino()))
+            meta.is_file()
+                && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(&meta))
         })
     }
 
@@ -191,7 +211,7 @@ impl Watch {
     fn same_captured(&self, relative: &Path, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|meta| {
             (meta.is_file() || meta.file_type().is_symlink())
-                && self.files.borrow().get(relative) == Some(&(meta.dev(), meta.ino()))
+                && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(&meta))
         })
     }
 
@@ -269,7 +289,7 @@ impl Watch {
                 | EventKind::Access(AccessKind::Close(AccessMode::Write))
                 | EventKind::Remove(_)
         ) && (metadata.is_file() || metadata.file_type().is_symlink())
-            && self.files.borrow().get(relative) == Some(&(metadata.dev(), metadata.ino()))
+            && self.files.borrow().get(relative) == Some(&FileIdentity::from_metadata(&metadata))
             && unchanged_parent()
     }
 
@@ -1887,6 +1907,39 @@ mod tests {
             }
         }
     }
+
+    /// Unit tests for `FileIdentity`.
+    mod file_identity {
+        mod from_metadata {
+            #![expect(
+                clippy::expect_used,
+                reason = "temporary files must exist for metadata comparison"
+            )]
+            use super::super::super::FileIdentity;
+            use std::fs;
+            use std::os::unix::fs::MetadataExt as _;
+
+            #[test]
+            fn matches_same_file_and_distinguishes_distinct_files() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let first = dir.path().join("first.txt");
+                let second = dir.path().join("second.txt");
+                fs::write(&first, b"a").expect("write first");
+                fs::write(&second, b"b").expect("write second");
+                let first_meta = fs::metadata(&first).expect("first");
+                let second_meta = fs::metadata(&second).expect("second");
+                let first_id = FileIdentity::from_metadata(&first_meta);
+                let repeat_id = FileIdentity::from_metadata(&fs::metadata(&first).expect("repeat"));
+                let second_id = FileIdentity::from_metadata(&second_meta);
+                assert_eq!(first_id.dev, first_meta.dev());
+                assert_eq!(first_id.ino, first_meta.ino());
+                assert_eq!(second_id.dev, second_meta.dev());
+                assert_eq!(second_id.ino, second_meta.ino());
+                assert_eq!(first_id, repeat_id);
+                assert_ne!(first_id, second_id);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2286,6 +2339,47 @@ mod proptests {
                         watch.failure(format!("{second}_again")),
                         CheckoutFailure::Superseded(first)
                     );
+                }
+            }
+        }
+    }
+
+    /// Property tests for `FileIdentity`.
+    mod file_identity {
+        mod from_metadata {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated ASCII filenames create valid temporary files"
+            )]
+            use super::super::super::FileIdentity;
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::MetadataExt as _;
+
+            proptest! {
+                #![proptest_config(cases(16))]
+                #[test]
+                fn distinguishes_distinct_files_and_matches_same_file(
+                    left in "[a-z]{1,8}",
+                    right in "[a-z]{1,8}",
+                ) {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let first = dir.path().join(format!("{left}_1.txt"));
+                    let second = dir.path().join(format!("{right}_2.txt"));
+                    fs::write(&first, b"left").expect("write first");
+                    fs::write(&second, b"right").expect("write second");
+                    let first_meta = fs::metadata(&first).expect("first");
+                    let second_meta = fs::metadata(&second).expect("second");
+                    let first_id = FileIdentity::from_metadata(&first_meta);
+                    let repeat_id = FileIdentity::from_metadata(&fs::metadata(&first).expect("repeat"));
+                    let second_id = FileIdentity::from_metadata(&second_meta);
+                    prop_assert_eq!(first_id.dev, first_meta.dev());
+                    prop_assert_eq!(first_id.ino, first_meta.ino());
+                    prop_assert_eq!(second_id.dev, second_meta.dev());
+                    prop_assert_eq!(second_id.ino, second_meta.ino());
+                    prop_assert_eq!(first_id, repeat_id);
+                    prop_assert_ne!(first_id, second_id);
                 }
             }
         }

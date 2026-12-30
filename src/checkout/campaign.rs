@@ -8,7 +8,6 @@ use std::fs::{self, File};
 use std::io::{Error, ErrorKind};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::net::Shutdown;
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use super::CheckoutFailure;
-use super::{Checkout, CheckoutError, Edit, RecoveryOutcome, git};
+use super::{Checkout, CheckoutError, Edit, RecoveryOutcome, git, watch::FileIdentity};
 use crate::mutation::MutantId;
 
 /// Install the process-local cancellation hook before starting the watcher.
@@ -177,7 +176,7 @@ struct Active<'source> {
     /// Mutation identity, path and expected replaced span.
     edit: &'source Edit,
     /// Device and inode of the source file before its first in-place write.
-    identity: (u64, u64),
+    identity: FileIdentity,
     /// Entire source file as captured before execution.
     original: Vec<u8>,
     /// Entire source file after the one authorized edit.
@@ -352,7 +351,7 @@ impl Active<'_> {
             path: path.to_path_buf(),
         };
         if !metadata.is_file()
-            || (metadata.dev(), metadata.ino()) != self.identity
+            || FileIdentity::from_metadata(&metadata) != self.identity
             || metadata.len() > limit
         {
             return Err(changed());
@@ -396,7 +395,7 @@ impl Active<'_> {
             }
         };
         let metadata = fs::symlink_metadata(&file).map_err(read_error)?;
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = FileIdentity::from_metadata(&metadata);
         if !metadata.is_file()
             || identity != self.identity
             || file.canonicalize().map_err(read_error)? != file
@@ -448,7 +447,7 @@ fn prepared<'source>(
     let metadata = fs::symlink_metadata(checkout.root().join(&edit.path))?;
     let active = Active {
         edit,
-        identity: (metadata.dev(), metadata.ino()),
+        identity: FileIdentity::from_metadata(&metadata),
         original,
         mutated,
         phase: Phase::Applying,
