@@ -14,7 +14,9 @@ use std::{
 
 use rustix::io::Errno;
 
-use super::{CheckoutFailure, GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError};
+use super::{
+    CheckoutFailure, GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError, LifecyclePhase,
+};
 use crate::mutation::MutantId;
 
 /// Outcome of attempting to restore an active mutated file after a campaign failure.
@@ -352,7 +354,15 @@ pub enum CheckoutError {
     OutOfOrderLifecycle {
         /// Mutant identifier reported by the callback.
         id: MutantId,
-        /// Lifecycle phase name.
+        /// Lifecycle callback phase.
+        phase: LifecyclePhase,
+    },
+    /// Unrecognized lifecycle phase arrived for the currently active mutant.
+    #[error("out-of-order {phase} for {id}")]
+    OutOfOrderUnknownLifecyclePhase {
+        /// Mutant identifier reported by the callback.
+        id: MutantId,
+        /// Unrecognized raw lifecycle phase name.
         phase: String,
     },
     /// Integer parsing failed on Git blob length or `/bin/ps` output.
@@ -513,8 +523,8 @@ pub enum CheckoutError {
     UnexpectedLifecyclePhase {
         /// Mutant identifier reported by the callback.
         id: MutantId,
-        /// Lifecycle phase name.
-        phase: String,
+        /// Lifecycle callback phase.
+        phase: LifecyclePhase,
     },
     /// `prepare` callback named an unknown or already-prepared mutant ID.
     #[error("unexpected or repeated mutant ID {id}")]
@@ -531,6 +541,14 @@ pub enum CheckoutError {
     /// Unbounded campaign run unexpectedly returned `TimedOut`.
     #[error("unexpected timeout without deadline")]
     UnexpectedTimeoutWithoutDeadline,
+    /// Lifecycle callback reported a phase name outside the closed `LifecyclePhase` set.
+    #[error("unexpected {phase} for {id}")]
+    UnknownLifecyclePhase {
+        /// Mutant identifier reported by the callback.
+        id: MutantId,
+        /// Unrecognized raw lifecycle phase name.
+        phase: String,
+    },
     /// Git tree entry was a symlink, directory, or submodule where a regular blob was required.
     #[error("unsupported Git object {} in {oid}", path.display())]
     UnsupportedGitObject {
