@@ -52,9 +52,6 @@ pub const LIFECYCLE_SOCKET: &str = "RTI_LIFECYCLE_SOCKET";
 const MESSAGE_TIMEOUT_SECONDS: u64 = 30;
 /// Maximum bytes retained from one lifecycle request or response.
 const MESSAGE_LIMIT: u64 = 0x0001_0000;
-/// Ordered callback names supported by the pinned runner.
-const PHASES: [&str; 4] = ["prepare", "applied", "restoring", "restored"];
-
 /// Lifecycle callback phase exchanged with the pinned mutation runner.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -83,17 +80,14 @@ where
     Args: Iterator<Item = String>,
 {
     let address = socket?;
-    let phase = args.next()?;
-    if !PHASES.contains(&phase.as_str()) {
-        return None;
-    }
+    let phase = LifecyclePhase::parse(&args.next()?).ok()?;
     Some((|| {
         let id = args.next().ok_or(CheckoutError::LifecycleMissingMutantId)?;
         if args.next().is_some() {
             return Err(CheckoutError::LifecycleUnexpectedArgs);
         }
         let stream = UnixStream::connect(address)?;
-        serde_json::to_writer(&stream, &[phase, id])?;
+        serde_json::to_writer(&stream, &(phase, id))?;
         stream.shutdown(Shutdown::Write)?;
         let mut response = String::new();
         // Allow both five-second filesystem fences before declaring the peer idle.
@@ -497,12 +491,12 @@ enum SuperviseOutcome {
 
 impl Campaign<'_> {
     /// Validate one transition before acknowledging it to the runner.
-    fn observe(&mut self, phase: &str, id: &MutantId) -> Result<(), CheckoutError> {
+    fn observe(&mut self, phase: LifecyclePhase, id: &MutantId) -> Result<(), CheckoutError> {
         self.checkout
             .watch
             .boundary(self.active.as_ref().map(Active::access))?;
         let file = match phase {
-            "prepare" if self.active.is_none() => {
+            LifecyclePhase::Prepare if self.active.is_none() => {
                 let edit = self
                     .pending
                     .remove(id)
@@ -510,34 +504,37 @@ impl Campaign<'_> {
                 self.active = Some(prepared(self.checkout, edit)?);
                 edit.path.as_path()
             }
-            _ => {
+            LifecyclePhase::Applied
+            | LifecyclePhase::Prepare
+            | LifecyclePhase::Restored
+            | LifecyclePhase::Restoring => {
                 let active = self
                     .active
                     .as_mut()
                     .filter(|active| &active.edit.id == id)
                     .ok_or_else(|| CheckoutError::UnexpectedLifecyclePhase {
                         id: id.clone(),
-                        phase: phase.to_owned(),
+                        phase,
                     })?;
                 let file = active.edit.path.as_path();
                 let milestone = match phase {
-                    "applied" => Milestone::Applied,
-                    "restoring" => Milestone::Restoring,
-                    "restored" => Milestone::Restored,
-                    _ => {
+                    LifecyclePhase::Applied => Milestone::Applied,
+                    LifecyclePhase::Restoring => Milestone::Restoring,
+                    LifecyclePhase::Restored => Milestone::Restored,
+                    LifecyclePhase::Prepare => {
                         return Err(CheckoutError::OutOfOrderLifecycle {
                             id: id.clone(),
-                            phase: phase.to_owned(),
+                            phase,
                         });
                     }
                 };
                 let (expected, next) = active.phase.advance(milestone).ok_or_else(|| {
                     CheckoutError::OutOfOrderLifecycle {
                         id: id.clone(),
-                        phase: phase.to_owned(),
+                        phase,
                     }
                 })?;
-                let verified = active.confirm(self.checkout, expected, phase)?;
+                let verified = active.confirm(self.checkout, expected, phase.as_str())?;
                 if matches!(milestone, Milestone::Applied | Milestone::Restored) {
                     self.checkout.watch.confirm_write(file, &verified);
                 }
@@ -550,7 +547,7 @@ impl Campaign<'_> {
             }
         };
         if let Some(log) = &self.journal {
-            log.record(phase, Some(id), &serde_json::json!({"path":file}))?;
+            log.record(phase.as_str(), Some(id), &serde_json::json!({"path":file}))?;
         }
         Ok(())
     }
@@ -585,7 +582,7 @@ impl Campaign<'_> {
                 }
             }
         }
-        let (phase, id): (String, MutantId) = match serde_json::from_slice(&message) {
+        let (raw_phase, id): (String, MutantId) = match serde_json::from_slice(&message) {
             Ok(parsed) => parsed,
             Err(source) => {
                 let err = CheckoutError::from(source);
@@ -593,7 +590,31 @@ impl Campaign<'_> {
                 return Err(err);
             }
         };
-        match self.observe(&phase, &id) {
+        let outcome = match LifecyclePhase::parse(&raw_phase) {
+            Ok(phase) => self.observe(phase, &id),
+            Err(_err) => self
+                .checkout
+                .watch
+                .boundary(self.active.as_ref().map(Active::access))
+                .and_then(|()| {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.edit.id == id)
+                    {
+                        Err(CheckoutError::OutOfOrderUnknownLifecyclePhase {
+                            id,
+                            phase: raw_phase,
+                        })
+                    } else {
+                        Err(CheckoutError::UnknownLifecyclePhase {
+                            id,
+                            phase: raw_phase,
+                        })
+                    }
+                }),
+        };
+        match outcome {
             Ok(()) => Ok(stream.write_all(b"ok")?),
             Err(err) => {
                 let _sent = stream.write_all(crate::format_error_chain(&err).as_bytes());
@@ -1398,6 +1419,20 @@ pub(super) mod test_support {
         if mode == "missing" {
             return;
         }
+        if mode == "unknown-phase" {
+            let mut stream =
+                UnixStream::connect(env::var_os(LIFECYCLE_SOCKET).expect("supervisor socket"))
+                    .expect("connected");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("bounded fixture acknowledgement");
+            serde_json::to_writer(&stream, &["bogus", id.as_str()]).expect("request");
+            stream.shutdown(Shutdown::Write).expect("complete request");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).expect("error reply");
+            assert_eq!(reply, format!("unexpected bogus for {id}"));
+            return;
+        }
         if mode == "before-prepare" {
             phase("applied", &id);
             return;
@@ -1455,6 +1490,7 @@ pub(super) mod test_support {
         use std::os::unix::process::CommandExt as _;
         recovery_descriptor(name);
         let fixture = Fixture::create();
+        fixture.write("input", b"original");
         let checkout = checkout(&fixture);
         let mut campaign = super::Campaign {
             checkout: &checkout,
@@ -1501,6 +1537,30 @@ pub(super) mod test_support {
         request_progress(&mut campaign, &listener, name);
     }
 
+    /// Send one serialized lifecycle payload over a Unix socket pair and return both supervisor error and wire reply.
+    fn send_lifecycle_payload(
+        campaign: &mut super::Campaign<'_>,
+        payload: &[u8],
+    ) -> (Result<(), super::CheckoutError>, String) {
+        let (conn, mut client_peer) = UnixStream::pair().expect("lifecycle socket pair");
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                client_peer
+                    .write_all(payload)
+                    .expect("send lifecycle payload");
+                client_peer
+                    .shutdown(Shutdown::Write)
+                    .expect("complete lifecycle payload");
+                let mut reply = String::new();
+                let _bytes = client_peer.read_to_string(&mut reply).expect("read reply");
+                reply
+            });
+            let result = campaign.serve(conn);
+            let reply = client.join().expect("lifecycle client");
+            (result, reply)
+        })
+    }
+
     /// A pending callback can supply later fragments, fail at read, or be canceled by a source write.
     fn request_progress(campaign: &mut super::Campaign<'_>, listener: &UnixListener, name: &str) {
         let (connection, mut peer) = UnixStream::pair().expect("fragmented request");
@@ -1519,27 +1579,45 @@ pub(super) mod test_support {
             ));
             writer.join().expect("fragment writer");
         });
-        let (bad_conn, mut bad_peer) = UnixStream::pair().expect("malformed mutant ID request");
-        thread::scope(|scope| {
-            let client = scope.spawn(|| {
-                bad_peer
-                    .write_all(br#"["prepare","bad id"]"#)
-                    .expect("send invalid mutant ID");
-                bad_peer
-                    .shutdown(Shutdown::Write)
-                    .expect("complete invalid request");
-                let mut reply = String::new();
-                let _bytes = bad_peer.read_to_string(&mut reply).expect("read reply");
-                reply
-            });
-            let rejected = campaign
-                .serve(bad_conn)
-                .expect_err("malformed mutant ID must fail");
-            assert!(matches!(rejected, super::CheckoutError::Json(_)));
-            let reply = client.join().expect("malformed ID client");
-            assert!(!reply.is_empty(), "supervisor must send decode error reply");
-            assert_eq!(reply, crate::format_error_chain(&rejected));
-        });
+        let (malformed_res, malformed_reply) =
+            send_lifecycle_payload(campaign, br#"["prepare","bad id"]"#);
+        let rejected = malformed_res.expect_err("malformed mutant ID must fail");
+        assert!(matches!(rejected, super::CheckoutError::Json(_)));
+        assert!(!malformed_reply.is_empty(), "decode error reply");
+        assert_eq!(malformed_reply, crate::format_error_chain(&rejected));
+        let bogus_payload = serde_json::to_vec(&("bogus", name)).expect("unknown phase payload");
+        let (inactive_err, inactive_reply) = send_lifecycle_payload(campaign, &bogus_payload);
+        assert!(matches!(
+            inactive_err.expect_err("inactive unknown phase must fail"),
+            super::CheckoutError::UnknownLifecyclePhase { id, phase } if id.as_inner() == name && phase == "bogus"
+        ));
+        assert_eq!(inactive_reply, format!("unexpected bogus for {name}"));
+        let edit = fixture_edit(name, "input", 0, 8, "original", name);
+        let mut active_campaign = super::Campaign {
+            checkout: campaign.checkout,
+            pending: super::BTreeMap::from([(&edit.id, &edit)]),
+            active: None,
+            journal: None,
+        };
+        let prepare_payload = serde_json::to_vec(&("prepare", name)).expect("prepare payload");
+        let (prep_res, prep_reply) = send_lifecycle_payload(&mut active_campaign, &prepare_payload);
+        prep_res.expect("prepare activates mutant");
+        assert_eq!(prep_reply, "ok");
+        let other_id = format!("{name}-other");
+        let other_payload = serde_json::to_vec(&("bogus", &other_id)).expect("other payload");
+        let (other_err, other_reply) = send_lifecycle_payload(&mut active_campaign, &other_payload);
+        assert!(matches!(
+            other_err.expect_err("mismatched active unknown phase must fail"),
+            super::CheckoutError::UnknownLifecyclePhase { id, phase } if id.as_inner() == &other_id && phase == "bogus"
+        ));
+        assert_eq!(other_reply, format!("unexpected bogus for {other_id}"));
+        let (active_err, active_reply) =
+            send_lifecycle_payload(&mut active_campaign, &bogus_payload);
+        assert!(matches!(
+            active_err.expect_err("active unknown phase must fail"),
+            super::CheckoutError::OutOfOrderUnknownLifecyclePhase { id, phase } if id.as_inner() == name && phase == "bogus"
+        ));
+        assert_eq!(active_reply, format!("out-of-order bogus for {name}"));
         // The listening socket is a real file descriptor whose read fails independently of readiness.
         let file = listener.try_clone().expect("listener copy");
         let mut invalid = UnixStream::from(OwnedFd::from(file));
@@ -1654,7 +1732,13 @@ pub(super) mod test_support {
             .collect();
         assert_eq!(
             phases,
-            super::PHASES.map(|phase| (Some(phase.into()), Some("input".into())))
+            [
+                super::LifecyclePhase::Prepare,
+                super::LifecyclePhase::Applied,
+                super::LifecyclePhase::Restoring,
+                super::LifecyclePhase::Restored,
+            ]
+            .map(|phase| (Some(phase.as_str().into()), Some("input".into())))
         );
     }
 
@@ -1999,6 +2083,7 @@ pub(super) mod test_support {
         for scenario in [
             "valid",
             "missing",
+            "unknown-phase",
             "before-prepare",
             "wrong-id",
             "duplicate",
@@ -2110,6 +2195,9 @@ pub(super) mod test_support {
                     err: inner, record, ..
                 },
             ) if record.ends_with("in-place-original.json") => match (scenario, inner.as_ref()) {
+                ("unknown-phase", CheckoutError::UnknownLifecyclePhase { id, phase }) => {
+                    id.as_inner() == name && phase == "bogus"
+                }
                 ("before-prepare", CheckoutError::UnexpectedLifecyclePhase { id, .. })
                 | ("duplicate" | "wrong-order", CheckoutError::OutOfOrderLifecycle { id, .. }) => {
                     id.as_inner() == name
