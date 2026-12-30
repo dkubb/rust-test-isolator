@@ -3735,8 +3735,8 @@ pub(crate) fn run(
 ) -> Result<Summary, CoverageError> {
     let root = checkout.root();
     let tools = resolve_llvm_tools(root)?;
-    let (_, effective_target) = artifacts::cargo_target(root, cargo_target)?;
-    let cov_target = effective_target.join("rti/coverage-target");
+    let target_dirs = artifacts::cargo_target(root, cargo_target)?;
+    let cov_target = target_dirs.effective().join("rti/coverage-target");
     fs::create_dir_all(&cov_target)?;
     let cov_work = tempfile::tempdir()?;
 
@@ -4277,9 +4277,10 @@ pub(crate) fn run_tests(
     fail_fast: bool,
     journal: &Journal,
 ) -> Result<TestSummary, CoverageError> {
-    let (_, effective_target) = artifacts::cargo_target(checkout.root(), cargo_target)?;
-    fs::create_dir_all(&effective_target)?;
-    let binaries = build_target_binaries(checkout, &effective_target, project, None, items)?;
+    let target_dirs = artifacts::cargo_target(checkout.root(), cargo_target)?;
+    let effective_target = target_dirs.effective();
+    fs::create_dir_all(effective_target)?;
+    let binaries = build_target_binaries(checkout, effective_target, project, None, items)?;
     let plan = plan_aggregate_tests(&binaries, items, shorthand_table)?;
     let mut failures = Vec::new();
     let mut executed_unit: usize = 0;

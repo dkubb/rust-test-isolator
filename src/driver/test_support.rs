@@ -2132,9 +2132,9 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     // producer refresh so stale/tampered generated code cannot override the captured tree.
     let configured_target =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let (_, effective_target) = artifacts::cargo_target(&root, &configured_target)?;
+    let target_dirs = artifacts::cargo_target(&root, &configured_target)?;
     let mut tampered = false;
-    let mut stack = vec![effective_target];
+    let mut stack = vec![target_dirs.effective().to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)?.flatten() {
             let path = entry.path();
@@ -2753,9 +2753,9 @@ mod check {\n\
     // Removing only the unit's `out/combo_fx.d` while leaving binary + fingerprint intact must self-heal on `--fast`.
     let configured_target =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let (_, effective_target) = artifacts::cargo_target(&root, &configured_target)?;
+    let target_dirs = artifacts::cargo_target(&root, &configured_target)?;
     let mut removed_bin_dep = false;
-    let mut dep_stack = vec![effective_target];
+    let mut dep_stack = vec![target_dirs.effective().to_path_buf()];
     while let Some(dir) = dep_stack.pop() {
         for entry in fs::read_dir(&dir)?.flatten() {
             let path = entry.path();

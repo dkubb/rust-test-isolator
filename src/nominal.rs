@@ -1017,25 +1017,26 @@ pub fn capture(directory: &Path) -> Result<GitBlobId, NominalError> {
     if project.get("target_directory") != initial.get("target_directory") {
         return Err(NominalError::CargoTargetChanged);
     }
-    let (_, target) = cargo_target(&root, configured)?;
+    let target_dirs = cargo_target(&root, configured)?;
+    let target = target_dirs.effective();
     let original_configuration = configuration(&checkout, verified)?;
-    compiler_inputs(&checkout, &project, name, &target)?;
+    compiler_inputs(&checkout, &project, name, target)?;
     let mut expansions = BTreeMap::new();
     for phase in [ExpansionPhase::Library, ExpansionPhase::Tests] {
-        expansions.insert(phase, expansion(&checkout, name, &target, phase)?);
+        expansions.insert(phase, expansion(&checkout, name, target, phase)?);
     }
     if verified {
         observed(
             &checkout,
             Command::new("cargo")
                 .args(["verus", "build", "--locked", "--offline", "-p", name])
-                .env("CARGO_TARGET_DIR", &target)
-                .env("CARGO_BUILD_BUILD_DIR", &target),
+                .env("CARGO_TARGET_DIR", target)
+                .env("CARGO_BUILD_BUILD_DIR", target),
             "verify the actual parent package",
         )?;
         expansions.insert(
             ExpansionPhase::Verus,
-            expansion(&checkout, name, &target, ExpansionPhase::Verus)?,
+            expansion(&checkout, name, target, ExpansionPhase::Verus)?,
         );
     }
     if original_configuration != configuration(&checkout, verified)? {
