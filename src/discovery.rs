@@ -246,6 +246,21 @@ pub fn preflight() -> Result<PathBuf, DiscoveryError> {
     )
 }
 
+/// Oracle callback phase emitted in runner configuration and dispatched by `__oracle`.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum OraclePhase {
+    /// Resolve the active ordinary Rust mutation by inspecting the live checkout.
+    #[verin(wire = "auto")]
+    Auto,
+    /// Verify the unmutated baseline for a workspace package.
+    #[verin(wire = "baseline")]
+    Baseline,
+    /// Verify one explicitly named mutant identifier.
+    #[verin(wire = "mutant")]
+    Mutant,
+}
+
 /// Prepare an invocation against this checkout and configuration.
 pub(crate) fn runner(
     root: &Path,
@@ -296,12 +311,16 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
         }
     }
     let executable = env::current_exe()?;
-    let callback = |phase, key| -> Result<toml::Value, DiscoveryError> {
+    let callback = |phase: OraclePhase| -> Result<toml::Value, DiscoveryError> {
+        let key = match phase {
+            OraclePhase::Auto | OraclePhase::Baseline => "{package}",
+            OraclePhase::Mutant => "{id}",
+        };
         Ok(toml::Value::try_from(vec![
             executable.to_str().ok_or(DiscoveryError::NonUtf8RtiPath)?,
             "__oracle",
             dir.to_str().ok_or(DiscoveryError::NonUtf8EvidencePath)?,
-            phase,
+            phase.as_str(),
             key,
         ])?)
     };
@@ -310,12 +329,9 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
         .ok_or(DiscoveryError::InvalidVerificationConfig)?;
-    verification.insert(
-        "baseline_command".into(),
-        callback("baseline", "{package}")?,
-    );
-    verification.insert("command".into(), callback("mutant", "{id}")?);
-    verification.insert("redundancy_command".into(), callback("mutant", "{id}")?);
+    verification.insert("baseline_command".into(), callback(OraclePhase::Baseline)?);
+    verification.insert("command".into(), callback(OraclePhase::Mutant)?);
+    verification.insert("redundancy_command".into(), callback(OraclePhase::Mutant)?);
     let mut ordinary = toml::Table::new();
     ordinary.insert("enabled".into(), true.into());
     ordinary.insert(
@@ -331,7 +347,7 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
     );
     let mut oracle = toml::Table::new();
     oracle.insert("kind".into(), "command".into());
-    oracle.insert("command".into(), callback("auto", "{package}")?);
+    oracle.insert("command".into(), callback(OraclePhase::Auto)?);
     ordinary.insert("oracle".into(), oracle.into());
     if config.contains_key("rust_mutants") {
         return Err(DiscoveryError::RustMutantsOverride);
