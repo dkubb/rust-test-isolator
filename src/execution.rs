@@ -123,15 +123,18 @@ where
         env::var_os("RTI_MUTANTS"),
         jobs,
     )?;
-    let (resolved_target, target) = artifacts::cargo_target(&campaign.root, cargo_target)?;
+    let target_dirs = artifacts::cargo_target(&campaign.root, cargo_target)?;
     journal.record(
         "cargo_target_selected",
         None,
-        &json!({"configured":resolved_target,"effective":target}),
+        &json!({
+            "configured": target_dirs.configured(),
+            "effective": target_dirs.effective(),
+        }),
     )?;
     command
-        .env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_BUILD_BUILD_DIR", &target)
+        .env("CARGO_TARGET_DIR", target_dirs.effective())
+        .env("CARGO_BUILD_BUILD_DIR", target_dirs.effective())
         .env("RTI_RUN_DIR", &directory)
         .args(["--in-place", "--jobs", "1"]);
     for item in selected {

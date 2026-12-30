@@ -2563,7 +2563,8 @@ where
         .ok_or(FoundationError::MetadataMissingField {
             field: "target directory",
         })?;
-    let (_, target) = cargo_target(root, Path::new(configured))?;
+    let target_dirs = cargo_target(root, Path::new(configured))?;
+    let target = target_dirs.effective();
     let packages = if project.get("workspace_members").is_some() {
         workspace_member_packages(project)?
     } else {
@@ -2593,7 +2594,7 @@ where
         ],
         &["doc", "--locked", "--workspace", "--no-deps"],
     ] {
-        let output = cargo(root, args, Some(&target), &mut run)?;
+        let output = cargo(root, args, Some(target), &mut run)?;
         if args.first() == Some(&"clippy") {
             let records = serde_json::Deserializer::from_slice(&output)
                 .into_iter::<serde_json::Value>()
@@ -2603,7 +2604,7 @@ where
         }
         checks.push(format!("cargo {}", args.join(" ")));
         if args.first() == Some(&"doc") {
-            recheck_docs(root, &target, args, &doc_flags, &mut run, &mut checks)?;
+            recheck_docs(root, target, args, &doc_flags, &mut run, &mut checks)?;
         }
     }
     for package in packages {
@@ -2619,7 +2620,7 @@ where
         cargo(
             root,
             &["verus", "build", "--locked", "--all-features", "-p", name],
-            Some(&target),
+            Some(target),
             &mut run,
         )?;
         checks.push(format!(

@@ -183,6 +183,31 @@ pub enum ArtifactsError {
     },
 }
 
+/// Resolved configured Cargo target directory and the checkout-owned effective cache directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CargoTargetDirs {
+    /// Canonicalized Cargo target directory requested by the caller.
+    configured: PathBuf,
+    /// Checkout-isolated effective Cargo target directory used for builds.
+    effective: PathBuf,
+}
+
+impl CargoTargetDirs {
+    /// Canonicalized Cargo target directory requested by the caller.
+    #[inline]
+    #[must_use]
+    pub fn configured(&self) -> &Path {
+        &self.configured
+    }
+
+    /// Checkout-isolated effective Cargo target directory used for builds.
+    #[inline]
+    #[must_use]
+    pub fn effective(&self) -> &Path {
+        &self.effective
+    }
+}
+
 /// Presence and rule target of a local artifact's rustc or Cargo `.d` dependency file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DepfileState {
@@ -289,7 +314,7 @@ pub(crate) struct LocalArtifact {
     clippy::question_mark_used,
     reason = "preserve the filesystem error and its path for the caller"
 )]
-pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf), ArtifactsError> {
+pub fn cargo_target(root: &Path, configured: &Path) -> Result<CargoTargetDirs, ArtifactsError> {
     use std::fs;
 
     let checkout = root
@@ -322,7 +347,10 @@ pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf)
                 })?;
         resolved.join("rti-checkouts").join(relative)
     };
-    Ok((resolved, effective))
+    Ok(CargoTargetDirs {
+        configured: resolved,
+        effective,
+    })
 }
 
 /// Build a companion-output record for one matching binary artifact and its `.d` file.
@@ -1122,12 +1150,18 @@ mod test_support {
             let local = repo.join("target/subdir");
             assert_eq!(
                 super::cargo_target(repo, Path::new("target/subdir")).ok(),
-                Some((local.clone(), local))
+                Some(super::CargoTargetDirs {
+                    configured: local.clone(),
+                    effective: local,
+                })
             );
             let prefix = repo.strip_prefix("/").expect("absolute checkout");
             assert_eq!(
                 super::cargo_target(repo, &shared).ok(),
-                Some((shared.clone(), shared.join("rti-checkouts").join(prefix)))
+                Some(super::CargoTargetDirs {
+                    configured: shared.clone(),
+                    effective: shared.join("rti-checkouts").join(prefix),
+                })
             );
         }
         let prefix_neighbor = left.join("target-foreign");
@@ -1136,7 +1170,10 @@ mod test_support {
             .join(left.strip_prefix("/").expect("absolute checkout"));
         assert_eq!(
             super::cargo_target(&left, &prefix_neighbor).ok(),
-            Some((prefix_neighbor, expected))
+            Some(super::CargoTargetDirs {
+                configured: prefix_neighbor,
+                effective: expected,
+            })
         );
         let missing = folder.join("missing");
         let missing_err = super::cargo_target(&missing, &shared).expect_err("missing checkout");
@@ -1800,6 +1837,58 @@ mod tests {
                 .expect_err("empty filenames"),
                 ArtifactsError::HashedOutputMissing
             ));
+        }
+    }
+
+    /// Accessors for `CargoTargetDirs` produced by `cargo_target`.
+    mod cargo_target_dirs {
+        mod configured {
+            #![expect(
+                clippy::expect_used,
+                reason = "temporary checkout directories must resolve through cargo_target"
+            )]
+            use super::super::super::cargo_target;
+            use std::fs;
+
+            #[test]
+            fn returns_canonical_configured_directory_distinct_from_shared_effective_dir() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                let shared = dir.path().join("shared-target");
+                fs::create_dir_all(&root).expect("mkdir root");
+                fs::create_dir_all(&shared).expect("mkdir shared");
+                let expected = shared.canonicalize().expect("canon shared");
+                let dirs = cargo_target(&root, &shared).expect("cargo_target");
+                assert_eq!(dirs.configured(), expected.as_path());
+                assert_ne!(dirs.configured(), dirs.effective());
+            }
+        }
+
+        mod effective {
+            #![expect(
+                clippy::expect_used,
+                reason = "temporary checkout directories must resolve through cargo_target"
+            )]
+            use super::super::super::cargo_target;
+            use std::fs;
+
+            #[test]
+            fn returns_partitioned_effective_directory_under_shared_target() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let root = dir.path().join("repo");
+                let shared = dir.path().join("shared-target");
+                fs::create_dir_all(&root).expect("mkdir root");
+                fs::create_dir_all(&shared).expect("mkdir shared");
+                let canonical_root = root.canonicalize().expect("canon root");
+                let expected_configured = shared.canonicalize().expect("canon shared");
+                let dirs = cargo_target(&root, &shared).expect("cargo_target");
+                assert_eq!(dirs.configured(), expected_configured.as_path());
+                assert!(
+                    dirs.effective()
+                        .starts_with(expected_configured.join("rti-checkouts"))
+                );
+                assert_ne!(dirs.effective(), canonical_root.join("target").as_path());
+            }
         }
     }
 
@@ -2489,6 +2578,81 @@ mod proptests {
                 let is_empty_files =
                     matches!(empty_files_err, ArtifactsError::HashedOutputMissing);
                 prop_assert!(is_empty_files);
+            }
+        }
+    }
+
+    /// Property tests for `CargoTargetDirs` accessors via `cargo_target`.
+    mod cargo_target_dirs {
+        mod configured {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated directory names resolve cleanly through cargo_target"
+            )]
+            use super::super::super::cargo_target;
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use std::fs;
+
+            proptest! {
+                #![proptest_config(Config {
+                    cases: 16,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                    ..Config::default()
+                })]
+                #[test]
+                fn matches_canonical_configured_target(
+                    repo_name in "repo_[a-z]{1,6}",
+                    target_name in "target_[a-z]{1,6}",
+                ) {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let root = dir.path().join(&repo_name);
+                    let shared = dir.path().join(&target_name);
+                    fs::create_dir_all(&root).expect("mkdir root");
+                    fs::create_dir_all(&shared).expect("mkdir shared");
+                    let expected = shared.canonicalize().expect("canon shared");
+                    let dirs = cargo_target(&root, &shared).expect("cargo_target");
+                    prop_assert_eq!(dirs.configured(), expected.as_path());
+                }
+            }
+        }
+
+        mod effective {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated directory names resolve cleanly through cargo_target"
+            )]
+            use super::super::super::cargo_target;
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use std::fs;
+
+            proptest! {
+                #![proptest_config(Config {
+                    cases: 16,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                    ..Config::default()
+                })]
+                #[test]
+                fn partitions_shared_target_and_preserves_local_target(
+                    repo_name in "repo_[a-z]{1,6}",
+                    target_name in "target_[a-z]{1,6}",
+                ) {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let root = dir.path().join(&repo_name);
+                    let local = root.join("target");
+                    let shared = dir.path().join(&target_name);
+                    fs::create_dir_all(&local).expect("mkdir local");
+                    fs::create_dir_all(&shared).expect("mkdir shared");
+                    let local_dirs = cargo_target(&root, &local).expect("local cargo_target");
+                    prop_assert_eq!(local_dirs.effective(), local_dirs.configured());
+                    let shared_dirs = cargo_target(&root, &shared).expect("shared cargo_target");
+                    prop_assert!(
+                        shared_dirs
+                            .effective()
+                            .starts_with(shared_dirs.configured().join("rti-checkouts"))
+                    );
+                }
             }
         }
     }
