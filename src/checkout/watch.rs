@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use super::{CheckoutError, CheckoutFailure, GitTreeId, InputPaths, git};
+use super::{CheckoutError, CheckoutFailure, GitTreeId, InputPaths, WatchBoundaryPhase, git};
 
 /// Expected access to the one source file occupied by an active mutant.
 #[derive(Clone, Copy)]
@@ -515,8 +515,8 @@ impl Watch {
             }
         }
         let phase = match mode {
-            FenceMode::Registration => "registration",
-            FenceMode::SourceCheck(_) => "source check",
+            FenceMode::Registration => WatchBoundaryPhase::Registration,
+            FenceMode::SourceCheck(_) => WatchBoundaryPhase::SourceCheck,
         };
         Err(CheckoutError::WatchBoundaryNoMarker { phase })
     }
