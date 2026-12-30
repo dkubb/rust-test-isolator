@@ -103,6 +103,46 @@ pub(crate) fn git_command(root: &Path) -> Command {
     command
 }
 
+/// Byte-level difference recorded between the left and right Git comparison endpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiffContent {
+    /// File did not exist at the left endpoint and was added at the right endpoint.
+    Added {
+        /// File contents at the right endpoint.
+        after: Vec<u8>,
+    },
+    /// File existed at the left endpoint and was deleted at the right endpoint.
+    Deleted {
+        /// File contents at the left endpoint.
+        before: Vec<u8>,
+    },
+    /// File existed at both endpoints with differing contents or mode.
+    Modified {
+        /// File contents at the left endpoint.
+        before: Vec<u8>,
+        /// File contents at the right endpoint.
+        after: Vec<u8>,
+    },
+}
+
+impl DiffContent {
+    /// Construct a valid difference from optional left and right endpoint bytes,
+    /// returning `None` when both sides are absent.
+    #[inline]
+    #[must_use]
+    pub fn try_new(before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> Option<Self> {
+        match (before, after) {
+            (None, Some(right)) => Some(Self::Added { after: right }),
+            (Some(left), None) => Some(Self::Deleted { before: left }),
+            (Some(left), Some(right)) => Some(Self::Modified {
+                before: left,
+                after: right,
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
 /// A selected Git path and its contents on both sides and in the checkout.
 #[derive(Debug)]
 pub struct Change {
@@ -1268,6 +1308,37 @@ mod tests {
         #[test]
         fn checks_the_exact_files_used_by_the_binary() {
             super::super::test_support::check_artifact("tracked input", b"");
+        }
+    }
+
+    /// Evidence for `DiffContent`.
+    mod diff_content {
+        mod try_new {
+            use super::super::super::DiffContent;
+
+            #[test]
+            fn rejects_empty_pair_and_classifies_added_deleted_modified() {
+                assert_eq!(DiffContent::try_new(None, None), None);
+                assert_eq!(
+                    DiffContent::try_new(None, Some(b"new".to_vec())),
+                    Some(DiffContent::Added {
+                        after: b"new".to_vec(),
+                    })
+                );
+                assert_eq!(
+                    DiffContent::try_new(Some(b"old".to_vec()), None),
+                    Some(DiffContent::Deleted {
+                        before: b"old".to_vec(),
+                    })
+                );
+                assert_eq!(
+                    DiffContent::try_new(Some(b"old".to_vec()), Some(b"new".to_vec())),
+                    Some(DiffContent::Modified {
+                        before: b"old".to_vec(),
+                        after: b"new".to_vec(),
+                    })
+                );
+            }
         }
     }
 
@@ -3457,6 +3528,35 @@ mod proptests {
                         if !command.is_empty() && !stderr.is_empty()
                 );
                 prop_assert!(is_tree_err);
+            }
+        }
+    }
+
+    /// Property tests for `DiffContent`.
+    mod diff_content {
+        mod try_new {
+            use super::super::super::DiffContent;
+            use crate::checkout::test_support::cases;
+            use proptest::{collection::vec, num::u8::ANY, option, prelude::*};
+
+            proptest! {
+                #![proptest_config(cases(32))]
+                #[test]
+                fn classifies_arbitrary_endpoint_byte_pairs(
+                    before in option::of(vec(ANY, 0..16)),
+                    after in option::of(vec(ANY, 0..16)),
+                ) {
+                    let expected = match (before.clone(), after.clone()) {
+                        (None, None) => None,
+                        (None, Some(right)) => Some(DiffContent::Added { after: right }),
+                        (Some(left), None) => Some(DiffContent::Deleted { before: left }),
+                        (Some(left), Some(right)) => Some(DiffContent::Modified {
+                            before: left,
+                            after: right,
+                        }),
+                    };
+                    prop_assert_eq!(DiffContent::try_new(before, after), expected);
+                }
             }
         }
     }
