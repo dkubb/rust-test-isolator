@@ -662,42 +662,48 @@ pub(crate) fn has_result(body: &str, name: &str, status: LibtestStatus) -> bool 
         .any(|line| line == normal || line == should_panic)
 }
 
-/// Require every selected test to pass on the original.
+/// Require every selected test to pass on the original within the per-test timeout.
 fn baseline_tests(binary: &Binary, names: &BTreeSet<TestName>) -> Result<(), ExecutionError> {
+    baseline_tests_with_timeout(binary, names, test_timeout_secs())
+}
+
+/// Require every selected baseline test to pass under an explicit positive per-test timeout.
+fn baseline_tests_with_timeout(
+    binary: &Binary,
+    names: &BTreeSet<TestName>,
+    limit_secs: NonZeroU64,
+) -> Result<(), ExecutionError> {
     if names.is_empty() {
         return Ok(());
     }
-    let output = binary
-        .command()
-        .args([
+    let limit = Duration::from_secs(limit_secs.get());
+    for name in names {
+        let mut command = binary.command();
+        command.args([
             "--exact",
+            name.as_inner().as_str(),
             "--format",
             "pretty",
             "--test-threads",
             "1",
             "--show-output",
-        ])
-        .args(names.iter().map(|name| name.as_inner().as_str()))
-        .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !(output.status.success()
-        && result_body(
-            &text,
-            &format!(
-                "test result: ok. {} passed; 0 failed; 0 ignored;",
-                names.len()
-            ),
-        )
-        .is_some_and(|body| {
-            names
-                .iter()
-                .all(|name| has_result(body, name.as_inner(), LibtestStatus::Ok))
-        }))
-    {
-        return Err(ExecutionError::BaselineTestsFailed {
-            stdout: text.into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+        ]);
+        let Some(output) = run_with_timeout(&mut command, limit)? else {
+            return Err(ExecutionError::BaselineTestsFailed {
+                stdout: format!("[rti] baseline test {name} timed out after {limit_secs}s\n"),
+                stderr: String::new(),
+            });
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !(output.status.success()
+            && result_body(&text, "test result: ok. 1 passed; 0 failed; 0 ignored;")
+                .is_some_and(|body| has_result(body, name.as_inner(), LibtestStatus::Ok)))
+        {
+            return Err(ExecutionError::BaselineTestsFailed {
+                stdout: text.into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
     }
     Ok(())
 }
@@ -2071,7 +2077,9 @@ mod tests {
             reason = "fixed positive timeout and temp fixture paths are deterministic"
         )]
         use super::super::test_support::executable;
-        use super::super::{Binary, suite_with_timeout};
+        use super::super::{
+            Binary, ExecutionError, baseline_tests_with_timeout, suite_with_timeout,
+        };
         use crate::selection::TestName;
         use core::num::NonZeroU64;
         use serde_json::json;
@@ -2172,6 +2180,21 @@ mod tests {
                     },
                 }))
             );
+
+            // Slow unmutated baseline test must fail closed under per-test timeout.
+            let baseline_err = baseline_tests_with_timeout(
+                &binary,
+                &BTreeSet::from([tn("m::tests::f::hangs")]),
+                one_sec,
+            )
+            .expect_err("slow baseline test must fail closed on timeout");
+            assert!(matches!(
+                &baseline_err,
+                ExecutionError::BaselineTestsFailed {
+                    stdout,
+                    stderr: _stderr
+                } if stdout.contains("timed out")
+            ));
         }
     }
 
