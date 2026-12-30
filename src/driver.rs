@@ -911,18 +911,40 @@ fn verifies_functions(
     package_verifies(project, &target.package)
 }
 
+/// Closed classification explaining why diff scoping skipped a non-production file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SkipReason {
+    /// Non-Rust auxiliary file outside strict Cargo/toolchain configuration.
+    AuxiliaryNonRustFile,
+    /// Non-production, ineligible, or non-workspace Rust source file.
+    NonProduction(&'static str),
+    /// Standalone `Cargo.toml` outside the active workspace member set.
+    NonWorkspaceCargoManifest,
+}
+
+impl SkipReason {
+    /// Stable human-readable label emitted in JSON and journal `skipped` entries.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuxiliaryNonRustFile => "auxiliary non-Rust file",
+            Self::NonProduction(reason) => reason,
+            Self::NonWorkspaceCargoManifest => "non-workspace Cargo manifest",
+        }
+    }
+}
+
 /// A changed path outside testable workspace production targets that diff scoping skipped cleanly.
 struct SkippedFile {
     /// Workspace-relative path of the skipped change.
     path: PathBuf,
-    /// Human-readable classification explaining why RTI skipped this file.
-    reason: &'static str,
+    /// Classification explaining why RTI skipped this file.
+    reason: SkipReason,
 }
 
 impl SkippedFile {
     /// Render this skipped entry for the run report and event journal.
     fn describe(&self) -> Value {
-        json!({"path": self.path, "reason": self.reason})
+        json!({"path": self.path, "reason": self.reason.as_str()})
     }
 }
 
@@ -1116,7 +1138,7 @@ fn classify_non_rust_change(
         }
         skipped.push(SkippedFile {
             path: path.to_owned(),
-            reason: "auxiliary non-Rust file",
+            reason: SkipReason::AuxiliaryNonRustFile,
         });
         return Ok(());
     };
@@ -1125,7 +1147,7 @@ fn classify_non_rust_change(
         Err(error) if strict_config => return Err(error.into()),
         Err(_) => skipped.push(SkippedFile {
             path: path.to_owned(),
-            reason: "auxiliary non-Rust file",
+            reason: SkipReason::AuxiliaryNonRustFile,
         }),
     }
     Ok(())
@@ -1153,7 +1175,7 @@ fn resolve_rust_target(
             })? {
                 skipped.push(SkippedFile {
                     path: path.to_owned(),
-                    reason,
+                    reason: SkipReason::NonProduction(reason),
                 });
                 return Ok(None);
             }
@@ -1198,7 +1220,7 @@ fn scope_with(
             if is_non_workspace_manifest(root, path, project)? {
                 skipped.push(SkippedFile {
                     path: path.clone(),
-                    reason: "non-workspace Cargo manifest",
+                    reason: SkipReason::NonWorkspaceCargoManifest,
                 });
             }
             continue;
