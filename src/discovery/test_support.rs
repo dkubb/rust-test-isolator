@@ -44,7 +44,7 @@ fn assert_preflight_reports_missing() {
     ));
 }
 
-use super::{Edit, Supervision, diagnostic, inventory, runner};
+use super::{Edit, RunnerAction, Supervision, diagnostic, inventory, runner};
 use crate::checkout::{CheckoutError, GitTreeId};
 use crate::mutation::{Candidate, Challenge, MutantId, MutationCampaign};
 use crate::workspace::{SourcePath, TargetKind};
@@ -256,28 +256,36 @@ pub(super) fn program(name: &str) {
             absolute(&relative).expect("caller-relative binary"),
         ),
     ] {
-        let command =
-            runner(root, "list", &config, requested.clone(), None).expect("build native command");
-        assert_eq!(command.get_program(), expected.as_os_str());
-        assert_eq!(command.get_current_dir(), Some(root));
-        assert!(
-            !command
-                .get_envs()
-                .any(|(key, _)| key == OsStr::new("RTI_VERUS_THREADS"))
-        );
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            [
-                "list".as_ref(),
-                "--manifest-path".as_ref(),
-                root.as_os_str(),
-                "--config".as_ref(),
-                config.as_os_str(),
-                "--json".as_ref()
-            ]
-        );
-        let capped = runner(root, "run", &config, requested, NonZeroUsize::new(3))
-            .expect("build capped command");
+        for (action, expected_arg) in [(RunnerAction::List, "list"), (RunnerAction::Run, "run")] {
+            let command = runner(root, action, &config, requested.clone(), None)
+                .expect("build native command");
+            assert_eq!(command.get_program(), expected.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(root));
+            assert!(
+                !command
+                    .get_envs()
+                    .any(|(key, _)| key == OsStr::new("RTI_VERUS_THREADS"))
+            );
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    expected_arg.as_ref(),
+                    "--manifest-path".as_ref(),
+                    root.as_os_str(),
+                    "--config".as_ref(),
+                    config.as_os_str(),
+                    "--json".as_ref()
+                ]
+            );
+        }
+        let capped = runner(
+            root,
+            RunnerAction::Run,
+            &config,
+            requested,
+            NonZeroUsize::new(3),
+        )
+        .expect("build capped command");
         assert!(capped.get_envs().any(|(key, val)| {
             key == OsStr::new("RTI_VERUS_THREADS") && val == Some(OsStr::new("3"))
         }));

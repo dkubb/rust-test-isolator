@@ -246,6 +246,18 @@ pub fn preflight() -> Result<PathBuf, DiscoveryError> {
     )
 }
 
+/// Subcommand action passed to the external `cargo-verus-mutants` runner.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum RunnerAction {
+    /// Discover the workspace's complete Verus and Rust mutation inventory.
+    #[verin(wire = "list")]
+    List,
+    /// Execute an in-place mutation campaign for selected mutant identifiers.
+    #[verin(wire = "run")]
+    Run,
+}
+
 /// Oracle callback phase emitted in runner configuration and dispatched by `__oracle`.
 #[verin::closed_set]
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -264,7 +276,7 @@ pub(crate) enum OraclePhase {
 /// Prepare an invocation against this checkout and configuration.
 pub(crate) fn runner(
     root: &Path,
-    action: &str,
+    action: RunnerAction,
     config: &Path,
     requested: Option<OsString>,
     verus_threads: Option<NonZeroUsize>,
@@ -281,7 +293,7 @@ pub(crate) fn runner(
     let mut command = Command::new(program);
     command
         .current_dir(root)
-        .arg(action)
+        .arg(action.as_str())
         .arg("--manifest-path")
         .arg(root)
         .arg("--config")
@@ -376,7 +388,13 @@ where
     let temp = tempfile::tempdir_in(area)?;
     let config = write_config(&root, temp.path())?;
     let output = checkout.invoke_mutator(
-        &mut runner(&root, "list", &config, env::var_os("RTI_MUTANTS"), None)?,
+        &mut runner(
+            &root,
+            RunnerAction::List,
+            &config,
+            env::var_os("RTI_MUTANTS"),
+            None,
+        )?,
         &[],
     )?;
     if !output.status.success() {
