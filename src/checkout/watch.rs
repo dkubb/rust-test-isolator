@@ -123,7 +123,7 @@ pub(super) struct Watch {
     /// Last runner write confirmed on each mutated file.
     confirmed_write: RefCell<Option<(PathBuf, WriteStamp)>>,
     /// Filesystem clock sample from this checkout, taken before registration.
-    registered_after: Option<FsClock>,
+    registered_after: FsClock,
     /// First source violation prevents subsequent successful checks.
     failed: RefCell<Option<CheckoutFailure>>,
 }
@@ -169,7 +169,7 @@ impl Watch {
             files: RefCell::default(),
             source_tree: OnceCell::new(),
             confirmed_write: RefCell::default(),
-            registered_after: Some(registered_after),
+            registered_after,
             failed: RefCell::default(),
         };
         watch.fence(FenceMode::Registration)?;
@@ -246,11 +246,9 @@ impl Watch {
         if Self::directory_identity(&self.paths.root) != Some(self.root_identity) {
             return false;
         }
-        let Some(registered_after) = &self.registered_after else {
-            return false;
-        };
         let historical = |metadata: &fs::Metadata| {
-            FsClock::sample(metadata).is_some_and(|observed| observed.predates(registered_after))
+            FsClock::sample(metadata)
+                .is_some_and(|observed| observed.predates(&self.registered_after))
         };
         let unchanged_parent = || {
             path.parent()
@@ -608,7 +606,7 @@ mod test_support {
             files: RefCell::default(),
             source_tree: OnceCell::new(),
             confirmed_write: RefCell::default(),
-            registered_after: None,
+            registered_after: super::FsClock::from_parts(0, 0, 0).expect("epoch zero clock"),
             failed: RefCell::default(),
         };
         (watch, send)
@@ -870,10 +868,7 @@ mod test_support {
         ));
         assert!(!watch.retained_setup(Path::new("rebuilt-directory"), rebuilt_directory, data));
 
-        let cutoff = watch
-            .registered_after
-            .as_ref()
-            .expect("registered filesystem clock");
+        let cutoff = &watch.registered_after;
         let rewrite_started = Instant::now();
         loop {
             fs::OpenOptions::new()
@@ -915,7 +910,7 @@ mod test_support {
         fixture.write("rebuilt-config", b"rebuilt");
         let parent = fs::symlink_metadata(&fixture.paths.root).expect("source parent");
         let parent_clock = FsClock::sample(&parent).expect("source parent clock");
-        watch.registered_after = FsClock::sample(&parent);
+        watch.registered_after = FsClock::sample(&parent).expect("source parent clock");
         assert!(!watch.retained_setup(
             Path::new(source),
             &path,
@@ -923,7 +918,7 @@ mod test_support {
         ));
         let stamp = tempfile::NamedTempFile::new_in(watch.markers.path()).expect("clock marker");
         let started = Instant::now();
-        watch.registered_after = Some(loop {
+        watch.registered_after = loop {
             let marker = stamp.as_file().metadata().expect("filesystem clock");
             let sampled = FsClock::sample(&marker).expect("marker clock");
             if parent_clock.predates(&sampled) {
@@ -935,7 +930,7 @@ mod test_support {
             );
             thread::sleep(Duration::from_millis(5));
             fs::write(stamp.path(), b"clock").expect("advance marker clock");
-        });
+        };
         let tree = git::capture(&fixture.paths, |relative, metadata| {
             watch.capture_file(relative, metadata);
         })
@@ -1717,7 +1712,7 @@ mod tests {
                     files: RefCell::default(),
                     source_tree: OnceCell::new(),
                     confirmed_write: RefCell::default(),
-                    registered_after: Some(cutoff),
+                    registered_after: cutoff,
                     failed: RefCell::default(),
                 };
                 let tree = git::capture(&fixture.paths, |rel, meta| {
@@ -1734,7 +1729,7 @@ mod tests {
                     .expect("historical close-write on unchanged pre-watch inode must pass");
 
                 let rewrite_started = Instant::now();
-                let cutoff_ref = watch.registered_after.as_ref().expect("cutoff");
+                let cutoff_ref = &watch.registered_after;
                 loop {
                     fs::OpenOptions::new()
                         .write(true)
@@ -1815,7 +1810,7 @@ mod tests {
                     files: RefCell::default(),
                     source_tree: OnceCell::new(),
                     confirmed_write: RefCell::default(),
-                    registered_after: Some(cutoff),
+                    registered_after: cutoff,
                     failed: RefCell::default(),
                 };
                 watch.capture_file(Path::new("prior.txt"), &file_meta);
@@ -1842,12 +1837,13 @@ mod tests {
                 clippy::expect_used,
                 reason = "fixture error inputs must return Err from Watch::remember"
             )]
-            use super::super::super::{CheckoutError, CheckoutFailure, Watch};
+            use super::super::super::{CheckoutError, CheckoutFailure, FsClock, Watch};
             use crate::checkout::test_support::Fixture;
             use std::cell::{OnceCell, RefCell};
             use std::fs;
             use std::io;
             use std::sync::mpsc;
+            use std::time::Duration;
 
             #[test]
             fn passes_ok_without_latching_and_latches_first_error_preserving_variants() {
@@ -1864,7 +1860,10 @@ mod tests {
                     files: RefCell::default(),
                     source_tree: OnceCell::new(),
                     confirmed_write: RefCell::default(),
-                    registered_after: None,
+                    registered_after: FsClock {
+                        device: 0,
+                        changed: Duration::ZERO,
+                    },
                     failed: RefCell::default(),
                 };
                 assert!(matches!(watch.remember(Ok("ok")), Ok("ok")));
@@ -2140,7 +2139,7 @@ mod proptests {
                         files: RefCell::default(),
                         source_tree: OnceCell::new(),
                         confirmed_write: RefCell::default(),
-                        registered_after: Some(cutoff),
+                        registered_after: cutoff,
                         failed: RefCell::default(),
                     };
                     let tree = git::capture(&fixture.paths, |rel, meta| {
@@ -2207,7 +2206,7 @@ mod proptests {
                         files: RefCell::default(),
                         source_tree: OnceCell::new(),
                         confirmed_write: RefCell::default(),
-                        registered_after: Some(stale_cutoff),
+                        registered_after: stale_cutoff,
                         failed: RefCell::default(),
                     };
                     stale_watch.capture_file(Path::new(&name), &stale_file_meta);
@@ -2226,7 +2225,7 @@ mod proptests {
                     ));
 
                     let rewrite_started = Instant::now();
-                    let cutoff_ref = watch.registered_after.as_ref().expect("cutoff");
+                    let cutoff_ref = &watch.registered_after;
                     loop {
                         fs::OpenOptions::new()
                             .write(true)
@@ -2268,13 +2267,14 @@ mod proptests {
                 clippy::expect_used,
                 reason = "fixture error inputs must return Err from Watch::remember"
             )]
-            use super::super::super::{CheckoutError, CheckoutFailure, Watch};
+            use super::super::super::{CheckoutError, CheckoutFailure, FsClock, Watch};
             use crate::checkout::test_support::{Fixture, cases};
             use proptest::prelude::*;
             use std::cell::{OnceCell, RefCell};
             use std::fs;
             use std::io;
             use std::sync::mpsc;
+            use std::time::Duration;
 
             proptest! {
                 #![proptest_config(cases(8))]
@@ -2297,7 +2297,10 @@ mod proptests {
                         files: RefCell::default(),
                         source_tree: OnceCell::new(),
                         confirmed_write: RefCell::default(),
-                        registered_after: None,
+                        registered_after: FsClock {
+                            device: 0,
+                            changed: Duration::ZERO,
+                        },
                         failed: RefCell::default(),
                     };
                     prop_assert_eq!(watch.remember(Ok(value)).ok(), Some(value));
