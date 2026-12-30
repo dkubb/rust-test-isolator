@@ -183,16 +183,82 @@ pub enum ArtifactsError {
     },
 }
 
-/// Candidate `(depfile, rule_target, companion_outputs, depfile_missing)` for a top-level binary.
-type TopLevelBinDep = (PathBuf, PathBuf, Vec<PathBuf>, bool);
+/// Presence and rule target of a local artifact's rustc or Cargo `.d` dependency file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DepfileState {
+    /// Expected `.d` file is absent on disk, requiring stale-artifact eviction.
+    Missing(PathBuf),
+    /// `.d` file is present on disk alongside its expected dependency-rule target path.
+    Present {
+        /// Path to the existing `.d` file.
+        depfile: PathBuf,
+        /// Left-hand side target path expected in `depfile`'s dependency rule.
+        rule_target: PathBuf,
+    },
+}
+
+impl DepfileState {
+    /// Construct a present or missing depfile state whose rule target is the depfile itself.
+    fn from_self_targeted(depfile: PathBuf) -> Self {
+        if depfile.is_file() {
+            Self::Present {
+                rule_target: depfile.clone(),
+                depfile,
+            }
+        } else {
+            Self::Missing(depfile)
+        }
+    }
+
+    /// Whether the expected `.d` file is missing on disk.
+    const fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing(_))
+    }
+
+    /// Return the `.d` file path regardless of whether it is present on disk.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow path fields cleanly without ref patterns"
+    )]
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Missing(depfile) => depfile,
+            Self::Present {
+                depfile,
+                rule_target: _rule_target,
+            } => depfile,
+        }
+    }
+
+    /// Return `(depfile, rule_target)` when the `.d` file is present on disk.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow path fields cleanly without ref patterns"
+    )]
+    pub(crate) fn present(&self) -> Option<(&Path, &Path)> {
+        match self {
+            Self::Missing(_) => None,
+            Self::Present {
+                depfile,
+                rule_target,
+            } => Some((depfile, rule_target)),
+        }
+    }
+}
+
+/// Resolved dep-info state and companion outputs for a compiled Cargo artifact.
+struct ArtifactDepfile {
+    /// Presence and rule target of the artifact's `.d` dependency file.
+    depfile: DepfileState,
+    /// Additional companion outputs tied to this artifact.
+    extra_outputs: Vec<PathBuf>,
+}
 
 /// Metadata for one local workspace `compiler-artifact` reported by Cargo.
 #[derive(Debug)]
 pub(crate) struct LocalArtifact {
-    /// Rustc or Cargo dep-info file listing every compile-time input for this artifact.
-    pub depfile: PathBuf,
-    /// Whether the expected dep-info file was absent on disk (forcing stale-cache refresh).
-    pub depfile_missing: bool,
+    /// Presence and rule target of the rustc or Cargo dep-info file for this artifact.
+    pub depfile: DepfileState,
     /// Additional companion outputs (for example `build/<pkg>/<hash>/out/<bin>`) tied to this artifact.
     pub extra_outputs: Vec<PathBuf>,
     /// All output filenames emitted by Cargo for this artifact.
@@ -201,8 +267,6 @@ pub(crate) struct LocalArtifact {
     pub fresh: bool,
     /// Owning package manifest path (`Cargo.toml`) inside the checkout.
     pub manifest_path: PathBuf,
-    /// Left-hand side target path expected in `depfile`'s dependency rule.
-    pub rule_target: PathBuf,
 }
 
 /// Resolve Cargo's configured artifact path and the directory owned by this checkout.
@@ -252,6 +316,22 @@ pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf)
     Ok((resolved, effective))
 }
 
+/// Build a companion-output record for one matching binary artifact and its `.d` file.
+fn companion_bin_depfile(
+    dep_path: PathBuf,
+    candidate_bin: PathBuf,
+    direct: &Path,
+) -> ArtifactDepfile {
+    let mut extra_outputs = vec![candidate_bin];
+    if direct.is_file() {
+        extra_outputs.push(direct.to_path_buf());
+    }
+    ArtifactDepfile {
+        depfile: DepfileState::from_self_targeted(dep_path),
+        extra_outputs,
+    }
+}
+
 /// Locate the dep-info file for a top-level binary artifact (`target/<profile>/<bin>`), supporting
 /// both classic Cargo (`<bin>.d` / `deps/<bin>-*.d`) and Cargo's per-unit `build/<pkg>/<hash>/out/<bin>.d`,
 /// including crate-normalized (`-` -> `_`) binary names.
@@ -260,7 +340,7 @@ pub fn cargo_target(root: &Path, configured: &Path) -> Result<(PathBuf, PathBuf)
     clippy::single_call_fn,
     reason = "isolate top-level binary depfile lookup across Cargo target directory layouts"
 )]
-fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
+fn find_top_level_bin_depfile(path: &Path) -> Option<ArtifactDepfile> {
     use std::fs;
 
     let direct = path.with_added_extension("d");
@@ -278,7 +358,7 @@ fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
     }
 
     let build_root = parent.join("build");
-    let mut missing_fallback: Option<TopLevelBinDep> = None;
+    let mut missing_fallback: Option<ArtifactDepfile> = None;
     if let Ok(pkgs) = fs::read_dir(&build_root) {
         for pkg_entry in pkgs.flatten() {
             let Ok(units) = fs::read_dir(pkg_entry.path()) else {
@@ -291,16 +371,16 @@ fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
                     if fs::metadata(&candidate_bin).is_ok_and(|meta| meta.len() == target_len)
                         && fs::read(&candidate_bin).is_ok_and(|bytes| bytes == target_bytes)
                     {
-                        let dep = out_dir.join(format!("{}.d", variant.1));
-                        let mut extras = vec![candidate_bin];
-                        if direct.is_file() {
-                            extras.push(direct.clone());
-                        }
-                        if dep.is_file() {
-                            return Some((dep.clone(), dep, extras, false));
+                        let found = companion_bin_depfile(
+                            out_dir.join(format!("{}.d", variant.1)),
+                            candidate_bin,
+                            &direct,
+                        );
+                        if !found.depfile.is_missing() {
+                            return Some(found);
                         }
                         if missing_fallback.is_none() {
-                            missing_fallback = Some((dep.clone(), dep, extras, true));
+                            missing_fallback = Some(found);
                         }
                     }
                 }
@@ -331,16 +411,16 @@ fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
             if fs::metadata(&candidate_bin).is_ok_and(|meta| meta.len() == target_len)
                 && fs::read(&candidate_bin).is_ok_and(|bytes| bytes == target_bytes)
             {
-                let dep = deps_dir.join(format!("{cand_stem}.d"));
-                let mut extras = vec![candidate_bin];
-                if direct.is_file() {
-                    extras.push(direct.clone());
-                }
-                if dep.is_file() {
-                    return Some((dep.clone(), dep, extras, false));
+                let found = companion_bin_depfile(
+                    deps_dir.join(format!("{cand_stem}.d")),
+                    candidate_bin,
+                    &direct,
+                );
+                if !found.depfile.is_missing() {
+                    return Some(found);
                 }
                 if missing_fallback.is_none() {
-                    missing_fallback = Some((dep.clone(), dep, extras, true));
+                    missing_fallback = Some(found);
                 }
             }
         }
@@ -349,19 +429,25 @@ fn find_top_level_bin_depfile(path: &Path) -> Option<TopLevelBinDep> {
         return missing_fallback;
     }
     if direct.is_file() {
-        return Some((direct, path.to_path_buf(), Vec::new(), false));
+        return Some(ArtifactDepfile {
+            depfile: DepfileState::Present {
+                depfile: direct,
+                rule_target: path.to_path_buf(),
+            },
+            extra_outputs: Vec::new(),
+        });
     }
     None
 }
 
-/// Find rustc's or Cargo's dependency file, expected rule target, companion outputs, and missing flag.
+/// Find rustc's or Cargo's dependency file, expected rule target, companion outputs, and presence.
 #[expect(
     clippy::question_mark_used,
     reason = "isolate Cargo filename conventions and retain the failing path"
 )]
 fn artifact_depfile_and_target(
     paths: &[serde_json::Value],
-) -> Result<TopLevelBinDep, ArtifactsError> {
+) -> Result<ArtifactDepfile, ArtifactsError> {
     use std::fs;
 
     for filename in paths {
@@ -391,7 +477,13 @@ fn artifact_depfile_and_target(
             }
             let mut found = candidates.into_iter();
             return match (found.next(), found.next()) {
-                (Some(file), None) => Ok((file.clone(), file, Vec::new(), false)),
+                (Some(file), None) => Ok(ArtifactDepfile {
+                    depfile: DepfileState::Present {
+                        rule_target: file.clone(),
+                        depfile: file,
+                    },
+                    extra_outputs: Vec::new(),
+                }),
                 _ => Err(ArtifactsError::BuildScriptDepfileAmbiguous {
                     dir: parent.to_path_buf(),
                 }),
@@ -410,9 +502,11 @@ fn artifact_depfile_and_target(
             } else {
                 stem
             };
-            let dep = parent.join(format!("{name}.d"));
-            let missing = !dep.is_file();
-            return Ok((dep.clone(), dep, Vec::new(), missing));
+            let depfile = DepfileState::from_self_targeted(parent.join(format!("{name}.d")));
+            return Ok(ArtifactDepfile {
+                depfile,
+                extra_outputs: Vec::new(),
+            });
         }
     }
     for filename in paths {
@@ -438,7 +532,10 @@ fn artifact_dependencies(files: &serde_json::Value) -> Result<PathBuf, Artifacts
     let paths = files
         .as_array()
         .ok_or(ArtifactsError::LocalFilenamesMissing)?;
-    Ok(artifact_depfile_and_target(paths)?.0)
+    Ok(artifact_depfile_and_target(paths)?
+        .depfile
+        .path()
+        .to_path_buf())
 }
 
 /// Compare two paths literally or via canonicalization when absolute.
@@ -522,8 +619,7 @@ pub(crate) fn local_artifacts(
             .ok_or(ArtifactsError::ArtifactFilenamesMissing)?
             .as_array()
             .ok_or(ArtifactsError::LocalFilenamesMissing)?;
-        let (depfile, rule_target, extra_outputs, depfile_missing) =
-            artifact_depfile_and_target(paths)?;
+        let resolved = artifact_depfile_and_target(paths)?;
         let filenames = paths
             .iter()
             .map(|entry| {
@@ -534,13 +630,11 @@ pub(crate) fn local_artifacts(
             })
             .collect::<Result<Vec<_>, _>>()?;
         found.push(LocalArtifact {
-            depfile,
-            depfile_missing,
-            extra_outputs,
+            depfile: resolved.depfile,
+            extra_outputs: resolved.extra_outputs,
             filenames,
             fresh,
             manifest_path: canonical_manifest,
-            rule_target,
         });
     }
     Ok(found)
@@ -1450,7 +1544,7 @@ mod tests {
             clippy::expect_used,
             reason = "fixture manifests and artifact JSON records must initialize cleanly"
         )]
-        use super::super::{ArtifactsError, local_artifacts};
+        use super::super::{ArtifactsError, DepfileState, local_artifacts};
         use serde_json::json;
         use std::fs;
         use std::path::PathBuf;
@@ -1519,27 +1613,33 @@ mod tests {
             assert_eq!(locals.len(), 3);
             let first = locals.first().expect("first local artifact");
             assert!(first.fresh);
-            assert!(!first.depfile_missing);
-            assert_eq!(first.depfile, rlib_dep);
-            assert_eq!(first.rule_target, rlib_dep);
+            assert_eq!(
+                first.depfile,
+                DepfileState::Present {
+                    depfile: rlib_dep.clone(),
+                    rule_target: rlib_dep,
+                }
+            );
             assert_eq!(first.filenames, vec![rlib]);
             assert_eq!(first.extra_outputs, Vec::<PathBuf>::new());
             assert_eq!(first.manifest_path, canon_manifest);
 
             let second = locals.get(1).expect("second local artifact");
             assert!(!second.fresh);
-            assert!(second.depfile_missing);
-            assert_eq!(second.depfile, missing_dep);
-            assert_eq!(second.rule_target, missing_dep);
+            assert_eq!(second.depfile, DepfileState::Missing(missing_dep));
             assert_eq!(second.filenames, vec![missing_rlib]);
             assert_eq!(second.extra_outputs, Vec::<PathBuf>::new());
             assert_eq!(second.manifest_path, canon_manifest);
 
             let third = locals.get(2).expect("third local artifact");
             assert!(!third.fresh);
-            assert!(!third.depfile_missing);
-            assert_eq!(third.depfile, hashed_bin_dep);
-            assert_eq!(third.rule_target, hashed_bin_dep);
+            assert_eq!(
+                third.depfile,
+                DepfileState::Present {
+                    depfile: hashed_bin_dep.clone(),
+                    rule_target: hashed_bin_dep,
+                }
+            );
             assert_eq!(third.filenames, vec![top_bin]);
             assert_eq!(third.extra_outputs, vec![hashed_bin]);
             assert_eq!(third.manifest_path, canon_manifest);
@@ -1564,7 +1664,7 @@ mod tests {
                         "filenames": [build_bin],
                     })],
                 )
-                .expect_err("directory ending in .d must not be admitted as a depfile"),
+                .expect_err("directory ending in .d must not construct DepfileState::Present"),
                 ArtifactsError::BuildScriptDepfileAmbiguous { dir } if dir == build_dir
             ));
         }
@@ -1686,6 +1786,44 @@ mod tests {
                 .expect_err("empty filenames"),
                 ArtifactsError::HashedOutputMissing
             ));
+        }
+    }
+
+    /// Unit tests for `DepfileState` accessors.
+    mod depfile_state {
+        mod path {
+            use super::super::super::DepfileState;
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn returns_depfile_path_for_both_variants() {
+                let missing = DepfileState::Missing(PathBuf::from("missing.d"));
+                let present = DepfileState::Present {
+                    depfile: PathBuf::from("present.d"),
+                    rule_target: PathBuf::from("present.rlib"),
+                };
+                assert_eq!(missing.path(), Path::new("missing.d"));
+                assert_eq!(present.path(), Path::new("present.d"));
+            }
+        }
+
+        mod present {
+            use super::super::super::DepfileState;
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn returns_depfile_and_rule_target_only_when_present() {
+                let missing = DepfileState::Missing(PathBuf::from("missing.d"));
+                let present = DepfileState::Present {
+                    depfile: PathBuf::from("present.d"),
+                    rule_target: PathBuf::from("target.rlib"),
+                };
+                assert_eq!(missing.present(), None);
+                assert_eq!(
+                    present.present(),
+                    Some((Path::new("present.d"), Path::new("target.rlib")))
+                );
+            }
         }
     }
 }
@@ -2104,7 +2242,7 @@ mod proptests {
             clippy::expect_used,
             reason = "generated crate names form valid temporary artifact fixtures"
         )]
-        use super::super::{ArtifactsError, local_artifacts};
+        use super::super::{ArtifactsError, DepfileState, local_artifacts};
         use proptest::prelude::*;
         use proptest::test_runner::{Config, FileFailurePersistence};
         use serde_json::json;
@@ -2177,19 +2315,31 @@ mod proptests {
                 let locals = local_artifacts(&root, &records).expect("locals");
                 prop_assert_eq!(locals.len(), 2);
                 let first = locals.first().expect("rlib artifact");
+                let expected_rlib_dep = if rlib_dep_exists {
+                    DepfileState::Present {
+                        depfile: expected_dep.clone(),
+                        rule_target: expected_dep,
+                    }
+                } else {
+                    DepfileState::Missing(expected_dep)
+                };
                 prop_assert_eq!(first.fresh, fresh);
-                prop_assert_eq!(first.depfile_missing, !rlib_dep_exists);
-                prop_assert_eq!(&first.depfile, &expected_dep);
-                prop_assert_eq!(&first.rule_target, &expected_dep);
+                prop_assert_eq!(&first.depfile, &expected_rlib_dep);
                 prop_assert_eq!(&first.filenames, &vec![rlib]);
                 prop_assert_eq!(&first.extra_outputs, &Vec::<PathBuf>::new());
                 prop_assert_eq!(&first.manifest_path, &canon_manifest);
 
                 let second = locals.get(1).expect("bin artifact");
+                let expected_bin_dep = if bin_dep_exists {
+                    DepfileState::Present {
+                        depfile: hashed_dep.clone(),
+                        rule_target: hashed_dep,
+                    }
+                } else {
+                    DepfileState::Missing(hashed_dep)
+                };
                 prop_assert!(!second.fresh);
-                prop_assert_eq!(second.depfile_missing, !bin_dep_exists);
-                prop_assert_eq!(&second.depfile, &hashed_dep);
-                prop_assert_eq!(&second.rule_target, &hashed_dep);
+                prop_assert_eq!(&second.depfile, &expected_bin_dep);
                 prop_assert_eq!(&second.filenames, &vec![top_bin]);
                 prop_assert_eq!(&second.extra_outputs, &vec![hashed_bin]);
                 prop_assert_eq!(&second.manifest_path, &canon_manifest);
@@ -2320,6 +2470,68 @@ mod proptests {
                 let is_empty_files =
                     matches!(empty_files_err, ArtifactsError::HashedOutputMissing);
                 prop_assert!(is_empty_files);
+            }
+        }
+    }
+
+    /// Property tests for `DepfileState` accessors.
+    mod depfile_state {
+        mod path {
+            use super::super::super::DepfileState;
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use std::path::{Path, PathBuf};
+
+            proptest! {
+                #![proptest_config(Config {
+                    cases: 32,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                    ..Config::default()
+                })]
+                #[test]
+                fn preserves_depfile_path_across_variants(
+                    depfile in "[a-z]{1,8}\\.d",
+                    rule_target in "[a-z]{1,8}\\.rlib",
+                ) {
+                    let missing = DepfileState::Missing(PathBuf::from(&depfile));
+                    let present = DepfileState::Present {
+                        depfile: PathBuf::from(&depfile),
+                        rule_target: PathBuf::from(&rule_target),
+                    };
+                    prop_assert_eq!(missing.path(), Path::new(&depfile));
+                    prop_assert_eq!(present.path(), Path::new(&depfile));
+                }
+            }
+        }
+
+        mod present {
+            use super::super::super::DepfileState;
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use std::path::{Path, PathBuf};
+
+            proptest! {
+                #![proptest_config(Config {
+                    cases: 32,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                    ..Config::default()
+                })]
+                #[test]
+                fn returns_present_pair_or_none_when_missing(
+                    depfile in "[a-z]{1,8}\\.d",
+                    rule_target in "[a-z]{1,8}\\.rlib",
+                ) {
+                    let missing = DepfileState::Missing(PathBuf::from(&depfile));
+                    let present = DepfileState::Present {
+                        depfile: PathBuf::from(&depfile),
+                        rule_target: PathBuf::from(&rule_target),
+                    };
+                    prop_assert_eq!(missing.present(), None);
+                    prop_assert_eq!(
+                        present.present(),
+                        Some((Path::new(&depfile), Path::new(&rule_target)))
+                    );
+                }
             }
         }
     }

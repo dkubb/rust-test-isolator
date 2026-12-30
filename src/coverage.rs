@@ -1616,12 +1616,13 @@ fn push_stale_local_artifact(
     canonical_target: &Path,
     stale: &mut Vec<PathBuf>,
 ) {
-    if let Ok(canon) = local.depfile.canonicalize()
+    let depfile_path = local.depfile.path();
+    if let Ok(canon) = depfile_path.canonicalize()
         && canon.starts_with(canonical_target)
     {
         stale.push(canon);
     }
-    if let Some(parent) = local.depfile.parent()
+    if let Some(parent) = depfile_path.parent()
         && parent.file_name().is_some_and(|name| name == "out")
         && let Some(unit_dir) = parent.parent()
     {
@@ -1751,14 +1752,19 @@ fn validate_local_artifacts(
     let git_dir = canonical_checkout.join(".git");
     let canonical_target = effective_target.canonicalize()?;
     let locals = artifacts::local_artifacts(root, records)?;
-    if locals.iter().any(|local| local.depfile_missing) {
-        let mut stale = Vec::new();
-        for local in &locals {
-            if local.depfile_missing {
-                push_stale_local_artifact(local, &canonical_target, &mut stale);
-            }
+    let mut present_locals = Vec::with_capacity(locals.len());
+    let mut missing_stale = Vec::new();
+    let mut any_missing = false;
+    for local in &locals {
+        if let Some((depfile, rule_target)) = local.depfile.present() {
+            present_locals.push((local, depfile, rule_target));
+        } else {
+            any_missing = true;
+            push_stale_local_artifact(local, &canonical_target, &mut missing_stale);
         }
-        return Ok((Vec::new(), stale));
+    }
+    if any_missing {
+        return Ok((Vec::new(), missing_stale));
     }
     validate_cached_targets(root, records)?;
     let allowed_out_dirs = artifacts::build_script_out_dirs(root, effective_target, records)?;
@@ -1833,16 +1839,16 @@ fn validate_local_artifacts(
         }
     }
 
-    for local in &locals {
-        if local.depfile_missing || tampered_out_dir {
+    for (local, depfile, rule_target) in present_locals {
+        if tampered_out_dir {
             push_stale_local_artifact(local, &canonical_target, &mut stale);
             continue;
         }
         let inputs = validate_rustc_inputs_with_out_dirs(
             root,
             checkout.tree(),
-            &local.depfile,
-            &local.rule_target,
+            depfile,
+            rule_target,
             &allowed_out_dirs,
         )?;
         let manifest = validate_checkout_file(root, checkout.tree(), &local.manifest_path)?;
@@ -1853,8 +1859,8 @@ fn validate_local_artifacts(
                 let _out_prev = outputs.insert(file.to_string_lossy().into_owned(), oid);
             }
         }
-        let mtime_nanos = file_mtime_nanos(&local.depfile)?;
-        let key = local.depfile.to_string_lossy().into_owned();
+        let mtime_nanos = file_mtime_nanos(depfile)?;
+        let key = depfile.to_string_lossy().into_owned();
         if local.fresh {
             let matched = cache.entries.get(&key).is_some_and(|entry| {
                 entry.mtime_nanos == mtime_nanos
