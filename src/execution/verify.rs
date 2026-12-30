@@ -540,12 +540,23 @@ fn record_scope_fallback(
     Ok(())
 }
 
+/// Resolve the effective Verus solver thread bound from an explicit override or `RTI_VERUS_THREADS`.
+fn resolve_verus_threads(
+    verus_threads_override: Option<NonZeroUsize>,
+) -> Result<Option<NonZeroUsize>, ExecutionError> {
+    verus_threads_override.map_or_else(
+        || plan::parse_verus_threads(env::var_os("RTI_VERUS_THREADS").as_deref()),
+        |limit| Ok(Some(limit)),
+    )
+}
+
 /// Verify the selected target and retain a proof or structural failure for attribution.
 pub(super) fn target(
     campaign: &Campaign,
     item: &Challenge,
     mutant: bool,
     verifier: &Path,
+    verus_threads_override: Option<NonZeroUsize>,
     journal: &Journal,
     output: &mut impl Write,
 ) -> Result<TargetOutcome, ExecutionError> {
@@ -565,7 +576,7 @@ pub(super) fn target(
         env::var_os("PATH").as_deref(),
     );
     let host_parallelism = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let jobs = plan::parse_verus_threads(env::var_os("RTI_VERUS_THREADS").as_deref())?;
+    let jobs = resolve_verus_threads(verus_threads_override)?;
     let (mut scope, mut recheck_crate_on_pass) =
         initial_scope(campaign, item, mutant, &cargo, journal)?;
     let mut attempt: usize = 0;
@@ -1020,8 +1031,16 @@ verification results:: 0 verified, 1 errors",
                     "printf '%s\\n' '{failed}'\nprintf '%s\\n' 'error: assertion failed' 'error: could not compile `fixture` (lib) due to 1 previous error' '{interruption}' >&2\nexit {INTERRUPTED}"
                 ),
             );
-            let error = target(campaign, item, true, program, journal, &mut Vec::new())
-                .expect_err("an interruption is not a proof kill");
+            let error = target(
+                campaign,
+                item,
+                true,
+                program,
+                None,
+                journal,
+                &mut Vec::new(),
+            )
+            .expect_err("an interruption is not a proof kill");
             assert!(matches!(
                 error,
                 super::ExecutionError::UnattributedVerusFailure { key } if key == "one"
@@ -1080,8 +1099,16 @@ verification results:: 0 verified, 1 errors",
                 "if [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ]; then\n  case \"$*\" in *'verus focus'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0 --num-threads '*) ;; *) exit 18 ;; esac\nelse\n  case \"$*\" in *'verus verify'*--all-features*'--fwd-verus-args-to roots'*'--multiple-errors 0 --num-threads '*) ;; *) exit 18 ;; esac\nfi\nif [ \"${{RTI_VERUS_PHYSICAL_DIAGNOSTICS:-}}\" = 1 ]; then\n  [ \"${{RTI_VERUS_CAP_LINTS:-}}\" = 1 ] || exit 19\n  case \"$*\" in *--message-format=json*) ;; *) exit 20 ;; esac\n  case \"$*\" in *--log-dir*/physical*) ;; *) exit 21 ;; esac\n  printf '%s\\n' '{json_line}'\n  exit 101\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
             ),
         );
-        let outcome = target(campaign, item, true, program, journal, &mut Vec::new())
-            .expect("attributed structural error is a structural kill");
+        let outcome = target(
+            campaign,
+            item,
+            true,
+            program,
+            None,
+            journal,
+            &mut Vec::new(),
+        )
+        .expect("attributed structural error is a structural kill");
         assert_eq!(outcome, TargetOutcome::StructureRejected);
         let receipt_path = dir.join("one.json");
         let saved: serde_json::Value =
@@ -1092,8 +1119,16 @@ verification results:: 0 verified, 1 errors",
             Some("structure")
         );
         fs::remove_file(&receipt_path).expect("clear structure receipt");
-        let _baseline = target(campaign, item, false, program, journal, &mut Vec::new())
-            .expect_err("baseline structural error must fail");
+        let _baseline = target(
+            campaign,
+            item,
+            false,
+            program,
+            None,
+            journal,
+            &mut Vec::new(),
+        )
+        .expect_err("baseline structural error must fail");
         assert!(!receipt_path.exists());
         executable(
             program,
@@ -1101,8 +1136,16 @@ verification results:: 0 verified, 1 errors",
                 "if [ \"$RTI_VERUS_PHYSICAL_DIAGNOSTICS\" = 1 ]; then\n  printf '%s\\n' '{json_line}'\n  exit 0\nfi\nprintf 'error[{code}]: mismatched types\\n' >&2\nexit 101"
             ),
         );
-        let _unexpected_exit = target(campaign, item, true, program, journal, &mut Vec::new())
-            .expect_err("non-101 physical diagnostic rerun must not claim structure kill");
+        let _unexpected_exit = target(
+            campaign,
+            item,
+            true,
+            program,
+            None,
+            journal,
+            &mut Vec::new(),
+        )
+        .expect_err("non-101 physical diagnostic rerun must not claim structure kill");
         assert!(!receipt_path.exists());
     }
 
@@ -1297,8 +1340,9 @@ verification results:: 0 verified, 1 errors",
         let obligation = |message| (failed, message, FAILED, false, true);
         let inconclusive = |message| (failed, message, FAILED, false, false);
         let unverified = |summary| (summary, "", OK, false, false);
+        let verified = |summary| (summary, "", OK, true, false);
         for (summary, message, code, success, proof) in [
-            (positive_summary.as_str(), "", OK, true, false),
+            verified(positive_summary.as_str()),
             unverified(
                 "verification results:: 1 verified, 0 errors (partial verification with `--verify-*`)",
             ),
@@ -1309,12 +1353,8 @@ verification results:: 0 verified, 1 errors",
             unverified(
                 "verification results:: 1 verified, 0 errors\nverification results:: malformed",
             ),
-            (
+            verified(
                 "verification results:: 0 verified, 0 errors\nverification results:: 1 verified, 0 errors",
-                "",
-                OK,
-                true,
-                false,
             ),
             (
                 "verification results:: 0 verified, 1 errors\nverification results:: 1 verified, 0 errors",
@@ -1350,10 +1390,17 @@ verification results:: 0 verified, 1 errors",
             for mutant in [false, true] {
                 write_verifier_fixture(&program, summary, &diagnostic, code);
                 let mut output = Vec::new();
-                assert_eq!(
-                    target(&campaign, &item, mutant, &program, &journal, &mut output).ok(),
-                    success.then_some(TargetOutcome::RunTests)
-                );
+                let got = target(
+                    &campaign,
+                    &item,
+                    mutant,
+                    &program,
+                    None,
+                    &journal,
+                    &mut output,
+                )
+                .ok();
+                assert_eq!(got, success.then_some(TargetOutcome::RunTests));
                 let marker =
                     fs::read_to_string(dir.path().join("marker")).expect("active verifier marker");
                 assert!(!Path::new(&marker).exists());
@@ -1468,6 +1515,7 @@ verification results:: 0 verified, 1 errors",
                 &sub_item,
                 false,
                 &program,
+                Some(NonZeroUsize::MIN),
                 &journal,
                 &mut Vec::new()
             )
@@ -1477,9 +1525,23 @@ verification results:: 0 verified, 1 errors",
         assert_eq!(
             target(
                 &campaign,
+                &sub_item,
+                false,
+                &program,
+                Some(NonZeroUsize::new(2).expect("2")),
+                &journal,
+                &mut Vec::new()
+            )
+            .expect("baseline with 2 threads passes"),
+            TargetOutcome::RunTests
+        );
+        assert_eq!(
+            target(
+                &campaign,
                 &root_item,
                 true,
                 &program,
+                None,
                 &journal,
                 &mut Vec::new()
             )
@@ -1492,6 +1554,7 @@ verification results:: 0 verified, 1 errors",
                 &sub_item,
                 true,
                 &program,
+                None,
                 &journal,
                 &mut Vec::new()
             )
@@ -1501,10 +1564,16 @@ verification results:: 0 verified, 1 errors",
         let recorded = fs::read_to_string(&calls_file).expect("recorded calls");
         let mut lines = recorded.lines();
         let baseline = lines.next().expect("baseline call");
+        let baseline_two = lines.next().expect("baseline 2-thread call");
         let root_call = lines.next().expect("root mutant call");
         let sub_call = lines.next().expect("sub mutant call");
         assert_eq!(lines.next(), None);
+        let expected_two = super::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(2);
         assert!(!baseline.contains("--verify-"));
+        assert!(baseline.contains("--num-threads 1"));
+        assert!(baseline_two.contains(&format!("--num-threads {expected_two}")));
         assert!(root_call.contains("--num-threads 1"));
         assert!(root_call.contains("--verify-root --verify-function root_fn"));
         assert!(sub_call.contains("--num-threads 1"));
@@ -1535,6 +1604,7 @@ verification results:: 0 verified, 1 errors",
                 &const_item,
                 true,
                 &program,
+                None,
                 &journal,
                 &mut Vec::new()
             )
@@ -1571,6 +1641,7 @@ verification results:: 0 verified, 1 errors",
                 &sub_item,
                 true,
                 &program,
+                None,
                 &journal,
                 &mut Vec::new()
             )
@@ -1603,8 +1674,16 @@ verification results:: 0 verified, 1 errors",
             "error: assertion failed\nerror: could not compile `fixture` (lib)",
             super::CARGO_BUILD_FAILED,
         );
-        let err = target(&campaign, &item, true, &program, &journal, &mut Vec::new())
-            .expect_err("partial failure at crate scope must be unattributed");
+        let err = target(
+            &campaign,
+            &item,
+            true,
+            &program,
+            None,
+            &journal,
+            &mut Vec::new(),
+        )
+        .expect_err("partial failure at crate scope must be unattributed");
         assert!(matches!(
             err,
             super::ExecutionError::UnattributedVerusFailure { key } if key == "one"
@@ -1627,6 +1706,7 @@ verification results:: 0 verified, 1 errors",
             &sub_item,
             true,
             &program,
+            None,
             &journal,
             &mut Vec::new(),
         )
@@ -1668,6 +1748,7 @@ verification results:: 0 verified, 1 errors",
                 &sub_item,
                 false,
                 &program,
+                None,
                 &journal,
                 &mut Vec::new()
             )

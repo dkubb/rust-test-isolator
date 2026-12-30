@@ -437,6 +437,7 @@ pub fn oracle(context: &Path, request: &OracleRequest) -> Result<(), ExecutionEr
         request,
         Path::new("cargo"),
         Path::new("cargo-verus"),
+        None,
         &mut stdout().lock(),
     )
 }
@@ -447,6 +448,7 @@ fn oracle_with(
     request: &OracleRequest,
     cargo: &Path,
     verifier: &Path,
+    verus_threads_override: Option<NonZeroUsize>,
     output: &mut impl Write,
 ) -> Result<(), ExecutionError> {
     let campaign: Campaign = serde_json::from_slice(&fs::read(context.join("campaign.json"))?)?;
@@ -502,6 +504,7 @@ fn oracle_with(
                 item,
                 candidate.is_some(),
                 verifier,
+                verus_threads_override,
                 &journal,
                 output,
             );
