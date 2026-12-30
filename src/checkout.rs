@@ -142,6 +142,20 @@ impl DiffContent {
         }
     }
 
+    /// File contents at the left endpoint, absent for additions.
+    #[inline]
+    #[must_use]
+    pub fn before(&self) -> Option<&[u8]> {
+        match self {
+            Self::Added { after: _after } => None,
+            Self::Deleted { before } => Some(before),
+            Self::Modified {
+                before,
+                after: _after,
+            } => Some(before),
+        }
+    }
+
     /// File contents at the right endpoint, absent for deletions.
     #[inline]
     #[must_use]
@@ -1351,6 +1365,36 @@ mod tests {
                         before: b"old".to_vec(),
                         after: b"new".to_vec(),
                     })
+                );
+            }
+        }
+
+        mod before {
+            use super::super::super::DiffContent;
+
+            #[test]
+            fn exposes_left_bytes_for_deleted_and_modified_only() {
+                assert_eq!(
+                    DiffContent::Added {
+                        after: b"new".to_vec(),
+                    }
+                    .before(),
+                    None
+                );
+                assert_eq!(
+                    DiffContent::Deleted {
+                        before: b"old".to_vec(),
+                    }
+                    .before(),
+                    Some(b"old".as_slice())
+                );
+                assert_eq!(
+                    DiffContent::Modified {
+                        before: b"old".to_vec(),
+                        after: b"new".to_vec(),
+                    }
+                    .before(),
+                    Some(b"old".as_slice())
                 );
             }
         }
@@ -3600,6 +3644,31 @@ mod proptests {
                         }),
                     };
                     prop_assert_eq!(DiffContent::try_new(before, after), expected);
+                }
+            }
+        }
+
+        mod before {
+            use super::super::super::DiffContent;
+            use crate::checkout::test_support::cases;
+            use proptest::{collection::vec, num::u8::ANY, prelude::*};
+
+            proptest! {
+                #![proptest_config(cases(32))]
+                #[test]
+                fn preserves_left_endpoint_bytes(
+                    left in vec(ANY, 0..16),
+                    right in vec(ANY, 0..16),
+                ) {
+                    let added = DiffContent::Added { after: right.clone() };
+                    let deleted = DiffContent::Deleted { before: left.clone() };
+                    let modified = DiffContent::Modified {
+                        before: left.clone(),
+                        after: right,
+                    };
+                    prop_assert_eq!(added.before(), None);
+                    prop_assert_eq!(deleted.before(), Some(left.as_slice()));
+                    prop_assert_eq!(modified.before(), Some(left.as_slice()));
                 }
             }
         }
