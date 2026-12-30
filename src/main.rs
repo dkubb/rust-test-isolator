@@ -75,7 +75,7 @@ fn main() -> cli::Invocation {
                 },
             )
         },
-        |dir, phase, key| Ok(execution::oracle(dir, phase, key)?),
+        |dir, request| Ok(execution::oracle(dir, request)?),
         || Ok(nominal::capture(&checkout::root()?)?.into_inner()),
     ))
 }
