@@ -23,7 +23,11 @@ use super::{Checkout, CheckoutError, Edit, RecoveryOutcome, git, watch::FileIden
 use crate::mutation::MutantId;
 
 /// Install the process-local cancellation hook before starting the watcher.
-pub(super) fn arm_interrupts() -> Result<&'static AtomicBool, CheckoutError> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the checkout facade"
+)]
+pub(crate) fn arm_interrupts() -> Result<&'static AtomicBool, CheckoutError> {
     /// A signal latches process-wide cancellation for every observer.
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
     /// Register the OS handler exactly once.
