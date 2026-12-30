@@ -576,31 +576,6 @@ impl Default for ExecutionMode {
     }
 }
 
-/// Execution phases requested for a foreground run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Options {
-    /// Run isolated per-function LLVM branch coverage for unit and property suites.
-    pub coverage: bool,
-    /// Stop evaluating further targets after the first coverage failure.
-    pub fail_fast: bool,
-    /// Optional worker limit for parallel coverage evaluation and Verus Z3 verification threads.
-    pub jobs: Option<NonZeroUsize>,
-    /// Run mutation verification (enabled by default unless only `--coverage` is passed).
-    pub mutate: bool,
-}
-
-impl Default for Options {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            coverage: true,
-            fail_fast: false,
-            jobs: None,
-            mutate: true,
-        }
-    }
-}
-
 /// Check selected changes against the captured working tree using mutation-only compatibility options.
 ///
 /// A complete run reports `passed` or `survived`. An `incomplete` run can retain
@@ -2870,25 +2845,6 @@ mod tests {
                         jobs,
                     }
                     .runs_mutation()
-                );
-            }
-        }
-    }
-
-    mod options {
-        mod default {
-            use super::super::super::Options;
-
-            #[test]
-            fn defaults_to_coverage_and_mutation() {
-                assert_eq!(
-                    Options::default(),
-                    Options {
-                        coverage: true,
-                        fail_fast: false,
-                        jobs: None,
-                        mutate: true,
-                    }
                 );
             }
         }
@@ -5470,24 +5426,6 @@ mod proptests {
                     prop_assert_eq!(coverage.runs_mutation(), then_mutate);
                     prop_assert!(!fast.runs_mutation());
                     prop_assert!(mutation_only.runs_mutation());
-                }
-            }
-        }
-    }
-
-    mod options {
-        mod default {
-            use super::super::super::Options;
-            use proptest::prelude::*;
-            use proptest::test_runner::FileFailurePersistence;
-
-            proptest! {
-                #![proptest_config(ProptestConfig { cases: 8, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
-                #[test]
-                fn always_enables_coverage_and_mutate(_seed in any::<u8>()) {
-                    let defaults = Options::default();
-                    prop_assert!(defaults.coverage);
-                    prop_assert!(defaults.mutate);
                 }
             }
         }
