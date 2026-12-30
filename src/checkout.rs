@@ -533,6 +533,80 @@ impl Checkout {
         Ok(self.finish_attested()?)
     }
 
+    /// Capture the current working tree while recording the first non-permitted identity change.
+    fn capture_observed_inputs(&self) -> (Result<GitTreeId, CheckoutError>, Option<PathBuf>) {
+        let mut replaced: Option<PathBuf> = None;
+        let captured = git::capture(&self.paths, |path, meta| {
+            if !self.watch.permits_observed_identity(path, meta) {
+                let _recorded = replaced.get_or_insert_with(|| path.to_owned());
+            }
+        });
+        (captured, replaced)
+    }
+
+    /// Combine tree validation and an observed identity change without downgrading
+    /// a confirmed `Superseded` witness to `Incomplete`.
+    pub(super) fn combine_observed_failure(
+        validation: Result<(), CheckoutFailure>,
+        replaced: Option<&Path>,
+    ) -> Result<(), CheckoutFailure> {
+        match (validation, replaced) {
+            (Err(CheckoutFailure::Superseded(detail)), _) => {
+                Err(CheckoutFailure::Superseded(detail))
+            }
+            (Ok(()) | Err(CheckoutFailure::Incomplete(_)), Some(path)) => {
+                Err(CheckoutFailure::Superseded(format!(
+                    "superseded: {} does not match its captured file identity",
+                    path.display()
+                )))
+            }
+            (Err(CheckoutFailure::Incomplete(detail)), None) => {
+                Err(CheckoutFailure::Incomplete(detail))
+            }
+            (Ok(()), None) => Ok(()),
+        }
+    }
+
+    /// Evaluate a working-tree capture alongside any non-permitted identity change.
+    fn evaluate_observed_inputs(&self) -> Result<(), CheckoutFailure> {
+        let (captured, replaced) = self.capture_observed_inputs();
+        let validation = match captured {
+            Ok(actual) => {
+                if actual == self.tree {
+                    Ok(())
+                } else {
+                    git::validate_outputs(&self.paths, &self.tree, &actual)
+                }
+            }
+            Err(err) => Err(CheckoutFailure::Incomplete(crate::format_error_chain(&err))),
+        };
+        Self::combine_observed_failure(validation, replaced.as_deref())
+    }
+
+    /// Resolve a post-capture boundary result against an evaluated tree/identity check.
+    ///
+    /// Precedence: boundary `Superseded` > capture/identity `Superseded` > `Incomplete`.
+    fn combine_boundary_and_observed(
+        boundary: Result<(), CheckoutFailure>,
+        observed: Result<(), CheckoutFailure>,
+    ) -> Result<(), CheckoutFailure> {
+        match (boundary, observed) {
+            (Err(CheckoutFailure::Superseded(detail)), _)
+            | (
+                Ok(()) | Err(CheckoutFailure::Incomplete(_)),
+                Err(CheckoutFailure::Superseded(detail)),
+            ) => Err(CheckoutFailure::Superseded(detail)),
+            (
+                Err(CheckoutFailure::Incomplete(detail)),
+                Ok(()) | Err(CheckoutFailure::Incomplete(_)),
+            )
+            | (Ok(()), Err(CheckoutFailure::Incomplete(detail))) => {
+                Err(CheckoutFailure::Incomplete(detail))
+            }
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
     /// Drain pending writes and distinguish observed source changes from inconclusive checks.
     ///
     /// # Errors
@@ -546,13 +620,11 @@ impl Checkout {
         };
         let inputs = (|| {
             boundary()?;
-            let actual = git::capture(&self.paths, |_, _| ())
-                .map_err(|err| CheckoutFailure::Incomplete(crate::format_error_chain(&err)))?;
-            boundary()?;
-            if actual != self.tree {
-                git::validate_outputs(&self.paths, &self.tree, &actual)?;
-            }
-            Ok(())
+            // `finish_attested` intentionally leaves `validate_outputs` and identity
+            // checks unlatched in `self.watch` so callers can re-attest after
+            // repairing a regression seed or checking a pending backup marker.
+            let observed = self.evaluate_observed_inputs();
+            Self::combine_boundary_and_observed(boundary(), observed)
         })();
         let backup = self
             .root()
@@ -1074,11 +1146,326 @@ mod tests {
             }
         }
 
+        /// Combining validation and replacement outcomes preserves every Superseded witness.
+        mod combine_observed_failure {
+            use crate::checkout::{Checkout, CheckoutFailure};
+            use std::path::Path;
+
+            #[test]
+            fn preserves_superseded_over_incomplete_and_reports_clean_ok() {
+                assert_eq!(Checkout::combine_observed_failure(Ok(()), None), Ok(()));
+                assert_eq!(
+                    Checkout::combine_observed_failure(
+                        Err(CheckoutFailure::Incomplete(String::from("git failed"))),
+                        None,
+                    ),
+                    Err(CheckoutFailure::Incomplete(String::from("git failed")))
+                );
+                assert_eq!(
+                    Checkout::combine_observed_failure(Ok(()), Some(Path::new("src/lib.rs"))),
+                    Err(CheckoutFailure::Superseded(String::from(
+                        "superseded: src/lib.rs does not match its captured file identity"
+                    )))
+                );
+                assert_eq!(
+                    Checkout::combine_observed_failure(
+                        Err(CheckoutFailure::Incomplete(String::from("git failed"))),
+                        Some(Path::new("src/lib.rs")),
+                    ),
+                    Err(CheckoutFailure::Superseded(String::from(
+                        "superseded: src/lib.rs does not match its captured file identity"
+                    )))
+                );
+                assert_eq!(
+                    Checkout::combine_observed_failure(
+                        Err(CheckoutFailure::Superseded(String::from(
+                            "superseded: content"
+                        ))),
+                        None,
+                    ),
+                    Err(CheckoutFailure::Superseded(String::from(
+                        "superseded: content"
+                    )))
+                );
+                assert_eq!(
+                    Checkout::combine_observed_failure(
+                        Err(CheckoutFailure::Superseded(String::from(
+                            "superseded: content"
+                        ))),
+                        Some(Path::new("src/other.rs")),
+                    ),
+                    Err(CheckoutFailure::Superseded(String::from(
+                        "superseded: content"
+                    )))
+                );
+            }
+        }
+
         /// Final attestation carries the origin of its diagnostic.
         mod finish_attested {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixture files and symlinks must initialize cleanly for finish_attested checks"
+            )]
+            use crate::checkout::CheckoutFailure;
+            use crate::checkout::test_support::{
+                Fixture, with_silent_watch, with_silent_watch_on_marker,
+            };
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+
             #[test]
             fn distinguishes_the_observation() {
                 super::super::super::test_support::attested("file with spaces");
+            }
+
+            #[test]
+            fn detects_inode_symlink_content_deletion_and_enforces_seed_policy_without_os_events() {
+                // 1. Unchanged tree -> Ok; unchanged-tree regular file swap & equal-target symlink swap -> Superseded.
+                let fixture = Fixture::create();
+                fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let link_path = fixture.paths.root.join("src/link.rs");
+                symlink("lib.rs", &link_path).expect("create symlink");
+                with_silent_watch(&fixture, &[], |snapshot, _send| {
+                    snapshot
+                        .finish_attested()
+                        .expect("unchanged checkout must pass");
+                    fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                    let replacement = fixture.paths.root.join("target/replacement.rs");
+                    fs::write(&replacement, b"pub fn ok() {}\n").expect("write replacement");
+                    fs::rename(&replacement, fixture.paths.root.join("src/lib.rs"))
+                        .expect("swap file inode");
+                    let err = snapshot
+                        .finish_attested()
+                        .expect_err("unchanged-tree same-byte file swap must fail");
+                    assert!(matches!(
+                        err,
+                        CheckoutFailure::Superseded(detail)
+                            if detail.contains("captured file identity")
+                    ));
+                });
+
+                let link_fixture = Fixture::create();
+                link_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let target_link = link_fixture.paths.root.join("src/link.rs");
+                symlink("lib.rs", &target_link).expect("create symlink");
+                with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                    fs::create_dir_all(link_fixture.paths.root.join("target")).expect("target dir");
+                    let link_swap = link_fixture.paths.root.join("target/link_swap.rs");
+                    symlink("lib.rs", &link_swap).expect("create equal-target replacement link");
+                    fs::rename(&link_swap, &target_link).expect("swap symlink inode");
+                    let err = snapshot
+                        .finish_attested()
+                        .expect_err("equal-target symlink swap must fail");
+                    assert!(matches!(
+                        err,
+                        CheckoutFailure::Superseded(detail)
+                            if detail.contains("captured file identity")
+                    ));
+                });
+
+                // 2. All four regression seed cases: new, in-place append, truncation, atomic swap.
+                let seed_fixture = Fixture::create();
+                seed_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let existing_seed = PathBuf::from("proptest-regressions/existing.txt");
+                let new_seed = PathBuf::from("proptest-regressions/new.txt");
+                seed_fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+                with_silent_watch(
+                    &seed_fixture,
+                    &[existing_seed.clone(), new_seed],
+                    |snapshot, _send| {
+                        seed_fixture.write("proptest-regressions/new.txt", b"cc 2222\n");
+                        snapshot
+                            .finish_attested()
+                            .expect("newly created permitted seed must pass");
+
+                        let existing_path = seed_fixture.paths.root.join(&existing_seed);
+                        OpenOptions::new()
+                            .append(true)
+                            .open(&existing_path)
+                            .expect("open existing seed")
+                            .write_all(b"cc 3333\n")
+                            .expect("append existing seed");
+                        snapshot
+                            .finish_attested()
+                            .expect("in-place append to pre-existing seed must pass");
+
+                        OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&existing_path)
+                            .expect("truncate existing seed")
+                            .write_all(b"")
+                            .expect("empty seed");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains("existing.txt")
+                        ));
+
+                        fs::create_dir_all(seed_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let seed_swap = seed_fixture.paths.root.join("target/seed_swap.txt");
+                        fs::write(&seed_swap, b"cc 1111\ncc 4444\n")
+                            .expect("write replacement seed");
+                        fs::rename(&seed_swap, &existing_path).expect("swap existing seed inode");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail))
+                                if detail.contains("captured file identity")
+                        ));
+                    },
+                );
+            }
+
+            #[test]
+            fn detects_content_edit_deletion_and_capture_error_precedence_without_os_events() {
+                // Content edit and deletion.
+                let edit_fixture = Fixture::create();
+                edit_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                    edit_fixture.write("src/lib.rs", b"pub fn edited_ok() {}\n");
+                    assert!(matches!(
+                        snapshot.finish_attested(),
+                        Err(CheckoutFailure::Superseded(detail)) if detail.contains("src/lib.rs")
+                    ));
+                    fs::remove_file(edit_fixture.paths.root.join("src/lib.rs"))
+                        .expect("delete captured source file");
+                    assert!(matches!(
+                        snapshot.finish_attested(),
+                        Err(CheckoutFailure::Superseded(detail)) if detail.contains("src/lib.rs")
+                    ));
+                });
+
+                // Committed repo capture error: Incomplete without earlier replacement, Superseded with earlier replacement.
+                let err_fixture = Fixture::create();
+                err_fixture.write("a.rs", b"pub fn a() {}\n");
+                err_fixture.write("z.rs", b"pub fn z() {}\n");
+                err_fixture.commit();
+                with_silent_watch(&err_fixture, &[], |snapshot, _send| {
+                    let z_path = err_fixture.paths.root.join("z.rs");
+                    fs::remove_file(&z_path).expect("remove z.rs");
+                    fs::create_dir_all(&z_path).expect("replace z.rs with directory");
+                    assert!(matches!(
+                        snapshot.finish_attested(),
+                        Err(CheckoutFailure::Incomplete(_))
+                    ));
+
+                    fs::create_dir_all(err_fixture.paths.root.join("target")).expect("target dir");
+                    let a_swap = err_fixture.paths.root.join("target/a_swap.rs");
+                    fs::write(&a_swap, b"pub fn a() {}\n").expect("write a swap");
+                    fs::rename(&a_swap, err_fixture.paths.root.join("a.rs"))
+                        .expect("swap a.rs inode before z.rs capture error");
+                    assert!(matches!(
+                        snapshot.finish_attested(),
+                        Err(CheckoutFailure::Superseded(detail)) if detail.contains("a.rs")
+                    ));
+                });
+            }
+
+            #[test]
+            fn pins_second_boundary_and_preserves_superseded_over_boundary_incomplete() {
+                // Marker #2 emits Modify(Data) on an unchanged tree -> Superseded.
+                let pin_fixture = Fixture::create();
+                pin_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                let pin_target = pin_fixture.paths.root.join("src/lib.rs");
+                with_silent_watch_on_marker(
+                    &pin_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(pin_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains("src/lib.rs")
+                        ));
+                    },
+                );
+
+                // Marker #2 delivers Superseded on other.rs while src/lib.rs was swapped -> boundary Superseded wins.
+                let race_fixture = Fixture::create();
+                race_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                race_fixture.write("src/other.rs", b"pub fn other() {}\n");
+                let other_target = race_fixture.paths.root.join("src/other.rs");
+                with_silent_watch_on_marker(
+                    &race_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(other_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        fs::create_dir_all(race_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let swap = race_fixture.paths.root.join("target/lib_swap.rs");
+                        fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                        fs::rename(&swap, race_fixture.paths.root.join("src/lib.rs"))
+                            .expect("swap lib.rs");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains("other.rs")
+                        ));
+                    },
+                );
+
+                // Marker #2 fails Incomplete on unchanged tree -> Incomplete.
+                let inc_fixture = Fixture::create();
+                inc_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch_on_marker(
+                    &inc_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Err(notify::Error::generic("boundary failed")));
+                        }
+                    },
+                    |snapshot, _send| {
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Incomplete(detail))
+                                if detail.contains("boundary failed")
+                        ));
+                    },
+                );
+
+                // Marker #2 fails Incomplete while src/lib.rs was swapped -> capture Superseded wins.
+                let win_fixture = Fixture::create();
+                win_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+                with_silent_watch_on_marker(
+                    &win_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Err(notify::Error::generic("boundary failed")));
+                        }
+                    },
+                    |snapshot, _send| {
+                        fs::create_dir_all(win_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let swap = win_fixture.paths.root.join("target/win_swap.rs");
+                        fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                        fs::rename(&swap, win_fixture.paths.root.join("src/lib.rs"))
+                            .expect("swap lib.rs");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail))
+                                if detail.contains("captured file identity")
+                        ));
+                    },
+                );
             }
         }
 
@@ -2383,12 +2770,325 @@ mod proptests {
             }
         }
 
+        /// Combining validation and replacement preserves every Superseded witness.
+        mod combine_observed_failure {
+            use crate::checkout::test_support::cases;
+            use crate::checkout::{Checkout, CheckoutFailure};
+            use proptest::prelude::*;
+            use std::path::Path;
+
+            proptest! {
+                #![proptest_config(cases(8))]
+                #[test]
+                fn preserves_superseded_over_incomplete_across_generated_inputs(
+                    stem in "[a-z]{2,8}",
+                    detail in "[a-z0-9 _:-]{1,24}",
+                ) {
+                    let rel = format!("src/{stem}.rs");
+                    let path = Path::new(&rel);
+                    prop_assert_eq!(Checkout::combine_observed_failure(Ok(()), None), Ok(()));
+                    prop_assert_eq!(
+                        Checkout::combine_observed_failure(
+                            Err(CheckoutFailure::Incomplete(detail.clone())),
+                            None,
+                        ),
+                        Err(CheckoutFailure::Incomplete(detail.clone()))
+                    );
+                    let expected_swap = Err(CheckoutFailure::Superseded(format!(
+                        "superseded: {rel} does not match its captured file identity"
+                    )));
+                    prop_assert_eq!(
+                        &Checkout::combine_observed_failure(Ok(()), Some(path)),
+                        &expected_swap
+                    );
+                    prop_assert_eq!(
+                        &Checkout::combine_observed_failure(
+                            Err(CheckoutFailure::Incomplete(detail.clone())),
+                            Some(path),
+                        ),
+                        &expected_swap
+                    );
+                    let superseded = Err(CheckoutFailure::Superseded(detail));
+                    prop_assert_eq!(
+                        &Checkout::combine_observed_failure(superseded.clone(), None),
+                        &superseded
+                    );
+                    prop_assert_eq!(
+                        &Checkout::combine_observed_failure(superseded.clone(), Some(path)),
+                        &superseded
+                    );
+                }
+            }
+        }
+
         /// Preserve provenance across different source names and error text.
         mod finish_attested {
-            use crate::checkout::test_support::cases;
+            #![expect(
+                clippy::expect_used,
+                reason = "generated relative paths create valid fixture files and symlinks"
+            )]
+            use crate::checkout::CheckoutFailure;
+            use crate::checkout::test_support::{
+                Fixture, cases, with_silent_watch, with_silent_watch_on_marker,
+            };
+            use notify::event::{DataChange, ModifyKind};
+            use notify::{Event, EventKind};
+            use std::fs::{self, OpenOptions};
+            use std::io::Write as _;
+            use std::os::unix::fs::symlink;
+            use std::path::PathBuf;
+
             proptest::proptest! {
                 #![proptest_config(cases(2))]
                 #[test] fn distinguishes_the_observation(name in "[a-k]{1,9}") { super::super::super::test_support::attested(&name); }
+            }
+
+            proptest::proptest! {
+                #![proptest_config(cases(2))]
+                #[test]
+                fn enforces_identity_seeds_content_deletion_and_capture_precedence_without_os_events(
+                    stem in "[a-z]{2,8}",
+                    token in "[a-z0-9]{1,12}",
+                ) {
+                    let rel = format!("src/{stem}.rs");
+                    let rel_link = format!("src/{stem}_link.rs");
+
+                    // Unchanged tree + unchanged-tree regular file swap.
+                    let fixture = Fixture::create();
+                    fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch(&fixture, &[], |snapshot, _send| {
+                        snapshot.finish_attested().expect("unchanged tree passes");
+                        fs::create_dir_all(fixture.paths.root.join("target")).expect("target dir");
+                        let replacement = fixture.paths.root.join("target/replacement.rs");
+                        fs::write(&replacement, b"pub fn ok() {}\n").expect("write replacement");
+                        fs::rename(&replacement, fixture.paths.root.join(&rel))
+                            .expect("swap inode");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail))
+                                if detail.contains("captured file identity")
+                        ));
+                    });
+
+                    // Equal-target symlink swap.
+                    let link_fixture = Fixture::create();
+                    link_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let link_path = link_fixture.paths.root.join(&rel_link);
+                    symlink(format!("{stem}.rs"), &link_path).expect("create symlink");
+                    with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                        fs::create_dir_all(link_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let link_swap = link_fixture.paths.root.join("target/link_swap.rs");
+                        symlink(format!("{stem}.rs"), &link_swap).expect("create swap symlink");
+                        fs::rename(&link_swap, &link_path).expect("swap symlink inode");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail))
+                                if detail.contains("captured file identity")
+                        ));
+                    });
+
+                    // All four seed cases.
+                    let seed_fixture = Fixture::create();
+                    seed_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let existing_seed = PathBuf::from(format!("proptest-regressions/{stem}_old.txt"));
+                    let new_seed = PathBuf::from(format!("proptest-regressions/{stem}_new.txt"));
+                    seed_fixture.write(
+                        &format!("proptest-regressions/{stem}_old.txt"),
+                        format!("cc {token}\n").as_bytes(),
+                    );
+                    with_silent_watch(
+                        &seed_fixture,
+                        &[existing_seed.clone(), new_seed],
+                        |snapshot, _send| {
+                            seed_fixture.write(
+                                &format!("proptest-regressions/{stem}_new.txt"),
+                                format!("cc {token}\n").as_bytes(),
+                            );
+                            snapshot.finish_attested().expect("new seed passes");
+
+                            let existing_path = seed_fixture.paths.root.join(&existing_seed);
+                            OpenOptions::new()
+                                .append(true)
+                                .open(&existing_path)
+                                .expect("open existing seed")
+                                .write_all(b"cc next\n")
+                                .expect("append existing seed");
+                            snapshot.finish_attested().expect("in-place seed append passes");
+
+                            OpenOptions::new()
+                                .write(true)
+                                .truncate(true)
+                                .open(&existing_path)
+                                .expect("truncate existing seed")
+                                .write_all(b"")
+                                .expect("clear seed");
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Superseded(_))
+                            ));
+
+                            fs::create_dir_all(seed_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = seed_fixture.paths.root.join("target/seed_swap.txt");
+                            fs::write(&swap, format!("cc {token}\ncc next\n"))
+                                .expect("write seed swap");
+                            fs::rename(&swap, &existing_path).expect("swap seed inode");
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Superseded(detail))
+                                    if detail.contains("captured file identity")
+                            ));
+                        },
+                    );
+
+                    // Disjoint content edit + deletion.
+                    let edit_fixture = Fixture::create();
+                    edit_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch(&edit_fixture, &[], |snapshot, _send| {
+                        edit_fixture.write(&rel, format!("pub fn edited_{token}() {{}}\n").as_bytes());
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains(&rel)
+                        ));
+                        fs::remove_file(edit_fixture.paths.root.join(&rel)).expect("delete file");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains(&rel)
+                        ));
+                    });
+
+                    // Capture error precedence: Incomplete alone, Superseded if earlier file was swapped.
+                    let err_fixture = Fixture::create();
+                    err_fixture.write("a.rs", b"pub fn a() {}\n");
+                    err_fixture.write("z.rs", b"pub fn z() {}\n");
+                    err_fixture.commit();
+                    with_silent_watch(&err_fixture, &[], |snapshot, _send| {
+                        let z_path = err_fixture.paths.root.join("z.rs");
+                        fs::remove_file(&z_path).expect("remove z.rs");
+                        fs::create_dir_all(&z_path).expect("replace z.rs with directory");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Incomplete(_))
+                        ));
+                        fs::create_dir_all(err_fixture.paths.root.join("target"))
+                            .expect("target dir");
+                        let a_swap = err_fixture.paths.root.join("target/a_swap.rs");
+                        fs::write(&a_swap, b"pub fn a() {}\n").expect("write a swap");
+                        fs::rename(&a_swap, err_fixture.paths.root.join("a.rs"))
+                            .expect("swap a.rs");
+                        assert!(matches!(
+                            snapshot.finish_attested(),
+                            Err(CheckoutFailure::Superseded(detail)) if detail.contains("a.rs")
+                        ));
+                    });
+                }
+
+                #[test]
+                fn pins_second_boundary_and_preserves_superseded_over_boundary_incomplete(
+                    stem in "[a-z]{2,8}",
+                ) {
+                    let rel = format!("src/{stem}.rs");
+                    let rel_other = format!("src/{stem}_other.rs");
+
+                    let pin_fixture = Fixture::create();
+                    pin_fixture.write(&rel, b"pub fn ok() {}\n");
+                    let pin_target = pin_fixture.paths.root.join(&rel);
+                    with_silent_watch_on_marker(
+                        &pin_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 2 {
+                                let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                    ModifyKind::Data(DataChange::Content),
+                                ))
+                                .add_path(pin_target.clone())));
+                            }
+                        },
+                        |snapshot, _send| {
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Superseded(detail)) if detail.contains(&rel)
+                            ));
+                        },
+                    );
+
+                    let race_fixture = Fixture::create();
+                    race_fixture.write(&rel, b"pub fn ok() {}\n");
+                    race_fixture.write(&rel_other, b"pub fn other() {}\n");
+                    let other_target = race_fixture.paths.root.join(&rel_other);
+                    with_silent_watch_on_marker(
+                        &race_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 2 {
+                                let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                    ModifyKind::Data(DataChange::Content),
+                                ))
+                                .add_path(other_target.clone())));
+                            }
+                        },
+                        |snapshot, _send| {
+                            fs::create_dir_all(race_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = race_fixture.paths.root.join("target/lib_swap.rs");
+                            fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                            fs::rename(&swap, race_fixture.paths.root.join(&rel))
+                                .expect("swap rel");
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Superseded(detail))
+                                    if detail.contains(&rel_other)
+                            ));
+                        },
+                    );
+
+                    let inc_fixture = Fixture::create();
+                    inc_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch_on_marker(
+                        &inc_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 2 {
+                                let _sent =
+                                    sender.send(Err(notify::Error::generic("boundary failed")));
+                            }
+                        },
+                        |snapshot, _send| {
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Incomplete(detail))
+                                    if detail.contains("boundary failed")
+                            ));
+                        },
+                    );
+
+                    let win_fixture = Fixture::create();
+                    win_fixture.write(&rel, b"pub fn ok() {}\n");
+                    with_silent_watch_on_marker(
+                        &win_fixture,
+                        &[],
+                        move |marker_index, _marker, sender| {
+                            if marker_index == 2 {
+                                let _sent =
+                                    sender.send(Err(notify::Error::generic("boundary failed")));
+                            }
+                        },
+                        |snapshot, _send| {
+                            fs::create_dir_all(win_fixture.paths.root.join("target"))
+                                .expect("target dir");
+                            let swap = win_fixture.paths.root.join("target/win_swap.rs");
+                            fs::write(&swap, b"pub fn ok() {}\n").expect("write swap");
+                            fs::rename(&swap, win_fixture.paths.root.join(&rel))
+                                .expect("swap rel");
+                            assert!(matches!(
+                                snapshot.finish_attested(),
+                                Err(CheckoutFailure::Superseded(detail))
+                                    if detail.contains("captured file identity")
+                            ));
+                        },
+                    );
+                }
             }
         }
 

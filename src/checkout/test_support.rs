@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc;
 
 /// Subprocess probe invoked via `--exact --ignored` by `Checkout::capture_attested` suites.
 #[test]
@@ -171,6 +172,85 @@ pub(super) fn checkout(fixture: &Fixture) -> super::Checkout {
         &[PathBuf::from("proptest-regressions/lib.txt")],
     )
     .expect("captured checkout")
+}
+
+/// Run `body` with a `Checkout` backed by a synthetic watch that echoes only boundary markers
+/// and invokes `on_marker(marker_index, marker_path, sender)` before echoing each marker.
+pub(super) fn with_silent_watch_on_marker<R>(
+    fixture: &Fixture,
+    seeds: &[PathBuf],
+    mut on_marker: impl FnMut(usize, &Path, &mpsc::Sender<notify::Result<notify::Event>>) + Send,
+    body: impl FnOnce(&super::Checkout, &mpsc::Sender<notify::Result<notify::Event>>) -> R,
+) -> R {
+    use notify::event::CreateKind;
+    use notify::{Event, EventKind};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    /// Signal the marker echo thread to stop even if `body` unwinds on assertion failure.
+    struct StopOnDrop<'flag>(&'flag AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let paths = InputPaths::resolve(&fixture.paths.root, Path::new("target"), seeds)
+        .expect("resolved fixture paths");
+    let (watch, send) = super::watch::test_support::stream_for_paths(&paths);
+    let markers_dir = super::watch::test_support::markers_dir(&watch);
+    let tree = super::git::capture(&paths, |path, meta| watch.capture_file(path, meta))
+        .expect("captured silent checkout tree");
+    watch.bind_tree(&tree).expect("bind silent checkout tree");
+    let snapshot = super::Checkout {
+        paths,
+        tree,
+        watch,
+        blobs: super::git::BlobStore::default(),
+        cache: super::git::WorkingCache::default(),
+    };
+    let done = AtomicBool::new(false);
+    let marker_sender = send.clone();
+    thread::scope(|scope| {
+        let echo = scope.spawn(|| {
+            let mut seen = BTreeSet::new();
+            let mut index: usize = 0;
+            while !done.load(Ordering::Acquire) {
+                if let Ok(entries) = fs::read_dir(&markers_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if seen.insert(path.clone()) {
+                            index = index.wrapping_add(1);
+                            on_marker(index, &path, &marker_sender);
+                            let _sent = marker_sender
+                                .send(Ok(
+                                    Event::new(EventKind::Create(CreateKind::File)).add_path(path)
+                                ));
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let result = {
+            let _stop = StopOnDrop(&done);
+            body(&snapshot, &send)
+        };
+        echo.join().expect("marker echo thread finished cleanly");
+        result
+    })
+}
+
+/// Run `body` with a `Checkout` backed by a synthetic watch that echoes only boundary markers.
+pub(super) fn with_silent_watch<R>(
+    fixture: &Fixture,
+    seeds: &[PathBuf],
+    body: impl FnOnce(&super::Checkout, &mpsc::Sender<notify::Result<notify::Event>>) -> R,
+) -> R {
+    with_silent_watch_on_marker(fixture, seeds, |_, _, _| (), body)
 }
 
 /// Confirm reads remain anchored in the captured tree, including uncommitted source bytes.
