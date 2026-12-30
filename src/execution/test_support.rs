@@ -783,6 +783,39 @@ pub(super) fn callback(name: &str) {
         serde_json::from_slice(&fs::read(folder.join("VM-proof.json")).expect("proof receipt"))
             .expect("parse proof");
     assert_eq!(result.evidence, CheckEvidence::Proof);
+    // Reading `campaign.json` from a separate context directory still appends to `campaign.output`.
+    let separate_context = root.join("separate-oracle-ctx");
+    fs::create_dir_all(&separate_context).expect("separate context dir");
+    fs::write(
+        separate_context.join("campaign.json"),
+        serde_json::to_vec(&campaign).expect("campaign json"),
+    )
+    .expect("write separate campaign");
+    let before_count = fs::read_to_string(folder.join("events.jsonl"))
+        .expect("events before")
+        .lines()
+        .count();
+    let separate_req = super::OracleRequest::parse("auto", "demo").expect("valid auto request");
+    oracle_with(
+        &separate_context,
+        &separate_req,
+        &cargo,
+        &verifier,
+        &mut Vec::new(),
+    )
+    .expect_err("controlled cargo failure");
+    assert!(
+        !separate_context.join("events.jsonl").exists(),
+        "context directory must not create a separate journal"
+    );
+    let after_count = fs::read_to_string(folder.join("events.jsonl"))
+        .expect("events after")
+        .lines()
+        .count();
+    assert!(
+        after_count > before_count,
+        "oracle must append events to campaign.output"
+    );
     structure_oracle(root, &folder, &cargo, &campaign);
 }
 

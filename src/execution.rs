@@ -482,7 +482,7 @@ fn oracle_with(
             package: package.to_owned(),
         });
     }
-    let journal = Journal::open(context, &campaign.tree)?;
+    let journal = Journal::open(&campaign.output, &campaign.tree)?;
     let id = candidate.map(|item| &item.candidate.id);
     journal.record("oracle_started", id, &json!({"package":package}))?;
     let mut targets = BTreeSet::new();
