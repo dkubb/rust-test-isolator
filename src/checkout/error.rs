@@ -181,6 +181,12 @@ pub enum CheckoutError {
         /// Requested selector string or default description.
         selection: String,
     },
+    /// Git diff listed a path absent from both comparison endpoints.
+    #[error("Git diff path {} is absent from both endpoints", path.display())]
+    EmptyDiffEntry {
+        /// Repository-relative path missing from both trees.
+        path: PathBuf,
+    },
     /// Direct POSIX syscall error returned by `rustix`.
     #[error(transparent)]
     Errno(#[from] Errno),

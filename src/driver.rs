@@ -963,8 +963,8 @@ struct Scope {
 
 /// Decode the selected Rust source and confirm its nominal bindings against the working file.
 fn checked_rust_source(change: &Change) -> Result<Option<&str>, DriverError> {
-    let selected = source(&change.path, change.after.as_deref())?;
-    if change.after == change.working {
+    let selected = source(&change.path, change.content.after())?;
+    if change.content.after() == change.working.as_deref() {
         return Ok(selected);
     }
     let original = selected.ok_or_else(|| DriverError::SelectedRustFileRestored {
@@ -1229,8 +1229,8 @@ fn scope_with(
         if path.extension().is_none_or(|ext| ext != "rs") {
             classify_non_rust_change(
                 path,
-                change.before.as_deref(),
-                change.after.as_deref(),
+                change.content.before(),
+                change.content.after(),
                 &mut declaration_paths,
                 &mut skipped,
             )?;
@@ -1247,7 +1247,7 @@ fn scope_with(
         if target.owner().is_some() {
             let _inserted = external_tests.insert(path.clone());
         }
-        let before = source(&change.path, change.before.as_deref())?;
+        let before = source(&change.path, change.content.before())?;
         let after = checked_rust_source(change)?;
         let result = selection::select_source(
             root,
@@ -1409,8 +1409,8 @@ fn qualify_manifests(
             .filter_map(|owner| owner.function.file.as_path().strip_prefix(parent).ok())
             .collect();
         foundation::classify_manifest(
-            source(&change.path, change.before.as_deref())?,
-            source(&change.path, change.after.as_deref())?,
+            source(&change.path, change.content.before())?,
+            source(&change.path, change.content.after())?,
             &in_package,
         )?;
         declarations.push(change.path.clone());
@@ -1703,8 +1703,8 @@ fn include_policy(
 
     let claims: Vec<equivalent::PolicyCase> = equivalent::changed_at(
         checkout,
-        source(&change.path, change.before.as_deref())?,
-        source(&change.path, change.after.as_deref())?,
+        source(&change.path, change.content.before())?,
+        source(&change.path, change.content.after())?,
         inventory,
     )?;
     let mut selected = Vec::new();
@@ -1960,8 +1960,8 @@ fn nominal_check(
             continue;
         }
         let (Some(before), Some(after)) = (
-            source(&change.path, change.before.as_deref())?,
-            source(&change.path, change.after.as_deref())?,
+            source(&change.path, change.content.before())?,
+            source(&change.path, change.content.after())?,
         ) else {
             continue;
         };

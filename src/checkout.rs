@@ -176,10 +176,8 @@ impl DiffContent {
 pub struct Change {
     /// Repository-relative changed path.
     pub path: PathBuf,
-    /// Contents on the left-hand side, absent for an addition.
-    pub before: Option<Vec<u8>>,
-    /// Contents on the selected right-hand side, absent for a deletion.
-    pub after: Option<Vec<u8>>,
+    /// Left and right endpoint contents (`Added`, `Deleted`, or `Modified`).
+    pub content: DiffContent,
     /// Actual bytes captured from the executing checkout.
     pub working: Option<Vec<u8>>,
 }
