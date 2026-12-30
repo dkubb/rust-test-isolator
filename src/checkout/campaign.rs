@@ -278,7 +278,7 @@ impl Active<'_> {
         use rustix::fs::{AtFlags, fstat, statat};
         let opened = fstat(file)?;
         let current = statat(state, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) {
+        if opened.st_dev != current.st_dev || opened.st_ino != current.st_ino {
             return Err(CheckoutError::RecoveryEntryChanged {
                 name: name.to_owned(),
             });
