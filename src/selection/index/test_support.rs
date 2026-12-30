@@ -506,7 +506,7 @@ fn trait_and_proof_owners(owner: &str) {
                     Path::new("src"),
                     Some(&selection.declarations_before),
                     Some(&selection.declarations_after),
-                    &[(path, after.as_str())],
+                    &[path],
                     selection.all_functions_selected,
                 )
                 .is_ok()

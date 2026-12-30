@@ -1844,17 +1844,16 @@ pub fn classify_rust(
     module_directory: &Path,
     before: Option<&str>,
     after: Option<&str>,
-    selected: &[(&Path, &str)],
+    selected: &[&Path],
     all_functions_selected: bool,
 ) -> Result<(), FoundationError> {
-    let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
         module_directory,
         before,
         after,
-        &routed,
-        &routed,
+        selected,
+        selected,
         all_functions_selected,
         false,
     )?;
@@ -2740,7 +2739,7 @@ mod test_support {
         }
     }
 
-    /// Supply a captured child source to the independent declaration checks.
+    /// Supply captured child paths to the independent declaration checks.
     fn fixture_rust(
         path: &Path,
         directory: &Path,
@@ -2749,11 +2748,7 @@ mod test_support {
         files: &[&Path],
         all: bool,
     ) -> Result<(), super::FoundationError> {
-        let paired: Vec<_> = files
-            .iter()
-            .map(|file| (*file, "pub struct Value; pub struct Product;"))
-            .collect();
-        super::classify_rust(path, directory, old, new, &paired, all)
+        super::classify_rust(path, directory, old, new, files, all)
     }
 
     /// Run the paired child-source fixture under the Verus-aware boundary.
@@ -3783,10 +3778,7 @@ mod test_support {
     /// An added public import can change existing callers, including macros and other modules.
     fn public_exports(path: &Path) {
         let child = Path::new("src/worker.rs");
-        let owned = [
-            (path, ""),
-            (child, "pub fn helper() {} pub trait helper {}"),
-        ];
+        let owned = [path, child];
         for prior in [
             "",
             "mod worker;",
@@ -3860,7 +3852,7 @@ mod test_support {
             Path::new("src"),
             None,
             Some("type Backend = First;"),
-            &[(path, "")],
+            &[path],
             true,
         )
         .expect("owned type alias accepted");
