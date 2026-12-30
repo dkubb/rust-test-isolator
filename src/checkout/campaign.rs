@@ -726,12 +726,10 @@ fn bytes(mut file: File) -> Result<Vec<u8>, CheckoutError> {
 fn recover_after_failure(
     checkout: &Checkout,
     active: Option<&Active<'_>>,
-    reaped: bool,
     err: CheckoutError,
 ) -> CheckoutError {
-    let recoverable = err.is_recoverable();
-    let recovery = match (active, reaped, recoverable) {
-        (Some(current), true, true) => match current.restore_active(checkout) {
+    let recovery = match (active, err.is_recoverable()) {
+        (Some(current), true) => match current.restore_active(checkout) {
             Ok(()) => RecoveryOutcome::Restored,
             Err(cleanup) => RecoveryOutcome::Failed(Box::new(cleanup)),
         },
@@ -913,7 +911,6 @@ fn run_inner(
     let reaped = reap(&mut child);
     match completed {
         Err(err) => {
-            let is_reaped = reaped.is_ok();
             let diagnostic = match reaped {
                 Ok(_) => err,
                 Err(cleanup) => CheckoutError::ProcessCleanupFailed {
@@ -921,8 +918,7 @@ fn run_inner(
                     err: Box::new(err),
                 },
             };
-            let failure =
-                recover_after_failure(checkout, campaign.active.as_ref(), is_reaped, diagnostic);
+            let failure = recover_after_failure(checkout, campaign.active.as_ref(), diagnostic);
             return checkout.watch.remember(Err(failure));
         }
         Ok(SuperviseOutcome::TimedOut) => {
@@ -1518,17 +1514,27 @@ pub(super) mod test_support {
         let missing_marker = || super::CheckoutError::WatchBoundaryNoMarker {
             phase: "source check",
         };
+        let unreaped = super::CheckoutError::ProcessCleanupFailed {
+            cleanup: Box::new(super::CheckoutError::Io(super::Error::other("reap failed"))),
+            err: Box::new(missing_marker()),
+        };
         assert!(matches!(
-            super::recover_after_failure(checkout, Some(active), false, missing_marker()),
+            super::recover_after_failure(checkout, Some(active), unreaped),
             super::CheckoutError::CampaignRecovered {
                 err,
                 record,
                 recovery: super::RecoveryOutcome::NotAttempted,
             } if matches!(
-                *err,
-                super::CheckoutError::WatchBoundaryNoMarker {
-                    phase: "source check",
-                }
+                err.as_ref(),
+                super::CheckoutError::ProcessCleanupFailed {
+                    cleanup: _cleanup,
+                    err: inner,
+                } if matches!(
+                    inner.as_ref(),
+                    super::CheckoutError::WatchBoundaryNoMarker {
+                        phase: "source check",
+                    }
+                )
             ) && record.ends_with("in-place-original.json")
         ));
         assert_eq!(fs::read(input).expect("mutation retained"), name.as_bytes());
@@ -1540,7 +1546,7 @@ pub(super) mod test_support {
             active.phase = phase;
             fixture.write("input", name.as_bytes());
             assert!(matches!(
-                super::recover_after_failure(checkout, Some(active), true, missing_marker()),
+                super::recover_after_failure(checkout, Some(active), missing_marker()),
                 super::CheckoutError::CampaignRecovered {
                     err,
                     record,

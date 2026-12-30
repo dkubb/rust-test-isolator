@@ -590,8 +590,8 @@ impl CheckoutError {
     ///
     /// Campaign supervision terminates on the first error, so a previously latched
     /// `CheckoutFailure::Incomplete` cannot occur while an active mutant is still live;
-    /// `ProcessCleanupFailed` only occurs when reaping failed (`reaped == false`), so
-    /// recovery is never attempted for it.
+    /// `ProcessCleanupFailed` only occurs when reaping failed, so recovery is never
+    /// attempted for it.
     #[expect(
         clippy::rest_pattern_accessible_field,
         reason = "recovery eligibility depends only on the failure class"
