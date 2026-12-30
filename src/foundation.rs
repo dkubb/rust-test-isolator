@@ -1871,17 +1871,16 @@ pub fn classify_verified_rust(
     module_directory: &Path,
     before: Option<&str>,
     after: Option<&str>,
-    selected: &[(&Path, &str)],
+    selected: &[&Path],
     all_functions_selected: bool,
 ) -> Result<(), FoundationError> {
-    let routed: Vec<&Path> = selected.iter().map(|entry| entry.0).collect();
     classify_source(
         path,
         module_directory,
         before,
         after,
-        &routed,
-        &routed,
+        selected,
+        selected,
         all_functions_selected,
         true,
     )?;
@@ -2751,7 +2750,7 @@ mod test_support {
         super::classify_rust(path, directory, old, new, files, all)
     }
 
-    /// Run the paired child-source fixture under the Verus-aware boundary.
+    /// Run the selected child-path fixture under the Verus-aware boundary.
     fn fixture_verified(
         path: &Path,
         directory: &Path,
@@ -2760,11 +2759,7 @@ mod test_support {
         files: &[&Path],
         all: bool,
     ) -> Result<(), super::FoundationError> {
-        let paired: Vec<_> = files
-            .iter()
-            .map(|file| (*file, "pub struct Value;"))
-            .collect();
-        super::classify_verified_rust(path, directory, old, new, &paired, all)
+        super::classify_verified_rust(path, directory, old, new, files, all)
     }
 
     /// Persist failing property cases under RTI's single optional source-tree output.
