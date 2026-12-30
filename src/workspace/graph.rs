@@ -916,28 +916,27 @@ fn find_file(
     directory: &Path,
     module: &[String],
     wanted: Option<&Path>,
-    test_owner: Option<usize>,
-    chain: &mut Vec<ModuleFile>,
+    test_owner: Option<&ModuleFile>,
+    chain: &mut Vec<PathBuf>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
     bytes: &[u8],
 ) -> Result<(), WorkspaceError> {
     use core::str::from_utf8;
+    if chain.iter().any(|ancestor| ancestor == file) {
+        return Err(WorkspaceError::RecursiveModule {
+            path: file.to_path_buf(),
+        });
+    }
     let source = ModuleFile {
         file: file.to_owned(),
         directory: directory.to_owned(),
         module: module.to_vec(),
     };
-    if chain.iter().any(|ancestor| ancestor.file == source.file) {
-        return Err(WorkspaceError::RecursiveModule {
-            path: file.to_path_buf(),
-        });
-    }
     if wanted.map_or_else(|| test_owner.is_none(), |expected| source.file == expected) {
-        let owner = test_owner.and_then(|index| chain.get(index)).cloned();
-        modules.insert((source.clone(), owner));
+        modules.insert((source.clone(), test_owner.cloned()));
     }
-    chain.push(source);
+    chain.push(source.file.clone());
     let input = from_utf8(bytes).map_err(|err| WorkspaceError::Utf8 {
         path: file.to_path_buf(),
         source: err,
@@ -953,12 +952,13 @@ fn find_file(
             .ok_or(WorkspaceError::ModuleNoParentDirectory)?,
         module,
         wanted,
+        &source,
         test_owner,
         chain,
         modules,
         read,
     )?;
-    chain.pop();
+    let _popped = chain.pop();
     Ok(())
 }
 
@@ -1039,8 +1039,9 @@ fn visit_items(
     attribute_base: &Path,
     module: &[String],
     wanted: Option<&Path>,
-    test_owner: Option<usize>,
-    chain: &mut Vec<ModuleFile>,
+    current: &ModuleFile,
+    test_owner: Option<&ModuleFile>,
+    chain: &mut Vec<PathBuf>,
     modules: &mut BTreeSet<(ModuleFile, Option<ModuleFile>)>,
     read: &impl Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
 ) -> Result<(), WorkspaceError> {
@@ -1058,6 +1059,7 @@ fn visit_items(
                 attribute_base,
                 module,
                 wanted,
+                current,
                 test_owner,
                 chain,
                 modules,
@@ -1077,11 +1079,7 @@ fn visit_items(
             continue;
         }
         let name = item.ident.unraw().to_string();
-        let role = if test_owner.is_none() && is_test_module(&item) {
-            chain.len().checked_sub(1)
-        } else {
-            test_owner
-        };
+        let role = test_owner.or_else(|| is_test_module(&item).then_some(current));
         let mut nested = module.to_vec();
         nested.push(name.clone());
         let custom = explicit_module_path(&item.attrs, &name)?;
@@ -1097,6 +1095,7 @@ fn visit_items(
                 &inline_dir,
                 &nested,
                 wanted,
+                current,
                 role,
                 chain,
                 modules,
