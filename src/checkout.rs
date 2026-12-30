@@ -46,7 +46,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-pub use campaign::{LIFECYCLE_SOCKET, lifecycle_callback};
+pub use campaign::{LIFECYCLE_SOCKET, LifecyclePhase, lifecycle_callback};
 pub(crate) use campaign::{TimedOutput, TimeoutBudget, run_bounded};
 #[expect(
     clippy::module_name_repetitions,

@@ -55,6 +55,24 @@ const MESSAGE_LIMIT: u64 = 0x0001_0000;
 /// Ordered callback names supported by the pinned runner.
 const PHASES: [&str; 4] = ["prepare", "applied", "restoring", "restored"];
 
+/// Lifecycle callback phase exchanged with the pinned mutation runner.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum LifecyclePhase {
+    /// Runner applied the mutation before checking it.
+    #[verin(wire = "applied")]
+    Applied,
+    /// Runner requests permission to write the candidate mutation.
+    #[verin(wire = "prepare")]
+    Prepare,
+    /// Runner finished restoring the saved source.
+    #[verin(wire = "restored")]
+    Restored,
+    /// Runner requests permission to restore the checked source.
+    #[verin(wire = "restoring")]
+    Restoring,
+}
+
 /// Forward a native lifecycle invocation to its supervising RTI process.
 #[inline]
 pub fn lifecycle_callback<Args>(
