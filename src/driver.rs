@@ -1314,13 +1314,10 @@ fn qualify_declarations(
     sources: &BTreeMap<SourcePath, String>,
     declarations: &mut Vec<PathBuf>,
 ) -> Result<(), DriverError> {
-    let selected: Vec<_> = sources
-        .iter()
-        .map(|(path, text)| (path.as_path(), text.as_str()))
-        .collect();
+    let selected: Vec<&Path> = sources.keys().map(SourcePath::as_path).collect();
     let unresolved_paths: Vec<PathBuf> =
         unresolved.iter().map(|entry| entry.path.clone()).collect();
-    let mut routed: Vec<&Path> = sources.keys().map(SourcePath::as_path).collect();
+    let mut routed = selected.clone();
     let passes = unresolved.len();
     let mut pending = unresolved;
     let mut last_errors = Vec::new();
