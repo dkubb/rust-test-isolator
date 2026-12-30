@@ -94,8 +94,8 @@ pub enum FoundationError {
     /// Derived `Ord` or `PartialOrd` field/variant ordering changed for a prior nominal type.
     #[error("derived ordering changed for {kind} {name}")]
     DerivedOrderingChanged {
-        /// Nominal declaration kind (`"enum"` or `"struct"`).
-        kind: &'static str,
+        /// Nominal declaration kind (`enum` or `struct`).
+        kind: NominalDeclKind,
         /// Type identifier whose ordering changed.
         name: String,
     },
@@ -1573,9 +1573,9 @@ fn check_prior_invariants(
     let changed_order = match item {
         Item::Enum(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
             Some(Item::Enum(original)) if !preserves_order(original, current) => {
-                Some(("enum", &current.ident))
+                Some((NominalDeclKind::Enum, &current.ident))
             }
-            Some(Item::Struct(_)) => Some(("enum", &current.ident)),
+            Some(Item::Struct(_)) => Some((NominalDeclKind::Enum, &current.ident)),
             _ => None,
         },
         Item::Struct(current) => match previous.ordered.get(&current.ident.unraw().to_string()) {
@@ -1583,9 +1583,9 @@ fn check_prior_invariants(
                 if !preserves_parameters(&original.generics, &current.generics)
                     || !preserves_fields(&original.fields, &current.fields) =>
             {
-                Some(("struct", &current.ident))
+                Some((NominalDeclKind::Struct, &current.ident))
             }
-            Some(Item::Enum(_)) => Some(("struct", &current.ident)),
+            Some(Item::Enum(_)) => Some((NominalDeclKind::Struct, &current.ident)),
             _ => None,
         },
         _ => None,
@@ -3699,25 +3699,36 @@ mod test_support {
 
     /// Mutations in the relative order of shared variants change an existing generated contract.
     fn ordered_variants(path: &Path, name: &str) {
-        use super::FoundationError;
+        use super::{FoundationError, NominalDeclKind};
         use core::iter::once;
         let check = |old: &str, new: &str| {
             fixture_rust(path, Path::new("src"), Some(old), Some(new), &[], false)
         };
-        let expect_ordering = |res: Result<(), FoundationError>, expected: &str| {
-            assert!(matches!(
-                res,
-                Err(FoundationError::DerivedOrderingChanged {
-                    kind: "enum",
-                    name: found,
-                }) if found == expected
-            ));
-        };
+        let expect_ordering =
+            |res: Result<(), FoundationError>, kind: NominalDeclKind, exp: &str| {
+                let err = res.expect_err("derived ordering drift must fail");
+                let kind_word = match kind {
+                    NominalDeclKind::Enum => "enum",
+                    NominalDeclKind::Struct => "struct",
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!("derived ordering changed for {kind_word} {exp}")
+                );
+                assert!(matches!(
+                    err,
+                    FoundationError::DerivedOrderingChanged { kind: got, name: found }
+                        if got == kind && found == exp
+                ));
+            };
         serde_naming_rules(check, name);
         for derive in ["Ord", "PartialOrd"] {
             let initial = format!("#[derive({derive})] enum {name} {{ Low, Middle, High }}");
             let swapped = initial.replace("Low, Middle, High", "High, Low, Middle");
-            expect_ordering(check(&initial, &swapped), name);
+            expect_ordering(check(&initial, &swapped), NominalDeclKind::Enum, name);
+            let s_old = format!("#[derive({derive})] struct {name} {{ first: u8, second: u16 }}");
+            let s_new = s_old.replace("first: u8, second: u16", "second: u16, first: u8");
+            expect_ordering(check(&s_old, &s_new), NominalDeclKind::Struct, name);
             check(&initial, &initial.replace("High", "High, Added"))
                 .expect("appended variant accepted");
             for shifted in [
@@ -3733,24 +3744,26 @@ mod test_support {
                 (&initial.replace("Low", "r#Low"), &swapped),
                 (&initial, &swapped.replace("Low", "r#Low")),
             ] {
-                expect_ordering(check(old, new), name);
+                expect_ordering(check(old, new), NominalDeclKind::Enum, name);
             }
             expect_ordering(
                 check(
                     &format!("vstd::prelude::verus!{{ {initial} }}"),
                     &format!("vstd::prelude::verus!{{ {swapped} }}"),
                 ),
+                NominalDeclKind::Enum,
                 name,
             );
             let raw_name = format!("r#{name}");
             expect_ordering(
                 check(&initial, &swapped.replace(name, &raw_name)),
+                NominalDeclKind::Enum,
                 &raw_name,
             );
             let wrapped_original = format!("vstd::prelude::verus!{{{initial}}}");
             let wrapped_reversal = format!("vstd::prelude::verus!{{{swapped}}}");
             for (old, new) in [(&initial, &wrapped_reversal), (&wrapped_original, &swapped)] {
-                expect_ordering(check(old, new), name);
+                expect_ordering(check(old, new), NominalDeclKind::Enum, name);
             }
             for extra in [
                 "vstd::prelude::verus!{}",
@@ -3768,9 +3781,14 @@ mod test_support {
                 } else {
                     added.expect("added marker accepted");
                 }
-                expect_ordering(check(&old, &format!("{extra} {reversed}")), name);
+                expect_ordering(
+                    check(&old, &format!("{extra} {reversed}")),
+                    NominalDeclKind::Enum,
+                    name,
+                );
                 expect_ordering(
                     check(&format!("{old} {extra}"), &format!("{extra} {reversed}")),
+                    NominalDeclKind::Enum,
                     name,
                 );
             }
