@@ -1019,3 +1019,141 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
         .expect("structural rejection corroborates with survived outcome");
     assert_eq!(observed.evidence, CheckEvidence::Structure);
 }
+
+/// Verify parallel dispatch emits `parallel.json`, exact worker env/cwd, zero live edits,
+/// and falls back cleanly to serial execution when ancestor Cargo config is detected.
+pub(super) fn parallel_dispatch_results(name: &str) {
+    let dir = tempfile::tempdir().expect("parallel dispatch fixture");
+    let physical = dir.path().canonicalize().expect("physical checkout");
+    let first = challenge(&format!("{name}1"));
+    let second = challenge(&format!("{name}2"));
+    let selected = [first, second];
+    let folder = dir.path().join("parallel-run");
+    fs::create_dir_all(&folder).expect("parallel run dir");
+    let tree = GitTreeId::try_new("0".repeat(40)).expect("fixture tree ID");
+    Journal::create(&folder, &tree).expect("journal");
+    let expected_dir = folder.canonicalize().expect("canon run dir");
+    let expected_target = physical.join("target");
+    let schema_ver: u64 = 1;
+    let jobs_expected: u64 = 4;
+    let workers_expected: u64 = 2;
+    let stub = Stub(dir.path(), |command: &mut Command, edits: &[Edit]| {
+        assert!(
+            edits.is_empty(),
+            "parallel dispatch must never declare live working-tree edits"
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args, [OsStr::new("__parallel"), expected_dir.as_os_str()]);
+        assert_eq!(command.get_current_dir(), Some(physical.as_path()));
+        for (key, expected) in [
+            ("CARGO_TARGET_DIR", expected_target.as_os_str()),
+            ("CARGO_BUILD_BUILD_DIR", expected_target.as_os_str()),
+            ("RTI_RUN_DIR", expected_dir.as_os_str()),
+            ("RTI_VERUS_THREADS", OsStr::new("4")),
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(actual, value)| actual == key && value == Some(expected)),
+                "missing or mismatched env {key}"
+            );
+        }
+        let plan: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join("parallel.json")).expect("parallel.json"))
+                .expect("parse parallel.json");
+        assert_eq!(plan.get("jobs"), Some(&json!(jobs_expected)));
+        assert_eq!(plan.get("workers"), Some(&json!(workers_expected)));
+        assert_eq!(plan.get("verus_threads"), Some(&json!(workers_expected)));
+        assert_eq!(plan.get("target"), Some(&json!(expected_target)));
+        let ctx: Campaign =
+            serde_json::from_slice(&fs::read(folder.join("campaign.json")).expect("campaign"))
+                .expect("parse campaign");
+        let mut rows = Vec::new();
+        for item in &selected {
+            receipt(
+                &ctx,
+                item,
+                CheckEvidence::Open,
+                json!({"source":"parallel"}),
+            )
+            .expect("record parallel receipt");
+            rows.push(json!({"mutant": item.candidate, "outcome": "survived"}));
+        }
+        Ok(output(
+            1,
+            &json!({"schema_version": schema_ver, "results": rows}),
+        ))
+    });
+    let mut observations = Vec::new();
+    run(
+        &stub,
+        &dir.path().join("target"),
+        &folder,
+        &selected,
+        NonZeroUsize::new(4),
+        &mut observations,
+    )
+    .expect("parallel dispatch succeeds");
+    assert_eq!(observations.len(), 2);
+    let journal_text = fs::read_to_string(folder.join("events.jsonl")).expect("events");
+    assert!(journal_text.contains("parallel_plan_selected"));
+
+    // Ancestor `.cargo/config.toml` above `source_root` triggers serial fallback + journal event.
+    let nested_root = dir.path().join("parent/repo");
+    fs::create_dir_all(dir.path().join("parent/.cargo")).expect("parent .cargo");
+    fs::write(
+        dir.path().join("parent/.cargo/config.toml"),
+        "[build]\njobs = 1\n",
+    )
+    .expect("ancestor config");
+    fs::create_dir_all(&nested_root).expect("nested repo");
+    let fb_dir = nested_root.join("fb-run");
+    fs::create_dir_all(&fb_dir).expect("fb dir");
+    Journal::create(&fb_dir, &tree).expect("fb journal");
+    let fb_stub = Stub(&nested_root, |command: &mut Command, edits: &[Edit]| {
+        assert_eq!(
+            edits.len(),
+            2,
+            "serial fallback must declare live edits for both mutants"
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert!(args.contains(&OsStr::new("--in-place")));
+        assert!(args.windows(2).any(|pair| pair == ["--jobs", "1"]));
+        assert!(
+            !fb_dir.join("parallel.json").exists(),
+            "serial fallback must not write parallel.json"
+        );
+        let ctx: Campaign =
+            serde_json::from_slice(&fs::read(fb_dir.join("campaign.json")).expect("fb campaign"))
+                .expect("parse fb campaign");
+        let mut rows = Vec::new();
+        for item in &selected {
+            receipt(
+                &ctx,
+                item,
+                CheckEvidence::Open,
+                json!({"source":"fallback"}),
+            )
+            .expect("record fallback receipt");
+            rows.push(json!({"mutant": item.candidate, "outcome": "survived"}));
+        }
+        Ok(output(
+            1,
+            &json!({"schema_version": schema_ver, "results": rows}),
+        ))
+    });
+    let mut fb_obs = Vec::new();
+    run(
+        &fb_stub,
+        &nested_root.join("target"),
+        &fb_dir,
+        &selected,
+        NonZeroUsize::new(4),
+        &mut fb_obs,
+    )
+    .expect("serial fallback succeeds");
+    assert_eq!(fb_obs.len(), 2);
+    let fb_journal = fs::read_to_string(fb_dir.join("events.jsonl")).expect("fb events");
+    assert!(fb_journal.contains("parallel_fallback_serial"));
+    assert!(fb_journal.contains("ancestor_cargo_config"));
+}

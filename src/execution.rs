@@ -1,4 +1,4 @@
-//! Execute one serial, in-place campaign with independent evidence for each mutant.
+//! Execute one serial or bounded parallel mutation campaign with independent evidence per mutant.
 
 #![expect(
     clippy::question_mark_used,
@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use std::io::{Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::{env, fs};
 
@@ -140,7 +140,38 @@ struct Campaign {
     selected: Vec<Challenge>,
 }
 
-/// Apply the complete selection serially under the checkout supervisor.
+/// Resolve the effective serial or parallel schedule for `campaign`, recording any compatibility fallback.
+fn resolve_schedule(
+    campaign: &Campaign,
+    effective_target: &Path,
+    jobs: Option<NonZeroUsize>,
+    journal: &Journal,
+) -> Result<Schedule, ExecutionError> {
+    match Schedule::from_jobs(jobs, campaign.selected.len()) {
+        Schedule::Parallel(budget) => {
+            if let Some(reason) = parallel::compatibility_fallback(
+                &campaign.root,
+                &campaign.tree,
+                effective_target,
+                Path::new("cargo"),
+            )? {
+                journal.record(
+                    "parallel_fallback_serial",
+                    None,
+                    &json!({"reason": reason.as_str()}),
+                )?;
+                Ok(Schedule::Serial {
+                    verus_threads: Some(budget.jobs()),
+                })
+            } else {
+                Ok(Schedule::Parallel(budget))
+            }
+        }
+        Schedule::Serial { verus_threads } => Ok(Schedule::Serial { verus_threads }),
+    }
+}
+
+/// Apply the complete selection serially or across bounded isolated parallel workers under the checkout supervisor.
 ///
 /// # Errors
 ///
@@ -169,15 +200,16 @@ where
         selected: selected.to_owned(),
     };
     let journal = Journal::open(&directory, &campaign.tree)?;
-    let mut edits = Vec::new();
-    let config = write_config(&campaign.root, &directory)?;
-    let mut command = runner(
-        &campaign.root,
-        RunnerAction::Run,
-        &config,
-        env::var_os("RTI_MUTANTS"),
-        jobs,
-    )?;
+    for item in selected {
+        if directory
+            .join(format!("{}.json", item.candidate.id))
+            .try_exists()?
+        {
+            return Err(ExecutionError::StaleReceipt {
+                id: item.candidate.id.clone(),
+            });
+        }
+    }
     let target_dirs = artifacts::cargo_target(&campaign.root, cargo_target)?;
     journal.record(
         "cargo_target_selected",
@@ -187,33 +219,66 @@ where
             "effective": target_dirs.effective(),
         }),
     )?;
-    command
-        .env("CARGO_TARGET_DIR", target_dirs.effective())
-        .env("CARGO_BUILD_BUILD_DIR", target_dirs.effective())
-        .env("RTI_RUN_DIR", &directory)
-        .args(["--in-place", "--jobs", "1"]);
-    for item in selected {
-        let candidate = &item.candidate;
-        if directory
-            .join(format!("{}.json", candidate.id))
-            .try_exists()?
-        {
-            return Err(ExecutionError::StaleReceipt {
-                id: candidate.id.clone(),
-            });
-        }
-        command.arg(format!("--mutant={}", candidate.id));
-        edits.push(Edit {
-            id: candidate.id.clone(),
-            path: candidate.file.clone(),
-            substitution: Arc::clone(&candidate.substitution),
-        });
-    }
+    let schedule = resolve_schedule(&campaign, target_dirs.effective(), jobs, &journal)?;
     fs::write(
         directory.join("campaign.json"),
         serde_json::to_vec(&campaign)?,
     )?;
-    let report = checkout.invoke_mutator(&mut command, &edits)?;
+    let report = match schedule {
+        Schedule::Serial { verus_threads } => {
+            let config = write_config(&campaign.root, &directory)?;
+            let mut command = runner(
+                &campaign.root,
+                RunnerAction::Run,
+                &config,
+                env::var_os("RTI_MUTANTS"),
+                verus_threads,
+            )?;
+            command
+                .env("CARGO_TARGET_DIR", target_dirs.effective())
+                .env("CARGO_BUILD_BUILD_DIR", target_dirs.effective())
+                .env("RTI_RUN_DIR", &directory)
+                .args(["--in-place", "--jobs", "1"]);
+            let mut edits = Vec::with_capacity(selected.len());
+            for item in selected {
+                let candidate = &item.candidate;
+                command.arg(format!("--mutant={}", candidate.id));
+                edits.push(Edit {
+                    id: candidate.id.clone(),
+                    path: candidate.file.clone(),
+                    substitution: Arc::clone(&candidate.substitution),
+                });
+            }
+            checkout.invoke_mutator(&mut command, &edits)?
+        }
+        Schedule::Parallel(budget) => {
+            parallel::ParallelPlan::write(
+                &directory,
+                budget,
+                selected.len(),
+                target_dirs.effective().to_path_buf(),
+            )?;
+            journal.record(
+                "parallel_plan_selected",
+                None,
+                &json!({
+                    "jobs": budget.jobs().get(),
+                    "workers": budget.workers().get(),
+                    "verus_threads": budget.verus_threads().get(),
+                }),
+            )?;
+            let mut command = Command::new(env::current_exe()?);
+            command
+                .current_dir(&campaign.root)
+                .args(["__parallel"])
+                .arg(&directory)
+                .env("CARGO_TARGET_DIR", target_dirs.effective())
+                .env("CARGO_BUILD_BUILD_DIR", target_dirs.effective())
+                .env("RTI_RUN_DIR", &directory)
+                .env("RTI_VERUS_THREADS", budget.jobs().to_string());
+            checkout.invoke_mutator(&mut command, &[])?
+        }
+    };
     fs::write(directory.join("runner.stdout"), &report.stdout)?;
     fs::write(directory.join("runner.stderr"), &report.stderr)?;
     validate_report(&report, &directory, selected, &journal, observations)
@@ -632,6 +697,10 @@ mod tests {
             super::super::test_support::results("help");
         }
         #[test]
+        fn dispatches_parallel_workers_and_falls_back_when_incompatible() {
+            super::super::test_support::parallel_dispatch_results("par");
+        }
+        #[test]
         fn rejects_empty_stale_duplicate_malformed_and_misattributed_runs() {
             super::super::test_support::error_boundary_cases();
         }
@@ -788,6 +857,7 @@ mod proptests {
         proptest::proptest! {
             #![proptest_config(super::super::test_support::cases(3))]
             #[test] fn validates_reports(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::results(&name);}
+            #[test] fn dispatches_parallel_campaigns(name in "[a-z][a-z0-9]{0,8}"){super::super::test_support::parallel_dispatch_results(&name);}
         }
     }
 

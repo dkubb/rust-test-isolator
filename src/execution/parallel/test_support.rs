@@ -7,11 +7,11 @@
 
 use super::{
     BaselineRunner, Campaign, CancelOnDrop, Challenge, ExecutionError, ExitCode, Journal,
-    LocalPackages, NonZeroUsize, OsString, PLAN_FILE, Path, PathBuf, RawParallelPlan, Schedule,
-    Value, WorkerChildGuard, baseline_timeout, collect_excluded_paths, collect_local_packages,
-    copy_tree_recursive, copy_workspace, merge_worker_reports, parallel_coordinator,
-    parallel_coordinator_with, parse_worker_results, partition_shards, remove_existing_path,
-    seed_target_dir, snapshot_worker_tree,
+    LocalPackages, NonZeroUsize, OsString, PLAN_FILE, ParallelFallbackReason, Path, PathBuf,
+    RawParallelPlan, Schedule, Value, WorkerChildGuard, baseline_timeout, collect_excluded_paths,
+    collect_local_packages, compatibility_fallback, copy_tree_recursive, copy_workspace,
+    merge_worker_reports, parallel_coordinator, parallel_coordinator_with, parse_worker_results,
+    partition_shards, remove_existing_path, seed_target_dir, snapshot_worker_tree,
 };
 use crate::checkout::{GitTreeId, LifecyclePhase};
 use crate::discovery::test_support::challenge;
@@ -1831,4 +1831,326 @@ fn assert_composed_real_oracle_serial_parallel_parity() {
         par_evidence, serial_evidence,
         "serial and parallel real-oracle evidence must match identically"
     );
+}
+
+/// Exercise every `ParallelFallbackReason` branch plus clean workspace acceptance.
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers all five fallback variants, transitive external path deps, and Dylint path boundaries"
+)]
+pub(super) fn compatibility_fallback_cases() {
+    let dir = tempfile::tempdir().expect("fallback dir");
+    let sha1 = GitTreeId::try_new("a".repeat(40)).expect("sha1 tree");
+    let sha256 = GitTreeId::try_new("b".repeat(64)).expect("sha256 tree");
+    let clean = dir.path().join("clean");
+    fs::create_dir_all(clean.join("src")).expect("clean src");
+    fs::write(
+        clean.join("Cargo.toml"),
+        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("clean cargo");
+    fs::write(clean.join("src/lib.rs"), "pub fn ok() {}\n").expect("clean lib");
+    // Missing Cargo.lock fails `cargo metadata --locked` closed -> MetadataUnavailable.
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &clean.join("target"), Path::new("cargo"))
+            .expect("missing lock fails closed"),
+        Some(ParallelFallbackReason::MetadataUnavailable)
+    );
+    assert!(
+        Command::new("cargo")
+            .current_dir(&clean)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .expect("generate lockfile")
+            .success()
+    );
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &clean.join("target"), Path::new("cargo"))
+            .expect("clean check"),
+        None
+    );
+    // SHA-256 without `.rti-equivalents.toml` still runs in parallel.
+    assert_eq!(
+        compatibility_fallback(&clean, &sha256, &clean.join("target"), Path::new("cargo"))
+            .expect("sha256 without policy"),
+        None
+    );
+    // SHA-256 with `.rti-equivalents.toml` falls back cleanly to serial.
+    fs::write(clean.join(".rti-equivalents.toml"), "equivalent = []\n").expect("empty policy");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha256, &clean.join("target"), Path::new("cargo"))
+            .expect("sha256 with policy"),
+        Some(ParallelFallbackReason::Sha256EquivalencePolicy)
+    );
+    let custom_target = dir.path().join("custom-target");
+    fs::create_dir_all(&custom_target).expect("custom target");
+    // Dylint library under custom `target/`, default `target/`, relative outside root, inside
+    // member `target/`, or a symlink lexically inside member `target/` triggers fallback;
+    // an absolute external Dylint library outside both targets stays parallel.
+    fs::create_dir_all(clean.join("sub/target/dylint")).expect("sub target dylint");
+    fs::create_dir_all(clean.join("outside-target")).expect("outside-target");
+    fs::write(clean.join("outside-target/libcustom.dylib"), "fake").expect("fake dylib");
+    let ext_dylint = dir.path().join("external-dylint/libext.dylib");
+    fs::create_dir_all(ext_dylint.parent().expect("ext parent")).expect("ext dylint dir");
+    fs::write(&ext_dylint, "ext").expect("ext dylib");
+    symlink(
+        clean.join("outside-target/libcustom.dylib"),
+        clean.join("sub/target/dylint/liblink.dylib"),
+    )
+    .expect("dylint symlink");
+    fs::write(
+        clean.join("sub/Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("sub cargo");
+    fs::write(
+        clean.join(".rti-equivalents.toml"),
+        format!(
+            "[[equivalent]]\ndylint_library = \"{}\"\n",
+            ext_dylint.display()
+        ),
+    )
+    .expect("external absolute dylint policy");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("external absolute dylint stays parallel"),
+        None
+    );
+    let custom_dylint_lib = custom_target.join("dylint/libcustom.dylib");
+    let custom_dylint_str = custom_dylint_lib.to_string_lossy().into_owned();
+    for lib_path in [
+        "target/dylint/libcustom.dylib",
+        custom_dylint_str.as_str(),
+        "../outside-lints/libcustom.dylib",
+        "sub/target/dylint/libcustom.dylib",
+        "sub/target/dylint/liblink.dylib",
+    ] {
+        fs::write(
+            clean.join(".rti-equivalents.toml"),
+            format!("[[equivalent]]\ndylint_library = \"{lib_path}\"\n"),
+        )
+        .expect("dylint policy");
+        assert_eq!(
+            compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+                .expect("dylint policy check"),
+            Some(ParallelFallbackReason::DylintUnderTarget),
+            "expected DylintUnderTarget for {lib_path}"
+        );
+    }
+    fs::remove_file(clean.join(".rti-equivalents.toml")).expect("rm policy");
+    fs::remove_dir_all(clean.join("sub/target")).expect("rm sub target");
+    // Workspace symlinks: ignored inside `.git`, `.verus-mutants`, root `target/`, and member
+    // `target/`; safe relative symlink stays parallel; absolute/escaping symlinks (including
+    // inside non-Cargo `src/target/`) fall back.
+    let canon_clean = clean.canonicalize().expect("canon clean");
+    fs::create_dir_all(clean.join(".git")).expect("clean .git");
+    fs::create_dir_all(clean.join(".verus-mutants")).expect("clean .verus-mutants");
+    fs::create_dir_all(clean.join("target")).expect("clean target");
+    fs::create_dir_all(clean.join("sub/target")).expect("clean sub target");
+    symlink(canon_clean.join("src/lib.rs"), clean.join(".git/abs")).expect(".git abs");
+    symlink(
+        canon_clean.join("src/lib.rs"),
+        clean.join(".verus-mutants/abs"),
+    )
+    .expect(".vm abs");
+    symlink(canon_clean.join("src/lib.rs"), clean.join("target/abs")).expect("target abs");
+    symlink(canon_clean.join("src/lib.rs"), clean.join("sub/target/abs")).expect("sub target abs");
+    symlink("src/lib.rs", clean.join("safe_rel_lib.rs")).expect("safe rel link");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("ignored dirs and safe rel symlink stay parallel"),
+        None
+    );
+    fs::remove_dir_all(clean.join(".git")).expect("rm .git");
+    fs::remove_dir_all(clean.join(".verus-mutants")).expect("rm .vm");
+    fs::remove_dir_all(clean.join("target")).expect("rm target");
+    fs::remove_dir_all(clean.join("sub/target")).expect("rm sub target");
+    fs::remove_file(clean.join("safe_rel_lib.rs")).expect("rm safe rel link");
+    fs::create_dir_all(clean.join("src/target")).expect("clean src/target");
+    symlink(
+        canon_clean.join("src/lib.rs"),
+        clean.join("src/target/abs_in_src_target.rs"),
+    )
+    .expect("abs in src/target");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("absolute symlink inside non-Cargo src/target must fall back"),
+        Some(ParallelFallbackReason::WorkspaceSymlink)
+    );
+    fs::remove_dir_all(clean.join("src/target")).expect("rm src/target");
+    symlink(canon_clean.join("src/lib.rs"), clean.join("abs_lib.rs")).expect("abs link");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("absolute workspace symlink must fall back"),
+        Some(ParallelFallbackReason::WorkspaceSymlink)
+    );
+    fs::remove_file(clean.join("abs_lib.rs")).expect("rm abs link");
+    symlink("../outside.rs", clean.join("esc_lib.rs")).expect("escaping link");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("escaping workspace symlink must fall back"),
+        Some(ParallelFallbackReason::WorkspaceSymlink)
+    );
+    fs::remove_file(clean.join("esc_lib.rs")).expect("rm esc link");
+    // Directory `dylint/` inside either custom target or default target triggers fallback independently.
+    fs::create_dir_all(custom_target.join("dylint")).expect("custom target/dylint");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("custom target/dylint dir check"),
+        Some(ParallelFallbackReason::DylintUnderTarget)
+    );
+    fs::remove_dir_all(custom_target.join("dylint")).expect("rm custom target/dylint");
+    fs::create_dir_all(clean.join("target/dylint")).expect("target/dylint");
+    assert_eq!(
+        compatibility_fallback(&clean, &sha1, &custom_target, Path::new("cargo"))
+            .expect("default target/dylint dir check"),
+        Some(ParallelFallbackReason::DylintUnderTarget)
+    );
+    fs::remove_dir_all(clean.join("target")).expect("rm target");
+    // Direct AND transitive (`demo -> helper -> ../sib`) external path deps trigger ExternalPathDependency.
+    let ext_dep = dir.path().join("external-dep");
+    fs::create_dir_all(ext_dep.join("src")).expect("ext src");
+    fs::write(
+        ext_dep.join("Cargo.toml"),
+        "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("ext cargo");
+    fs::write(ext_dep.join("src/lib.rs"), "pub fn ext() {}\n").expect("ext lib");
+    let app = dir.path().join("app");
+    fs::create_dir_all(app.join("helper/src")).expect("helper src");
+    fs::create_dir_all(app.join("src")).expect("app src");
+    fs::write(
+        app.join("helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\next = { path = \"../../external-dep\" }\n",
+    )
+    .expect("helper cargo");
+    fs::write(
+        app.join("helper/src/lib.rs"),
+        "pub fn h() { ext::ext(); }\n",
+    )
+    .expect("helper lib");
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nhelper = { path = \"helper\" }\n",
+    )
+    .expect("app cargo");
+    fs::write(app.join("src/lib.rs"), "pub fn app() { helper::h(); }\n").expect("app lib");
+    assert!(
+        Command::new("cargo")
+            .current_dir(&app)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .expect("generate transitive lockfile")
+            .success()
+    );
+    assert_eq!(
+        compatibility_fallback(&app, &sha1, &app.join("target"), Path::new("cargo"))
+            .expect("transitive external dep check"),
+        Some(ParallelFallbackReason::ExternalPathDependency)
+    );
+    // Optional external path dependency enabled only under `--all-features` triggers ExternalPathDependency.
+    let opt_app = dir.path().join("opt-app");
+    fs::create_dir_all(opt_app.join("src")).expect("opt app src");
+    fs::write(
+        opt_app.join("Cargo.toml"),
+        concat!(
+            "[package]\nname = \"opt-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[features]\nextra = [\"dep:ext\"]\n",
+            "[dependencies]\next = { path = \"../external-dep\", optional = true }\n",
+        ),
+    )
+    .expect("opt app cargo");
+    fs::write(opt_app.join("src/lib.rs"), "pub fn ok() {}\n").expect("opt app lib");
+    assert!(
+        Command::new("cargo")
+            .current_dir(&opt_app)
+            .args(["generate-lockfile", "--offline"])
+            .status()
+            .expect("generate opt lockfile")
+            .success()
+    );
+    assert_eq!(
+        compatibility_fallback(&opt_app, &sha1, &opt_app.join("target"), Path::new("cargo"))
+            .expect("optional external dep check"),
+        Some(ParallelFallbackReason::ExternalPathDependency)
+    );
+    // Ancestor `.cargo/config.toml` above `source_root` triggers `AncestorCargoConfig`.
+    let ancestor_parent = dir.path().join("with-ancestor");
+    let nested_repo = ancestor_parent.join("repo");
+    fs::create_dir_all(ancestor_parent.join(".cargo")).expect("ancestor .cargo");
+    fs::write(
+        ancestor_parent.join(".cargo/config.toml"),
+        "[build]\njobs = 1\n",
+    )
+    .expect("ancestor config");
+    fs::create_dir_all(nested_repo.join("src")).expect("nested src");
+    assert_eq!(
+        compatibility_fallback(
+            &nested_repo,
+            &sha1,
+            &nested_repo.join("target"),
+            Path::new("cargo")
+        )
+        .expect("ancestor check"),
+        Some(ParallelFallbackReason::AncestorCargoConfig)
+    );
+}
+
+/// Git object-format tree hash length exercised by `compatibility_fallback_property`.
+#[derive(Clone, Copy)]
+pub(super) enum TreeHashKind {
+    /// 40-hex SHA-1 tree object ID.
+    Sha1,
+    /// 64-hex SHA-256 tree object ID.
+    Sha256,
+}
+
+/// Generated property case for `compatibility_fallback`.
+#[derive(Clone, Copy)]
+pub(super) struct CompatibilityPropertyCase {
+    /// Git tree object-format kind.
+    pub hash_kind: TreeHashKind,
+    /// Whether to place an absolute symlink inside the workspace.
+    pub with_abs_symlink: bool,
+    /// Whether to place `.cargo/config` in the parent directory above the workspace.
+    pub with_ancestor_cfg: bool,
+    /// Whether to create `.rti-equivalents.toml` inside the workspace.
+    pub with_policy: bool,
+}
+
+/// Property check for `compatibility_fallback` across generated tree OIDs, symlinks, policies, and configs.
+pub(super) fn compatibility_fallback_property(dir_name: &str, case: CompatibilityPropertyCase) {
+    let dir = tempfile::tempdir().expect("prop fallback dir");
+    let parent = dir.path().join("parent");
+    let repo = parent.join(dir_name);
+    fs::create_dir_all(repo.join("src")).expect("repo src");
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").expect("repo lib");
+    if case.with_ancestor_cfg {
+        fs::create_dir_all(parent.join(".cargo")).expect("parent .cargo");
+        fs::write(parent.join(".cargo/config"), "[build]\n").expect("ancestor legacy config");
+    }
+    if case.with_policy {
+        fs::write(repo.join(".rti-equivalents.toml"), "equivalent = []\n").expect("policy");
+    }
+    if case.with_abs_symlink {
+        let canon = repo.canonicalize().expect("canon repo");
+        symlink(canon.join("src/lib.rs"), repo.join("abs_link.rs")).expect("abs symlink");
+    }
+    let tree = GitTreeId::try_new(match case.hash_kind {
+        TreeHashKind::Sha256 => "c".repeat(64),
+        TreeHashKind::Sha1 => "d".repeat(40),
+    })
+    .expect("valid tree id");
+    let observed = compatibility_fallback(&repo, &tree, &repo.join("target"), Path::new("cargo"))
+        .expect("compatibility check");
+    let expected = if case.with_ancestor_cfg {
+        Some(ParallelFallbackReason::AncestorCargoConfig)
+    } else if case.with_abs_symlink {
+        Some(ParallelFallbackReason::WorkspaceSymlink)
+    } else if matches!(case.hash_kind, TreeHashKind::Sha256) && case.with_policy {
+        Some(ParallelFallbackReason::Sha256EquivalencePolicy)
+    } else {
+        None
+    };
+    assert_eq!(observed, expected);
 }

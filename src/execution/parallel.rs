@@ -6,7 +6,7 @@ mod test_support;
 use super::{Campaign, ExecutionError, REPORT_VERSION, diagnostic};
 #[cfg(test)]
 use super::{OracleRequest, oracle_with};
-use crate::checkout::{LIFECYCLE_SOCKET, LifecyclePhase, arm_interrupts};
+use crate::checkout::{GitTreeId, LIFECYCLE_SOCKET, LifecyclePhase, arm_interrupts};
 use crate::discovery::{DiscoveryError, RunnerAction, runner, write_worker_config};
 use crate::mutation::{Challenge, MutantId};
 use crate::workspace::{PackageName, SourcePath};
@@ -269,6 +269,30 @@ impl ParallelPlan {
         Ok(Self { budget, target })
     }
 
+    /// Validate against `selected_count` and persist `parallel.json` into `directory`.
+    pub(super) fn write(
+        directory: &Path,
+        budget: ParallelBudget,
+        selected_count: usize,
+        target: PathBuf,
+    ) -> Result<(), ExecutionError> {
+        let plan = Self::new(
+            budget.jobs(),
+            selected_count,
+            target,
+            budget.workers(),
+            budget.verus_threads(),
+        )?;
+        let raw = RawParallelPlan {
+            jobs: plan.budget.jobs(),
+            target: plan.target,
+            verus_threads: plan.budget.verus_threads(),
+            workers: plan.budget.workers(),
+        };
+        fs::write(directory.join(PLAN_FILE), serde_json::to_vec(&raw)?)?;
+        Ok(())
+    }
+
     /// Decode and validate `parallel.json` from `directory`.
     fn load(directory: &Path, selected_count: usize) -> Result<Self, ExecutionError> {
         let raw: RawParallelPlan = serde_json::from_slice(&fs::read(directory.join(PLAN_FILE))?)?;
@@ -280,6 +304,30 @@ impl ParallelPlan {
             raw.verus_threads,
         )
     }
+}
+
+/// Reason a multi-job mutation campaign fell back from isolated clones to serial execution.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum ParallelFallbackReason {
+    /// An ancestor directory above the workspace root defines `.cargo/config.toml` or `.cargo/config`.
+    #[verin(wire = "ancestor_cargo_config")]
+    AncestorCargoConfig,
+    /// `.rti-equivalents.toml` or `target/` references Dylint libraries incompatible with cloning.
+    #[verin(wire = "dylint_under_target")]
+    DylintUnderTarget,
+    /// Cargo metadata declares a local path dependency or member outside the workspace root.
+    #[verin(wire = "external_path_dependency")]
+    ExternalPathDependency,
+    /// `Cargo.toml` exists, but `cargo metadata --locked` failed or emitted invalid JSON.
+    #[verin(wire = "metadata_unavailable")]
+    MetadataUnavailable,
+    /// SHA-256 Git repository with `.rti-equivalents.toml` needs live `.git` object-format context.
+    #[verin(wire = "sha256_equivalence_policy")]
+    Sha256EquivalencePolicy,
+    /// Workspace contains an absolute or escaping symlink that would reference live files from a clone.
+    #[verin(wire = "workspace_symlink")]
+    WorkspaceSymlink,
 }
 
 /// Lexically normalize `.` and `..` components on an absolute path without requiring disk existence.
@@ -298,6 +346,209 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     normalized
+}
+
+/// Resolve `$CARGO_HOME` (or `$HOME/.cargo`) canonically so global user Cargo config is ignored.
+fn resolve_cargo_home() -> Option<PathBuf> {
+    let raw = env::var_os("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))?;
+    Some(raw.canonicalize().unwrap_or(raw))
+}
+
+/// Return whether any ancestor directory strictly above `canon_root` (excluding `$CARGO_HOME`)
+/// contains `.cargo/config.toml` or `.cargo/config`.
+fn has_ancestor_cargo_config(canon_root: &Path, cargo_home: Option<&Path>) -> bool {
+    for ancestor in canon_root.ancestors().skip(1) {
+        let cargo_dir = ancestor.join(".cargo");
+        if cargo_home.is_some_and(|home| {
+            cargo_dir
+                .canonicalize()
+                .ok()
+                .as_deref()
+                .is_some_and(|resolved| resolved == home)
+        }) {
+            continue;
+        }
+        if cargo_dir.join("config.toml").is_file() || cargo_dir.join("config").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return whether `resolved` lies inside any `<member_dir>/target/` directory omitted by `copy_workspace`.
+fn is_inside_member_target(resolved: &Path, canon_root: &Path) -> bool {
+    if !resolved.starts_with(canon_root) {
+        return false;
+    }
+    for ancestor in resolved.ancestors() {
+        if !ancestor.starts_with(canon_root) {
+            break;
+        }
+        if ancestor.file_name().is_some_and(|name| name == "target")
+            && ancestor
+                .parent()
+                .is_some_and(|parent| parent.join("Cargo.toml").is_file())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Canonicalize the deepest existing ancestor of `path`, preserving remaining lexical tail segments.
+fn canonicalize_prefix(path: &Path) -> PathBuf {
+    let lexical = normalize_lexical(path);
+    if let Ok(resolved) = lexical.canonicalize() {
+        return resolved;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = lexical.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(mut base) = parent.canonicalize() {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cursor = parent;
+    }
+    lexical
+}
+
+/// Return whether `.rti-equivalents.toml` or `target/` configures Dylint artifacts under `target/`,
+/// under a member's `target/`, or via a relative path escaping `canon_root`.
+fn has_dylint_under_target(canon_root: &Path, target: &Path) -> Result<bool, ExecutionError> {
+    let default_target = canon_root.join("target");
+    if target.join("dylint").is_dir() || default_target.join("dylint").is_dir() {
+        return Ok(true);
+    }
+    let policy_path = canon_root.join(".rti-equivalents.toml");
+    if !policy_path.is_file() {
+        return Ok(false);
+    }
+    let parsed: toml::Table = fs::read_to_string(policy_path)?
+        .parse()
+        .map_err(|source| ExecutionError::Discovery(DiscoveryError::TomlDeserialize(source)))?;
+    let canon_target = canonicalize_prefix(target);
+    let Some(entries) = parsed.get("equivalent").and_then(toml::Value::as_array) else {
+        return Ok(false);
+    };
+    for entry in entries {
+        let Some(lib_raw) = entry.get("dylint_library").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let lib_path = Path::new(lib_raw);
+        let joined = if lib_path.is_absolute() {
+            lib_path.to_path_buf()
+        } else {
+            canon_root.join(lib_path)
+        };
+        let lexical = normalize_lexical(&joined);
+        let resolved = canonicalize_prefix(&joined);
+        let hits_excluded = |path: &Path| {
+            path.starts_with(&canon_target)
+                || path.starts_with(&default_target)
+                || is_inside_member_target(path, canon_root)
+                || (!lib_path.is_absolute() && !path.starts_with(canon_root))
+        };
+        if hits_excluded(&lexical) || hits_excluded(&resolved) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Return whether any symlink in the cloned workspace tree is absolute or resolves outside `canon_root`.
+fn has_unsafe_workspace_symlink(canon_root: &Path) -> Result<bool, ExecutionError> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = canon_root.join(&rel);
+        let is_cargo_dir = dir.join("Cargo.toml").is_file();
+        for dir_entry in fs::read_dir(&dir)? {
+            let entry = dir_entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            if name == ".git"
+                || name == ".verus-mutants"
+                || (kind.is_dir()
+                    && name == "target"
+                    && (rel.as_os_str().is_empty() || is_cargo_dir))
+            {
+                continue;
+            }
+            let child_path = entry.path();
+            if kind.is_symlink() {
+                let raw_target = fs::read_link(&child_path)?;
+                if raw_target.is_absolute() {
+                    return Ok(true);
+                }
+                let lexical = normalize_lexical(&dir.join(&raw_target));
+                if !lexical.starts_with(canon_root) {
+                    return Ok(true);
+                }
+                if child_path
+                    .canonicalize()
+                    .is_ok_and(|resolved| !resolved.starts_with(canon_root))
+                {
+                    return Ok(true);
+                }
+            } else if kind.is_dir() {
+                stack.push(rel.join(&name));
+            } else {
+                // Regular files and special entries cannot redirect reads outside the clone.
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Inspect the workspace and policy environment for conditions that require serial in-place fallback.
+pub(super) fn compatibility_fallback(
+    source_root: &Path,
+    tree: &GitTreeId,
+    target: &Path,
+    cargo: &Path,
+) -> Result<Option<ParallelFallbackReason>, ExecutionError> {
+    const SHA256_HEX_LEN: usize = 64;
+    let canon_root = source_root.canonicalize()?;
+    let cargo_home = resolve_cargo_home();
+    if has_ancestor_cargo_config(&canon_root, cargo_home.as_deref()) {
+        return Ok(Some(ParallelFallbackReason::AncestorCargoConfig));
+    }
+    match collect_local_packages(&canon_root, cargo) {
+        LocalPackages::NoManifest => {}
+        LocalPackages::Failed => {
+            return Ok(Some(ParallelFallbackReason::MetadataUnavailable));
+        }
+        LocalPackages::Loaded {
+            external_paths: true,
+            stems: _stems,
+        } => {
+            return Ok(Some(ParallelFallbackReason::ExternalPathDependency));
+        }
+        LocalPackages::Loaded {
+            external_paths: false,
+            stems: _stems,
+        } => {}
+    }
+    if has_dylint_under_target(&canon_root, target)? {
+        return Ok(Some(ParallelFallbackReason::DylintUnderTarget));
+    }
+    if has_unsafe_workspace_symlink(&canon_root)? {
+        return Ok(Some(ParallelFallbackReason::WorkspaceSymlink));
+    }
+    if tree.as_inner().len() == SHA256_HEX_LEN && canon_root.join(".rti-equivalents.toml").is_file()
+    {
+        return Ok(Some(ParallelFallbackReason::Sha256EquivalencePolicy));
+    }
+    Ok(None)
 }
 
 /// Send a Unix signal to a worker process group, ignoring already-exited groups.
@@ -2284,6 +2535,51 @@ mod tests {
         }
     }
 
+    mod parallel_plan {
+        //! Plan persistence and validation round-trips for `ParallelPlan::write`.
+
+        mod write {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid parallel budgets and temp directories must succeed"
+            )]
+
+            use super::super::super::{ExecutionError, ParallelBudget, ParallelPlan};
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn persists_valid_plan_and_rejects_mismatched_selection_or_missing_dir() {
+                let dir = tempfile::tempdir().expect("plan tempdir");
+                let jobs = NonZeroUsize::new(4).expect("4");
+                let workers = NonZeroUsize::new(2).expect("2");
+                let threads = NonZeroUsize::new(2).expect("2");
+                let budget = ParallelBudget::try_new(jobs, 3, workers, threads).expect("budget");
+                let target = dir.path().join("target");
+                ParallelPlan::write(dir.path(), budget, 3, target.clone()).expect("write plan");
+                let loaded = ParallelPlan::load(dir.path(), 3).expect("load written plan");
+                assert_eq!(loaded.budget, budget);
+                assert_eq!(loaded.target, target);
+                assert!(matches!(
+                    ParallelPlan::write(dir.path(), budget, 1, target.clone()),
+                    Err(ExecutionError::InvalidParallelPlan)
+                ));
+                assert!(matches!(
+                    ParallelPlan::write(&dir.path().join("missing-dir"), budget, 3, target),
+                    Err(ExecutionError::Io(_))
+                ));
+            }
+        }
+    }
+
+    mod compatibility_fallback {
+        //! Deterministic fallback detection for external path deps, ancestor configs, Dylint, metadata failure, and SHA-256.
+
+        #[test]
+        fn detects_all_serial_fallback_conditions_and_accepts_clean_workspace() {
+            super::super::test_support::compatibility_fallback_cases();
+        }
+    }
+
     mod parallel_coordinator {
         //! End-to-end isolated worker execution, soundness regressions, and error boundaries.
 
@@ -2589,6 +2885,90 @@ mod proptests {
                         }
                     }
                     prop_assert_eq!(flag.load(Ordering::Acquire), initial || !disarm);
+                }
+            }
+        }
+    }
+
+    mod parallel_plan {
+        //! Property checks for `ParallelPlan::write` round-trips and selection bounds.
+
+        mod write {
+            #![expect(
+                clippy::expect_used,
+                reason = "proptest ranges guarantee positive job counts and valid tempdirs"
+            )]
+
+            use super::super::super::{ExecutionError, ParallelPlan, Schedule};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            const MIN_JOBS: usize = 2;
+            const MAX_JOBS: usize = 16;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(16))]
+
+                #[test]
+                fn round_trips_scheduled_plans_and_rejects_under_selected_counts(
+                    jobs_raw in MIN_JOBS..=MAX_JOBS,
+                    selected_count in MIN_JOBS..=MAX_JOBS,
+                    suffix in "[a-z0-9_-]{1,8}",
+                ) {
+                    let jobs = NonZeroUsize::new(jobs_raw).expect("jobs");
+                    let Schedule::Parallel(budget) = Schedule::from_jobs(Some(jobs), selected_count)
+                    else {
+                        prop_assert!(false, "jobs >= 2 and selected_count >= 2 yields Parallel");
+                        return Ok(());
+                    };
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let target = dir.path().join(format!("target-{suffix}"));
+                    ParallelPlan::write(dir.path(), budget, selected_count, target.clone())
+                        .expect("write valid plan");
+                    let loaded = ParallelPlan::load(dir.path(), selected_count)
+                        .expect("reload valid plan");
+                    prop_assert_eq!(loaded.budget, budget);
+                    prop_assert_eq!(&loaded.target, &target);
+                    let too_few = budget.workers().get().checked_sub(1).expect("workers >= 2");
+                    prop_assert!(matches!(
+                        ParallelPlan::write(dir.path(), budget, too_few, target),
+                        Err(ExecutionError::InvalidParallelPlan)
+                    ));
+                }
+            }
+        }
+    }
+
+    mod compatibility_fallback {
+        //! Property checks for `compatibility_fallback` across generated tree OIDs, symlinks, and configs.
+
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(super::super::test_support::cases(16))]
+
+            #[test]
+            fn distinguishes_clean_workspaces_from_ancestor_config_symlinks_and_sha256_policy(
+                dir_name in "[a-z][a-z0-9]{1,8}",
+                with_ancestor_cfg in any::<bool>(),
+                with_abs_symlink in any::<bool>(),
+            ) {
+                for hash_kind in [
+                    super::super::test_support::TreeHashKind::Sha1,
+                    super::super::test_support::TreeHashKind::Sha256,
+                ] {
+                    for with_policy in [false, true] {
+                        super::super::test_support::compatibility_fallback_property(
+                            &dir_name,
+                            super::super::test_support::CompatibilityPropertyCase {
+                                hash_kind,
+                                with_abs_symlink,
+                                with_ancestor_cfg,
+                                with_policy,
+                            },
+                        );
+                    }
                 }
             }
         }
