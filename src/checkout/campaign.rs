@@ -1114,7 +1114,7 @@ pub(super) fn run_with_timeout(
     let status = checkout.watch.remember(reaped)?;
     let stderr = bytes(error_file);
     let output = bytes(stdout);
-    checkout.watch.boundary(None)?;
+    checkout.attest_post_run()?;
     let captured = Output {
         status,
         stdout: checkout.watch.remember(output)?,
@@ -2366,13 +2366,19 @@ mod tests {
             reason = "supervised timeout fixture must initialize cleanly"
         )]
         use super::super::{TimedOutput, TimeoutBudget, run_with_timeout};
-        use crate::checkout::test_support::{Fixture, checkout, with_silent_watch};
-        use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
+        use crate::checkout::test_support::{
+            Fixture, checkout, with_silent_watch, with_silent_watch_on_marker,
+        };
+        use crate::checkout::{CheckoutError, CheckoutFailure};
         use notify::event::{DataChange, ModifyKind};
         use notify::{Event, EventKind};
-        use std::fs;
+        use std::fs::{self, OpenOptions};
         use std::io::ErrorKind;
+        use std::io::Write as _;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
         use std::process::Command;
+        use std::slice;
         use std::thread;
         use std::time::{Duration, Instant};
 
@@ -2419,14 +2425,8 @@ mod tests {
             fixture.write("src/lib.rs", b"pub fn ok() {}\n");
             let snapshot = checkout(&fixture);
             let mut cmd = Command::new("/bin/sh");
-            // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
-            // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
-            cmd.args([
-                "-c",
-                "i=0; while [ \"$i\" -lt 100 ]; do printf 'altered_%s' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
-                "_",
-            ])
-            .arg(fixture.paths.root.join("src/lib.rs"));
+            cmd.args(["-c", "printf 'altered' > \"$1\"", "_"])
+                .arg(fixture.paths.root.join("src/lib.rs"));
             let outcome = run_with_timeout(
                 &snapshot,
                 &mut cmd,
@@ -2434,23 +2434,15 @@ mod tests {
             );
             let unexpected = match outcome {
                 Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => None,
-                Err(CheckoutError::CampaignRecovered {
-                    err,
-                    record,
-                    recovery: RecoveryOutcome::NotAttempted,
-                }) if !record.as_os_str().is_empty()
-                    && matches!(
-                        err.as_ref(),
-                        CheckoutError::Failure(CheckoutFailure::Superseded(_))
-                    ) =>
-                {
-                    None
-                }
                 Ok(TimedOutput::Exited(out)) => Some(format!("Exited({out:?})")),
                 Ok(TimedOutput::TimedOut(out)) => Some(format!("TimedOut({out:?})")),
                 Err(other) => Some(format!("Err({other:?})")),
             };
             assert_eq!(unexpected, None, "expected Superseded tampering error");
+            assert!(matches!(
+                snapshot.check(),
+                Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+            ));
         }
 
         #[test]
@@ -2588,6 +2580,256 @@ mod tests {
                     Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
                 ));
             });
+        }
+
+        #[test]
+        fn detects_pre_timeout_edit_and_file_swap_without_os_events() {
+            // Pre-timeout edit with generous idle margin: write, print marker, then sleep 30s -> TimedOut -> Superseded.
+            let timeout_fixture = Fixture::create();
+            timeout_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let timeout_target = timeout_fixture.paths.root.join("src/lib.rs");
+            with_silent_watch(&timeout_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf 'altered' > \"$1\" && printf 'written\\n' && exec sleep 30",
+                    "_",
+                ])
+                .arg(&timeout_target);
+                let err = run_with_timeout(
+                    snapshot,
+                    &mut cmd,
+                    TimeoutBudget::try_new(500, 5_000).expect("valid budget"),
+                )
+                .err()
+                .expect("pre-timeout tamper must fail Superseded");
+                assert_eq!(
+                    fs::read(&timeout_target).expect("read tampered"),
+                    b"altered"
+                );
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("src/lib.rs")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+
+            // Immediate content edit, deletion, file swap, and equal-target symlink swap.
+            let swap_fixture = Fixture::create();
+            swap_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&swap_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "cp \"$1\" \"$2\" && mv \"$2\" \"$1\"", "_"])
+                    .arg(swap_fixture.paths.root.join("src/lib.rs"))
+                    .arg(swap_fixture.paths.root.join("target/replaced.rs"));
+                let err = run_with_timeout(
+                    snapshot,
+                    &mut cmd,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                )
+                .err()
+                .expect("same-byte file swap must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("captured file identity")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+        }
+
+        #[test]
+        fn detects_symlink_swap_and_source_deletion_without_os_events() {
+            let link_fixture = Fixture::create();
+            link_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let link_path = link_fixture.paths.root.join("src/link.rs");
+            symlink("lib.rs", &link_path).expect("create symlink");
+            with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "ln -s lib.rs \"$2\" && mv \"$2\" \"$1\"", "_"])
+                    .arg(&link_path)
+                    .arg(link_fixture.paths.root.join("target/link_swap.rs"));
+                let err = run_with_timeout(
+                    snapshot,
+                    &mut cmd,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                )
+                .err()
+                .expect("equal-target symlink swap must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("captured file identity")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+
+            let del_fixture = Fixture::create();
+            del_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            with_silent_watch(&del_fixture, &[], |snapshot, _send| {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "rm \"$1\"", "_"])
+                    .arg(del_fixture.paths.root.join("src/lib.rs"));
+                let err = run_with_timeout(
+                    snapshot,
+                    &mut cmd,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                )
+                .err()
+                .expect("deleted source file must fail");
+                assert!(matches!(
+                    err,
+                    CheckoutError::Failure(CheckoutFailure::Superseded(detail))
+                        if detail.contains("src/lib.rs")
+                ));
+                assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
+            });
+        }
+
+        #[test]
+        fn enforces_seed_policy_under_supervised_timeout_without_os_events() {
+            // All four seed cases under run_with_timeout.
+            let seed_fixture = Fixture::create();
+            seed_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let existing_seed = PathBuf::from("proptest-regressions/existing.txt");
+            let new_seed = PathBuf::from("proptest-regressions/new.txt");
+            seed_fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+            with_silent_watch(
+                &seed_fixture,
+                &[existing_seed.clone(), new_seed.clone()],
+                |snapshot, _send| {
+                    let mut create_seed = Command::new("/bin/sh");
+                    create_seed
+                        .args(["-c", "printf 'cc 2222\\n' > \"$1\"", "_"])
+                        .arg(seed_fixture.paths.root.join(&new_seed));
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut create_seed,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        )
+                        .expect("creating new seed must succeed"),
+                        TimedOutput::Exited(output) if output.status.success()
+                    ));
+
+                    let mut append_seed = Command::new("/bin/sh");
+                    append_seed
+                        .args(["-c", "printf 'cc 3333\\n' >> \"$1\"", "_"])
+                        .arg(seed_fixture.paths.root.join(&existing_seed));
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut append_seed,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        )
+                        .expect("in-place seed append must succeed"),
+                        TimedOutput::Exited(output) if output.status.success()
+                    ));
+
+                    let mut swap_seed = Command::new("/bin/sh");
+                    swap_seed
+                        .args(["-c", "cp \"$1\" \"$2\" && mv \"$2\" \"$1\"", "_"])
+                        .arg(seed_fixture.paths.root.join(&existing_seed))
+                        .arg(seed_fixture.paths.root.join("target/seed_swap.txt"));
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut swap_seed,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("captured file identity")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                },
+            );
+        }
+
+        #[test]
+        fn drains_trailing_boundary_and_rejects_seed_truncation_without_os_events() {
+            // Trailing boundary pin on unchanged tree (marker #2 is the post-run fence).
+            let trail_fixture = Fixture::create();
+            trail_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let trail_target = trail_fixture.paths.root.join("src/lib.rs");
+            with_silent_watch_on_marker(
+                &trail_fixture,
+                &[],
+                move |marker_index, _marker, sender| {
+                    if marker_index == 2 {
+                        let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                            ModifyKind::Data(DataChange::Content),
+                        ))
+                        .add_path(trail_target.clone())));
+                    }
+                },
+                |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf clean"]);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut cmd,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                },
+            );
+
+            // Pre-existing seed truncation fails Superseded.
+            let trunc_fixture = Fixture::create();
+            trunc_fixture.write("src/lib.rs", b"pub fn ok() {}\n");
+            let trunc_seed = PathBuf::from("proptest-regressions/existing.txt");
+            trunc_fixture.write("proptest-regressions/existing.txt", b"cc 1111\n");
+            with_silent_watch(
+                &trunc_fixture,
+                slice::from_ref(&trunc_seed),
+                |snapshot, _send| {
+                    let existing_path = trunc_fixture.paths.root.join(&trunc_seed);
+                    OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&existing_path)
+                        .expect("truncate seed")
+                        .write_all(b"")
+                        .expect("clear seed");
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "printf done"]);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut cmd,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("existing.txt")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                },
+            );
         }
     }
 
@@ -2873,13 +3115,17 @@ mod proptests {
             reason = "generated ASCII payloads echo cleanly under checkout supervision"
         )]
         use super::super::{TimedOutput, TimeoutBudget, run_with_timeout};
-        use crate::checkout::test_support::{Fixture, cases, checkout, with_silent_watch};
-        use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
+        use crate::checkout::test_support::{
+            Fixture, cases, checkout, with_silent_watch, with_silent_watch_on_marker,
+        };
+        use crate::checkout::{CheckoutError, CheckoutFailure};
         use notify::event::{DataChange, ModifyKind};
         use notify::{Event, EventKind};
         use proptest::prelude::*;
         use std::fs;
         use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
         use std::process::Command;
         use std::thread;
         use std::time::{Duration, Instant};
@@ -2911,14 +3157,8 @@ mod proptests {
                 prop_assert!(matched);
 
                 let mut tamper = Command::new("/bin/sh");
-                // Keep periodically writing until FSEvents delivers the edit (bounded to ~10s,
-                // supervisor cancels immediately); last-moment pre-exit edits are tracked in FIX-WATCHER-EXIT-RACE.
                 tamper
-                    .args([
-                        "-c",
-                        "i=0; while [ \"$i\" -lt 100 ]; do printf 'tampered_%s' \"$i\" > \"$1\"; sleep 0.1; i=$((i + 1)); done",
-                        "_",
-                    ])
+                    .args(["-c", "printf 'tampered' > \"$1\"", "_"])
                     .arg(fixture.paths.root.join(&rel));
                 let tamper_outcome = run_with_timeout(
                     &snapshot,
@@ -2927,15 +3167,6 @@ mod proptests {
                 );
                 match tamper_outcome {
                     Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => {}
-                    Err(CheckoutError::CampaignRecovered {
-                        err,
-                        record,
-                        recovery: RecoveryOutcome::NotAttempted,
-                    }) if !record.as_os_str().is_empty()
-                        && matches!(
-                            err.as_ref(),
-                            CheckoutError::Failure(CheckoutFailure::Superseded(_))
-                        ) => {}
                     Ok(TimedOutput::Exited(out)) => {
                         return Err(TestCaseError::fail(format!(
                             "expected Superseded tampering error, got Exited({out:?})"
@@ -2952,6 +3183,10 @@ mod proptests {
                         )));
                     }
                 }
+                prop_assert!(matches!(
+                    snapshot.check(),
+                    Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                ));
             }
 
             #[test]
@@ -3142,6 +3377,189 @@ mod proptests {
                         Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
                     ));
                 });
+            }
+
+            #[test]
+            fn enforces_attestation_seeds_identity_and_trailing_boundary_without_os_events(
+                stem in "[a-z]{2,8}",
+                token in "[a-z0-9]{1,8}",
+            ) {
+                let rel = format!("src/{stem}.rs");
+                let rel_link = format!("src/{stem}_link.rs");
+                let existing_seed = PathBuf::from(format!("proptest-regressions/{stem}_old.txt"));
+                let new_seed = PathBuf::from(format!("proptest-regressions/{stem}_new.txt"));
+                let fixture = Fixture::create();
+                fixture.write(&rel, b"pub fn ok() {}\n");
+                fixture.write(
+                    &format!("proptest-regressions/{stem}_old.txt"),
+                    format!("cc {token}\n").as_bytes(),
+                );
+                with_silent_watch(
+                    &fixture,
+                    &[existing_seed.clone(), new_seed.clone()],
+                    |snapshot, _send| {
+                        let mut create_seed = Command::new("/bin/sh");
+                        create_seed
+                            .args(["-c", "printf 'cc %s\\n' \"$1\" > \"$2\"", "_", &token])
+                            .arg(fixture.paths.root.join(&new_seed));
+                        assert!(matches!(
+                            run_with_timeout(
+                                snapshot,
+                                &mut create_seed,
+                                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                            )
+                            .expect("new permitted seed must pass"),
+                            TimedOutput::Exited(output) if output.status.success()
+                        ));
+
+                        let mut append_seed = Command::new("/bin/sh");
+                        append_seed
+                            .args(["-c", "printf 'cc more\\n' >> \"$1\"", "_"])
+                            .arg(fixture.paths.root.join(&existing_seed));
+                        assert!(matches!(
+                            run_with_timeout(
+                                snapshot,
+                                &mut append_seed,
+                                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                            )
+                            .expect("in-place seed append must pass"),
+                            TimedOutput::Exited(output) if output.status.success()
+                        ));
+
+                        let mut swap_seed = Command::new("/bin/sh");
+                        swap_seed
+                            .args(["-c", "cp \"$1\" \"$2\" && mv \"$2\" \"$1\"", "_"])
+                            .arg(fixture.paths.root.join(&existing_seed))
+                            .arg(fixture.paths.root.join("target/seed_swap.txt"));
+                        assert!(matches!(
+                            run_with_timeout(
+                                snapshot,
+                                &mut swap_seed,
+                                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                            ),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                                if detail.contains("captured file identity")
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
+
+                // Pre-timeout edit with generous idle margin.
+                let timeout_fixture = Fixture::create();
+                timeout_fixture.write(&rel, b"pub fn ok() {}\n");
+                let target_path = timeout_fixture.paths.root.join(&rel);
+                with_silent_watch(&timeout_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "printf 'edited_%s' \"$1\" > \"$2\" && printf 'written\\n' && exec sleep 30",
+                        "_",
+                        &token,
+                    ])
+                    .arg(&target_path);
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut cmd,
+                            TimeoutBudget::try_new(500, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains(&rel)
+                    ));
+                    assert_eq!(
+                        fs::read(&target_path).expect("read tampered"),
+                        format!("edited_{token}").as_bytes()
+                    );
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let link_fixture = Fixture::create();
+                link_fixture.write(&rel, b"pub fn ok() {}\n");
+                let link_path = link_fixture.paths.root.join(&rel_link);
+                symlink(format!("{stem}.rs"), &link_path).expect("create symlink");
+                with_silent_watch(&link_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "ln -s \"$3\" \"$2\" && mv \"$2\" \"$1\"",
+                        "_",
+                    ])
+                    .arg(&link_path)
+                    .arg(link_fixture.paths.root.join("target/link_swap.rs"))
+                    .arg(format!("{stem}.rs"));
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut cmd,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains("captured file identity")
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let del_fixture = Fixture::create();
+                del_fixture.write(&rel, b"pub fn ok() {}\n");
+                with_silent_watch(&del_fixture, &[], |snapshot, _send| {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "rm \"$1\"", "_"])
+                        .arg(del_fixture.paths.root.join(&rel));
+                    assert!(matches!(
+                        run_with_timeout(
+                            snapshot,
+                            &mut cmd,
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        ),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(detail)))
+                            if detail.contains(&rel)
+                    ));
+                    assert!(matches!(
+                        snapshot.check(),
+                        Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                    ));
+                });
+
+                let trail_fixture = Fixture::create();
+                trail_fixture.write(&rel, b"pub fn ok() {}\n");
+                let trail_target = trail_fixture.paths.root.join(&rel);
+                with_silent_watch_on_marker(
+                    &trail_fixture,
+                    &[],
+                    move |marker_index, _marker, sender| {
+                        if marker_index == 2 {
+                            let _sent = sender.send(Ok(Event::new(EventKind::Modify(
+                                ModifyKind::Data(DataChange::Content),
+                            ))
+                            .add_path(trail_target.clone())));
+                        }
+                    },
+                    |snapshot, _send| {
+                        let mut cmd = Command::new("/bin/sh");
+                        cmd.args(["-c", "printf clean"]);
+                        assert!(matches!(
+                            run_with_timeout(
+                                snapshot,
+                                &mut cmd,
+                                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                            ),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                        assert!(matches!(
+                            snapshot.check(),
+                            Err(CheckoutError::Failure(CheckoutFailure::Superseded(_)))
+                        ));
+                    },
+                );
             }
         }
     }
