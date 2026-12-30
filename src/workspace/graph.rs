@@ -54,6 +54,32 @@ enum CfgPredicate {
     Meta(Box<Meta>),
 }
 
+/// Classification explaining why a Rust source outside testable production targets is skipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with driver diff-scope filtering"
+)]
+pub(crate) enum NonProductionReason {
+    /// Cargo library or binary target disabled by features or `test = false`.
+    IneligibleCargoTarget,
+    /// Non-production Cargo target (integration test, example, benchmark, or build script).
+    NonProductionCargoTarget,
+    /// Source file under a standalone non-workspace Cargo package.
+    NonWorkspaceCargoPackage,
+}
+
+impl NonProductionReason {
+    /// Stable human-readable label recorded in run reports for skipped non-production files.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::IneligibleCargoTarget => "ineligible Cargo target",
+            Self::NonProductionCargoTarget => "non-production Cargo target",
+            Self::NonWorkspaceCargoPackage => "non-workspace Cargo package",
+        }
+    }
+}
+
 /// Whether a Cargo library or binary target can be built and tested under default features.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TargetEligibility {
@@ -590,7 +616,7 @@ pub(crate) fn non_production_rust_reason<Read>(
     path: &Path,
     metadata: &Value,
     read: &Read,
-) -> Result<Option<&'static str>, WorkspaceError>
+) -> Result<Option<NonProductionReason>, WorkspaceError>
 where
     Read: Fn(&Path) -> Result<Option<Vec<u8>>, WorkspaceError>,
 {
@@ -618,10 +644,10 @@ where
             let (_, target_rel) = target_source_path(root, &canonical, target)?;
             if target_rel == requested {
                 if kind.is_none() {
-                    return Ok(Some("non-production Cargo target"));
+                    return Ok(Some(NonProductionReason::NonProductionCargoTarget));
                 }
                 if target_eligibility(&default_features, target)? != TargetEligibility::Testable {
-                    return Ok(Some("ineligible Cargo target"));
+                    return Ok(Some(NonProductionReason::IneligibleCargoTarget));
                 }
             }
         }
@@ -632,7 +658,7 @@ where
                 pkg_dir.join(aux_dir)
             };
             if requested.starts_with(&candidate) {
-                return Ok(Some("non-production Cargo target"));
+                return Ok(Some(NonProductionReason::NonProductionCargoTarget));
             }
         }
     }
@@ -643,7 +669,7 @@ where
         }
         let nested_manifest = ancestor.join("Cargo.toml");
         if !manifests.contains(&nested_manifest) && read(&nested_manifest)?.is_some() {
-            return Ok(Some("non-workspace Cargo package"));
+            return Ok(Some(NonProductionReason::NonWorkspaceCargoPackage));
         }
     }
 

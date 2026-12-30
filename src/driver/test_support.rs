@@ -1731,20 +1731,23 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
     let skipped = mixed["skipped"]
         .as_array()
         .context("missing skipped entries")?;
-    let skipped_paths: Vec<&str> = skipped
+    let skipped_pairs: Vec<(&str, &str)> = skipped
         .iter()
-        .filter_map(|entry| entry["path"].as_str())
+        .filter_map(|entry| Some((entry["path"].as_str()?, entry["reason"].as_str()?)))
         .collect();
-    for expected_path in [
-        "docs/notes.md",
-        "tests/fixtures/golden.json",
-        "tests/integration/scenario.rs",
-        "xtask/Cargo.toml",
-        "xtask/src/main.rs",
+    for expected in [
+        ("docs/notes.md", "auxiliary non-Rust file"),
+        ("tests/fixtures/golden.json", "auxiliary non-Rust file"),
+        (
+            "tests/integration/scenario.rs",
+            "non-production Cargo target",
+        ),
+        ("xtask/Cargo.toml", "non-workspace Cargo manifest"),
+        ("xtask/src/main.rs", "non-workspace Cargo package"),
     ] {
         ensure!(
-            skipped_paths.contains(&expected_path),
-            "expected {expected_path} in skipped: {mixed}"
+            skipped_pairs.contains(&expected),
+            "expected {expected:?} in skipped: {mixed}"
         );
     }
 
