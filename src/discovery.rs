@@ -316,6 +316,50 @@ pub(crate) fn runner(
 
 /// Install RTI evidence callbacks while preserving project mutation operators.
 pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, DiscoveryError> {
+    write_config_with_phases(
+        root,
+        dir,
+        OraclePhase::Baseline,
+        OraclePhase::Mutant,
+        OraclePhase::Auto,
+        None,
+    )
+}
+
+/// Install RTI worker evidence callbacks and scale runner timeouts by `workers` so queueing on
+/// `suite-exec.lock` cannot trigger false outer runner timeouts.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "worker runner config is invoked by the parallel coordinator"
+    )
+)]
+pub(crate) fn write_worker_config(
+    root: &Path,
+    dir: &Path,
+    workers: NonZeroUsize,
+) -> Result<PathBuf, DiscoveryError> {
+    write_config_with_phases(
+        root,
+        dir,
+        OraclePhase::WorkerBaseline,
+        OraclePhase::WorkerMutant,
+        OraclePhase::WorkerAuto,
+        Some(workers),
+    )
+}
+
+/// Render `runner.toml` with explicit baseline, mutant, and ordinary-Rust oracle phases.
+fn write_config_with_phases(
+    root: &Path,
+    dir: &Path,
+    baseline_phase: OraclePhase,
+    mutant_phase: OraclePhase,
+    auto_phase: OraclePhase,
+    timeout_scale: Option<NonZeroUsize>,
+) -> Result<PathBuf, DiscoveryError> {
+    const DEFAULT_RUNNER_TIMEOUT_SECS: i64 = 240;
     let project = root.join(".verus-mutants.toml");
     let mut config = if project.try_exists()? {
         fs::read_to_string(project)?.parse::<toml::Table>()?
@@ -353,9 +397,33 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
         .as_table_mut()
         .ok_or(DiscoveryError::InvalidVerificationConfig)?;
-    verification.insert("baseline_command".into(), callback(OraclePhase::Baseline)?);
-    verification.insert("command".into(), callback(OraclePhase::Mutant)?);
-    verification.insert("redundancy_command".into(), callback(OraclePhase::Mutant)?);
+    verification.insert("baseline_command".into(), callback(baseline_phase)?);
+    verification.insert("command".into(), callback(mutant_phase)?);
+    verification.insert("redundancy_command".into(), callback(mutant_phase)?);
+    if let Some(workers) = timeout_scale {
+        let scale = i64::try_from(workers.get()).unwrap_or(i64::MAX);
+        let base_timeout = verification
+            .get("timeout_seconds")
+            .and_then(toml::Value::as_integer)
+            .filter(|&secs| secs >= 0)
+            .unwrap_or(DEFAULT_RUNNER_TIMEOUT_SECS);
+        let base_baseline = verification
+            .get("baseline_timeout_seconds")
+            .and_then(toml::Value::as_integer)
+            .filter(|&secs| secs >= 0)
+            .unwrap_or(base_timeout);
+        let scaled_timeout = if base_timeout == 0 {
+            0
+        } else {
+            base_timeout
+                .max(base_baseline)
+                .checked_mul(scale)
+                .unwrap_or(i64::MAX)
+        };
+        let scaled_baseline = base_baseline.checked_mul(scale).unwrap_or(i64::MAX);
+        verification.insert("timeout_seconds".into(), scaled_timeout.into());
+        verification.insert("baseline_timeout_seconds".into(), scaled_baseline.into());
+    }
     let mut ordinary = toml::Table::new();
     ordinary.insert("enabled".into(), true.into());
     ordinary.insert(
@@ -371,7 +439,7 @@ pub(crate) fn write_config(root: &Path, dir: &Path) -> Result<PathBuf, Discovery
     );
     let mut oracle = toml::Table::new();
     oracle.insert("kind".into(), "command".into());
-    oracle.insert("command".into(), callback(OraclePhase::Auto)?);
+    oracle.insert("command".into(), callback(auto_phase)?);
     ordinary.insert("oracle".into(), oracle.into());
     if config.contains_key("rust_mutants") {
         return Err(DiscoveryError::RustMutantsOverride);
@@ -531,6 +599,143 @@ mod tests {
                 err_empty,
                 super::super::DiscoveryError::EmptyRunnerPath
             ));
+        }
+    }
+
+    mod write_worker_config {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixture tempdir and TOML parse must succeed"
+        )]
+        use super::super::{CustomCampaignKey, DiscoveryError, write_worker_config};
+        use core::num::NonZeroUsize;
+        use std::{env, fs};
+
+        #[test]
+        fn installs_full_worker_callback_vectors_and_rejects_disallowed_overrides() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let out = dir.path().join("worker-run");
+            fs::create_dir_all(&out).expect("worker run dir");
+            let four = NonZeroUsize::new(4).expect("4");
+            let path = write_worker_config(dir.path(), &out, four).expect("worker config");
+            let parsed: toml::Table = fs::read_to_string(&path)
+                .expect("read worker config")
+                .parse()
+                .expect("parse toml");
+            let exe = env::current_exe().expect("current exe");
+            let exe_str = exe.to_str().expect("utf8 exe");
+            let out_str = out.to_str().expect("utf8 out");
+            let read_vec = |val: &toml::Value| -> Vec<String> {
+                val.as_array()
+                    .expect("command array")
+                    .iter()
+                    .map(|item| item.as_str().expect("command arg").to_owned())
+                    .collect()
+            };
+            let verification = parsed
+                .get("verification")
+                .and_then(toml::Value::as_table)
+                .expect("verification table");
+            assert_eq!(
+                read_vec(verification.get("baseline_command").expect("baseline")),
+                vec![exe_str, "__oracle", out_str, "worker-baseline", "{package}"]
+            );
+            assert_eq!(
+                read_vec(verification.get("command").expect("command")),
+                vec![exe_str, "__oracle", out_str, "worker-mutant", "{id}"]
+            );
+            assert_eq!(
+                read_vec(verification.get("redundancy_command").expect("redundancy")),
+                vec![exe_str, "__oracle", out_str, "worker-mutant", "{id}"]
+            );
+            assert_eq!(
+                verification
+                    .get("timeout_seconds")
+                    .and_then(toml::Value::as_integer),
+                Some(960)
+            );
+            assert_eq!(
+                verification
+                    .get("baseline_timeout_seconds")
+                    .and_then(toml::Value::as_integer),
+                Some(960)
+            );
+            let rust_cmd = parsed
+                .get("rust_mutants")
+                .and_then(|value| value.get("oracle"))
+                .and_then(|value| value.get("command"))
+                .expect("rust oracle command");
+            assert_eq!(
+                read_vec(rust_cmd),
+                vec![exe_str, "__oracle", out_str, "worker-auto", "{package}"]
+            );
+            // Disallowed project overrides fail closed identically to serial config.
+            fs::write(
+                dir.path().join(".verus-mutants.toml"),
+                "manual_mutant = {}\n",
+            )
+            .expect("write custom adapter");
+            assert!(matches!(
+                write_worker_config(dir.path(), &out, four),
+                Err(DiscoveryError::CustomCampaignAdapter {
+                    key: CustomCampaignKey::ManualMutant,
+                })
+            ));
+            fs::write(
+                dir.path().join(".verus-mutants.toml"),
+                "[rust_mutants]\nenabled = false\n",
+            )
+            .expect("write rust_mutants override");
+            assert!(matches!(
+                write_worker_config(dir.path(), &out, four),
+                Err(DiscoveryError::RustMutantsOverride)
+            ));
+        }
+
+        #[test]
+        fn scales_configured_timeouts_by_workers_and_preserves_explicit_zero() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let out = dir.path().join("worker-run");
+            fs::create_dir_all(&out).expect("worker run dir");
+            let four = NonZeroUsize::new(4).expect("4");
+            let assert_scaled = |raw: &str, expected_timeout: i64, expected_baseline: i64| {
+                fs::write(dir.path().join(".verus-mutants.toml"), raw).expect("write config");
+                let parsed: toml::Table = fs::read_to_string(
+                    write_worker_config(dir.path(), &out, four).expect("write worker config"),
+                )
+                .expect("read config")
+                .parse()
+                .expect("parse config");
+                let ver = parsed
+                    .get("verification")
+                    .and_then(toml::Value::as_table)
+                    .expect("verification table");
+                assert_eq!(
+                    ver.get("timeout_seconds").and_then(toml::Value::as_integer),
+                    Some(expected_timeout)
+                );
+                assert_eq!(
+                    ver.get("baseline_timeout_seconds")
+                        .and_then(toml::Value::as_integer),
+                    Some(expected_baseline)
+                );
+            };
+            assert_scaled(
+                "[verification]\ntimeout_seconds = 30\nbaseline_timeout_seconds = 45\n",
+                180,
+                180,
+            );
+            assert_scaled(
+                "[verification]\ntimeout_seconds = 60\nbaseline_timeout_seconds = 20\n",
+                240,
+                80,
+            );
+            assert_scaled(
+                "[verification]\ntimeout_seconds = 0\nbaseline_timeout_seconds = 45\n",
+                0,
+                180,
+            );
+            assert_scaled("[verification]\ntimeout_seconds = 0\n", 0, 0);
         }
     }
 
@@ -1042,6 +1247,109 @@ mod proptests {
                     String::from_utf8_lossy(&out.stderr)
                 );
                 prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+        }
+    }
+
+    mod write_worker_config {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated directory names create valid TOML configurations"
+        )]
+        use super::super::write_worker_config;
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+        use std::{env, fs};
+
+        const MIN_WORKERS: usize = 2;
+        const MAX_WORKERS: usize = 8;
+        const MIN_TIMEOUT: u32 = 0;
+        const MAX_TIMEOUT: u32 = 300;
+
+        proptest! {
+            #![proptest_config(super::super::test_support::cases(8))]
+            #[test]
+            fn binds_worker_directory_and_full_worker_callback_vectors(
+                name in "w_[a-z0-9]{1,10}",
+                workers_raw in MIN_WORKERS..=MAX_WORKERS,
+                timeout in MIN_TIMEOUT..=MAX_TIMEOUT,
+                baseline in MIN_TIMEOUT..=MAX_TIMEOUT,
+            ) {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let worker_dir = dir.path().join(&name);
+                fs::create_dir_all(&worker_dir).expect("worker dir");
+                fs::write(
+                    dir.path().join(".verus-mutants.toml"),
+                    format!(
+                        "[verification]\ntimeout_seconds = {timeout}\nbaseline_timeout_seconds = {baseline}\n"
+                    ),
+                )
+                .expect("write timeout");
+                let workers = NonZeroUsize::new(workers_raw).expect("positive workers");
+                let config_path =
+                    write_worker_config(dir.path(), &worker_dir, workers).expect("worker config");
+                let parsed: toml::Table = fs::read_to_string(config_path)
+                    .expect("read config")
+                    .parse()
+                    .expect("parse toml");
+                let exe = env::current_exe().expect("exe");
+                let exe_str = exe.to_str().expect("utf8 exe");
+                let expected_dir = worker_dir.to_str().expect("utf8 dir");
+                let read_vec = |val: &toml::Value| -> Vec<String> {
+                    val.as_array()
+                        .expect("array")
+                        .iter()
+                        .map(|item| item.as_str().expect("str").to_owned())
+                        .collect()
+                };
+                let verification = parsed
+                    .get("verification")
+                    .and_then(toml::Value::as_table)
+                    .expect("verification");
+                prop_assert_eq!(
+                    read_vec(verification.get("baseline_command").expect("baseline")),
+                    vec![exe_str, "__oracle", expected_dir, "worker-baseline", "{package}"]
+                );
+                prop_assert_eq!(
+                    read_vec(verification.get("command").expect("command")),
+                    vec![exe_str, "__oracle", expected_dir, "worker-mutant", "{id}"]
+                );
+                prop_assert_eq!(
+                    read_vec(verification.get("redundancy_command").expect("redundancy")),
+                    vec![exe_str, "__oracle", expected_dir, "worker-mutant", "{id}"]
+                );
+                let workers_i64 = i64::try_from(workers_raw).expect("fits i64");
+                let expected_timeout = if timeout == 0 {
+                    0
+                } else {
+                    i64::from(timeout.max(baseline))
+                        .checked_mul(workers_i64)
+                        .expect("bounded")
+                };
+                let expected_baseline = i64::from(baseline)
+                    .checked_mul(workers_i64)
+                    .expect("bounded");
+                prop_assert_eq!(
+                    verification
+                        .get("timeout_seconds")
+                        .and_then(toml::Value::as_integer),
+                    Some(expected_timeout)
+                );
+                prop_assert_eq!(
+                    verification
+                        .get("baseline_timeout_seconds")
+                        .and_then(toml::Value::as_integer),
+                    Some(expected_baseline)
+                );
+                let rust_cmd = parsed
+                    .get("rust_mutants")
+                    .and_then(|value| value.get("oracle"))
+                    .and_then(|value| value.get("command"))
+                    .expect("rust oracle");
+                prop_assert_eq!(
+                    read_vec(rust_cmd),
+                    vec![exe_str, "__oracle", expected_dir, "worker-auto", "{package}"]
+                );
             }
         }
     }
