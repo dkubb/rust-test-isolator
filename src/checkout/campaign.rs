@@ -593,8 +593,8 @@ impl Campaign<'_> {
         progress_file: Option<&fs::File>,
     ) -> Result<SuperviseOutcome, CheckoutError> {
         let now = Instant::now();
-        let hard_deadline = budget.and_then(|limit| now.checked_add(limit.hard));
-        let mut idle_deadline = budget.and_then(|limit| now.checked_add(limit.idle));
+        let hard_deadline = budget.and_then(|limit| now.checked_add(limit.hard()));
+        let mut idle_deadline = budget.and_then(|limit| now.checked_add(limit.idle()));
         let mut last_bytes = progress_file
             .and_then(|file| file.metadata().ok())
             .map_or(0, |meta| meta.len());
@@ -615,7 +615,7 @@ impl Campaign<'_> {
                 && meta.len() > last_bytes
             {
                 last_bytes = meta.len();
-                idle_deadline = Instant::now().checked_add(limit.idle);
+                idle_deadline = Instant::now().checked_add(limit.idle());
             }
             let current = Instant::now();
             if hard_deadline.is_some_and(|limit| current >= limit)
@@ -756,17 +756,187 @@ pub(crate) enum TimedOutput {
     TimedOut(Output),
 }
 
-/// Idle and hard wall-clock timeout budget for a supervised command.
-#[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported to sibling modules by the checkout facade"
+/// Verified idle and hard wall-clock timeout budget (`0 < idle_millis <= hard_millis`).
+#[verin::model]
+#[verin::check(
+    ZeroIdle,
+    "timeout budget idle duration must be positive",
+    exec = Self::check_positive_idle,
+    spec = Self::spec_positive_idle
 )]
+#[verin::check(
+    IdleExceedsHard,
+    "timeout budget idle duration cannot exceed hard duration",
+    exec = Self::check_ordered,
+    spec = Self::spec_ordered
+)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct TimeoutBudget {
+    /// Maximum idle duration in milliseconds without new stdout output (`> 0`).
+    idle_millis: u64,
+    /// Maximum total wall-clock duration in milliseconds (`>= idle_millis`).
+    hard_millis: u64,
+}
+
+verin::verus! {
+    impl TimeoutBudget {
+        /// Specification predicate enforcing `0 < idle_millis`.
+        pub(crate) open spec fn spec_positive_idle(idle_millis: u64, _hard_millis: u64) -> bool {
+            vstd::prelude::SpecOrd::spec_gt(idle_millis, 0u64)
+        }
+
+        /// Enforce `0 < idle_millis`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_positive_idle(idle_millis: &u64, _hard_millis: &u64) -> (out: bool)
+            ensures
+                out == Self::spec_positive_idle(*idle_millis, *_hard_millis),
+        {
+            *idle_millis > 0
+        }
+
+        /// Specification predicate enforcing `idle_millis <= hard_millis`.
+        pub(crate) open spec fn spec_ordered(idle_millis: u64, hard_millis: u64) -> bool {
+            vstd::prelude::SpecOrd::spec_le(idle_millis, hard_millis)
+        }
+
+        /// Enforce `idle_millis <= hard_millis`.
+        #[expect(
+            clippy::trivially_copy_pass_by_ref,
+            reason = "verin::model invariant check passes fields by reference"
+        )]
+        const fn check_ordered(idle_millis: &u64, hard_millis: &u64) -> (out: bool)
+            ensures
+                out == Self::spec_ordered(*idle_millis, *hard_millis),
+        {
+            *idle_millis <= *hard_millis
+        }
+
+        /// Specification of the clamped idle duration in milliseconds.
+        pub(crate) open spec fn spec_scaled_idle_millis(per_test_secs: u64) -> u64 {
+            let idle_secs: u64 = if per_test_secs == 0u64 { 1u64 } else { per_test_secs };
+            if idle_secs * 1_000 <= u64::MAX {
+                (idle_secs * 1_000) as u64
+            } else {
+                u64::MAX
+            }
+        }
+
+        /// Specification of the clamped and capped hard duration in milliseconds.
+        pub(crate) open spec fn spec_scaled_hard_millis(
+            per_test_secs: u64,
+            count: u64,
+            max_hard_secs: u64,
+        ) -> u64 {
+            let idle_secs: u64 = if per_test_secs == 0u64 { 1u64 } else { per_test_secs };
+            let effective_count: u64 = if count == 0u64 { 1u64 } else { count };
+            let cap_secs: u64 = if max_hard_secs > idle_secs { max_hard_secs } else { idle_secs };
+            let hard_secs: u64 = if idle_secs * effective_count < cap_secs {
+                (idle_secs * effective_count) as u64
+            } else {
+                cap_secs
+            };
+            if hard_secs * 1_000 <= u64::MAX {
+                (hard_secs * 1_000) as u64
+            } else {
+                u64::MAX
+            }
+        }
+
+        /// Build a validated timeout budget (`0 < idle <= hard`) from second bounds by clamping
+        /// `per_test_secs` to at least 1 second and scaling by `count.max(1)` up to
+        /// `max_hard_secs.max(idle)`.
+        #[must_use]
+        #[expect(
+            clippy::option_if_let_else,
+            reason = "Verus proof block matches checked_mul Option directly"
+        )]
+        pub(crate) fn from_scaled_secs(
+            per_test_secs: u64,
+            count: u64,
+            max_hard_secs: u64,
+        ) -> (result: Self)
+            ensures
+                vstd::prelude::SpecOrd::spec_gt(result.spec_idle_millis(), 0u64),
+                vstd::prelude::SpecOrd::spec_le(result.spec_idle_millis(), result.spec_hard_millis()),
+                result.spec_idle_millis() == Self::spec_scaled_idle_millis(per_test_secs),
+                result.spec_hard_millis() == Self::spec_scaled_hard_millis(per_test_secs, count, max_hard_secs),
+        {
+            let idle_secs = if per_test_secs == 0 { 1 } else { per_test_secs };
+            let effective_count = if count == 0 { 1 } else { count };
+            let cap_secs = if max_hard_secs > idle_secs {
+                max_hard_secs
+            } else {
+                idle_secs
+            };
+            let hard_secs = match idle_secs.checked_mul(effective_count) {
+                Some(product) if product < cap_secs => product,
+                _ => cap_secs,
+            };
+            #[expect(
+                clippy::manual_unwrap_or,
+                reason = "Verus proof block matches checked_mul directly"
+            )]
+            let idle_millis = match idle_secs.checked_mul(1_000) {
+                Some(ms) => ms,
+                None => u64::MAX,
+            };
+            #[expect(
+                clippy::manual_unwrap_or,
+                reason = "Verus proof block matches checked_mul directly"
+            )]
+            let hard_millis = match hard_secs.checked_mul(1_000) {
+                Some(ms) => ms,
+                None => u64::MAX,
+            };
+            proof {
+                if let Some(product) = idle_secs.checked_mul(effective_count) {
+                    if product < cap_secs {
+                        assert(product >= idle_secs) by (nonlinear_arith)
+                            requires
+                                idle_secs >= 1u64,
+                                effective_count >= 1u64,
+                                product == idle_secs * effective_count;
+                    }
+                }
+                assert(idle_secs <= hard_secs);
+                assert(idle_millis > 0u64) by (nonlinear_arith)
+                    requires
+                        idle_secs >= 1u64,
+                        idle_millis == idle_secs * 1_000 || idle_millis == u64::MAX;
+                assert(idle_millis <= hard_millis) by (nonlinear_arith)
+                    requires
+                        idle_secs <= hard_secs,
+                        idle_millis == idle_secs * 1_000 || idle_millis == u64::MAX,
+                        hard_millis == hard_secs * 1_000 || hard_millis == u64::MAX,
+                        idle_millis == u64::MAX ==> idle_secs * 1_000 > u64::MAX,
+                        hard_millis == hard_secs * 1_000 ==> hard_secs * 1_000 <= u64::MAX;
+            }
+            #[expect(
+                clippy::unwrap_used,
+                reason = "Verus proves 0 < idle_millis <= hard_millis so try_new always returns Ok"
+            )]
+            Self::try_new(idle_millis, hard_millis).unwrap()
+        }
+    }
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "keep Duration accessors outside the Verus proof block"
+)]
+impl TimeoutBudget {
     /// Maximum total wall-clock duration regardless of output progress.
-    pub hard: Duration,
+    pub(crate) const fn hard(self) -> Duration {
+        Duration::from_millis(*self.hard_millis())
+    }
+
     /// Maximum idle duration without new stdout output before timing out.
-    pub idle: Duration,
+    pub(crate) const fn idle(self) -> Duration {
+        Duration::from_millis(*self.idle_millis())
+    }
 }
 
 /// Run a command while supervising its declared in-place mutations without a timeout.
@@ -808,8 +978,8 @@ pub(crate) fn run_bounded(
         .stderr(Stdio::from(error_file.try_clone()?));
     let mut child = command.process_group(0).spawn()?;
     let now = Instant::now();
-    let hard_deadline = now.checked_add(budget.hard);
-    let mut idle_deadline = now.checked_add(budget.idle);
+    let hard_deadline = now.checked_add(budget.hard());
+    let mut idle_deadline = now.checked_add(budget.idle());
     let mut last_bytes: u64 = 0;
     let outcome = loop {
         if let Err(err) = interruption() {
@@ -822,7 +992,7 @@ pub(crate) fn run_bounded(
             && meta.len() > last_bytes
         {
             last_bytes = meta.len();
-            idle_deadline = Instant::now().checked_add(budget.idle);
+            idle_deadline = Instant::now().checked_add(budget.idle());
         }
         let current = Instant::now();
         if hard_deadline.is_some_and(|limit| current >= limit)
@@ -1970,10 +2140,7 @@ pub(super) mod test_support {
         cmd.args(["-c", "sleep \"$1\"", "_", &sleep_secs]);
         let outcome = super::run_bounded(
             &mut cmd,
-            super::TimeoutBudget {
-                hard: Duration::from_secs(budget_secs),
-                idle: Duration::from_secs(budget_secs),
-            },
+            super::TimeoutBudget::from_scaled_secs(budget_secs, 1, budget_secs),
         );
         assert!(matches!(outcome, Err(super::CheckoutError::Interrupted)));
     }
@@ -2085,7 +2252,6 @@ mod tests {
         use crate::checkout::test_support::{Fixture, checkout};
         use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
         use std::process::Command;
-        use std::time::Duration;
 
         #[test]
         fn captures_stdout_under_checkout_supervision() {
@@ -2096,10 +2262,7 @@ mod tests {
             let outcome = run_with_timeout(
                 &snapshot,
                 &mut cmd,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_secs(5),
-                },
+                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
             )
             .expect("supervised run");
             assert!(matches!(
@@ -2118,10 +2281,7 @@ mod tests {
             let outcome = run_with_timeout(
                 &snapshot,
                 &mut cmd,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_millis(80),
-                },
+                TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
             )
             .expect("idle timeout");
             assert!(matches!(
@@ -2147,10 +2307,7 @@ mod tests {
             let outcome = run_with_timeout(
                 &snapshot,
                 &mut cmd,
-                TimeoutBudget {
-                    hard: Duration::from_secs(12),
-                    idle: Duration::from_secs(12),
-                },
+                TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
             );
             let unexpected = match outcome {
                 Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => None,
@@ -2182,7 +2339,6 @@ mod tests {
         use super::super::{CheckoutError, TimedOutput, TimeoutBudget, run_bounded};
         use std::io::ErrorKind;
         use std::process::Command;
-        use std::time::Duration;
 
         #[test]
         fn captures_output_on_normal_exit() {
@@ -2192,10 +2348,7 @@ mod tests {
             fast.args(["-c", "printf bounded-ok"]);
             let exited = run_bounded(
                 &mut fast,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_secs(5),
-                },
+                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
             )
             .expect("fast command succeeds");
             assert!(matches!(
@@ -2208,10 +2361,7 @@ mod tests {
             failing.args(["-c", "printf err-detail >&2; exit 7"]);
             let failed = run_bounded(
                 &mut failing,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_secs(5),
-                },
+                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
             )
             .expect("nonzero command exits cleanly");
             assert!(matches!(
@@ -2223,10 +2373,7 @@ mod tests {
             let mut missing = Command::new("/nonexistent-rti-bounded-binary");
             let spawn_outcome = run_bounded(
                 &mut missing,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_secs(5),
-                },
+                TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
             );
             assert!(matches!(
                 spawn_outcome,
@@ -2240,10 +2387,7 @@ mod tests {
             silent.args(["-c", "sleep 0.6"]);
             let timed_out = run_bounded(
                 &mut silent,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_millis(80),
-                },
+                TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
             )
             .expect("idle timeout returns TimedOut");
             assert!(matches!(
@@ -2261,10 +2405,7 @@ mod tests {
             ]);
             let timed_out = run_bounded(
                 &mut noisy,
-                TimeoutBudget {
-                    hard: Duration::from_millis(160),
-                    idle: Duration::from_secs(5),
-                },
+                TimeoutBudget::try_new(1_000, 1_000).expect("valid budget"),
             )
             .expect("hard timeout returns TimedOut");
             assert!(matches!(
@@ -2282,10 +2423,7 @@ mod tests {
             ]);
             let exited = run_bounded(
                 &mut steady,
-                TimeoutBudget {
-                    hard: Duration::from_secs(5),
-                    idle: Duration::from_millis(120),
-                },
+                TimeoutBudget::try_new(120, 5_000).expect("valid budget"),
             )
             .expect("steady periodic output must not hit idle timeout");
             assert!(matches!(
@@ -2311,6 +2449,81 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr),
             );
             assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
+
+    /// Evidence for `TimeoutBudget`.
+    mod timeout_budget {
+        mod from_scaled_secs {
+            use super::super::super::{Duration, TimeoutBudget};
+
+            #[test]
+            fn clamps_zero_scales_and_caps_overflow() {
+                let clamped_zero = TimeoutBudget::from_scaled_secs(0, 0, 10);
+                assert_eq!(clamped_zero.idle(), Duration::from_secs(1));
+                assert_eq!(clamped_zero.hard(), Duration::from_secs(1));
+
+                let scaled = TimeoutBudget::from_scaled_secs(10, 4, 100);
+                assert_eq!(scaled.idle(), Duration::from_secs(10));
+                assert_eq!(scaled.hard(), Duration::from_secs(40));
+
+                let capped = TimeoutBudget::from_scaled_secs(10, 20, 50);
+                assert_eq!(capped.idle(), Duration::from_secs(10));
+                assert_eq!(capped.hard(), Duration::from_secs(50));
+
+                let low_cap = TimeoutBudget::from_scaled_secs(50, 2, 10);
+                assert_eq!(low_cap.idle(), Duration::from_secs(50));
+                assert_eq!(low_cap.hard(), Duration::from_secs(50));
+
+                let product_overflow = TimeoutBudget::from_scaled_secs(2, u64::MAX, 3_600);
+                assert_eq!(product_overflow.idle(), Duration::from_secs(2));
+                assert_eq!(product_overflow.hard(), Duration::from_secs(3_600));
+
+                let overflow = TimeoutBudget::from_scaled_secs(u64::MAX, 2, 50);
+                assert_eq!(overflow.idle(), Duration::from_millis(u64::MAX));
+                assert_eq!(overflow.hard(), Duration::from_millis(u64::MAX));
+            }
+        }
+
+        mod hard {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid timeout budgets must construct cleanly"
+            )]
+            use super::super::super::{Duration, TimeoutBudget, TimeoutBudgetError};
+
+            #[test]
+            fn exposes_hard_duration_and_rejects_idle_exceeding_hard() {
+                assert_eq!(
+                    TimeoutBudget::try_new(11, 10).expect_err("idle exceeding hard must fail"),
+                    TimeoutBudgetError::IdleExceedsHard
+                );
+                let ordered = TimeoutBudget::try_new(5, 20).expect("ordered positive bounds valid");
+                assert_eq!(ordered.hard(), Duration::from_millis(20));
+            }
+        }
+
+        mod idle {
+            #![expect(
+                clippy::expect_used,
+                reason = "valid timeout budgets must construct cleanly"
+            )]
+            use super::super::super::{Duration, TimeoutBudget, TimeoutBudgetError};
+
+            #[test]
+            fn exposes_idle_duration_and_rejects_zero_idle() {
+                assert_eq!(
+                    TimeoutBudget::try_new(0, 0).expect_err("zero idle must fail"),
+                    TimeoutBudgetError::ZeroIdle
+                );
+                assert_eq!(
+                    TimeoutBudget::try_new(0, 10)
+                        .expect_err("zero idle with positive hard must fail"),
+                    TimeoutBudgetError::ZeroIdle
+                );
+                let equal = TimeoutBudget::try_new(5, 5).expect("equal positive bounds valid");
+                assert_eq!(equal.idle(), Duration::from_millis(5));
+            }
         }
     }
 }
@@ -2404,7 +2617,6 @@ mod proptests {
         use crate::checkout::{CheckoutError, CheckoutFailure, RecoveryOutcome};
         use proptest::prelude::*;
         use std::process::Command;
-        use std::time::Duration;
 
         proptest! {
             #![proptest_config(cases(2))]
@@ -2422,10 +2634,7 @@ mod proptests {
                 let outcome = run_with_timeout(
                     &snapshot,
                     &mut cmd,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                 )
                 .expect("supervised timeout run");
                 let matched = matches!(
@@ -2448,10 +2657,7 @@ mod proptests {
                 let tamper_outcome = run_with_timeout(
                     &snapshot,
                     &mut tamper,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(12),
-                        idle: Duration::from_secs(12),
-                    },
+                    TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
                 );
                 match tamper_outcome {
                     Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => {}
@@ -2493,10 +2699,7 @@ mod proptests {
                 let outcome = run_with_timeout(
                     &snapshot,
                     &mut cmd,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_millis(80),
-                    },
+                    TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
                 )
                 .expect("idle timeout returns TimedOut");
                 match outcome {
@@ -2527,10 +2730,7 @@ mod proptests {
                 let outcome = run_with_timeout(
                     &snapshot,
                     &mut cmd,
-                    TimeoutBudget {
-                        hard: Duration::from_millis(160),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(1_000, 1_000).expect("valid budget"),
                 )
                 .expect("hard timeout returns TimedOut");
                 let timed_ok = matches!(
@@ -2552,7 +2752,6 @@ mod proptests {
         use proptest::prelude::*;
         use std::io::ErrorKind;
         use std::process::Command;
-        use std::time::Duration;
 
         const MIN_EXIT_CODE: i32 = 1;
         const MAX_EXIT_CODE: i32 = 20;
@@ -2571,10 +2770,7 @@ mod proptests {
                 cmd.args(["-c", "printf '%s' \"$1\"", "_", &token]);
                 let outcome = run_bounded(
                     &mut cmd,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                 )
                 .expect("bounded run");
                 let matched = matches!(
@@ -2593,10 +2789,7 @@ mod proptests {
                 ]);
                 let timed = run_bounded(
                     &mut noisy,
-                    TimeoutBudget {
-                        hard: Duration::from_millis(140),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(1_000, 1_000).expect("valid budget"),
                 )
                 .expect("hard timeout");
                 let timed_ok = matches!(
@@ -2614,10 +2807,7 @@ mod proptests {
                 stalling.args(["-c", "printf '%s' \"$1\"; sleep 0.6", "_", &token]);
                 let outcome = run_bounded(
                     &mut stalling,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_millis(80),
-                    },
+                    TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
                 )
                 .expect("idle timeout returns TimedOut");
                 match outcome {
@@ -2645,10 +2835,7 @@ mod proptests {
                 ]);
                 let exited = run_bounded(
                     &mut steady,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_millis(120),
-                    },
+                    TimeoutBudget::try_new(120, 5_000).expect("valid budget"),
                 )
                 .expect("steady periodic output must complete cleanly");
                 let expected = token.repeat(5);
@@ -2676,10 +2863,7 @@ mod proptests {
                 ]);
                 let outcome = run_bounded(
                     &mut failing,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                 )
                 .expect("nonzero command exits");
                 let matched_err = matches!(
@@ -2693,10 +2877,7 @@ mod proptests {
                 let mut missing = Command::new(format!("/{missing_name}"));
                 let spawn_outcome = run_bounded(
                     &mut missing,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(5),
-                        idle: Duration::from_secs(5),
-                    },
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                 );
                 let is_not_found = matches!(
                     spawn_outcome,
@@ -2727,6 +2908,135 @@ mod proptests {
                     String::from_utf8_lossy(&out.stderr),
                 );
                 prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+        }
+    }
+
+    /// Evidence for `TimeoutBudget`.
+    mod timeout_budget {
+        mod from_scaled_secs {
+            use super::super::super::{Duration, TimeoutBudget};
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+
+            const ZERO: u64 = 0;
+            const ONE: u64 = 1;
+            const MAX_SECS: u64 = 10_000;
+            const MAX_COUNT: u64 = 1_000;
+            const MILLIS_PER_SEC: u64 = 1_000;
+            const MAX_NON_SAT_SECS: u64 = 18_446_744_073_709_551;
+            const MIN_SAT_SECS: u64 = 18_446_744_073_709_552;
+
+            fn secs_strategy() -> impl Strategy<Value = u64> {
+                prop_oneof![
+                    Just(ZERO),
+                    Just(ONE),
+                    1..MAX_SECS,
+                    Just(MAX_NON_SAT_SECS),
+                    Just(MIN_SAT_SECS),
+                    Just(u64::MAX),
+                ]
+            }
+
+            fn count_strategy() -> impl Strategy<Value = u64> {
+                prop_oneof![Just(ZERO), Just(ONE), 1..MAX_COUNT, Just(u64::MAX)]
+            }
+
+            proptest! {
+                #![proptest_config(cases(64))]
+                #[test]
+                fn preserves_positive_ordered_bounds(
+                    per_test_secs in secs_strategy(),
+                    count in count_strategy(),
+                    max_hard_secs in secs_strategy(),
+                ) {
+                    let expected_idle_secs = per_test_secs.max(ONE);
+                    let expected_count = count.max(ONE);
+                    let expected_cap_secs = max_hard_secs.max(expected_idle_secs);
+                    let product = u128::from(expected_idle_secs)
+                        .wrapping_mul(u128::from(expected_count));
+                    let expected_hard_secs =
+                        u64::try_from(product.min(u128::from(expected_cap_secs)))
+                            .unwrap_or(expected_cap_secs);
+                    let idle_ms = u128::from(expected_idle_secs)
+                        .wrapping_mul(u128::from(MILLIS_PER_SEC));
+                    let hard_ms = u128::from(expected_hard_secs)
+                        .wrapping_mul(u128::from(MILLIS_PER_SEC));
+                    let expected_idle = Duration::from_millis(
+                        u64::try_from(idle_ms).unwrap_or(u64::MAX),
+                    );
+                    let expected_hard = Duration::from_millis(
+                        u64::try_from(hard_ms).unwrap_or(u64::MAX),
+                    );
+
+                    let scaled = TimeoutBudget::from_scaled_secs(per_test_secs, count, max_hard_secs);
+                    prop_assert_eq!(scaled.idle(), expected_idle);
+                    prop_assert_eq!(scaled.hard(), expected_hard);
+                    prop_assert!(scaled.idle() >= Duration::from_secs(ONE));
+                    prop_assert!(scaled.idle() <= scaled.hard());
+                }
+            }
+        }
+
+        mod hard {
+            use super::super::super::{Duration, TimeoutBudget, TimeoutBudgetError};
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+
+            const ZERO: u64 = 0;
+            const MAX_MILLIS: u64 = 10_000;
+
+            fn millis_strategy() -> impl Strategy<Value = u64> {
+                prop_oneof![Just(ZERO), 1..MAX_MILLIS]
+            }
+
+            proptest! {
+                #![proptest_config(cases(64))]
+                #[test]
+                fn matches_hard_millis_when_valid(
+                    idle in millis_strategy(),
+                    hard in millis_strategy(),
+                ) {
+                    match TimeoutBudget::try_new(idle, hard) {
+                        Ok(budget) => {
+                            prop_assert!(idle > 0 && idle <= hard);
+                            prop_assert_eq!(budget.hard(), Duration::from_millis(hard));
+                        }
+                        Err(TimeoutBudgetError::ZeroIdle) => prop_assert_eq!(idle, 0),
+                        Err(TimeoutBudgetError::IdleExceedsHard) => prop_assert!(idle > hard),
+                    }
+                }
+            }
+        }
+
+        mod idle {
+            use super::super::super::{Duration, TimeoutBudget, TimeoutBudgetError};
+            use crate::checkout::test_support::cases;
+            use proptest::prelude::*;
+
+            const ZERO: u64 = 0;
+            const MAX_MILLIS: u64 = 10_000;
+
+            fn millis_strategy() -> impl Strategy<Value = u64> {
+                prop_oneof![Just(ZERO), 1..MAX_MILLIS]
+            }
+
+            proptest! {
+                #![proptest_config(cases(64))]
+                #[test]
+                fn matches_idle_millis_when_valid(
+                    idle in millis_strategy(),
+                    hard in millis_strategy(),
+                ) {
+                    match TimeoutBudget::try_new(idle, hard) {
+                        Ok(budget) => {
+                            prop_assert!(idle > 0 && idle <= hard);
+                            prop_assert_eq!(budget.idle(), Duration::from_millis(idle));
+                        }
+                        Err(TimeoutBudgetError::ZeroIdle) => prop_assert_eq!(idle, 0),
+                        Err(TimeoutBudgetError::IdleExceedsHard) => prop_assert!(idle > hard),
+                    }
+                }
             }
         }
     }
