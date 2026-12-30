@@ -598,8 +598,8 @@ pub enum CheckoutError {
         "incomplete: filesystem watcher boundary: no marker after five attempts during {phase}"
     )]
     WatchBoundaryNoMarker {
-        /// Boundary phase (`"registration"` or `"source check"`).
-        phase: &'static str,
+        /// Boundary phase (`registration` or `source check`).
+        phase: WatchBoundaryPhase,
     },
     /// Watcher marker directory lacked a valid filesystem change clock.
     #[error("invalid watcher filesystem clock")]
@@ -647,7 +647,7 @@ impl CheckoutError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckoutError, CheckoutFailure, RecoveryOutcome};
+    use super::{CheckoutError, CheckoutFailure, RecoveryOutcome, WatchBoundaryPhase};
     use crate::format_error_chain;
     use std::{io, path::PathBuf};
 
@@ -660,7 +660,10 @@ mod tests {
             CheckoutError::Interrupted,
             CheckoutError::WatchBoundaryDeadlineOverflow,
             CheckoutError::WatchBoundaryNoMarker {
-                phase: "source check",
+                phase: WatchBoundaryPhase::Registration,
+            },
+            CheckoutError::WatchBoundaryNoMarker {
+                phase: WatchBoundaryPhase::SourceCheck,
             },
             CheckoutError::WatchBoundaryBacklogExceeded,
             CheckoutError::WatchBoundaryDisconnected,
@@ -747,7 +750,7 @@ mod tests {
 
     mod checkout_error {
         mod is_recoverable {
-            use crate::checkout::{CheckoutError, CheckoutFailure};
+            use crate::checkout::{CheckoutError, CheckoutFailure, WatchBoundaryPhase};
             use std::io;
 
             #[test]
@@ -758,7 +761,22 @@ mod tests {
                 );
                 assert!(CheckoutError::Interrupted.is_recoverable());
                 assert!(CheckoutError::WatchBoundaryDeadlineOverflow.is_recoverable());
-                assert!(CheckoutError::WatchBoundaryNoMarker { phase: "check" }.is_recoverable());
+                let registration_err = CheckoutError::WatchBoundaryNoMarker {
+                    phase: WatchBoundaryPhase::Registration,
+                };
+                let source_check_err = CheckoutError::WatchBoundaryNoMarker {
+                    phase: WatchBoundaryPhase::SourceCheck,
+                };
+                assert!(registration_err.is_recoverable());
+                assert!(source_check_err.is_recoverable());
+                assert_eq!(
+                    registration_err.to_string(),
+                    "incomplete: filesystem watcher boundary: no marker after five attempts during registration"
+                );
+                assert_eq!(
+                    source_check_err.to_string(),
+                    "incomplete: filesystem watcher boundary: no marker after five attempts during source check"
+                );
                 assert!(CheckoutError::WatchBoundaryBacklogExceeded.is_recoverable());
                 assert!(CheckoutError::WatchBoundaryDisconnected.is_recoverable());
 
@@ -807,7 +825,9 @@ mod tests {
 mod proptests {
     mod checkout_error {
         mod is_recoverable {
-            use crate::checkout::{CheckoutError, CheckoutFailure, test_support::cases};
+            use crate::checkout::{
+                CheckoutError, CheckoutFailure, WatchBoundaryPhase, test_support::cases,
+            };
             use proptest::prelude::*;
             use std::io;
 
@@ -822,7 +842,10 @@ mod proptests {
                         CheckoutError::Interrupted,
                         CheckoutError::WatchBoundaryDeadlineOverflow,
                         CheckoutError::WatchBoundaryNoMarker {
-                            phase: "source check",
+                            phase: WatchBoundaryPhase::Registration,
+                        },
+                        CheckoutError::WatchBoundaryNoMarker {
+                            phase: WatchBoundaryPhase::SourceCheck,
                         },
                         CheckoutError::WatchBoundaryBacklogExceeded,
                         CheckoutError::WatchBoundaryDisconnected,

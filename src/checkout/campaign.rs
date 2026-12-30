@@ -1782,8 +1782,10 @@ pub(super) mod test_support {
         input: &Path,
         name: &str,
     ) {
+        use crate::checkout::WatchBoundaryPhase;
+
         let missing_marker = || super::CheckoutError::WatchBoundaryNoMarker {
-            phase: "source check",
+            phase: WatchBoundaryPhase::SourceCheck,
         };
         let unreaped = super::CheckoutError::ProcessCleanupFailed {
             cleanup: Box::new(super::CheckoutError::Io(super::Error::other("reap failed"))),
@@ -1803,7 +1805,7 @@ pub(super) mod test_support {
                 } if matches!(
                     inner.as_ref(),
                     super::CheckoutError::WatchBoundaryNoMarker {
-                        phase: "source check",
+                        phase: WatchBoundaryPhase::SourceCheck,
                     }
                 )
             ) && record.ends_with("in-place-original.json")
@@ -1825,7 +1827,7 @@ pub(super) mod test_support {
                 } if matches!(
                     *err,
                     super::CheckoutError::WatchBoundaryNoMarker {
-                        phase: "source check",
+                        phase: WatchBoundaryPhase::SourceCheck,
                     }
                 ) && record.ends_with("in-place-original.json")
             ));
