@@ -161,17 +161,27 @@ impl Termination for Invocation {
     }
 }
 
+/// Foreground output format selected by CLI flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputMode {
+    /// Human-readable summary report on stdout.
+    Human {
+        /// Print skipped-file diagnostics alongside the summary.
+        verbose: bool,
+    },
+    /// Machine-readable JSON report on stdout.
+    Json,
+}
+
 /// Parsed foreground CLI flags and scope request.
 #[derive(Debug)]
 struct ParsedArgs<'args> {
-    /// Whether to emit raw JSON instead of the human summary.
-    json: bool,
     /// Execution options forwarded to the driver.
     options: super::driver::Options,
+    /// Foreground stdout rendering format.
+    output: OutputMode,
     /// Scope selected by the caller.
     request: super::driver::Request<'args>,
-    /// Whether to print skipped-file diagnostics in human output.
-    verbose: bool,
 }
 
 /// Parse one positive `--jobs` worker count.
@@ -307,16 +317,20 @@ fn parse_run_args(args: &[String]) -> Result<ParsedArgs<'_>, CliError> {
     }
     let coverage = coverage_flag.unwrap_or_else(|| mutate_flag != Some(true));
     let mutate = mutate_flag.unwrap_or_else(|| coverage_flag != Some(true));
+    let output = if json {
+        OutputMode::Json
+    } else {
+        OutputMode::Human { verbose }
+    };
     Ok(ParsedArgs {
-        json,
         options: Options {
             coverage,
             fail_fast,
             jobs,
             mutate,
         },
+        output,
         request: selection.unwrap_or(Request::Diff(None)),
-        verbose,
     })
 }
 
@@ -363,11 +377,12 @@ pub(super) fn invoke(
     }
     let parsed = parse_run_args(args)?;
     let report = run(parsed.request, parsed.options);
-    if parsed.json {
-        serde_json::to_writer(&mut *out, &report)?;
-        writeln!(out)?;
-    } else {
-        write_summary(out, &report, parsed.verbose)?;
+    match parsed.output {
+        OutputMode::Json => {
+            serde_json::to_writer(&mut *out, &report)?;
+            writeln!(out)?;
+        }
+        OutputMode::Human { verbose } => write_summary(out, &report, verbose)?,
     }
     Ok(match report.get("status").and_then(Value::as_str) {
         Some("passed") => ExitCode::SUCCESS,
