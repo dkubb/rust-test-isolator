@@ -656,11 +656,12 @@ fn exited(child: &Child) -> Result<bool, CheckoutError> {
     Ok(retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), options))?.is_some())
 }
 
-/// Give the fork time to forward SIGTERM to its independently supervised oracles.
+/// Give the fork or parallel coordinator time to forward SIGTERM to its workers and clean scratch
+/// before escalating to SIGKILL (`verus-mutants` 10s < coordinator 11s < outer checkout 16s).
 fn stop(child: &Child) {
     let _graceful = signal(child, Signal::TERM);
     let started = Instant::now();
-    while Duration::from_secs(12)
+    while Duration::from_secs(16)
         .checked_sub(started.elapsed())
         .is_some()
     {
