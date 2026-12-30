@@ -431,11 +431,10 @@ fn auto_candidate<'campaign>(
 ///
 /// Returns [`ExecutionError`] for a failed baseline, an incomplete operation, or a Verus proof rejection.
 #[inline]
-pub fn oracle(context: &Path, phase: &str, key: &str) -> Result<(), ExecutionError> {
+pub fn oracle(context: &Path, request: &OracleRequest) -> Result<(), ExecutionError> {
     oracle_with(
         context,
-        phase,
-        key,
+        request,
         Path::new("cargo"),
         Path::new("cargo-verus"),
         &mut stdout().lock(),
@@ -445,34 +444,34 @@ pub fn oracle(context: &Path, phase: &str, key: &str) -> Result<(), ExecutionErr
 /// Dispatch the fork callback against explicit Cargo and verifier executables.
 fn oracle_with(
     context: &Path,
-    phase: &str,
-    key: &str,
+    request: &OracleRequest,
     cargo: &Path,
     verifier: &Path,
     output: &mut impl Write,
 ) -> Result<(), ExecutionError> {
     let campaign: Campaign = serde_json::from_slice(&fs::read(context.join("campaign.json"))?)?;
-    let candidate = match phase {
-        "baseline" => None,
-        "mutant" => Some(
-            MutantId::try_new(key.to_owned())
-                .ok()
-                .and_then(|id| {
-                    campaign
-                        .selected
-                        .iter()
-                        .find(|candidate| candidate.candidate.id == id)
-                })
-                .ok_or(ExecutionError::UnexpectedMutationId)?,
-        ),
-        "auto" => auto_candidate(&campaign, key)?,
-        _ => {
-            return Err(ExecutionError::UnknownOraclePhase {
-                phase: phase.to_owned(),
-            });
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow parsed request payload cleanly without ref patterns"
+    )]
+    let (candidate, package) = match request {
+        OracleRequest::Baseline(package) => (None, package.as_str()),
+        OracleRequest::Mutant(id) => {
+            let found = campaign
+                .selected
+                .iter()
+                .find(|candidate| candidate.candidate.id == *id)
+                .ok_or(ExecutionError::UnexpectedMutationId)?;
+            (Some(found), found.candidate.package.as_str())
+        }
+        OracleRequest::Auto(package) => {
+            let found = auto_candidate(&campaign, package.as_str())?;
+            (
+                found,
+                found.map_or(package.as_str(), |item| item.candidate.package.as_str()),
+            )
         }
     };
-    let package = candidate.map_or(key, |item| item.candidate.package.as_str());
     let selected: Vec<_> = campaign
         .selected
         .iter()

@@ -7,7 +7,7 @@ use core::fmt;
 use core::num::{NonZeroUsize, ParseIntError};
 use core::slice::Iter;
 use rust_test_isolator::checkout::CheckoutError;
-use rust_test_isolator::execution::ExecutionError;
+use rust_test_isolator::execution::{ExecutionError, OracleRequest};
 use rust_test_isolator::format_error_chain;
 use rust_test_isolator::nominal::NominalError;
 use serde_json::Value;
@@ -347,7 +347,7 @@ pub(super) fn invoke(
     args: &[String],
     out: &mut impl io::Write,
     run: impl FnOnce(super::driver::Request<'_>, super::driver::ExecutionMode) -> Value,
-    oracle: impl FnOnce(&Path, &str, &str) -> Result<(), CliError>,
+    oracle: impl FnOnce(&Path, &OracleRequest) -> Result<(), CliError>,
     capture: impl FnOnce() -> Result<String, CliError>,
 ) -> Result<ExitCode, CliError> {
     #[expect(
@@ -356,7 +356,8 @@ pub(super) fn invoke(
     )]
     match args {
         [entry, directory, phase, key] if entry == "__oracle" => {
-            oracle(Path::new(directory), phase, key)?;
+            let request = OracleRequest::parse(phase, key)?;
+            oracle(Path::new(directory), &request)?;
             return Ok(ExitCode::SUCCESS);
         }
         [entry, ..] if entry == "__oracle" => {
@@ -596,7 +597,7 @@ mod test_support {
         pub(super) capture_called: bool,
         pub(super) code: Result<ExitCode, CliError>,
         pub(super) modes: Vec<ExecutionMode>,
-        pub(super) oracle: Option<(String, String, String)>,
+        pub(super) oracle: Option<(String, super::OracleRequest)>,
         pub(super) output: String,
         pub(super) selections: Vec<Option<String>>,
     }
@@ -923,8 +924,8 @@ mod test_support {
                 });
                 report.clone()
             },
-            |path: &Path, phase, key| {
-                oracle = Some((path.display().to_string(), phase.to_owned(), key.to_owned()));
+            |path: &Path, request: &super::OracleRequest| {
+                oracle = Some((path.display().to_string(), request.clone()));
                 Ok(())
             },
             || {
@@ -1253,7 +1254,19 @@ mod tests {
             assert_eq!(reply.code.expect("oracle success"), ExitCode::SUCCESS);
             assert_eq!(
                 reply.oracle,
-                Some(("here".into(), "mutant".into(), "m1".into()))
+                Some((
+                    "here".into(),
+                    super::super::OracleRequest::parse("mutant", "m1").expect("valid request"),
+                ))
+            );
+            let bad_oracle = request(&["__oracle", "here", "unknown", "m1"], &Value::Null);
+            assert!(matches!(
+                bad_oracle.code.expect_err("unknown oracle phase rejected"),
+                super::super::CliError::Execution(_)
+            ));
+            assert_eq!(
+                (bad_oracle.selections, bad_oracle.oracle),
+                (Vec::new(), None)
             );
             for args in [
                 vec!["__oracle"],
@@ -1457,7 +1470,18 @@ mod proptests {
                     Err(CliError::OracleArgsRequired)
                 );
                 prop_assert!(short_oracle);
-                prop_assert_eq!(callback.oracle,Some((reference.clone(),"baseline".into(),"package".into())));
+                let bad_oracle = request(&["__oracle", &reference, "unknown", "m1"], &Value::Null);
+                let rejected_phase = matches!(bad_oracle.code, Err(CliError::Execution(_)));
+                prop_assert!(rejected_phase);
+                prop_assert_eq!(bad_oracle.oracle, None);
+                prop_assert_eq!(
+                    callback.oracle,
+                    Some((
+                        reference.clone(),
+                        super::super::OracleRequest::parse("baseline", "package")
+                            .expect("valid request"),
+                    ))
+                );
                 for args in [vec![reference.as_str(),"x","y","z"],vec!["--json","--json"],vec!["--bogus"],vec![""]] {
                     let invalid=request(&args,&Value::Null);
                     prop_assert!(invalid.code.is_err());

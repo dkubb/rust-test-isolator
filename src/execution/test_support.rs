@@ -558,16 +558,20 @@ fn assert_active_edit_rejection(reason: &str, chosen: Result<Option<&Challenge>,
 
 /// Assert invalid oracle arguments return their exact typed `ExecutionError` variants.
 fn assert_invalid_oracle_calls(folder: &Path) {
+    use super::OracleRequest;
+
+    let other_pkg = OracleRequest::parse("baseline", "other").expect("valid baseline request");
     assert!(matches!(
-        oracle(folder, "baseline", "other").expect_err("unknown package must fail"),
+        oracle(folder, &other_pkg).expect_err("unknown package must fail"),
         ExecutionError::UnknownPackage { package } if package == "other"
     ));
+    let missing_mutant = OracleRequest::parse("mutant", "missing").expect("valid mutant request");
     assert!(matches!(
-        oracle(folder, "mutant", "missing").expect_err("missing mutant must fail"),
+        oracle(folder, &missing_mutant).expect_err("missing mutant must fail"),
         ExecutionError::UnexpectedMutationId
     ));
     assert!(matches!(
-        oracle(folder, "unknown", "demo").expect_err("unknown phase must fail"),
+        OracleRequest::parse("unknown", "demo").expect_err("unknown phase must fail"),
         ExecutionError::UnknownOraclePhase { phase } if phase == "unknown"
     ));
 }
@@ -723,7 +727,8 @@ pub(super) fn callback(name: &str) {
         ("auto", "demo", "cargo"),
     ] {
         fs::write(folder.join("invoked"), "").expect("reset tool log");
-        oracle_with(&folder, phase, key, &cargo, &verifier, &mut Vec::new())
+        let request = super::OracleRequest::parse(phase, key).expect("valid oracle request");
+        oracle_with(&folder, &request, &cargo, &verifier, &mut Vec::new())
             .expect_err("controlled subprocess failure");
         assert_eq!(
             fs::read_to_string(folder.join("invoked"))
@@ -842,10 +847,11 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
     )
     .expect("structure verifier script");
     fs::write(folder.join("invoked"), "").expect("reset log");
+    let structure_request =
+        super::OracleRequest::parse("mutant", "VM-structure").expect("valid oracle request");
     oracle_with(
         folder,
-        "mutant",
-        "VM-structure",
+        &structure_request,
         cargo,
         &verifier,
         &mut Vec::new(),
