@@ -545,6 +545,26 @@ pub enum ExecutionMode {
     },
 }
 
+impl ExecutionMode {
+    /// Whether this execution mode includes mutation verification.
+    #[inline]
+    #[must_use]
+    pub const fn runs_mutation(self) -> bool {
+        match self {
+            Self::Coverage {
+                fail_fast: _fail_fast,
+                jobs: _jobs,
+                then_mutate,
+            } => then_mutate,
+            Self::FastTests {
+                fail_fast: _fail_fast,
+                jobs: _jobs,
+            } => false,
+            Self::MutationOnly { jobs: _jobs } => true,
+        }
+    }
+}
+
 impl Default for ExecutionMode {
     #[inline]
     fn default() -> Self {
@@ -2811,6 +2831,40 @@ mod tests {
                         jobs: None,
                         then_mutate: true,
                     }
+                );
+            }
+        }
+
+        mod runs_mutation {
+            use super::super::super::ExecutionMode;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn reflects_whether_mutation_verification_is_enabled() {
+                let jobs = NonZeroUsize::new(2);
+                assert!(ExecutionMode::MutationOnly { jobs }.runs_mutation());
+                assert!(
+                    ExecutionMode::Coverage {
+                        fail_fast: true,
+                        jobs,
+                        then_mutate: true,
+                    }
+                    .runs_mutation()
+                );
+                assert!(
+                    !ExecutionMode::Coverage {
+                        fail_fast: false,
+                        jobs,
+                        then_mutate: false,
+                    }
+                    .runs_mutation()
+                );
+                assert!(
+                    !ExecutionMode::FastTests {
+                        fail_fast: true,
+                        jobs,
+                    }
+                    .runs_mutation()
                 );
             }
         }
@@ -5378,6 +5432,40 @@ mod proptests {
                             then_mutate: true,
                         }
                     );
+                }
+            }
+        }
+
+        mod runs_mutation {
+            use super::super::super::ExecutionMode;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            const MAX_JOBS: usize = 8;
+
+            proptest! {
+                #![proptest_config(ProptestConfig { cases: 32, failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))), ..ProptestConfig::default() })]
+                #[test]
+                fn matches_mode_variant_across_worker_settings(
+                    fail_fast in any::<bool>(),
+                    jobs in 0..MAX_JOBS,
+                    then_mutate in any::<bool>(),
+                ) {
+                    let workers = NonZeroUsize::new(jobs);
+                    let coverage = ExecutionMode::Coverage {
+                        fail_fast,
+                        jobs: workers,
+                        then_mutate,
+                    };
+                    let fast = ExecutionMode::FastTests {
+                        fail_fast,
+                        jobs: workers,
+                    };
+                    let mutation_only = ExecutionMode::MutationOnly { jobs: workers };
+                    prop_assert_eq!(coverage.runs_mutation(), then_mutate);
+                    prop_assert!(!fast.runs_mutation());
+                    prop_assert!(mutation_only.runs_mutation());
                 }
             }
         }
