@@ -244,6 +244,30 @@ enum NominalNamespace {
     UnitConstructor,
 }
 
+/// Namespace shadowing inherited from enclosing modules for `verus!`, `verin`, and `vstd`.
+#[derive(Clone, Copy)]
+enum ParentShadow {
+    /// Bare `verus!` is shadowed (which also shadows `verin` and `vstd` for child modules).
+    AllShadowed,
+    /// Bare `verus!` is not shadowed; individual crate roots may still be shadowed.
+    Namespaces {
+        /// Whether `verin` may be shadowed in the module namespace.
+        verin: bool,
+        /// Whether `vstd` may be shadowed in the module namespace.
+        vstd: bool,
+    },
+}
+
+impl ParentShadow {
+    /// Initial unshadowed namespace state at a module root.
+    const fn unshadowed() -> Self {
+        Self::Namespaces {
+            verin: false,
+            vstd: false,
+        }
+    }
+}
+
 /// Namespaces indexed by module path and nominal name.
 type NominalBindings = BTreeMap<(Vec<String>, String), NominalNamespace>;
 
@@ -911,7 +935,7 @@ fn proxy(declaration: &Item) -> bool {
 /// Unknown macro expansion and explicit shadowing leave an unqualified invocation opaque.
 #[inline]
 pub(crate) fn bind_verus_wrappers(items: &mut [Item]) {
-    bind_wrappers(items, (false, false, false));
+    bind_wrappers(items, ParentShadow::unshadowed());
 }
 
 /// Recognized Verus macro wrapper path before or after canonical crate binding.
@@ -934,15 +958,17 @@ pub(crate) fn is_known_verus_wrapper_path(path: &verus_syn::Path) -> bool {
     clippy::pattern_type_mismatch,
     reason = "only module namespace and macro bindings affect wrapper resolution"
 )]
-fn bind_wrappers(items: &mut [Item], parent_shadow: (bool, bool, bool)) {
+fn bind_wrappers(items: &mut [Item], parent_shadow: ParentShadow) {
     use verus_syn::ext::IdentExt as _;
     let bindings = wrapper_bindings(items, parent_shadow);
-    let macro_shadow = bindings.bare_import == BareVerusImport::Shadowed;
-    let child_shadow = (
-        macro_shadow,
-        macro_shadow || bindings.vstd_shadow,
-        macro_shadow || bindings.verin_shadow,
-    );
+    let child_shadow = if bindings.bare_import == BareVerusImport::Shadowed {
+        ParentShadow::AllShadowed
+    } else {
+        ParentShadow::Namespaces {
+            verin: bindings.verin_shadow,
+            vstd: bindings.vstd_shadow,
+        }
+    };
     for item in items {
         match item {
             Item::Mod(module) => {
@@ -1079,17 +1105,20 @@ fn is_safe_local_macro(
     clippy::pattern_type_mismatch,
     reason = "only module or macro bindings affect the Verus path"
 )]
-fn wrapper_bindings(items: &[Item], parent_shadow: (bool, bool, bool)) -> WrapperBindings {
+fn wrapper_bindings(items: &[Item], parent_shadow: ParentShadow) -> WrapperBindings {
     use verus_syn::ext::IdentExt as _;
     let local_macros = local_macro_definitions(items);
-    let mut state = WrapperBindings {
-        bare_import: if parent_shadow.0 {
-            BareVerusImport::Shadowed
-        } else {
-            BareVerusImport::None
+    let mut state = match parent_shadow {
+        ParentShadow::AllShadowed => WrapperBindings {
+            bare_import: BareVerusImport::Shadowed,
+            verin_shadow: true,
+            vstd_shadow: true,
         },
-        verin_shadow: parent_shadow.2,
-        vstd_shadow: parent_shadow.1,
+        ParentShadow::Namespaces { verin, vstd } => WrapperBindings {
+            bare_import: BareVerusImport::None,
+            verin_shadow: verin,
+            vstd_shadow: vstd,
+        },
     };
     let mut bare = false;
     let has_macro_attr = |attrs: &[Attribute]| {
@@ -1139,7 +1168,7 @@ fn wrapper_bindings(items: &[Item], parent_shadow: (bool, bool, bool)) -> Wrappe
                     .then(|| verus_syn::parse2::<File>(mac.mac.tokens.clone()))
                     .and_then(Result::ok);
                 if let Some(body) = parsed {
-                    let inner = wrapper_bindings(&body.items, (false, false, false));
+                    let inner = wrapper_bindings(&body.items, ParentShadow::unshadowed());
                     if inner.bare_import == BareVerusImport::Shadowed {
                         state.bare_import = BareVerusImport::Shadowed;
                     }
