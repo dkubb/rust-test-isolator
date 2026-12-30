@@ -1036,7 +1036,6 @@ mod tests {
             };
             use std::path::Path;
             use std::process::Command;
-            use std::time::Duration;
 
             #[test]
             fn closes_blob_store_and_captures_stdout_on_normal_exit() {
@@ -1055,10 +1054,7 @@ mod tests {
                 let outcome = snapshot
                     .run_with_timeout(
                         &mut cmd,
-                        TimeoutBudget {
-                            hard: Duration::from_secs(5),
-                            idle: Duration::from_secs(5),
-                        },
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                     )
                     .expect("run_with_timeout");
                 assert!(!git::test_support::has_open_reader(&snapshot.blobs));
@@ -1078,10 +1074,7 @@ mod tests {
                 let outcome = snapshot
                     .run_with_timeout(
                         &mut cmd,
-                        TimeoutBudget {
-                            hard: Duration::from_secs(5),
-                            idle: Duration::from_millis(80),
-                        },
+                        TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
                     )
                     .expect("idle timeout returns TimedOut");
                 assert!(matches!(
@@ -1102,10 +1095,7 @@ mod tests {
                 let outcome = snapshot
                     .run_with_timeout(
                         &mut cmd,
-                        TimeoutBudget {
-                            hard: Duration::from_millis(160),
-                            idle: Duration::from_secs(5),
-                        },
+                        TimeoutBudget::try_new(1_000, 1_000).expect("valid budget"),
                     )
                     .expect("hard timeout returns TimedOut");
                 assert!(matches!(
@@ -1131,10 +1121,7 @@ mod tests {
                 .arg(&target_file);
                 let outcome = snapshot.run_with_timeout(
                     &mut cmd,
-                    TimeoutBudget {
-                        hard: Duration::from_secs(12),
-                        idle: Duration::from_secs(12),
-                    },
+                    TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
                 );
                 let unexpected = match outcome {
                     Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => None,
@@ -2269,7 +2256,6 @@ mod proptests {
             use proptest::prelude::*;
             use std::path::PathBuf;
             use std::process::Command;
-            use std::time::Duration;
 
             proptest! {
                 #![proptest_config(cases(2))]
@@ -2294,10 +2280,7 @@ mod proptests {
                     let outcome = snapshot
                         .run_with_timeout(
                             &mut cmd,
-                            TimeoutBudget {
-                                hard: Duration::from_secs(5),
-                                idle: Duration::from_secs(5),
-                            },
+                            TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
                         )
                         .expect("run_with_timeout");
                     prop_assert!(!git::test_support::has_open_reader(&snapshot.blobs));
@@ -2320,10 +2303,7 @@ mod proptests {
                         .arg(fixture.paths.root.join(&rel));
                     let tamper_outcome = snapshot.run_with_timeout(
                         &mut tamper,
-                        TimeoutBudget {
-                            hard: Duration::from_secs(12),
-                            idle: Duration::from_secs(12),
-                        },
+                        TimeoutBudget::try_new(12_000, 12_000).expect("valid budget"),
                     );
                     match tamper_outcome {
                         Err(CheckoutError::Failure(CheckoutFailure::Superseded(_))) => {}
@@ -2365,10 +2345,7 @@ mod proptests {
                     let outcome = snapshot
                         .run_with_timeout(
                             &mut cmd,
-                            TimeoutBudget {
-                                hard: Duration::from_secs(5),
-                                idle: Duration::from_millis(80),
-                            },
+                            TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
                         )
                         .expect("idle timeout returns TimedOut");
                     match outcome {
@@ -2399,10 +2376,7 @@ mod proptests {
                     let outcome = snapshot
                         .run_with_timeout(
                             &mut cmd,
-                            TimeoutBudget {
-                                hard: Duration::from_millis(160),
-                                idle: Duration::from_secs(5),
-                            },
+                            TimeoutBudget::try_new(1_000, 1_000).expect("valid budget"),
                         )
                         .expect("hard timeout returns TimedOut");
                     let timed_ok = matches!(

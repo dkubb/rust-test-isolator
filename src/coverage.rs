@@ -41,7 +41,6 @@ use core::iter::repeat_with;
 use core::num::NonZeroUsize;
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use core::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::env::{self, JoinPathsError};
@@ -1972,7 +1971,7 @@ fn list_instrumented_tests(
         TimedOutput::TimedOut(output) => {
             return Err(CoverageError::TestListingSentinelTimedOut {
                 diagnostic: diagnostic(&output),
-                secs: budget.idle.as_secs(),
+                secs: budget.idle().as_secs(),
                 target: target_name.to_owned(),
             });
         }
@@ -2000,7 +1999,7 @@ fn list_instrumented_tests(
         TimedOutput::TimedOut(output) => {
             return Err(CoverageError::TestListingTimedOut {
                 diagnostic: diagnostic(&output),
-                secs: budget.idle.as_secs(),
+                secs: budget.idle().as_secs(),
                 target: target_name.to_owned(),
             });
         }
@@ -2455,7 +2454,7 @@ fn run_suite_profile(
         TimedOutput::TimedOut(output) => {
             return Err(CoverageError::SuiteExecutionTimedOut {
                 diagnostic: diagnostic(&output),
-                secs: budget.idle.as_secs(),
+                secs: budget.idle().as_secs(),
                 tests: tests.iter().map(|name| name.as_inner().clone()).collect(),
             });
         }
@@ -4144,13 +4143,8 @@ fn batch_budget(test_count: usize) -> TimeoutBudget {
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|&seconds| seconds > 0)
         .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
-    let count = u64::try_from(test_count).unwrap_or(u64::MAX).max(1);
-    let cap = MAX_BATCH_TIMEOUT_SECS.max(per_test);
-    let hard = per_test.checked_mul(count).unwrap_or(cap).min(cap);
-    TimeoutBudget {
-        hard: Duration::from_secs(hard),
-        idle: Duration::from_secs(per_test),
-    }
+    let count = u64::try_from(test_count).unwrap_or(u64::MAX);
+    TimeoutBudget::from_scaled_secs(per_test, count, MAX_BATCH_TIMEOUT_SECS)
 }
 
 /// Verify that libtest executed every requested test with zero failures and zero ignored tests.
@@ -4334,15 +4328,15 @@ pub(crate) fn run_tests(
                         let message = if partial.trim().is_empty() {
                             format!(
                                 "test batch timed out after {}s idle / {}s total; incomplete tests: {}",
-                                budget.idle.as_secs(),
-                                budget.hard.as_secs(),
+                                budget.idle().as_secs(),
+                                budget.hard().as_secs(),
                                 incomplete.join(", ")
                             )
                         } else {
                             format!(
                                 "test batch timed out after {}s idle / {}s total; incomplete tests: {}\n{partial}",
-                                budget.idle.as_secs(),
-                                budget.hard.as_secs(),
+                                budget.idle().as_secs(),
+                                budget.hard().as_secs(),
                                 incomplete.join(", ")
                             )
                         };
