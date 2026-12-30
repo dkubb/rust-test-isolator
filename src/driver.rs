@@ -379,7 +379,7 @@ enum DriverError {
     Workspace(#[from] WorkspaceError),
 }
 
-/// Evaluate one serial campaign against a captured checkout.
+/// Evaluate one serial or bounded parallel campaign against a captured checkout.
 type Evaluate = fn(
     &Checkout,
     &Path,
@@ -526,7 +526,7 @@ pub enum ExecutionMode {
     Coverage {
         /// Stop evaluating further targets after the first coverage failure.
         fail_fast: bool,
-        /// Optional worker limit for parallel coverage evaluation, and for Verus solver threads when `then_mutate` is enabled.
+        /// Optional worker limit for parallel coverage evaluation, parallel mutation workers, and Verus solver thread bounds when `then_mutate` is enabled.
         jobs: Option<NonZeroUsize>,
         /// Run mutation verification after coverage passes.
         then_mutate: bool,
@@ -540,7 +540,7 @@ pub enum ExecutionMode {
     },
     /// Run mutation verification without prior coverage measurement.
     MutationOnly {
-        /// Optional worker limit capping Verus Z3 verification threads.
+        /// Optional worker limit bounding parallel mutation workers and per-worker Verus Z3 verification threads.
         jobs: Option<NonZeroUsize>,
     },
 }
