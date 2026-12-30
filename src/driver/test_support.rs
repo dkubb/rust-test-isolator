@@ -273,9 +273,9 @@ fn evaluate(
     Ok(())
 }
 
-/// Verify that `Options.jobs` is forwarded unchanged into `tools.evaluate`.
+/// Verify that `ExecutionMode` `jobs` is forwarded unchanged into `tools.evaluate`.
 pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
-    use super::{Options, verify_with_options};
+    use super::{ExecutionMode, verify_with_options};
 
     fn assert_jobs_three(
         checkout: &Checkout,
@@ -321,11 +321,8 @@ pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
     };
     let report = verify_with_options(
         &single_fn("src/lib.rs", "check"),
-        Options {
-            coverage: false,
-            fail_fast: false,
+        ExecutionMode::MutationOnly {
             jobs: NonZeroUsize::new(3),
-            mutate: true,
         },
         Ok(root),
         &tools,
@@ -1870,7 +1867,7 @@ pub(super) fn zero_mutant_function() -> TestResult {
     reason = "end-to-end test verifies seven fast-mode contracts against one real Cargo checkout"
 )]
 pub(super) fn fast_aggregate_test_mode() -> TestResult {
-    use super::{Options, Request, verify_with_options};
+    use super::{ExecutionMode, Request, verify_with_options};
 
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -1881,11 +1878,9 @@ pub(super) fn fast_aggregate_test_mode() -> TestResult {
         },
         evaluate: unexpected_evaluate,
     };
-    let fast = Options {
-        coverage: false,
+    let fast = ExecutionMode::FastTests {
         fail_fast: false,
         jobs: None,
-        mutate: false,
     };
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -1978,9 +1973,9 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
     // 3. Missing suite under `--fail-fast` skips execution and reports 0 executed tests.
     let missing = verify_with_options(
         &single_fn("src/lib.rs", "missing_prop"),
-        Options {
+        ExecutionMode::FastTests {
             fail_fast: true,
-            ..fast
+            jobs: None,
         },
         Ok(root.clone()),
         &tools,
@@ -2042,7 +2037,7 @@ pub fn mutates_source(x: i32) -> bool { x > 0 }\n\
 
 /// Exercise Round 2 source-attestation, `$OUT_DIR`, stale-cache freshness, and external-prefix guards.
 pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
-    use super::Options;
+    use super::ExecutionMode;
 
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -2053,11 +2048,9 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
         },
         evaluate: unexpected_evaluate,
     };
-    let fast = Options {
-        coverage: false,
+    let fast = ExecutionMode::FastTests {
         fail_fast: false,
         jobs: None,
-        mutate: false,
     };
     check_out_dir_and_freshness(&tools, fast)?;
     check_untracked_local_dep(&tools, fast)?;
@@ -2070,8 +2063,8 @@ pub(super) fn fast_mode_attestation_and_external_guards() -> TestResult {
     clippy::too_many_lines,
     reason = "fixture verifies OUT_DIR, mtime-preserving edits, build.rs inputs, and rerun-if-changed against one crate"
 )]
-fn check_out_dir_and_freshness(tools: &Verification, fast: super::Options) -> TestResult {
-    use super::{Options, verify_with_options};
+fn check_out_dir_and_freshness(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
+    use super::{ExecutionMode, verify_with_options};
     use crate::artifacts;
     use std::env;
     use std::os::unix::fs::symlink;
@@ -2127,11 +2120,10 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
 
     let cov_pass = verify_with_options(
         &single_fn("src/lib.rs", "check"),
-        Options {
-            coverage: true,
+        ExecutionMode::Coverage {
             fail_fast: false,
             jobs: None,
-            mutate: false,
+            then_mutate: false,
         },
         Ok(root.clone()),
         tools,
@@ -2375,7 +2367,7 @@ pub fn check(x: i32) -> bool { x > 0 && GEN == 1 }\n\
     clippy::indexing_slicing,
     reason = "fixture inspects named report fields"
 )]
-fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> TestResult {
+fn check_untracked_local_dep(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
     use super::verify_with_options;
 
     let temp = tempfile::tempdir()?;
@@ -2425,7 +2417,7 @@ fn check_untracked_local_dep(tools: &Verification, fast: super::Options) -> Test
     clippy::too_many_lines,
     reason = "fixture verifies shorthand collisions, canonical-prefix reservation, mod tests, and impl Tests against one crate"
 )]
-fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> TestResult {
+fn check_external_prefix_guards(tools: &Verification, fast: super::ExecutionMode) -> TestResult {
     use super::verify_with_options;
 
     let temp = tempfile::tempdir()?;
@@ -2545,7 +2537,7 @@ fn check_external_prefix_guards(tools: &Verification, fast: super::Options) -> T
 /// unselected target with unsupported impl owner, per-target shorthand isolation across workspace
 /// members, and mixed warm/cold path-dependency cache persistence.
 pub(super) fn round3_regression_guards() -> TestResult {
-    use super::Options;
+    use super::ExecutionMode;
 
     let tools = Verification {
         inventory: unexpected_discovery,
@@ -2556,11 +2548,9 @@ pub(super) fn round3_regression_guards() -> TestResult {
         },
         evaluate: unexpected_evaluate,
     };
-    let fast = Options {
-        coverage: false,
+    let fast = ExecutionMode::FastTests {
         fail_fast: false,
         jobs: None,
-        mutate: false,
     };
     check_lib_bin_external_and_unselected_target(&tools, fast)?;
     check_workspace_shorthands_and_mixed_cache(&tools, fast)?;
@@ -2575,7 +2565,7 @@ pub(super) fn round3_regression_guards() -> TestResult {
 )]
 fn check_incomplete_target_and_canonical_ambiguity(
     tools: &Verification,
-    fast: super::Options,
+    fast: super::ExecutionMode,
 ) -> TestResult {
     use super::{Request, verify_with_options};
 
@@ -2696,9 +2686,9 @@ fn check_incomplete_target_and_canonical_ambiguity(
 )]
 fn check_lib_bin_external_and_unselected_target(
     tools: &Verification,
-    fast: super::Options,
+    fast: super::ExecutionMode,
 ) -> TestResult {
-    use super::{Options, verify_with_options};
+    use super::{ExecutionMode, verify_with_options};
     use crate::artifacts;
     use std::env;
     use std::path::PathBuf;
@@ -2788,11 +2778,10 @@ mod check {\n\
 
     let cov_pass = verify_with_options(
         &req,
-        Options {
-            coverage: true,
+        ExecutionMode::Coverage {
             fail_fast: false,
             jobs: None,
-            mutate: false,
+            then_mutate: false,
         },
         Ok(root),
         tools,
@@ -2809,7 +2798,7 @@ mod check {\n\
 )]
 fn check_workspace_shorthands_and_mixed_cache(
     tools: &Verification,
-    fast: super::Options,
+    fast: super::ExecutionMode,
 ) -> TestResult {
     use super::verify_with_options;
 
@@ -2899,11 +2888,10 @@ fn check_workspace_shorthands_and_mixed_cache(
     );
     let multi_pkg_cov = verify_with_options(
         &multi_pkg_req,
-        super::Options {
-            coverage: true,
+        super::ExecutionMode::Coverage {
             fail_fast: false,
             jobs: None,
-            mutate: false,
+            then_mutate: false,
         },
         Ok(root.clone()),
         tools,
@@ -2932,16 +2920,22 @@ fn check_workspace_shorthands_and_mixed_cache(
     Ok(())
 }
 
-/// Verify `driver::verify` stays mutation-only on a real repository while `Options::default()` enables both phases.
+/// Verify `driver::verify` stays mutation-only on a real repository while `ExecutionMode::default()` enables both phases.
 #[expect(
     clippy::indexing_slicing,
     reason = "fixture inspects named report keys"
 )]
 pub(super) fn verify_runs_mutation_only() -> TestResult {
-    use super::{Options, verify};
+    use super::{ExecutionMode, verify};
 
-    let defaults = Options::default();
-    ensure!(defaults.coverage && defaults.mutate);
+    ensure!(
+        ExecutionMode::default()
+            == ExecutionMode::Coverage {
+                fail_fast: false,
+                jobs: None,
+                then_mutate: true,
+            }
+    );
     let tools = Verification {
         inventory: |_| Ok(Vec::new()),
         foundation: |_, _| {
@@ -3022,7 +3016,7 @@ fn make_candidate(
     reason = "fixture inspects named report fields"
 )]
 fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResult {
-    use super::{Options, verify_with_options};
+    use super::{ExecutionMode, verify_with_options};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PKG_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3088,12 +3082,7 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
     };
     let report = verify_with_options(
         request,
-        Options {
-            coverage: false,
-            fail_fast: false,
-            jobs: None,
-            mutate: true,
-        },
+        ExecutionMode::MutationOnly { jobs: None },
         Ok(root.to_path_buf()),
         &mut_tools,
     );
@@ -3118,7 +3107,7 @@ fn verify_multi_package_mutation(root: &Path, request: &Request<'_>) -> TestResu
     reason = "end-to-end fixture verifies multi-file, multi-target batching across fast, coverage, mutate, and error paths"
 )]
 pub(super) fn batched_named_functions() -> TestResult {
-    use super::{Options, verify_with_options};
+    use super::{ExecutionMode, verify_with_options};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3292,11 +3281,9 @@ pub(super) fn batched_named_functions() -> TestResult {
     // 1. Batched `--fast` mode passes all 4 functions in one run while ignoring unselected legacy items.
     let fast_report = verify_with_options(
         &multi_req,
-        Options {
-            coverage: false,
+        ExecutionMode::FastTests {
             fail_fast: false,
             jobs: None,
-            mutate: false,
         },
         Ok(root.clone()),
         &tools,
@@ -3319,11 +3306,9 @@ pub(super) fn batched_named_functions() -> TestResult {
     let colliding_req = batch_fns(("src/lib.rs", "run"), &[("src/main.rs", "run")])?;
     let colliding_fast = verify_with_options(
         &colliding_req,
-        Options {
-            coverage: false,
+        ExecutionMode::FastTests {
             fail_fast: false,
             jobs: None,
-            mutate: false,
         },
         Ok(root.clone()),
         &tools,
@@ -3341,11 +3326,10 @@ pub(super) fn batched_named_functions() -> TestResult {
     // 2. Batched `--coverage` mode measures all 4 functions in one invocation.
     let cov_report = verify_with_options(
         &multi_req,
-        Options {
-            coverage: true,
+        ExecutionMode::Coverage {
             fail_fast: false,
             jobs: None,
-            mutate: false,
+            then_mutate: false,
         },
         Ok(root.clone()),
         &tools,
@@ -3364,12 +3348,7 @@ pub(super) fn batched_named_functions() -> TestResult {
     EVALUATE_CALLS.store(0, Ordering::SeqCst);
     let mut_report = verify_with_options(
         &multi_req,
-        Options {
-            coverage: false,
-            fail_fast: false,
-            jobs: None,
-            mutate: true,
-        },
+        ExecutionMode::MutationOnly { jobs: None },
         Ok(root.clone()),
         &tools,
     );
@@ -3392,12 +3371,7 @@ pub(super) fn batched_named_functions() -> TestResult {
     //    ambiguity, and malformed generics.
     INVENTORY_CALLS.store(0, Ordering::SeqCst);
     EVALUATE_CALLS.store(0, Ordering::SeqCst);
-    let mutate_only = Options {
-        coverage: false,
-        fail_fast: false,
-        jobs: None,
-        mutate: true,
-    };
+    let mutate_only = ExecutionMode::MutationOnly { jobs: None };
     for (req, expected_fragment) in [
         (
             batch_fns(("src/lib.rs", "alpha"), &[("./src//lib.rs", "alpha")])?,
@@ -3459,7 +3433,7 @@ pub(super) fn batched_named_property(
     second_fn: &str,
     type_name: &str,
 ) -> TestResult {
-    use super::{Options, verify_with_options};
+    use super::{ExecutionMode, verify_with_options};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PROP_INVENTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -3498,12 +3472,7 @@ pub(super) fn batched_named_property(
         },
         evaluate: unexpected_evaluate,
     };
-    let mutate_only = Options {
-        coverage: false,
-        fail_fast: false,
-        jobs: None,
-        mutate: true,
-    };
+    let mutate_only = ExecutionMode::MutationOnly { jobs: None };
 
     // 1. Distinct same-file selectors hit the per-file target cache and resolve in OwnerKey order.
     PROP_INVENTORY_CALLS.store(0, Ordering::SeqCst);
