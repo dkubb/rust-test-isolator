@@ -728,7 +728,7 @@ pub(super) fn callback(name: &str) {
     ] {
         fs::write(folder.join("invoked"), "").expect("reset tool log");
         let request = super::OracleRequest::parse(phase, key).expect("valid oracle request");
-        oracle_with(&folder, &request, &cargo, &verifier, &mut Vec::new())
+        oracle_with(&folder, &request, &cargo, &verifier, None, &mut Vec::new())
             .expect_err("controlled subprocess failure");
         assert_eq!(
             fs::read_to_string(folder.join("invoked"))
@@ -801,6 +801,7 @@ pub(super) fn callback(name: &str) {
         &separate_req,
         &cargo,
         &verifier,
+        None,
         &mut Vec::new(),
     )
     .expect_err("controlled cargo failure");
@@ -887,6 +888,7 @@ fn structure_oracle(root: &Path, folder: &Path, cargo: &Path, existing: &Campaig
         &structure_request,
         cargo,
         &verifier,
+        None,
         &mut Vec::new(),
     )
     .expect("structural rejection skips runtime harness and exits cleanly");
