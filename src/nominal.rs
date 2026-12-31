@@ -20,6 +20,7 @@
 )]
 
 extern crate alloc;
+use crate::NonBlankText;
 use crate::artifacts::{ArtifactsError, cargo_target};
 use crate::checkout::{
     Checkout, CheckoutError, GitBlobId, GitBlobIdError, GitTreeId, GitTreeIdError, git_command,
@@ -40,6 +41,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Command, ExitCode, Output};
 use toml::de::Error as TomlDeError;
+use verin::Predicate;
 
 /// Compiler expansion phase recorded in a parent evidence receipt.
 #[verin::closed_set]
@@ -110,6 +112,9 @@ pub enum NominalError {
     /// Cargo target or cached artifact validation failed.
     #[error(transparent)]
     Artifacts(#[from] ArtifactsError),
+    /// Discovered Cargo configuration path rendered as blank text.
+    #[error("Cargo configuration path is blank")]
+    BlankCargoConfigPath,
     /// Captured Cargo input file bytes differed from the captured checkout tree.
     #[error("Cargo input {name} differs from the captured checkout")]
     CargoInputDiffers {
@@ -181,6 +186,9 @@ pub enum NominalError {
     /// Supplied parent receipt referred to a different Git tree than `before_treeish`.
     #[error("parent evidence refers to a different source tree")]
     DifferentSourceTree,
+    /// `rustc -vV` returned empty or whitespace-only output.
+    #[error("rustc -vV returned empty output")]
+    EmptyRustcVersion,
     /// Required tool executable could not be found on `PATH`.
     #[error("cannot locate executable {name} on PATH")]
     ExecutableNotFound {
@@ -233,6 +241,12 @@ pub enum NominalError {
     InvalidRustTokens {
         /// Underlying `proc_macro2` lexer error message.
         detail: String,
+    },
+    /// Verus bundle library entry had an invalid `libverus_*` filename.
+    #[error("invalid Verus library filename {name}")]
+    InvalidVerusLibName {
+        /// Rejected filename.
+        name: String,
     },
     /// Filesystem or process I/O failure.
     #[error(transparent)]
@@ -326,22 +340,139 @@ pub enum NominalError {
     WorkspaceOutsideCheckout,
 }
 
-/// A Git object containing the actual compiler's expanded source for each observed target.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    /// The exact input tree under checkout supervision, before the change.
-    tree: GitTreeId,
-    /// Identity of the producing executable and the configured compiler/tools.
-    configuration: BTreeMap<String, String>,
-    /// Active package, feature resolution and target membership reported at capture.
-    project: GitBlobId,
-    /// The Git blobs containing compiler stdout for each required target.
-    expansions: BTreeMap<ExpansionPhase, GitBlobId>,
+/// Explicit schema discriminator for persisted parent evidence receipts.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum ReceiptFormatVersion {
+    /// Structured [`CompilerConfiguration`] receipt schema.
+    #[verin(wire = "v2")]
+    V2,
 }
 
-vstd::prelude::verus! {
-    /// Presence flags summarizing which expansion phases a receipt contains.
+/// Rejection returned when a Verus support library filename does not match a flat `libverus_*` entry.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+#[error("Verus support library filename must start with `libverus_` and contain no path separator")]
+struct BadVerusLibName;
+
+/// Pure runtime predicate enforcing a flat `libverus_*` filename with non-empty suffix.
+#[derive(Clone, Copy, Debug)]
+struct ValidVerusLibName;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidVerusLibName {
+    type Error = BadVerusLibName;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.starts_with("libverus_")
+            && value.len() > "libverus_".len()
+            && !value.contains('/')
+            && !value.contains('\\')
+            && !value.contains('\0')
+        {
+            Ok(())
+        } else {
+            Err(BadVerusLibName)
+        }
+    }
+}
+
+/// Validated filename of a `libverus_*` support library in a Verus bundle.
+#[verin::domain(predicate(ValidVerusLibName), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct VerusLibName(String);
+
+/// Content hashes of the core compiler, launcher, and RTI producer binaries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolBlobs {
+    /// Resolved `cargo` binary from `rustup which cargo`.
+    cargo: GitBlobId,
+    /// First `cargo` executable on `PATH`.
+    cargo_launcher: GitBlobId,
+    /// Current `rti` executable producing the receipt.
+    producer: GitBlobId,
+    /// Resolved `rustc` binary from `rustup which rustc`.
+    rustc: GitBlobId,
+    /// First `rustc` executable on `PATH`.
+    rustc_launcher: GitBlobId,
+}
+
+/// Content hashes of the Verus verifier toolchain, support libraries, and Z3 solver.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerusConfiguration {
+    /// `cargo-verus` binary in the Verus bundle.
+    cargo_verus: GitBlobId,
+    /// Support libraries named `libverus_*` in the Verus bundle.
+    libs: BTreeMap<VerusLibName, GitBlobId>,
+    /// `libvstd.rlib` in the Verus bundle.
+    libvstd: GitBlobId,
+    /// `rust_verify` binary in the Verus bundle.
+    rust_verify: GitBlobId,
+    /// Active Z3 solver binary (`VERUS_Z3_PATH` or bundle `z3`).
+    solver: GitBlobId,
+    /// `version.json` metadata in the Verus bundle.
+    version_json: GitBlobId,
+    /// `verus` binary in the Verus bundle.
+    verus: GitBlobId,
+    /// `vstd.vir` verified standard library IR in the Verus bundle.
+    vstd_vir: GitBlobId,
+}
+
+/// Structured identity of the compiler binaries, Cargo configuration, environment flags,
+/// and optional Verus toolchain observed during parent capture or qualification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompilerConfiguration {
+    /// Discovered `.cargo/config` and `.cargo/config.toml` files mapped to their Git blob hashes.
+    cargo_configs: BTreeMap<NonBlankText, GitBlobId>,
+    /// Whether any compiler-affecting environment override (`RUSTFLAGS`, `CARGO_PROFILE_*`, etc.) was set.
+    custom_env: bool,
+    /// Output of `rustc -vV`.
+    rustc_version: NonBlankText,
+    /// Core compiler, launcher, and RTI producer binary blob hashes.
+    tool_blobs: ToolBlobs,
+    /// Verus toolchain hashes when the package enables Verus verification.
+    verus: Option<VerusConfiguration>,
+}
+
+::vstd::prelude::verus! {
+    /// Security-relevant configuration summary proved against the closed-source gate
+    /// and the verified-receipt consistency check.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct ConfigurationGate {
+        /// Whether any `.cargo/config` or `.cargo/config.toml` file was discovered.
+        has_cargo_configs: bool,
+        /// Whether any compiler-affecting environment variable was set.
+        has_custom_env: bool,
+        /// Whether Verus toolchain artifacts were recorded.
+        has_verus: bool,
+    }
+
+    impl ConfigurationGate {
+        /// Static source-only qualification is permitted if and only if no Cargo config files,
+        /// no custom compiler environment variables, and no Verus configuration are active.
+        const fn allows_closed_source_qualification(self) -> (allowed: bool)
+            ensures
+                allowed == (!self.has_cargo_configs && !self.has_custom_env && !self.has_verus),
+        {
+            !self.has_cargo_configs && !self.has_custom_env && !self.has_verus
+        }
+
+        /// A parent receipt's configuration matches the package's verification requirement
+        /// if and only if `has_verus == verified`.
+        const fn matches_verification_mode(self, verified: bool) -> (valid: bool)
+            ensures
+                valid == (self.has_verus == verified),
+        {
+            self.has_verus == verified
+        }
+    }
+
+    /// Observed expansion-phase presence summary for a parent receipt.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct ExpansionPresence {
         /// Whether the library expansion blob is present.
@@ -361,6 +492,43 @@ vstd::prelude::verus! {
             self.has_library && self.has_tests && (self.has_verus == verified)
         }
     }
+}
+
+impl CompilerConfiguration {
+    /// Project the security-relevant gate predicates for Verus-verified checks.
+    fn gate(&self) -> ConfigurationGate {
+        ConfigurationGate {
+            has_cargo_configs: !self.cargo_configs.is_empty(),
+            has_custom_env: self.custom_env,
+            has_verus: self.verus.is_some(),
+        }
+    }
+
+    /// Whether this configuration permits static closed-source qualification without a parent receipt.
+    fn allows_closed_source_qualification(&self) -> bool {
+        self.gate().allows_closed_source_qualification()
+    }
+
+    /// Whether this configuration's Verus section agrees with the package's verification mode.
+    fn matches_verification_mode(&self, verified: bool) -> bool {
+        self.gate().matches_verification_mode(verified)
+    }
+}
+
+/// A Git object containing the actual compiler's expanded source for each observed target.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    /// Explicit schema discriminator rejecting legacy untyped configuration receipts.
+    format_version: ReceiptFormatVersion,
+    /// The exact input tree under checkout supervision, before the change.
+    tree: GitTreeId,
+    /// Structured identity of the producing executable and configured compiler/tools.
+    configuration: CompilerConfiguration,
+    /// Active package, feature resolution and target membership reported at capture.
+    project: GitBlobId,
+    /// The Git blobs containing compiler stdout for each required target.
+    expansions: BTreeMap<ExpansionPhase, GitBlobId>,
 }
 
 /// Require a completed external operation and retain its diagnostic on failure.
@@ -613,17 +781,19 @@ fn observed(
     success(checkout.run(command, &[])?, phase)
 }
 
-/// Identify a binary or configuration file by its actual bytes.
-fn file_identity(root: &Path, path: &Path) -> Result<String, NominalError> {
-    Ok(str::from_utf8(&success(
-        git_command(root)
-            .args(["hash-object", "--no-filters", "--"])
-            .arg(path)
-            .output()?,
-        "hash parent compiler inputs",
-    )?)?
-    .trim_end()
-    .to_owned())
+/// Identify a binary or configuration file by its actual bytes as a canonical Git blob ID.
+fn file_identity(root: &Path, path: &Path) -> Result<GitBlobId, NominalError> {
+    Ok(GitBlobId::try_new(
+        str::from_utf8(&success(
+            git_command(root)
+                .args(["hash-object", "--no-filters", "--"])
+                .arg(path)
+                .output()?,
+            "hash parent compiler inputs",
+        )?)?
+        .trim_end()
+        .to_owned(),
+    )?)
 }
 
 /// Resolve the same first executable on PATH that a supervised child will launch.
@@ -653,7 +823,7 @@ fn verus_bundle(root: &Path) -> Result<PathBuf, NominalError> {
 }
 
 /// Identify Cargo configuration inputs and fail when a custom driver or include cannot be inspected.
-fn cargo_configuration(root: &Path) -> Result<BTreeMap<String, String>, NominalError> {
+fn cargo_configuration(root: &Path) -> Result<BTreeMap<NonBlankText, GitBlobId>, NominalError> {
     let mut identity = BTreeMap::new();
     let mut directories: Vec<_> = root.ancestors().map(|path| path.join(".cargo")).collect();
     if let Some(home) = env::var_os("CARGO_HOME")
@@ -678,10 +848,9 @@ fn cargo_configuration(root: &Path) -> Result<BTreeMap<String, String>, NominalE
                 if config.contains_key("include") {
                     return Err(NominalError::IncludedCargoConfigUnsupported);
                 }
-                identity.insert(
-                    format!("config {}", path.display()),
-                    file_identity(root, &path)?,
-                );
+                let key = NonBlankText::try_new(path.display().to_string())
+                    .map_err(|_blank| NominalError::BlankCargoConfigPath)?;
+                identity.insert(key, file_identity(root, &path)?);
             }
         }
     }
@@ -713,7 +882,7 @@ fn custom_compiler_input(name: &str) -> bool {
 fn configuration(
     checkout: &Checkout,
     verified: bool,
-) -> Result<BTreeMap<String, String>, NominalError> {
+) -> Result<CompilerConfiguration, NominalError> {
     let root = checkout.root();
     for key in [
         "RUSTC",
@@ -727,70 +896,80 @@ fn configuration(
             return Err(NominalError::CompilerOverrideUnsupported { key });
         }
     }
-    let mut identity = BTreeMap::new();
-    for tool in ["cargo", "rustc"] {
-        identity.insert(
-            format!("{tool} launcher"),
-            file_identity(root, &launcher(root, tool)?)?,
-        );
-        let path = observed(
-            checkout,
-            Command::new("rustup").args(["which", tool]),
-            "find configured compiler",
-        )?;
-        identity.insert(
-            tool.to_owned(),
-            file_identity(root, Path::new(str::from_utf8(&path)?.trim_end()))?,
-        );
-    }
+    let cargo_launcher = file_identity(root, &launcher(root, "cargo")?)?;
+    let cargo_path = observed(
+        checkout,
+        Command::new("rustup").args(["which", "cargo"]),
+        "find configured compiler",
+    )?;
+    let cargo = file_identity(root, Path::new(str::from_utf8(&cargo_path)?.trim_end()))?;
+    let rustc_launcher = file_identity(root, &launcher(root, "rustc")?)?;
+    let rustc_path = observed(
+        checkout,
+        Command::new("rustup").args(["which", "rustc"]),
+        "find configured compiler",
+    )?;
+    let rustc = file_identity(root, Path::new(str::from_utf8(&rustc_path)?.trim_end()))?;
     let compiler = observed(
         checkout,
         Command::new("rustc").arg("-vV"),
         "read compiler version",
     )?;
-    identity.insert("rustc-version".into(), String::from_utf8(compiler)?);
-    identity.insert(
-        "producer".into(),
-        file_identity(root, &env::current_exe()?)?,
-    );
-    if env::vars_os().any(|entry| entry.0.to_str().is_some_and(custom_compiler_input)) {
-        identity.insert("custom compilation environment".into(), "configured".into());
-    }
-    identity.extend(cargo_configuration(root)?);
-    if verified {
+    let rustc_version = NonBlankText::try_new(String::from_utf8(compiler)?)
+        .map_err(|_blank| NominalError::EmptyRustcVersion)?;
+    let producer = file_identity(root, &env::current_exe()?)?;
+    let custom_env =
+        env::vars_os().any(|entry| entry.0.to_str().is_some_and(custom_compiler_input));
+    let cargo_configs = cargo_configuration(root)?;
+    let verus = if verified {
         let bundle = verus_bundle(root)?;
-        if file_identity(root, &launcher(root, "cargo-verus")?)?
-            != file_identity(root, &bundle.join("cargo-verus"))?
-        {
+        let cargo_verus = file_identity(root, &bundle.join("cargo-verus"))?;
+        if file_identity(root, &launcher(root, "cargo-verus")?)? != cargo_verus {
             return Err(NominalError::VerusInstallMismatch);
         }
-        for filename in [
-            "verus",
-            "rust_verify",
-            "cargo-verus",
-            "libvstd.rlib",
-            "version.json",
-            "vstd.vir",
-        ] {
-            identity.insert(
-                format!("verus {filename}"),
-                file_identity(root, &bundle.join(filename))?,
-            );
-        }
+        let mut libs = BTreeMap::new();
         for file in fs::read_dir(&bundle)? {
             let path = file?.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
             if name.starts_with("libverus_") {
-                identity.insert(name.to_owned(), file_identity(root, &path)?);
+                let lib_name = VerusLibName::try_new(name.to_owned()).map_err(|_invalid| {
+                    NominalError::InvalidVerusLibName {
+                        name: name.to_owned(),
+                    }
+                })?;
+                libs.insert(lib_name, file_identity(root, &path)?);
             }
         }
-        let solver = env::var_os("VERUS_Z3_PATH")
+        let solver_path = env::var_os("VERUS_Z3_PATH")
             .map_or_else(|| bundle.join("z3"), |configured| root.join(configured));
-        identity.insert("verus solver".into(), file_identity(root, &solver)?);
-    }
-    Ok(identity)
+        Some(VerusConfiguration {
+            cargo_verus,
+            libs,
+            libvstd: file_identity(root, &bundle.join("libvstd.rlib"))?,
+            rust_verify: file_identity(root, &bundle.join("rust_verify"))?,
+            solver: file_identity(root, &solver_path)?,
+            version_json: file_identity(root, &bundle.join("version.json"))?,
+            verus: file_identity(root, &bundle.join("verus"))?,
+            vstd_vir: file_identity(root, &bundle.join("vstd.vir"))?,
+        })
+    } else {
+        None
+    };
+    Ok(CompilerConfiguration {
+        cargo_configs,
+        custom_env,
+        rustc_version,
+        tool_blobs: ToolBlobs {
+            cargo,
+            cargo_launcher,
+            producer,
+            rustc,
+            rustc_launcher,
+        },
+        verus,
+    })
 }
 
 /// Run the real Cargo-selected rustc with the verifier's ghost-enabled prelude when printing an expansion.
@@ -1096,6 +1275,7 @@ pub fn capture(directory: &Path) -> Result<GitBlobId, NominalError> {
         return Err(NominalError::CompilerChangedDuringCapture);
     }
     let receipt = Receipt {
+        format_version: ReceiptFormatVersion::V2,
         tree: head,
         configuration: original_configuration,
         project: store(&root, &raw)?,
@@ -1164,9 +1344,7 @@ fn enforced(
     let before = tree_id(root, before_treeish)?;
     if evidence.is_none()
         && source_inventory(root, &before, names)?
-        && configuration(checkout, false)?
-            .keys()
-            .all(|key| !key.starts_with("config ") && key != "custom compilation environment")
+        && configuration(checkout, false)?.allows_closed_source_qualification()
     {
         return Ok(Some(format!(
             "qualified fresh names {names:?} in closed Rust sources at {before}"
@@ -1195,7 +1373,9 @@ fn enforced(
     if !phases.is_complete(verified) {
         return Err(NominalError::IncompleteEvidence);
     }
-    if configuration(checkout, verified)? != receipt.configuration {
+    if !receipt.configuration.matches_verification_mode(verified)
+        || configuration(checkout, verified)? != receipt.configuration
+    {
         return Err(NominalError::CompilerConfigChanged);
     }
     let (_, binding) = local_binding(root, &id)?;
