@@ -47,6 +47,49 @@ mod io {
     }
 }
 
+mod observation {
+    mod try_from {
+        mod raw_observation {
+            use super::super::super::super::test_support::mutant_id;
+            use super::super::super::super::{EventsError, Observation, RawObservation};
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+
+            #[test]
+            fn derives_observation_when_closure_matches_and_rejects_mismatch() {
+                let cases = [
+                    CheckEvidence::Proof,
+                    CheckEvidence::Structure,
+                    CheckEvidence::EquivalentByLint,
+                    CheckEvidence::Open,
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                    CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
+                    CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived),
+                ];
+                for evidence in cases {
+                    let id = mutant_id("m-obs");
+                    let ok = Observation::try_from(RawObservation {
+                        id: id.clone(),
+                        evidence,
+                        closed: evidence.closed(),
+                    });
+                    let obs = ok.unwrap();
+                    assert_eq!(obs.id, id);
+                    assert_eq!(obs.evidence, evidence);
+                    assert_eq!(obs.closed(), evidence.closed());
+
+                    let err = Observation::try_from(RawObservation {
+                        id,
+                        evidence,
+                        closed: !evidence.closed(),
+                    });
+                    assert!(matches!(err, Err(EventsError::MutationClosureDisagrees)));
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {
@@ -861,6 +904,48 @@ mod journal {
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn preserves_duplicate_id_precedence_and_rejects_inconsistent_closure() -> io::Result<()> {
+            let tree = tree_id(PRIMARY_TREE);
+            let run = Run::new(&tree)?;
+            let valid = mutant("M", json!("proof"), true);
+            run.attest(&valid)?;
+
+            let mut inconsistent_dup = valid.clone();
+            inconsistent_dup["closed"] = json!(false);
+            let dup_report = report(&tree, "passed", json!([valid, inconsistent_dup]));
+            let dup_err = run.log.finish(&dup_report).unwrap_err();
+            assert_eq!(dup_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                dup_err.to_string(),
+                "missing or duplicated mutation identity"
+            );
+
+            let mut false_for_proof = valid;
+            false_for_proof["closed"] = json!(false);
+            let bad_proof = report(&tree, "passed", json!([false_for_proof]));
+            let proof_err = run.log.finish(&bad_proof).unwrap_err();
+            assert_eq!(proof_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                proof_err.to_string(),
+                "mutation closure disagrees with its evidence"
+            );
+
+            let open_run = Run::new(&tree)?;
+            let open_row = mutant("M-open", json!("open"), false);
+            open_run.attest(&open_row)?;
+            let mut true_for_open = open_row;
+            true_for_open["closed"] = json!(true);
+            let bad_open = report(&tree, "survived", json!([true_for_open]));
+            let open_err = open_run.log.finish(&bad_open).unwrap_err();
+            assert_eq!(open_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                open_err.to_string(),
+                "mutation closure disagrees with its evidence"
             );
             Ok(())
         }

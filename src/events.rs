@@ -505,15 +505,44 @@ impl From<EventsError> for io::Error {
     }
 }
 
-/// A mutation verdict recorded by the runtime.
+/// Wire shape of a reported mutant row validated into [`Observation`].
 #[derive(serde::Deserialize)]
+struct RawObservation {
+    /// Runner-assigned identity in this working tree.
+    id: MutantId,
+    /// Proof, test or lint evidence supporting this conclusion.
+    evidence: crate::CheckEvidence,
+    /// Public closure flag verified against `evidence.closed()` at decode time.
+    closed: bool,
+}
+
+/// A mutation verdict recorded by the runtime; closure derives strictly from `evidence`.
 struct Observation {
     /// Runner-assigned identity in this working tree.
     id: MutantId,
     /// Proof, test or lint evidence supporting this conclusion.
     evidence: crate::CheckEvidence,
-    /// Public result cross-checked against the verified decision rule.
-    closed: bool,
+}
+
+impl Observation {
+    /// Derive closure directly from the verified evidence rule.
+    const fn closed(&self) -> bool {
+        self.evidence.closed()
+    }
+}
+
+impl TryFrom<RawObservation> for Observation {
+    type Error = EventsError;
+
+    fn try_from(raw: RawObservation) -> Result<Self, Self::Error> {
+        if raw.closed != raw.evidence.closed() {
+            return Err(EventsError::MutationClosureDisagrees);
+        }
+        Ok(Self {
+            id: raw.id,
+            evidence: raw.evidence,
+        })
+    }
 }
 
 /// Decode exactly one complete JSON Lines record while preserving underlying read errors.
@@ -1159,15 +1188,13 @@ impl Journal {
         let mut mutants = Vec::with_capacity(rows.len());
         let mut has_open = false;
         for row in rows {
-            let mutant = Observation::deserialize(row)?;
-            if !seen.insert(mutant.id.clone()) {
+            let raw = RawObservation::deserialize(row)?;
+            if !seen.insert(raw.id.clone()) {
                 return Err(EventsError::MissingOrDuplicateMutationId.into());
             }
-            if mutant.closed != mutant.evidence.closed() {
-                return Err(EventsError::MutationClosureDisagrees.into());
-            }
+            let mutant = Observation::try_from(raw)?;
             check_labels(row, mutant.evidence)?;
-            if !mutant.closed {
+            if !mutant.closed() {
                 has_open = true;
             }
             mutants.push((mutant.id, row));
