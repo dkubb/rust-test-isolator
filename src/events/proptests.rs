@@ -100,6 +100,59 @@ mod observation {
     }
 }
 
+mod is_valid_mutant_witness {
+    use super::super::is_valid_mutant_witness;
+    use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+    use proptest::prelude::*;
+    use proptest::test_runner::FileFailurePersistence;
+    use serde_json::{Value, json};
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 24,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+            ..ProptestConfig::default()
+        })]
+        #[test]
+        fn matches_witness_shape_rules_across_evidence_variants(
+            text in "[A-Za-z0-9]{1,12}",
+            spaces in "[ \t\r\n]{0,6}",
+            number in any::<i64>(),
+            flag in any::<bool>(),
+            structure in any::<bool>(),
+        ) {
+            let evidence = if structure {
+                CheckEvidence::Structure
+            } else if flag {
+                CheckEvidence::Proof
+            } else {
+                CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed)
+            };
+            let text_val = json!(text);
+            let obj_val = json!({"msg": text});
+            let blank_val = json!(spaces);
+            let empty_obj = json!({});
+            let num_val = json!(number);
+            let bool_val = json!(flag);
+            let empty_arr = json!([]);
+            let diag_arr = json!([{"msg": text}]);
+            let arr_with_empty_obj = json!([{"msg": text}, {}]);
+            let arr_with_num = json!([{"msg": text}, number]);
+            prop_assert!(is_valid_mutant_witness(evidence, &text_val));
+            prop_assert!(is_valid_mutant_witness(evidence, &obj_val));
+            prop_assert!(!is_valid_mutant_witness(evidence, &blank_val));
+            prop_assert!(!is_valid_mutant_witness(evidence, &empty_obj));
+            prop_assert!(!is_valid_mutant_witness(evidence, &num_val));
+            prop_assert!(!is_valid_mutant_witness(evidence, &bool_val));
+            prop_assert!(!is_valid_mutant_witness(evidence, &Value::Null));
+            prop_assert!(!is_valid_mutant_witness(evidence, &empty_arr));
+            prop_assert_eq!(is_valid_mutant_witness(evidence, &diag_arr), structure);
+            prop_assert!(!is_valid_mutant_witness(evidence, &arr_with_empty_obj));
+            prop_assert!(!is_valid_mutant_witness(evidence, &arr_with_num));
+        }
+    }
+}
+
 mod journal_event {
     mod activity {
         use crate::mutation::MutantId;

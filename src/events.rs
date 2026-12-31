@@ -698,6 +698,28 @@ fn foundation_value(first: &NonBlankText, rest: &[NonBlankText]) -> Value {
     Value::Array(items)
 }
 
+/// Whether `detail` carries a non-empty witness accepted for `evidence`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared with sibling driver::report validation"
+)]
+#[must_use]
+pub(crate) fn is_valid_mutant_witness(evidence: crate::CheckEvidence, detail: &Value) -> bool {
+    if detail.as_str().is_some_and(|text| !text.trim().is_empty()) {
+        return true;
+    }
+    if detail.as_object().is_some_and(|fields| !fields.is_empty()) {
+        return true;
+    }
+    matches!(evidence, crate::CheckEvidence::Structure)
+        && detail.as_array().is_some_and(|diagnostics| {
+            !diagnostics.is_empty()
+                && diagnostics
+                    .iter()
+                    .all(|entry| entry.as_object().is_some_and(|record| !record.is_empty()))
+        })
+}
+
 /// Validate a `mutant_verdict` observation payload against its mutant ID and typed evidence.
 fn validate_mutant_verdict(mutant: &MutantId, details: &Value) -> io::Result<()> {
     use serde::Deserialize as _;
@@ -716,21 +738,13 @@ fn validate_mutant_verdict(mutant: &MutantId, details: &Value) -> io::Result<()>
     {
         return Err(EventsError::OracleClosureDisagrees.into());
     }
-    match details.get("detail") {
-        Some(witness) if witness.as_str().is_some_and(|text| !text.trim().is_empty()) => Ok(()),
-        Some(witness) if witness.as_object().is_some_and(|fields| !fields.is_empty()) => Ok(()),
-        Some(witness)
-            if matches!(evidence, crate::CheckEvidence::Structure)
-                && witness.as_array().is_some_and(|diagnostics| {
-                    !diagnostics.is_empty()
-                        && diagnostics
-                            .iter()
-                            .all(|entry| entry.as_object().is_some_and(|record| !record.is_empty()))
-                }) =>
-        {
-            Ok(())
-        }
-        _ => Err(EventsError::MissingOracleWitness.into()),
+    if details
+        .get("detail")
+        .is_some_and(|witness| is_valid_mutant_witness(evidence, witness))
+    {
+        Ok(())
+    } else {
+        Err(EventsError::MissingOracleWitness.into())
     }
 }
 

@@ -1,13 +1,17 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
+extern crate alloc;
+
 use super::Request;
 use crate::Status;
 use crate::checkout::GitTreeId;
 use crate::coverage::{CoverageRow, TestsReport};
+use crate::events::is_valid_mutant_witness;
 use crate::mutation::MutantId;
 use crate::selection::{FunctionIdentity, TestPrefix};
 use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName};
 use crate::{CheckEvidence, NonBlankText, PropertyOutcome, UnitOutcome};
+use alloc::collections::BTreeSet;
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
 use serde::{Serialize, Serializer};
@@ -274,6 +278,136 @@ pub struct ScopeEntry {
     pub unit_prefixes: Vec<TestPrefix>,
 }
 
+vstd::prelude::verus! {
+    /// Closed summary of verification or fast-test evidence used to derive a completed status.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CompletedEvidenceKind {
+        /// No evidence rows, checks, skipped files, or test results were recorded.
+        Empty,
+        /// Verification evidence is non-empty and every recorded coverage row and mutant closed.
+        AllClosed,
+        /// Verification evidence contains at least one uncovered row or surviving/open mutant.
+        HasOpen,
+        /// Fast-test summary failed or lacked required test suites.
+        FailedTests,
+        /// Fast-test summary passed with positive unit and property test counts.
+        PassedTests,
+        /// Fast-test summary claimed to pass with zero unit or zero property tests.
+        PassedTestsMissingCounts,
+    }
+
+    /// Verus-verified classification of a completed run outcome.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum CompletedClassification {
+        /// Completed run passed all recorded checks.
+        Passed,
+        /// Completed run had at least one uncovered row or surviving/open mutant.
+        Survived,
+        /// Completed fast-test run had failures or missing suites.
+        Failed,
+        /// Completed run carried no evidence.
+        EmptyEvidence,
+        /// Passing fast-test summary omitted positive unit or property test counts.
+        PassingTestsMissingCounts,
+    }
+
+    impl CompletedEvidenceKind {
+        /// Summarize verification evidence flags into a closed evidence kind.
+        const fn from_verification(has_any: bool, has_open: bool) -> (kind: Self)
+            ensures
+                has_open ==> kind == Self::HasOpen,
+                (!has_open && has_any) ==> kind == Self::AllClosed,
+                (!has_open && !has_any) ==> kind == Self::Empty,
+        {
+            if has_open {
+                Self::HasOpen
+            } else if has_any {
+                Self::AllClosed
+            } else {
+                Self::Empty
+            }
+        }
+
+        /// Summarize fast-test evidence flags into a closed evidence kind.
+        const fn from_fast_tests(passed: bool, has_positive_counts: bool) -> (kind: Self)
+            ensures
+                !passed ==> kind == Self::FailedTests,
+                (passed && has_positive_counts) ==> kind == Self::PassedTests,
+                (passed && !has_positive_counts) ==> kind == Self::PassedTestsMissingCounts,
+        {
+            if !passed {
+                Self::FailedTests
+            } else if has_positive_counts {
+                Self::PassedTests
+            } else {
+                Self::PassedTestsMissingCounts
+            }
+        }
+
+        /// Derive the unique completed classification from this evidence summary.
+        const fn classify(self) -> (classification: CompletedClassification)
+            ensures
+                (classification is Passed) <==> (self is AllClosed || self is PassedTests),
+                (classification is Survived) <==> (self is HasOpen),
+                (classification is Failed) <==> (self is FailedTests),
+                (classification is EmptyEvidence) <==> (self is Empty),
+                (classification is PassingTestsMissingCounts) <==> (self is PassedTestsMissingCounts),
+        {
+            match self {
+                Self::Empty => CompletedClassification::EmptyEvidence,
+                Self::AllClosed | Self::PassedTests => CompletedClassification::Passed,
+                Self::HasOpen => CompletedClassification::Survived,
+                Self::FailedTests => CompletedClassification::Failed,
+                Self::PassedTestsMissingCounts => {
+                    CompletedClassification::PassingTestsMissingCounts
+                }
+            }
+        }
+    }
+}
+
+/// Error constructing a [`RunOutcome`] from contradictory or empty evidence.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RunOutcomeError {
+    /// A mutant or zero-mutant record carried a whitespace-only source file path.
+    #[error("run evidence requires a nonblank source file path")]
+    BlankFilePath,
+    /// A skipped-file record carried an empty or whitespace-only path.
+    #[error("skipped file record requires a nonblank path")]
+    BlankSkippedPath,
+    /// A fast-test summary contained an empty or whitespace-only `missing` entry.
+    #[error("fast-test missing suite entries must be nonblank")]
+    BlankTestsMissingEntry,
+    /// Two mutant reports carried the same mutant identifier.
+    #[error("duplicate mutant id `{id}` in run evidence")]
+    DuplicateMutantId {
+        /// Duplicated mutant identifier.
+        id: MutantId,
+    },
+    /// Completed run carried no coverage rows, mutants, zero-mutant records, foundation checks, or skipped files.
+    #[error("completed run report requires at least one evidence item")]
+    EmptyCompletedEvidence,
+    /// A mutant report carried a missing, blank, or malformed witness payload.
+    #[error("mutant `{id}` requires a non-empty witness payload")]
+    InvalidMutantWitness {
+        /// Mutant identifier whose witness payload failed validation.
+        id: MutantId,
+    },
+    /// A function appeared in both mutant reports and zero-mutant records.
+    #[error(
+        "function `{function}` in `{file}` cannot appear in both mutants and zero_mutant_functions"
+    )]
+    OverlappingMutantAndZeroMutantFunction {
+        /// Workspace-relative source path carrying both records.
+        file: SourcePath,
+        /// Qualified function identity carrying both records.
+        function: FunctionIdentity,
+    },
+    /// Passing fast-test summary reported zero unit tests or zero property tests.
+    #[error("passing fast-test report requires positive unit and property test counts")]
+    PassingTestsMissingSuiteCounts,
+}
+
 /// Isolated coverage and mutation evidence collected during verification modes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VerificationEvidence {
@@ -318,6 +452,298 @@ impl RetainedEvidence {
             }),
             foundation_checks: Vec::new(),
             skipped: Vec::new(),
+        }
+    }
+}
+
+/// Closed terminal status derived for a completed run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompletedStatus {
+    /// Fast-test summary failed or lacked required test suites.
+    Failed,
+    /// All recorded checks, coverage rows, mutations, or fast tests passed.
+    Passed,
+    /// At least one coverage row remained uncovered or one mutant survived/remained open.
+    Survived,
+}
+
+/// Validated internal state of a [`RunOutcome`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OutcomeState {
+    /// Completed run with derived status, zero error diagnostic, and validated evidence.
+    Completed {
+        /// Confirmed verification or fast-test evidence from which `status` derives.
+        evidence: RetainedEvidence,
+        /// Terminal completed status uniquely derived from `evidence`.
+        status: CompletedStatus,
+    },
+    /// Interrupted or failed run with optional nonblank diagnostic and retained confirmed evidence.
+    Incomplete {
+        /// Optional nonblank diagnostic explaining why the run did not complete.
+        error: Option<NonBlankText>,
+        /// Confirmed evidence retained before the interruption.
+        evidence: RetainedEvidence,
+    },
+    /// Superseded run with required nonblank diagnostic and zero invalidated evidence.
+    Superseded {
+        /// Nonblank diagnostic recording the superseding edit.
+        error: NonBlankText,
+    },
+}
+
+/// Validate mutant-ID uniqueness, nonblank paths, witness validity, and disjointness from `zero_mutant_functions`.
+fn validate_verification_evidence(
+    verification: &VerificationEvidence,
+) -> Result<(), RunOutcomeError> {
+    let mut seen_ids = BTreeSet::new();
+    let mut mutant_functions = BTreeSet::new();
+    for row in &verification.mutants {
+        if !seen_ids.insert(&row.id) {
+            return Err(RunOutcomeError::DuplicateMutantId { id: row.id.clone() });
+        }
+        if row.file.as_inner().trim().is_empty() {
+            return Err(RunOutcomeError::BlankFilePath);
+        }
+        if !is_valid_mutant_witness(row.evidence, &row.detail) {
+            return Err(RunOutcomeError::InvalidMutantWitness { id: row.id.clone() });
+        }
+        mutant_functions.insert((&row.file, &row.function));
+    }
+    for zero in &verification.zero_mutant_functions {
+        if zero.file.as_inner().trim().is_empty() {
+            return Err(RunOutcomeError::BlankFilePath);
+        }
+        if mutant_functions.contains(&(&zero.file, &zero.function)) {
+            return Err(RunOutcomeError::OverlappingMutantAndZeroMutantFunction {
+                file: zero.file.clone(),
+                function: zero.function.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate cross-mode retained evidence invariants shared by completed and incomplete outcomes.
+fn validate_retained_evidence(evidence: &RetainedEvidence) -> Result<(), RunOutcomeError> {
+    if evidence.skipped.iter().any(|entry| {
+        entry
+            .path
+            .to_str()
+            .is_none_or(|path| path.trim().is_empty())
+    }) {
+        return Err(RunOutcomeError::BlankSkippedPath);
+    }
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow RunEvidence payload cleanly without ref patterns"
+    )]
+    match &evidence.detail {
+        RunEvidence::FastTests(tests) => {
+            if tests.missing.iter().any(|entry| entry.trim().is_empty()) {
+                return Err(RunOutcomeError::BlankTestsMissingEntry);
+            }
+            Ok(())
+        }
+        RunEvidence::Verification(verification) => validate_verification_evidence(verification),
+    }
+}
+
+/// Validated terminal outcome pairing closed [`Status`], diagnostic presence, and retained evidence.
+///
+/// Contradictory combinations (diagnostics on completed runs, superseded runs without diagnostics
+/// or with invalidated evidence, empty completed runs, duplicate mutant IDs, overlapping mutant and
+/// zero-mutant function claims, passing fast-test summaries without positive suite counts, mixed
+/// fast-test and verification evidence, or statuses disagreeing with recorded evidence) are
+/// unrepresentable by construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunOutcome {
+    /// Invariant-preserving internal state.
+    state: OutcomeState,
+}
+
+impl RunOutcome {
+    /// Derive a completed outcome (`Passed`, `Survived`, or `Failed`) from confirmed `evidence`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunOutcomeError::BlankFilePath`] when a mutant or zero-mutant record carries a
+    /// whitespace-only path, [`RunOutcomeError::BlankSkippedPath`] when a skipped-file record has
+    /// an empty or whitespace-only path, [`RunOutcomeError::BlankTestsMissingEntry`] when a
+    /// fast-test summary contains a blank `missing` entry, [`RunOutcomeError::DuplicateMutantId`]
+    /// when two mutant rows share an identifier, [`RunOutcomeError::InvalidMutantWitness`] when a
+    /// mutant row lacks a valid witness payload,
+    /// [`RunOutcomeError::OverlappingMutantAndZeroMutantFunction`] when a function appears in both
+    /// `mutants` and `zero_mutant_functions`, [`RunOutcomeError::EmptyCompletedEvidence`] when
+    /// verification evidence contains no coverage rows, mutants, zero-mutant records, foundation
+    /// checks, or skipped files, or [`RunOutcomeError::PassingTestsMissingSuiteCounts`] when a
+    /// passing fast-test summary reports zero unit tests or zero property tests.
+    #[inline]
+    pub fn completed(evidence: RetainedEvidence) -> Result<Self, RunOutcomeError> {
+        validate_retained_evidence(&evidence)?;
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow RunEvidence payload cleanly without ref patterns"
+        )]
+        let kind = match &evidence.detail {
+            RunEvidence::FastTests(tests) => CompletedEvidenceKind::from_fast_tests(
+                tests.passed(),
+                tests.unit_tests > 0 && tests.property_tests > 0,
+            ),
+            RunEvidence::Verification(verification) => {
+                let has_open_coverage = verification
+                    .coverage
+                    .as_deref()
+                    .is_some_and(|rows| rows.iter().any(|row| !row.passed()));
+                let has_open_mutants = verification.mutants.iter().any(|row| !row.closed());
+                let has_coverage = verification
+                    .coverage
+                    .as_deref()
+                    .is_some_and(|rows| !rows.is_empty());
+                let has_any = has_coverage
+                    || !verification.mutants.is_empty()
+                    || !verification.zero_mutant_functions.is_empty()
+                    || !evidence.foundation_checks.is_empty()
+                    || !evidence.skipped.is_empty();
+                CompletedEvidenceKind::from_verification(
+                    has_any,
+                    has_open_coverage || has_open_mutants,
+                )
+            }
+        };
+        let status = match kind.classify() {
+            CompletedClassification::Passed => CompletedStatus::Passed,
+            CompletedClassification::Survived => CompletedStatus::Survived,
+            CompletedClassification::Failed => CompletedStatus::Failed,
+            CompletedClassification::EmptyEvidence => {
+                return Err(RunOutcomeError::EmptyCompletedEvidence);
+            }
+            CompletedClassification::PassingTestsMissingCounts => {
+                return Err(RunOutcomeError::PassingTestsMissingSuiteCounts);
+            }
+        };
+        Ok(Self {
+            state: OutcomeState::Completed { evidence, status },
+        })
+    }
+
+    /// Construct an incomplete outcome with an optional nonblank diagnostic and validated evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunOutcomeError::BlankFilePath`] when a mutant or zero-mutant record carries a
+    /// whitespace-only path, [`RunOutcomeError::BlankSkippedPath`] when a skipped-file record has
+    /// an empty or whitespace-only path, [`RunOutcomeError::BlankTestsMissingEntry`] when a
+    /// fast-test summary contains a blank `missing` entry, [`RunOutcomeError::DuplicateMutantId`]
+    /// when two mutant rows share an identifier, [`RunOutcomeError::InvalidMutantWitness`] when a
+    /// mutant row lacks a valid witness payload,
+    /// [`RunOutcomeError::OverlappingMutantAndZeroMutantFunction`] when a function appears in both
+    /// `mutants` and `zero_mutant_functions`, or
+    /// [`RunOutcomeError::PassingTestsMissingSuiteCounts`] when a passing fast-test summary reports
+    /// zero unit tests or zero property tests.
+    #[inline]
+    pub fn incomplete(
+        error: Option<NonBlankText>,
+        evidence: RetainedEvidence,
+    ) -> Result<Self, RunOutcomeError> {
+        validate_retained_evidence(&evidence)?;
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow RunEvidence payload cleanly without ref patterns"
+        )]
+        if let RunEvidence::FastTests(tests) = &evidence.detail
+            && matches!(
+                CompletedEvidenceKind::from_fast_tests(
+                    tests.passed(),
+                    tests.unit_tests > 0 && tests.property_tests > 0,
+                )
+                .classify(),
+                CompletedClassification::PassingTestsMissingCounts
+            )
+        {
+            return Err(RunOutcomeError::PassingTestsMissingSuiteCounts);
+        }
+        Ok(Self {
+            state: OutcomeState::Incomplete { error, evidence },
+        })
+    }
+
+    /// Construct a superseded outcome carrying a required nonblank diagnostic and zero evidence.
+    #[inline]
+    #[must_use]
+    pub const fn superseded(error: NonBlankText) -> Self {
+        Self {
+            state: OutcomeState::Superseded { error },
+        }
+    }
+
+    /// Return the closed terminal [`Status`] derived from this outcome.
+    #[inline]
+    #[must_use]
+    pub const fn status(&self) -> Status {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow OutcomeState fields cleanly without ref patterns"
+        )]
+        match &self.state {
+            OutcomeState::Completed {
+                evidence: _evidence,
+                status: CompletedStatus::Failed,
+            } => Status::Failed,
+            OutcomeState::Completed {
+                evidence: _evidence,
+                status: CompletedStatus::Passed,
+            } => Status::Passed,
+            OutcomeState::Completed {
+                evidence: _evidence,
+                status: CompletedStatus::Survived,
+            } => Status::Survived,
+            OutcomeState::Incomplete {
+                error: _error,
+                evidence: _evidence,
+            } => Status::Incomplete,
+            OutcomeState::Superseded { error: _error } => Status::Superseded,
+        }
+    }
+
+    /// Return the nonblank diagnostic when this outcome is incomplete (with a cause) or superseded.
+    #[inline]
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow diagnostic text cleanly without ref patterns"
+        )]
+        match &self.state {
+            OutcomeState::Completed {
+                evidence: _evidence,
+                status: _status,
+            } => None,
+            OutcomeState::Incomplete {
+                error,
+                evidence: _evidence,
+            } => error.as_ref().map(|text| text.as_inner().as_str()),
+            OutcomeState::Superseded { error } => Some(error.as_inner().as_str()),
+        }
+    }
+
+    /// Return the retained evidence for completed or incomplete outcomes, or `None` when superseded.
+    #[inline]
+    #[must_use]
+    pub const fn evidence(&self) -> Option<&RetainedEvidence> {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow retained evidence cleanly without ref patterns"
+        )]
+        match &self.state {
+            OutcomeState::Completed {
+                evidence,
+                status: _status,
+            } => Some(evidence),
+            OutcomeState::Incomplete {
+                error: _error,
+                evidence,
+            } => Some(evidence),
+            OutcomeState::Superseded { error: _error } => None,
         }
     }
 }
@@ -695,6 +1121,739 @@ mod tests {
                         skipped: Vec::new(),
                     }
                 );
+            }
+        }
+    }
+
+    mod run_outcome {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test identifiers and diagnostics are valid"
+        )]
+        use super::super::{
+            MutantReport, RetainedEvidence, RunEvidence, RunOutcome, RunOutcomeError, SkipReason,
+            SkippedFile, VerificationEvidence, ZeroMutantFunction,
+        };
+        use crate::coverage::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage, TestBatchFailure, TestsReport,
+        };
+        use crate::mutation::MutantId;
+        use crate::selection::{FunctionIdentity, TestName};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{CheckEvidence, NonBlankText, PropertyOutcome, Status, UnitOutcome};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        fn complete_metrics() -> Metrics {
+            Metrics {
+                branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+            }
+        }
+
+        fn coverage_row(passed: bool) -> CoverageRow {
+            let unit = if passed {
+                SuiteCoverage::Measured {
+                    metrics: complete_metrics(),
+                    tests_run: vec![TestName::try_new("tests::f::ok".to_owned()).expect("valid")],
+                }
+            } else {
+                SuiteCoverage::NoMatchingTests
+            };
+            let property = if passed {
+                SuiteCoverage::Measured {
+                    metrics: complete_metrics(),
+                    tests_run: vec![
+                        TestName::try_new("proptests::f::ok".to_owned()).expect("valid"),
+                    ],
+                }
+            } else {
+                SuiteCoverage::NoMatchingTests
+            };
+            CoverageRow {
+                detail: CoverageDetail::Public {
+                    combined: if passed {
+                        CombinedCoverage::Measured(complete_metrics())
+                    } else {
+                        CombinedCoverage::NoMatchingTests
+                    },
+                    property,
+                    unit,
+                },
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("valid fn"),
+                package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                span_lines: LineSpan::try_new(1, 3).expect("valid span"),
+                target: TargetName::try_new("pkg".to_owned()).expect("valid target"),
+            }
+        }
+
+        fn mutant_row(evidence: CheckEvidence) -> MutantReport {
+            MutantReport {
+                detail: json!("witness"),
+                evidence,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("valid fn"),
+                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                location: None,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            }
+        }
+
+        fn non_blank(text: &str) -> NonBlankText {
+            NonBlankText::try_new(text.to_owned()).expect("non-blank")
+        }
+
+        fn passing_fast_evidence() -> RetainedEvidence {
+            RetainedEvidence {
+                detail: RunEvidence::FastTests(TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 1,
+                    unit_tests: 1,
+                }),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            }
+        }
+
+        fn failing_fast_evidence() -> RetainedEvidence {
+            RetainedEvidence {
+                detail: RunEvidence::FastTests(TestsReport {
+                    failures: vec![TestBatchFailure {
+                        incomplete_tests: None,
+                        output: "boom".to_owned(),
+                        package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                        target: "pkg".to_owned(),
+                        tests: 1,
+                    }],
+                    missing: Vec::new(),
+                    property_tests: 0,
+                    unit_tests: 1,
+                }),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            }
+        }
+
+        mod completed {
+            use super::{
+                CheckEvidence, FunctionIdentity, MutantId, PathBuf, PropertyOutcome,
+                RetainedEvidence, RunEvidence, RunOutcome, RunOutcomeError, SkipReason,
+                SkippedFile, SourcePath, Status, TestsReport, UnitOutcome, VerificationEvidence,
+                ZeroMutantFunction, coverage_row, failing_fast_evidence, mutant_row, non_blank,
+                passing_fast_evidence,
+            };
+
+            #[test]
+            fn derives_passed_and_survived_from_verification_evidence() {
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence::empty()),
+                    Err(RunOutcomeError::EmptyCompletedEvidence)
+                );
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: Some(Vec::new()),
+                            mutants: Vec::new(),
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    }),
+                    Err(RunOutcomeError::EmptyCompletedEvidence)
+                );
+
+                for passing_evidence in [
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: Some(vec![coverage_row(true)]),
+                            mutants: Vec::new(),
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    },
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![mutant_row(CheckEvidence::Proof)],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    },
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: Vec::new(),
+                            zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                                FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid"),
+                            )],
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    },
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence::default()),
+                        foundation_checks: vec![non_blank("cargo check")],
+                        skipped: Vec::new(),
+                    },
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence::default()),
+                        foundation_checks: Vec::new(),
+                        skipped: vec![SkippedFile {
+                            path: PathBuf::from("README.md"),
+                            reason: SkipReason::AuxiliaryNonRustFile,
+                        }],
+                    },
+                ] {
+                    let outcome =
+                        RunOutcome::completed(passing_evidence.clone()).expect("valid passing");
+                    assert_eq!(outcome.status(), Status::Passed);
+                    assert_eq!(outcome.error(), None);
+                    assert_eq!(outcome.evidence(), Some(&passing_evidence));
+                }
+
+                for survived_evidence in [
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: Some(vec![coverage_row(false)]),
+                            mutants: Vec::new(),
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    },
+                    RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: Some(vec![coverage_row(true)]),
+                            mutants: vec![mutant_row(CheckEvidence::Suites(
+                                UnitOutcome::Killed,
+                                PropertyOutcome::Survived,
+                            ))],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    },
+                ] {
+                    let outcome =
+                        RunOutcome::completed(survived_evidence.clone()).expect("valid survived");
+                    assert_eq!(outcome.status(), Status::Survived);
+                    assert_eq!(outcome.error(), None);
+                    assert_eq!(outcome.evidence(), Some(&survived_evidence));
+                }
+            }
+
+            #[test]
+            fn rejects_duplicate_mutant_ids_and_overlapping_zero_mutant_functions() {
+                let first = mutant_row(CheckEvidence::Proof);
+                let duplicate = RetainedEvidence {
+                    detail: RunEvidence::Verification(VerificationEvidence {
+                        coverage: None,
+                        mutants: vec![first.clone(), first.clone()],
+                        zero_mutant_functions: Vec::new(),
+                    }),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                };
+                assert_eq!(
+                    RunOutcome::completed(duplicate),
+                    Err(RunOutcomeError::DuplicateMutantId {
+                        id: MutantId::try_new("m-1".to_owned()).expect("id"),
+                    })
+                );
+
+                let overlapping = RetainedEvidence {
+                    detail: RunEvidence::Verification(VerificationEvidence {
+                        coverage: None,
+                        mutants: vec![first.clone()],
+                        zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                            SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                            FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                        )],
+                    }),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                };
+                assert_eq!(
+                    RunOutcome::completed(overlapping),
+                    Err(RunOutcomeError::OverlappingMutantAndZeroMutantFunction {
+                        file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                        function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                    })
+                );
+
+                // Disjoint (file, function) pairs with matching file or matching function remain valid.
+                let disjoint = RetainedEvidence {
+                    detail: RunEvidence::Verification(VerificationEvidence {
+                        coverage: None,
+                        mutants: vec![first],
+                        zero_mutant_functions: vec![
+                            ZeroMutantFunction::no_viable_sites(
+                                SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                                FunctionIdentity::try_new("pkg::other".to_owned()).expect("fn"),
+                            ),
+                            ZeroMutantFunction::no_viable_sites(
+                                SourcePath::try_new("src/other.rs".to_owned()).expect("path"),
+                                FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                            ),
+                        ],
+                    }),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                };
+                assert_eq!(
+                    RunOutcome::completed(disjoint).expect("disjoint").status(),
+                    Status::Passed
+                );
+            }
+
+            #[test]
+            fn rejects_invalid_mutant_witnesses_and_accepts_structure_arrays() {
+                let numeric: i32 = 42;
+                for bad_detail in [
+                    serde_json::json!(numeric),
+                    serde_json::json!(""),
+                    serde_json::json!("   "),
+                    serde_json::json!({}),
+                    serde_json::json!([{"message": "not structure"}]),
+                ] {
+                    let mut invalid_witness = mutant_row(CheckEvidence::Proof);
+                    invalid_witness.detail = bad_detail;
+                    assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![invalid_witness],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }),
+                        Err(RunOutcomeError::InvalidMutantWitness {
+                            id: MutantId::try_new("m-1".to_owned()).expect("id"),
+                        })
+                    );
+                }
+
+                let mut structure_row = mutant_row(CheckEvidence::Structure);
+                structure_row.detail = serde_json::json!([{"message": "compiler error"}]);
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![structure_row],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    })
+                    .expect("structure diagnostic array")
+                    .status(),
+                    Status::Passed
+                );
+            }
+
+            #[test]
+            fn rejects_blank_file_paths_blank_skipped_paths_and_blank_tests_missing_entries() {
+                let mut blank_mutant = mutant_row(CheckEvidence::Proof);
+                blank_mutant.file = SourcePath::try_new(" ".to_owned()).expect("space path");
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![blank_mutant],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    }),
+                    Err(RunOutcomeError::BlankFilePath)
+                );
+
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: Vec::new(),
+                            zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                SourcePath::try_new(" ".to_owned()).expect("space path"),
+                                FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                            )],
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    }),
+                    Err(RunOutcomeError::BlankFilePath)
+                );
+
+                for bad_skip in ["", "   "] {
+                    assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence::default()),
+                            foundation_checks: Vec::new(),
+                            skipped: vec![SkippedFile {
+                                path: PathBuf::from(bad_skip),
+                                reason: SkipReason::AuxiliaryNonRustFile,
+                            }],
+                        }),
+                        Err(RunOutcomeError::BlankSkippedPath)
+                    );
+                }
+
+                assert_eq!(
+                    RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::FastTests(TestsReport {
+                            failures: Vec::new(),
+                            missing: vec!["   ".to_owned()],
+                            property_tests: 1,
+                            unit_tests: 1,
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    }),
+                    Err(RunOutcomeError::BlankTestsMissingEntry)
+                );
+            }
+
+            #[test]
+            fn derives_passed_and_failed_from_fast_tests_and_rejects_zero_counts() {
+                let pass_evidence = passing_fast_evidence();
+                let passed = RunOutcome::completed(pass_evidence.clone()).expect("valid passed");
+                assert_eq!(passed.status(), Status::Passed);
+                assert_eq!(passed.error(), None);
+                assert_eq!(passed.evidence(), Some(&pass_evidence));
+
+                let failed_evidence = failing_fast_evidence();
+                let failed = RunOutcome::completed(failed_evidence.clone()).expect("valid failed");
+                assert_eq!(failed.status(), Status::Failed);
+                assert_eq!(failed.error(), None);
+                assert_eq!(failed.evidence(), Some(&failed_evidence));
+
+                for (unit_tests, property_tests) in [(0, 0), (0, 1), (1, 0)] {
+                    let zero_count = RetainedEvidence {
+                        detail: RunEvidence::FastTests(TestsReport {
+                            failures: Vec::new(),
+                            missing: Vec::new(),
+                            property_tests,
+                            unit_tests,
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    assert_eq!(
+                        RunOutcome::completed(zero_count),
+                        Err(RunOutcomeError::PassingTestsMissingSuiteCounts)
+                    );
+                }
+            }
+        }
+
+        mod error {
+            use super::{
+                RetainedEvidence, RunOutcome, failing_fast_evidence, non_blank,
+                passing_fast_evidence,
+            };
+
+            #[test]
+            fn returns_diagnostic_only_for_diagnosed_incomplete_and_superseded_outcomes() {
+                let passed = RunOutcome::completed(passing_fast_evidence()).expect("passed");
+                let failed = RunOutcome::completed(failing_fast_evidence()).expect("failed");
+                let undiagnosed =
+                    RunOutcome::incomplete(None, RetainedEvidence::empty()).expect("incomplete");
+                let diagnosed = RunOutcome::incomplete(
+                    Some(non_blank("interrupted")),
+                    RetainedEvidence::empty(),
+                )
+                .expect("incomplete");
+                let superseded = RunOutcome::superseded(non_blank("superseded: edit"));
+
+                assert_eq!(passed.error(), None);
+                assert_eq!(failed.error(), None);
+                assert_eq!(undiagnosed.error(), None);
+                assert_eq!(diagnosed.error(), Some("interrupted"));
+                assert_eq!(superseded.error(), Some("superseded: edit"));
+            }
+        }
+
+        mod evidence {
+            use super::{
+                RetainedEvidence, RunOutcome, failing_fast_evidence, non_blank,
+                passing_fast_evidence,
+            };
+
+            #[test]
+            fn returns_retained_evidence_for_completed_and_incomplete_and_none_for_superseded() {
+                let pass_ev = passing_fast_evidence();
+                let fail_ev = failing_fast_evidence();
+                let inc_ev = RetainedEvidence {
+                    foundation_checks: vec![non_blank("cargo check")],
+                    ..RetainedEvidence::empty()
+                };
+
+                assert_eq!(
+                    RunOutcome::completed(pass_ev.clone())
+                        .expect("passed")
+                        .evidence(),
+                    Some(&pass_ev)
+                );
+                assert_eq!(
+                    RunOutcome::completed(fail_ev.clone())
+                        .expect("failed")
+                        .evidence(),
+                    Some(&fail_ev)
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(Some(non_blank("cause")), inc_ev.clone())
+                        .expect("incomplete")
+                        .evidence(),
+                    Some(&inc_ev)
+                );
+                assert_eq!(RunOutcome::superseded(non_blank("edit")).evidence(), None);
+            }
+        }
+
+        mod incomplete {
+            use super::{
+                CheckEvidence, FunctionIdentity, MutantId, PathBuf, RetainedEvidence, RunEvidence,
+                RunOutcome, RunOutcomeError, SkipReason, SkippedFile, SourcePath, Status,
+                TestsReport, VerificationEvidence, ZeroMutantFunction, failing_fast_evidence,
+                mutant_row, non_blank, passing_fast_evidence,
+            };
+
+            #[test]
+            fn preserves_optional_diagnostic_and_rejects_contradictory_retained_evidence() {
+                let empty = RetainedEvidence::empty();
+                let without_error = RunOutcome::incomplete(None, empty.clone()).expect("empty");
+                assert_eq!(without_error.status(), Status::Incomplete);
+                assert_eq!(without_error.error(), None);
+                assert_eq!(without_error.evidence(), Some(&empty));
+
+                let retained = RetainedEvidence {
+                    foundation_checks: vec![non_blank("cargo check")],
+                    ..RetainedEvidence::empty()
+                };
+                let with_error =
+                    RunOutcome::incomplete(Some(non_blank("interrupted")), retained.clone())
+                        .expect("retained");
+                assert_eq!(with_error.status(), Status::Incomplete);
+                assert_eq!(with_error.error(), Some("interrupted"));
+                assert_eq!(with_error.evidence(), Some(&retained));
+
+                assert_eq!(
+                    RunOutcome::incomplete(None, passing_fast_evidence())
+                        .expect("valid passing fast tests")
+                        .status(),
+                    Status::Incomplete
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(None, failing_fast_evidence())
+                        .expect("failing fast tests")
+                        .status(),
+                    Status::Incomplete
+                );
+
+                for (unit_tests, property_tests) in [(0, 0), (0, 1), (1, 0)] {
+                    let zero_count = RetainedEvidence {
+                        detail: RunEvidence::FastTests(TestsReport {
+                            failures: Vec::new(),
+                            missing: Vec::new(),
+                            property_tests,
+                            unit_tests,
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    assert_eq!(
+                        RunOutcome::incomplete(Some(non_blank("cause")), zero_count),
+                        Err(RunOutcomeError::PassingTestsMissingSuiteCounts)
+                    );
+                }
+
+                let first = mutant_row(CheckEvidence::Proof);
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![first.clone(), first.clone()],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::DuplicateMutantId {
+                        id: MutantId::try_new("m-1".to_owned()).expect("id"),
+                    })
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![first],
+                                zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                    SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                                    FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                                )],
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::OverlappingMutantAndZeroMutantFunction {
+                        file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                        function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_invalid_mutant_witness_on_incomplete_outcome() {
+                let numeric: i32 = 42;
+                let mut bad_witness = mutant_row(CheckEvidence::Proof);
+                bad_witness.detail = serde_json::json!(numeric);
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![bad_witness],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::InvalidMutantWitness {
+                        id: MutantId::try_new("m-1".to_owned()).expect("id"),
+                    })
+                );
+
+                let mut blank_mutant = mutant_row(CheckEvidence::Proof);
+                blank_mutant.file = SourcePath::try_new(" ".to_owned()).expect("space path");
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![blank_mutant],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::BlankFilePath)
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: Vec::new(),
+                                zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                    SourcePath::try_new(" ".to_owned()).expect("space path"),
+                                    FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                                )],
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::BlankFilePath)
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence::default()),
+                            foundation_checks: Vec::new(),
+                            skipped: vec![SkippedFile {
+                                path: PathBuf::from("  "),
+                                reason: SkipReason::AuxiliaryNonRustFile,
+                            }],
+                        },
+                    ),
+                    Err(RunOutcomeError::BlankSkippedPath)
+                );
+                assert_eq!(
+                    RunOutcome::incomplete(
+                        None,
+                        RetainedEvidence {
+                            detail: RunEvidence::FastTests(TestsReport {
+                                failures: Vec::new(),
+                                missing: vec![" ".to_owned()],
+                                property_tests: 1,
+                                unit_tests: 1,
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    ),
+                    Err(RunOutcomeError::BlankTestsMissingEntry)
+                );
+            }
+        }
+
+        mod status {
+            use super::{
+                CheckEvidence, PropertyOutcome, RetainedEvidence, RunEvidence, RunOutcome, Status,
+                UnitOutcome, VerificationEvidence, failing_fast_evidence, mutant_row, non_blank,
+                passing_fast_evidence,
+            };
+
+            #[test]
+            fn projects_all_five_closed_statuses() {
+                let passed = RunOutcome::completed(passing_fast_evidence()).expect("passed");
+                let survived = RunOutcome::completed(RetainedEvidence {
+                    detail: RunEvidence::Verification(VerificationEvidence {
+                        coverage: None,
+                        mutants: vec![mutant_row(CheckEvidence::Suites(
+                            UnitOutcome::Survived,
+                            PropertyOutcome::Killed,
+                        ))],
+                        zero_mutant_functions: Vec::new(),
+                    }),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                })
+                .expect("survived");
+                let failed = RunOutcome::completed(failing_fast_evidence()).expect("failed");
+                let incomplete =
+                    RunOutcome::incomplete(None, RetainedEvidence::empty()).expect("incomplete");
+                let superseded = RunOutcome::superseded(non_blank("superseded"));
+
+                assert_eq!(passed.status(), Status::Passed);
+                assert_eq!(survived.status(), Status::Survived);
+                assert_eq!(failed.status(), Status::Failed);
+                assert_eq!(incomplete.status(), Status::Incomplete);
+                assert_eq!(superseded.status(), Status::Superseded);
+            }
+        }
+
+        mod superseded {
+            use super::{RunOutcome, Status, non_blank};
+
+            #[test]
+            fn constructs_superseded_outcome_with_diagnostic_and_no_evidence() {
+                let outcome = RunOutcome::superseded(non_blank("superseded: newer edit"));
+                assert_eq!(outcome.status(), Status::Superseded);
+                assert_eq!(outcome.error(), Some("superseded: newer edit"));
+                assert_eq!(outcome.evidence(), None);
             }
         }
     }
@@ -1412,6 +2571,700 @@ mod proptests {
                             skipped: Vec::new(),
                         }
                     );
+                }
+            }
+        }
+    }
+
+    mod run_outcome {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated identifiers and non-blank diagnostics are valid"
+        )]
+        use super::super::{
+            MutantReport, RetainedEvidence, RunEvidence, RunOutcome, RunOutcomeError, SkipReason,
+            SkippedFile, VerificationEvidence, ZeroMutantFunction,
+        };
+        use crate::coverage::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage, TestsReport,
+        };
+        use crate::mutation::MutantId;
+        use crate::selection::{FunctionIdentity, TestName};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{CheckEvidence, NonBlankText, PropertyOutcome, Status, UnitOutcome};
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        fn config() -> Config {
+            Config {
+                cases: 24,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                    "proptest-regressions/lib.txt",
+                ))),
+                ..Config::default()
+            }
+        }
+
+        fn complete_metrics() -> Metrics {
+            Metrics {
+                branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+            }
+        }
+
+        fn coverage_row(passed: bool) -> CoverageRow {
+            let suite = |suite_mod: &str| {
+                if passed {
+                    SuiteCoverage::Measured {
+                        metrics: complete_metrics(),
+                        tests_run: vec![
+                            TestName::try_new(format!("{suite_mod}::f::ok")).expect("valid"),
+                        ],
+                    }
+                } else {
+                    SuiteCoverage::NoMatchingTests
+                }
+            };
+            CoverageRow {
+                detail: CoverageDetail::Public {
+                    combined: if passed {
+                        CombinedCoverage::Measured(complete_metrics())
+                    } else {
+                        CombinedCoverage::NoMatchingTests
+                    },
+                    property: suite("proptests"),
+                    unit: suite("tests"),
+                },
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("valid fn"),
+                package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                span_lines: LineSpan::try_new(1, 3).expect("valid span"),
+                target: TargetName::try_new("pkg".to_owned()).expect("valid target"),
+            }
+        }
+
+        fn mutant_row(closed: bool) -> MutantReport {
+            MutantReport {
+                detail: json!("witness"),
+                evidence: if closed {
+                    CheckEvidence::Proof
+                } else {
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived)
+                },
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("valid fn"),
+                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                location: None,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            }
+        }
+
+        fn non_blank(text: &str) -> NonBlankText {
+            NonBlankText::try_new(text.to_owned()).expect("non-blank")
+        }
+
+        mod completed {
+            use super::{
+                FunctionIdentity, MutantId, PathBuf, RetainedEvidence, RunEvidence, RunOutcome,
+                RunOutcomeError, SkipReason, SkippedFile, SourcePath, Status, TestsReport,
+                VerificationEvidence, ZeroMutantFunction, any, config, coverage_row, mutant_row,
+                non_blank, prop_assert_eq, proptest,
+            };
+
+            const MAX_TESTS: usize = 4;
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn classifies_all_verification_combinations_and_fast_test_combinations(
+                    has_cov in any::<bool>(),
+                    cov_ok in any::<bool>(),
+                    has_mutant in any::<bool>(),
+                    mutant_ok in any::<bool>(),
+                    has_zero in any::<bool>(),
+                    has_foundation in any::<bool>(),
+                    has_skipped in any::<bool>(),
+                    unit_tests in 0..MAX_TESTS,
+                    property_tests in 0..MAX_TESTS,
+                    has_missing in any::<bool>(),
+                ) {
+                    let combos = [
+                        (false, false, false, false, false),
+                        (true, false, false, false, false),
+                        (false, true, false, false, false),
+                        (false, false, true, false, false),
+                        (false, false, false, true, false),
+                        (false, false, false, false, true),
+                        (has_cov, has_mutant, has_zero, has_foundation, has_skipped),
+                    ];
+                    for (use_cov, use_mutant, use_zero, use_foundation, use_skipped) in combos {
+                        let verification = VerificationEvidence {
+                            coverage: use_cov.then(|| vec![coverage_row(cov_ok)]),
+                            mutants: if use_mutant {
+                                vec![mutant_row(mutant_ok)]
+                            } else {
+                                Vec::new()
+                            },
+                            zero_mutant_functions: if use_zero {
+                                vec![ZeroMutantFunction::no_viable_sites(
+                                    SourcePath::try_new("src/lib.rs".to_owned()).expect("valid"),
+                                    FunctionIdentity::try_new("pkg::noop".to_owned())
+                                        .expect("valid"),
+                                )]
+                            } else {
+                                Vec::new()
+                            },
+                        };
+                        let evidence = RetainedEvidence {
+                            detail: RunEvidence::Verification(verification),
+                            foundation_checks: if use_foundation {
+                                vec![non_blank("cargo check")]
+                            } else {
+                                Vec::new()
+                            },
+                            skipped: if use_skipped {
+                                vec![SkippedFile {
+                                    path: PathBuf::from("README.md"),
+                                    reason: SkipReason::AuxiliaryNonRustFile,
+                                }]
+                            } else {
+                                Vec::new()
+                            },
+                        };
+                        let has_any =
+                            use_cov || use_mutant || use_zero || use_foundation || use_skipped;
+                        let has_open = (use_cov && !cov_ok) || (use_mutant && !mutant_ok);
+                        let actual = RunOutcome::completed(evidence.clone());
+                        if has_any {
+                            let outcome = actual.expect("non-empty verification outcome");
+                            let expected_status = if has_open {
+                                Status::Survived
+                            } else {
+                                Status::Passed
+                            };
+                            prop_assert_eq!(outcome.status(), expected_status);
+                            prop_assert_eq!(outcome.error(), None);
+                            prop_assert_eq!(outcome.evidence(), Some(&evidence));
+                        } else {
+                            prop_assert_eq!(actual, Err(RunOutcomeError::EmptyCompletedEvidence));
+                        }
+                    }
+
+                    for (unit_count, prop_count, missing_flag) in [
+                        (0, 0, false),
+                        (0, 1, false),
+                        (1, 0, false),
+                        (1, 1, false),
+                        (unit_tests, property_tests, has_missing),
+                    ] {
+                        let fast_evidence = RetainedEvidence {
+                            detail: RunEvidence::FastTests(TestsReport {
+                                failures: Vec::new(),
+                                missing: if missing_flag {
+                                    vec!["missing suite".to_owned()]
+                                } else {
+                                    Vec::new()
+                                },
+                                property_tests: prop_count,
+                                unit_tests: unit_count,
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        };
+                        let fast_actual = RunOutcome::completed(fast_evidence.clone());
+                        if missing_flag {
+                            let outcome = fast_actual.expect("failing fast tests");
+                            prop_assert_eq!(outcome.status(), Status::Failed);
+                            prop_assert_eq!(outcome.error(), None);
+                            prop_assert_eq!(outcome.evidence(), Some(&fast_evidence));
+                        } else if unit_count == 0 || prop_count == 0 {
+                            prop_assert_eq!(
+                                fast_actual,
+                                Err(RunOutcomeError::PassingTestsMissingSuiteCounts)
+                            );
+                        } else {
+                            let outcome = fast_actual.expect("passing fast tests");
+                            prop_assert_eq!(outcome.status(), Status::Passed);
+                            prop_assert_eq!(outcome.error(), None);
+                            prop_assert_eq!(outcome.evidence(), Some(&fast_evidence));
+                        }
+                    }
+                }
+
+                #[test]
+                fn rejects_generated_duplicate_mutants_and_overlapping_zero_mutant_functions(
+                    id_stem in "[a-z][a-z0-9-]{0,8}",
+                    fn_stem in "[a-z][a-z0-9_]{0,8}",
+                    closed in any::<bool>(),
+                ) {
+                    let mut row = mutant_row(closed);
+                    row.id = MutantId::try_new(id_stem).expect("id");
+                    row.function =
+                        FunctionIdentity::try_new(format!("pkg::{fn_stem}")).expect("fn");
+                    let dup = RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![row.clone(), row.clone()],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    prop_assert_eq!(
+                        RunOutcome::completed(dup),
+                        Err(RunOutcomeError::DuplicateMutantId { id: row.id.clone() })
+                    );
+
+                    let overlap = RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![row.clone()],
+                            zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                row.file.clone(),
+                                row.function.clone(),
+                            )],
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    prop_assert_eq!(
+                        RunOutcome::completed(overlap),
+                        Err(RunOutcomeError::OverlappingMutantAndZeroMutantFunction {
+                            file: row.file.clone(),
+                            function: row.function.clone(),
+                        })
+                    );
+
+                    let numeric: i32 = 42;
+                    let mut bad_witness = row.clone();
+                    bad_witness.detail = serde_json::json!(numeric);
+                    prop_assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![bad_witness],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }),
+                        Err(RunOutcomeError::InvalidMutantWitness { id: row.id.clone() })
+                    );
+
+                    let mut blank_file = row.clone();
+                    blank_file.file = SourcePath::try_new(" ".to_owned()).expect("space");
+                    prop_assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![blank_file],
+                                zero_mutant_functions: Vec::new(),
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }),
+                        Err(RunOutcomeError::BlankFilePath)
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: Vec::new(),
+                                zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                    SourcePath::try_new(" ".to_owned()).expect("space"),
+                                    row.function.clone(),
+                                )],
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }),
+                        Err(RunOutcomeError::BlankFilePath)
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence::default()),
+                            foundation_checks: Vec::new(),
+                            skipped: vec![SkippedFile {
+                                path: PathBuf::from(" "),
+                                reason: SkipReason::AuxiliaryNonRustFile,
+                            }],
+                        }),
+                        Err(RunOutcomeError::BlankSkippedPath)
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::completed(RetainedEvidence {
+                            detail: RunEvidence::FastTests(TestsReport {
+                                failures: Vec::new(),
+                                missing: vec![" ".to_owned()],
+                                property_tests: 1,
+                                unit_tests: 1,
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        }),
+                        Err(RunOutcomeError::BlankTestsMissingEntry)
+                    );
+
+                    let other_file = SourcePath::try_new("src/other.rs".to_owned()).expect("path");
+                    let other_fn = FunctionIdentity::try_new(format!("pkg::{fn_stem}_other"))
+                        .expect("other fn");
+                    let disjoint = RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![row.clone()],
+                            zero_mutant_functions: vec![
+                                ZeroMutantFunction::no_viable_sites(row.file, other_fn),
+                                ZeroMutantFunction::no_viable_sites(other_file, row.function),
+                            ],
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    let ok_disjoint = RunOutcome::completed(disjoint).expect("disjoint valid");
+                    prop_assert_eq!(
+                        ok_disjoint.status(),
+                        if closed {
+                            Status::Passed
+                        } else {
+                            Status::Survived
+                        }
+                    );
+                }
+            }
+        }
+
+        mod error {
+            use super::{
+                RetainedEvidence, RunOutcome, config, non_blank, prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn returns_none_when_completed_or_undiagnosed_and_some_when_diagnosed_or_superseded(
+                    diagnostic in "[a-z][a-z0-9 ]{0,20}",
+                ) {
+                    let completed = RunOutcome::completed(RetainedEvidence {
+                        foundation_checks: vec![non_blank("cargo check")],
+                        ..RetainedEvidence::empty()
+                    })
+                    .expect("completed");
+                    let undiagnosed =
+                        RunOutcome::incomplete(None, RetainedEvidence::empty()).expect("empty");
+                    let diagnosed = RunOutcome::incomplete(
+                        Some(non_blank(&diagnostic)),
+                        RetainedEvidence::empty(),
+                    )
+                    .expect("diagnosed");
+                    let superseded = RunOutcome::superseded(non_blank(&diagnostic));
+                    prop_assert_eq!(completed.error(), None);
+                    prop_assert_eq!(undiagnosed.error(), None);
+                    prop_assert_eq!(diagnosed.error(), Some(diagnostic.as_str()));
+                    prop_assert_eq!(superseded.error(), Some(diagnostic.as_str()));
+                }
+            }
+        }
+
+        mod evidence {
+            use super::{
+                RetainedEvidence, RunOutcome, config, non_blank, prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn returns_some_for_completed_and_incomplete_and_none_for_superseded(
+                    check in "[a-z][a-z0-9_-]{0,12}",
+                    diagnostic in "[a-z][a-z0-9 ]{0,16}",
+                ) {
+                    let retained = RetainedEvidence {
+                        foundation_checks: vec![non_blank(&check)],
+                        ..RetainedEvidence::empty()
+                    };
+                    let completed = RunOutcome::completed(retained.clone()).expect("completed");
+                    let incomplete =
+                        RunOutcome::incomplete(Some(non_blank(&diagnostic)), retained.clone())
+                            .expect("incomplete");
+                    let superseded = RunOutcome::superseded(non_blank(&diagnostic));
+                    prop_assert_eq!(completed.evidence(), Some(&retained));
+                    prop_assert_eq!(incomplete.evidence(), Some(&retained));
+                    prop_assert_eq!(superseded.evidence(), None);
+                }
+            }
+        }
+
+        mod incomplete {
+            use super::{
+                FunctionIdentity, MutantId, PathBuf, RetainedEvidence, RunEvidence, RunOutcome,
+                RunOutcomeError, SkipReason, SkippedFile, SourcePath, Status, TestsReport,
+                VerificationEvidence, ZeroMutantFunction, any, config, mutant_row, non_blank,
+                prop_assert_eq, proptest,
+            };
+
+            const MAX_TESTS: usize = 4;
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn validates_optional_diagnostic_fast_test_counts_and_verification_invariants(
+                    has_error in any::<bool>(),
+                    diagnostic in "[a-z][a-z0-9 ]{0,16}",
+                    unit_tests in 0..MAX_TESTS,
+                    property_tests in 0..MAX_TESTS,
+                    has_missing in any::<bool>(),
+                    id_stem in "[a-z][a-z0-9-]{0,8}",
+                    fn_stem in "[a-z][a-z0-9_]{0,8}",
+                ) {
+                    let error = has_error.then(|| non_blank(&diagnostic));
+                    let retained = RetainedEvidence::empty();
+                    let outcome = RunOutcome::incomplete(error.clone(), retained.clone())
+                        .expect("empty incomplete");
+                    prop_assert_eq!(outcome.status(), Status::Incomplete);
+                    prop_assert_eq!(
+                        outcome.error(),
+                        has_error.then_some(diagnostic.as_str())
+                    );
+                    prop_assert_eq!(outcome.evidence(), Some(&retained));
+
+                    for (unit_count, prop_count, missing_flag) in [
+                        (0, 0, false),
+                        (0, 1, false),
+                        (1, 0, false),
+                        (1, 1, false),
+                        (unit_tests, property_tests, has_missing),
+                    ] {
+                        let fast_evidence = RetainedEvidence {
+                            detail: RunEvidence::FastTests(TestsReport {
+                                failures: Vec::new(),
+                                missing: if missing_flag {
+                                    vec!["missing".to_owned()]
+                                } else {
+                                    Vec::new()
+                                },
+                                property_tests: prop_count,
+                                unit_tests: unit_count,
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        };
+                        let fast_actual =
+                            RunOutcome::incomplete(error.clone(), fast_evidence.clone());
+                        if !missing_flag && (unit_count == 0 || prop_count == 0) {
+                            prop_assert_eq!(
+                                fast_actual,
+                                Err(RunOutcomeError::PassingTestsMissingSuiteCounts)
+                            );
+                        } else {
+                            let valid = fast_actual.expect("valid incomplete fast tests");
+                            prop_assert_eq!(valid.status(), Status::Incomplete);
+                            prop_assert_eq!(valid.evidence(), Some(&fast_evidence));
+                        }
+                    }
+
+                    let mut row = mutant_row(true);
+                    row.id = MutantId::try_new(id_stem).expect("id");
+                    row.function =
+                        FunctionIdentity::try_new(format!("pkg::{fn_stem}")).expect("fn");
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error.clone(),
+                            RetainedEvidence {
+                                detail: RunEvidence::Verification(VerificationEvidence {
+                                    coverage: None,
+                                    mutants: vec![row.clone(), row.clone()],
+                                    zero_mutant_functions: Vec::new(),
+                                }),
+                                foundation_checks: Vec::new(),
+                                skipped: Vec::new(),
+                            },
+                        ),
+                        Err(RunOutcomeError::DuplicateMutantId { id: row.id.clone() })
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error.clone(),
+                            RetainedEvidence {
+                                detail: RunEvidence::Verification(VerificationEvidence {
+                                    coverage: None,
+                                    mutants: vec![row.clone()],
+                                    zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                                        row.file.clone(),
+                                        row.function.clone(),
+                                    )],
+                                }),
+                                foundation_checks: Vec::new(),
+                                skipped: Vec::new(),
+                            },
+                        ),
+                        Err(RunOutcomeError::OverlappingMutantAndZeroMutantFunction {
+                            file: row.file.clone(),
+                            function: row.function.clone(),
+                        })
+                    );
+                    let other_file = SourcePath::try_new("src/other.rs".to_owned()).expect("path");
+                    let other_fn = FunctionIdentity::try_new(format!("pkg::{fn_stem}_other"))
+                        .expect("other fn");
+                    let disjoint = RunOutcome::incomplete(
+                        error.clone(),
+                        RetainedEvidence {
+                            detail: RunEvidence::Verification(VerificationEvidence {
+                                coverage: None,
+                                mutants: vec![row.clone()],
+                                zero_mutant_functions: vec![
+                                    ZeroMutantFunction::no_viable_sites(row.file, other_fn),
+                                    ZeroMutantFunction::no_viable_sites(other_file, row.function),
+                                ],
+                            }),
+                            foundation_checks: Vec::new(),
+                            skipped: Vec::new(),
+                        },
+                    )
+                    .expect("disjoint incomplete valid");
+                    prop_assert_eq!(disjoint.status(), Status::Incomplete);
+
+                    let numeric: i32 = 42;
+                    let mut bad_witness = mutant_row(true);
+                    bad_witness.id = row.id.clone();
+                    bad_witness.detail = serde_json::json!(numeric);
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error.clone(),
+                            RetainedEvidence {
+                                detail: RunEvidence::Verification(VerificationEvidence {
+                                    coverage: None,
+                                    mutants: vec![bad_witness],
+                                    zero_mutant_functions: Vec::new(),
+                                }),
+                                foundation_checks: Vec::new(),
+                                skipped: Vec::new(),
+                            },
+                        ),
+                        Err(RunOutcomeError::InvalidMutantWitness { id: row.id })
+                    );
+                    let mut blank_file = mutant_row(true);
+                    blank_file.file = SourcePath::try_new(" ".to_owned()).expect("space");
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error.clone(),
+                            RetainedEvidence {
+                                detail: RunEvidence::Verification(VerificationEvidence {
+                                    coverage: None,
+                                    mutants: vec![blank_file],
+                                    zero_mutant_functions: Vec::new(),
+                                }),
+                                foundation_checks: Vec::new(),
+                                skipped: Vec::new(),
+                            },
+                        ),
+                        Err(RunOutcomeError::BlankFilePath)
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error.clone(),
+                            RetainedEvidence {
+                                detail: RunEvidence::Verification(VerificationEvidence::default()),
+                                foundation_checks: Vec::new(),
+                                skipped: vec![SkippedFile {
+                                    path: PathBuf::from(" "),
+                                    reason: SkipReason::AuxiliaryNonRustFile,
+                                }],
+                            },
+                        ),
+                        Err(RunOutcomeError::BlankSkippedPath)
+                    );
+                    prop_assert_eq!(
+                        RunOutcome::incomplete(
+                            error,
+                            RetainedEvidence {
+                                detail: RunEvidence::FastTests(TestsReport {
+                                    failures: Vec::new(),
+                                    missing: vec![" ".to_owned()],
+                                    property_tests: 1,
+                                    unit_tests: 1,
+                                }),
+                                foundation_checks: Vec::new(),
+                                skipped: Vec::new(),
+                            },
+                        ),
+                        Err(RunOutcomeError::BlankTestsMissingEntry)
+                    );
+                }
+            }
+        }
+
+        mod status {
+            use super::{
+                RetainedEvidence, RunEvidence, RunOutcome, Status, TestsReport,
+                VerificationEvidence, config, mutant_row, non_blank, prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn maps_every_outcome_variant_to_its_closed_status(
+                    diagnostic in "[a-z][a-z0-9 ]{0,16}",
+                ) {
+                    let passed = RunOutcome::completed(RetainedEvidence {
+                        foundation_checks: vec![non_blank("cargo check")],
+                        ..RetainedEvidence::empty()
+                    })
+                    .expect("passed");
+                    let survived = RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: None,
+                            mutants: vec![mutant_row(false)],
+                            zero_mutant_functions: Vec::new(),
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    })
+                    .expect("survived");
+                    let failed = RunOutcome::completed(RetainedEvidence {
+                        detail: RunEvidence::FastTests(TestsReport {
+                            failures: Vec::new(),
+                            missing: vec!["missing".to_owned()],
+                            property_tests: 0,
+                            unit_tests: 0,
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    })
+                    .expect("failed");
+                    let incomplete = RunOutcome::incomplete(
+                        Some(non_blank(&diagnostic)),
+                        RetainedEvidence::empty(),
+                    )
+                    .expect("incomplete");
+                    let superseded = RunOutcome::superseded(non_blank(&diagnostic));
+
+                    prop_assert_eq!(passed.status(), Status::Passed);
+                    prop_assert_eq!(survived.status(), Status::Survived);
+                    prop_assert_eq!(failed.status(), Status::Failed);
+                    prop_assert_eq!(incomplete.status(), Status::Incomplete);
+                    prop_assert_eq!(superseded.status(), Status::Superseded);
+                }
+            }
+        }
+
+        mod superseded {
+            use super::{RunOutcome, Status, config, non_blank, prop_assert_eq, proptest};
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn always_records_superseded_status_with_diagnostic_and_no_evidence(
+                    diagnostic in "[a-z][a-z0-9 ]{0,20}",
+                ) {
+                    let outcome = RunOutcome::superseded(non_blank(&diagnostic));
+                    prop_assert_eq!(outcome.status(), Status::Superseded);
+                    prop_assert_eq!(outcome.error(), Some(diagnostic.as_str()));
+                    prop_assert_eq!(outcome.evidence(), None);
                 }
             }
         }

@@ -25,9 +25,9 @@ extern crate alloc;
 mod report;
 
 pub use self::report::{
-    MutantReport, RetainedEvidence, RunEvidence, RunReport, ScopeEntry, ScopeFunctionRequest,
-    ScopeRequest, SkipReason, SkippedFile, SourceLocation, VerificationEvidence,
-    ZeroMutantFunction, ZeroMutantReason,
+    MutantReport, RetainedEvidence, RunEvidence, RunOutcome, RunOutcomeError, RunReport,
+    ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason, SkippedFile, SourceLocation,
+    VerificationEvidence, ZeroMutantFunction, ZeroMutantReason,
 };
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
