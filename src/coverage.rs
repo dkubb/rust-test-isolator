@@ -2323,7 +2323,7 @@ pub(crate) fn strip_raw_segments(path: &str) -> String {
     spec = Self::spec_bounds
 )]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct LineSpan {
+pub struct LineSpan {
     /// First inclusive 1-based line number.
     start: usize,
     /// Last inclusive 1-based line number.
@@ -2333,7 +2333,7 @@ pub(crate) struct LineSpan {
 verin::verus! {
     impl LineSpan {
         /// Specification predicate enforcing `1 <= start <= end`.
-        pub(crate) open spec fn spec_bounds(start: usize, end: usize) -> bool {
+        pub open spec fn spec_bounds(start: usize, end: usize) -> bool {
             vstd::prelude::SpecOrd::spec_le(1usize, start)
                 && vstd::prelude::SpecOrd::spec_le(start, end)
         }
