@@ -1064,6 +1064,70 @@ impl Serialize for CoverageRow {
     }
 }
 
+/// Failed or timed-out test batch recorded during aggregate test-only verification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TestBatchFailure {
+    /// Tests in the batch that had not finished before timeout, when the batch timed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_tests: Option<Vec<TestName>>,
+    /// Captured failure or timeout diagnostic output.
+    pub output: String,
+    /// Cargo package owning the test binary.
+    pub package: PackageName,
+    /// Cargo target or external `[[test]]` target name.
+    pub target: String,
+    /// Number of tests scheduled in the failing batch.
+    pub tests: usize,
+}
+
+/// Aggregate test-only verification summary recorded in a run report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TestsReport {
+    /// Batches that exited non-zero, omitted expected tests, or timed out.
+    pub failures: Vec<TestBatchFailure>,
+    /// Missing required unit or property suite diagnostics.
+    pub missing: Vec<String>,
+    /// Total completed property tests across all executed batches.
+    pub property_tests: usize,
+    /// Total completed unit tests across all executed batches.
+    pub unit_tests: usize,
+}
+
+impl TestsReport {
+    /// Whether every selected owner had matching suites and all test batches passed.
+    #[inline]
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        self.missing.is_empty() && self.failures.is_empty()
+    }
+}
+
+impl Serialize for TestsReport {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'report> {
+            passed: bool,
+            unit_tests: usize,
+            property_tests: usize,
+            missing: &'report [String],
+            failures: &'report [TestBatchFailure],
+        }
+
+        Wire {
+            passed: self.passed(),
+            unit_tests: self.unit_tests,
+            property_tests: self.property_tests,
+            missing: &self.missing,
+            failures: &self.failures,
+        }
+        .serialize(serializer)
+    }
+}
+
 /// Extract human-readable compiler diagnostics from a failed `--message-format=json` Cargo build,
 /// omitting raw `compiler-artifact` and build-lifecycle JSON lines.
 fn build_diagnostic(output: &Output) -> String {
@@ -5802,6 +5866,116 @@ mod tests {
         }
     }
 
+    mod tests_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test package/test names are valid and JSON serialization is infallible"
+        )]
+        use super::super::{TestBatchFailure, TestsReport};
+        use crate::selection::TestName;
+        use crate::workspace::PackageName;
+        use serde_json::json;
+
+        fn sample_failure(incomplete_tests: Option<Vec<TestName>>) -> TestBatchFailure {
+            TestBatchFailure {
+                incomplete_tests,
+                output: "assertion failed".to_owned(),
+                package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                target: "pkg".to_owned(),
+                tests: 2,
+            }
+        }
+
+        mod passed {
+            use super::{TestsReport, sample_failure};
+
+            #[test]
+            fn true_only_when_missing_and_failures_are_both_empty() {
+                let passing = TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 1,
+                    unit_tests: 2,
+                };
+                assert!(passing.passed());
+                assert!(
+                    !TestsReport {
+                        missing: vec!["missing unit tests for f".to_owned()],
+                        ..passing.clone()
+                    }
+                    .passed()
+                );
+                assert!(
+                    !TestsReport {
+                        failures: vec![sample_failure(None)],
+                        ..passing
+                    }
+                    .passed()
+                );
+            }
+        }
+
+        mod serialize {
+            use super::{TestName, TestsReport, json, sample_failure};
+
+            #[test]
+            fn serializes_passing_exited_and_timed_out_reports_with_exact_wire_keys() {
+                let passing = TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 3,
+                    unit_tests: 4,
+                };
+                let three: usize = 3;
+                let four: usize = 4;
+                let two: usize = 2;
+                assert_eq!(
+                    serde_json::to_value(&passing).expect("serialize passing"),
+                    json!({
+                        "passed": true,
+                        "unit_tests": four,
+                        "property_tests": three,
+                        "missing": [],
+                        "failures": [],
+                    })
+                );
+
+                let pending = TestName::try_new("tests::f::slow".to_owned()).expect("valid");
+                let failing = TestsReport {
+                    failures: vec![sample_failure(None), sample_failure(Some(vec![pending]))],
+                    missing: vec!["missing property tests for g".to_owned()],
+                    property_tests: 1,
+                    unit_tests: 2,
+                };
+                let one: usize = 1;
+                assert_eq!(
+                    serde_json::to_value(&failing).expect("serialize failing"),
+                    json!({
+                        "passed": false,
+                        "unit_tests": two,
+                        "property_tests": one,
+                        "missing": ["missing property tests for g"],
+                        "failures": [
+                            {
+                                "package": "pkg",
+                                "target": "pkg",
+                                "tests": two,
+                                "output": "assertion failed",
+                            },
+                            {
+                                "package": "pkg",
+                                "target": "pkg",
+                                "tests": two,
+                                "incomplete_tests": ["tests::f::slow"],
+                                "output": "assertion failed",
+                            },
+                        ],
+                    })
+                );
+            }
+        }
+    }
+
     mod metrics {
         //! Unit tests for `AxisCoverage`, `FunctionHit`, and `Metrics`.
         #![expect(
@@ -8468,6 +8642,127 @@ mod proptests {
                             "unit_clients": [&both_unit, &unit_only],
                             "property_clients": [&both_prop, &prop_only],
                             "combined_clients": [&both_unit, &comb_client],
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod tests_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated package/test names are valid and JSON serialization is infallible"
+        )]
+        use super::super::{TestBatchFailure, TestsReport};
+        use crate::selection::TestName;
+        use crate::workspace::PackageName;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        fn sample_failure(
+            pkg: &str,
+            target: &str,
+            tests: usize,
+            timed_out: bool,
+        ) -> TestBatchFailure {
+            TestBatchFailure {
+                incomplete_tests: timed_out.then(|| {
+                    vec![TestName::try_new("tests::f::hung".to_owned()).expect("valid test")]
+                }),
+                output: "boom".to_owned(),
+                package: PackageName::try_new(pkg.to_owned()).expect("valid pkg"),
+                target: target.to_owned(),
+                tests,
+            }
+        }
+
+        mod passed {
+            use super::{Config, TestsReport, any, proptest, sample_failure};
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_empty_missing_and_failures(
+                    unit_tests in 0usize..20,
+                    property_tests in 0usize..20,
+                    has_missing in any::<bool>(),
+                    has_failure in any::<bool>(),
+                ) {
+                    let report = TestsReport {
+                        failures: has_failure
+                            .then(|| sample_failure("pkg", "pkg", 1, false))
+                            .into_iter()
+                            .collect(),
+                        missing: has_missing
+                            .then(|| "missing unit tests for f".to_owned())
+                            .into_iter()
+                            .collect(),
+                        property_tests,
+                        unit_tests,
+                    };
+                    assert_eq!(report.passed(), !has_missing && !has_failure);
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{Config, TestsReport, any, json, proptest, sample_failure};
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn emits_consistent_passed_flag_and_optional_incomplete_tests(
+                    unit_tests in 0usize..20,
+                    property_tests in 0usize..20,
+                    batch_len in 1usize..10,
+                    has_missing in any::<bool>(),
+                    has_failure in any::<bool>(),
+                    timed_out in any::<bool>(),
+                ) {
+                    let missing: Vec<String> = has_missing
+                        .then(|| "missing unit tests for f".to_owned())
+                        .into_iter()
+                        .collect();
+                    let failures: Vec<_> = has_failure
+                        .then(|| sample_failure("pkg", "unit", batch_len, timed_out))
+                        .into_iter()
+                        .collect();
+                    let report = TestsReport {
+                        failures,
+                        missing: missing.clone(),
+                        property_tests,
+                        unit_tests,
+                    };
+                    let expected_failures = if has_failure {
+                        if timed_out {
+                            json!([{
+                                "package": "pkg",
+                                "target": "unit",
+                                "tests": batch_len,
+                                "incomplete_tests": ["tests::f::hung"],
+                                "output": "boom",
+                            }])
+                        } else {
+                            json!([{
+                                "package": "pkg",
+                                "target": "unit",
+                                "tests": batch_len,
+                                "output": "boom",
+                            }])
+                        }
+                    } else {
+                        json!([])
+                    };
+                    assert_eq!(
+                        serde_json::to_value(&report).expect("serialize tests report"),
+                        json!({
+                            "passed": !has_missing && !has_failure,
+                            "unit_tests": unit_tests,
+                            "property_tests": property_tests,
+                            "missing": missing,
+                            "failures": expected_failures,
                         })
                     );
                 }
