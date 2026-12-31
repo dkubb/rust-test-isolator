@@ -1,5 +1,6 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
+use super::Request;
 use crate::mutation::MutantId;
 use crate::selection::{FunctionIdentity, TestPrefix};
 use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName};
@@ -67,6 +68,71 @@ pub struct SourceLocation {
     pub column: NonZeroUsize,
     /// 1-based line number within the source file.
     pub line: NonZeroUsize,
+}
+
+/// One explicit function selector preserved verbatim in a [`ScopeRequest`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScopeFunctionRequest {
+    /// Caller-supplied workspace-relative file path spelling.
+    pub file: String,
+    /// Caller-supplied qualified function identity spelling.
+    pub function: String,
+}
+
+/// Explicit non-diff scope selector recorded in a run report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind")]
+pub enum ScopeRequest {
+    /// Every production function across workspace library and binary targets (`--all-functions`).
+    #[serde(rename = "all-functions")]
+    AllFunctions,
+    /// One explicit `--function FILE QUALIFIED_NAME` selector.
+    #[serde(rename = "function")]
+    Function {
+        /// Caller-supplied workspace-relative file path spelling.
+        file: String,
+        /// Caller-supplied qualified function identity spelling.
+        function: String,
+    },
+    /// Explicit `--function` selectors (two or more in canonical order when constructed via [`Self::from_request`]).
+    #[serde(rename = "functions")]
+    Functions {
+        /// Ordered selector list.
+        functions: Vec<ScopeFunctionRequest>,
+    },
+}
+
+impl ScopeRequest {
+    /// Project a driver [`Request`] to its explicit report metadata, returning `None` for Git diffs.
+    #[inline]
+    #[must_use]
+    pub fn from_request(request: &Request<'_>) -> Option<Self> {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow Request::Functions cleanly without ref patterns"
+        )]
+        match request {
+            Request::AllFunctions => Some(Self::AllFunctions),
+            Request::Diff(_) => None,
+            Request::Functions(selectors) => Some(selectors.as_single().map_or_else(
+                || {
+                    Self::Functions {
+                        functions: selectors
+                            .iter()
+                            .map(|selector| ScopeFunctionRequest {
+                                file: selector.file().to_owned(),
+                                function: selector.identity().to_owned(),
+                            })
+                            .collect(),
+                    }
+                },
+                |only| Self::Function {
+                    file: only.file().to_owned(),
+                    function: only.identity().to_owned(),
+                },
+            )),
+        }
+    }
 }
 
 /// Corroborated mutation observation recorded in a run report.
@@ -305,6 +371,86 @@ mod tests {
                         "closed": true,
                         "evidence": "proof",
                         "detail": "verus failed",
+                    })
+                );
+            }
+        }
+    }
+
+    mod scope_request {
+        mod from_request {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixed test selectors are valid and JSON serialization is infallible"
+            )]
+            use super::super::super::{ScopeFunctionRequest, ScopeRequest};
+            use crate::driver::{FunctionSelector, FunctionSelectors, Request};
+            use serde_json::json;
+
+            #[test]
+            fn projects_all_request_variants_with_exact_wire_schema() {
+                assert_eq!(ScopeRequest::from_request(&Request::Diff(None)), None);
+                assert_eq!(
+                    ScopeRequest::from_request(&Request::Diff(Some("HEAD"))),
+                    None
+                );
+
+                let all = ScopeRequest::from_request(&Request::AllFunctions)
+                    .expect("all-functions request");
+                assert_eq!(all, ScopeRequest::AllFunctions);
+                assert_eq!(
+                    serde_json::to_value(&all).expect("serialize all"),
+                    json!({"kind": "all-functions"})
+                );
+
+                let single =
+                    ScopeRequest::from_request(&Request::Functions(FunctionSelectors::single(
+                        FunctionSelector::try_new("./src//lib.rs", "demo").expect("valid"),
+                    )))
+                    .expect("single function request");
+                assert_eq!(
+                    single,
+                    ScopeRequest::Function {
+                        file: "./src//lib.rs".to_owned(),
+                        function: "demo".to_owned(),
+                    }
+                );
+                assert_eq!(
+                    serde_json::to_value(&single).expect("serialize single"),
+                    json!({"kind": "function", "file": "./src//lib.rs", "function": "demo"})
+                );
+
+                let mut batch = FunctionSelectors::single(
+                    FunctionSelector::try_new("src/b.rs", "beta").expect("valid"),
+                );
+                assert!(
+                    batch.insert(FunctionSelector::try_new("src/a.rs", "alpha").expect("valid"))
+                );
+                let multi = ScopeRequest::from_request(&Request::Functions(batch))
+                    .expect("multi function request");
+                assert_eq!(
+                    multi,
+                    ScopeRequest::Functions {
+                        functions: vec![
+                            ScopeFunctionRequest {
+                                file: "src/a.rs".to_owned(),
+                                function: "alpha".to_owned(),
+                            },
+                            ScopeFunctionRequest {
+                                file: "src/b.rs".to_owned(),
+                                function: "beta".to_owned(),
+                            },
+                        ],
+                    }
+                );
+                assert_eq!(
+                    serde_json::to_value(&multi).expect("serialize multi"),
+                    json!({
+                        "kind": "functions",
+                        "functions": [
+                            {"file": "src/a.rs", "function": "alpha"},
+                            {"file": "src/b.rs", "function": "beta"},
+                        ],
                     })
                 );
             }
@@ -556,6 +702,100 @@ mod proptests {
                             "closed": true,
                             "evidence": "proof",
                             "detail": "witness",
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod scope_request {
+        mod from_request {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated selectors are valid and JSON serialization is infallible"
+            )]
+            use super::super::super::{ScopeFunctionRequest, ScopeRequest};
+            use crate::driver::{FunctionSelector, FunctionSelectors, Request};
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use serde_json::json;
+
+            fn config() -> Config {
+                Config {
+                    cases: 24,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                        "proptest-regressions/lib.txt",
+                    ))),
+                    ..Config::default()
+                }
+            }
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn preserves_diff_none_all_single_and_sorted_multi_requests(
+                    reference in "[a-zA-Z0-9]{1,8}",
+                    first in "fn_[a-z]{1,6}",
+                    second in "fn_[a-z]{1,6}",
+                ) {
+                    prop_assert_eq!(ScopeRequest::from_request(&Request::Diff(None)), None);
+                    prop_assert_eq!(
+                        ScopeRequest::from_request(&Request::Diff(Some(&reference))),
+                        None
+                    );
+
+                    let all = ScopeRequest::from_request(&Request::AllFunctions)
+                        .expect("all-functions");
+                    prop_assert_eq!(
+                        serde_json::to_value(&all).expect("serialize all"),
+                        json!({"kind": "all-functions"})
+                    );
+
+                    let single = ScopeRequest::from_request(&Request::Functions(
+                        FunctionSelectors::single(
+                            FunctionSelector::try_new("src/lib.rs", &first).expect("valid"),
+                        ),
+                    ))
+                    .expect("single");
+                    prop_assert_eq!(
+                        serde_json::to_value(&single).expect("serialize single"),
+                        json!({"kind": "function", "file": "src/lib.rs", "function": first})
+                    );
+
+                    let mut batch = FunctionSelectors::single(
+                        FunctionSelector::try_new("src/b.rs", &second).expect("valid"),
+                    );
+                    prop_assert!(
+                        batch.insert(
+                            FunctionSelector::try_new("src/a.rs", &first).expect("valid"),
+                        )
+                    );
+                    let multi = ScopeRequest::from_request(&Request::Functions(batch))
+                        .expect("multi");
+                    prop_assert_eq!(
+                        &multi,
+                        &ScopeRequest::Functions {
+                            functions: vec![
+                                ScopeFunctionRequest {
+                                    file: "src/a.rs".to_owned(),
+                                    function: first.clone(),
+                                },
+                                ScopeFunctionRequest {
+                                    file: "src/b.rs".to_owned(),
+                                    function: second.clone(),
+                                },
+                            ],
+                        }
+                    );
+                    prop_assert_eq!(
+                        serde_json::to_value(&multi).expect("serialize multi"),
+                        json!({
+                            "kind": "functions",
+                            "functions": [
+                                {"file": "src/a.rs", "function": first},
+                                {"file": "src/b.rs", "function": second},
+                            ],
                         })
                     );
                 }
