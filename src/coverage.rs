@@ -722,16 +722,47 @@ impl Metrics {
             && self.regions.is_complete()
             && self.branches.is_complete()
     }
+}
 
-    /// Render the four coverage axes as JSON.
-    pub(crate) fn to_json(self) -> Value {
-        let one: usize = 1;
-        json!({
-            "functions": {"total": one, "missed": self.function.missed()},
-            "lines": {"total": *self.lines.total(), "missed": *self.lines.missed()},
-            "regions": {"total": *self.regions.total(), "missed": *self.regions.missed()},
-            "branches": {"total": *self.branches.total(), "missed": *self.branches.missed()},
-        })
+impl Serialize for Metrics {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct AxisCounts {
+            missed: usize,
+            total: usize,
+        }
+
+        #[derive(Serialize)]
+        struct Wire {
+            branches: AxisCounts,
+            functions: AxisCounts,
+            lines: AxisCounts,
+            regions: AxisCounts,
+        }
+
+        Wire {
+            branches: AxisCounts {
+                missed: *self.branches.missed(),
+                total: *self.branches.total(),
+            },
+            functions: AxisCounts {
+                missed: self.function.missed(),
+                total: 1,
+            },
+            lines: AxisCounts {
+                missed: *self.lines.missed(),
+                total: *self.lines.total(),
+            },
+            regions: AxisCounts {
+                missed: *self.regions.missed(),
+                total: *self.regions.total(),
+            },
+        }
+        .serialize(serializer)
     }
 }
 
@@ -3523,7 +3554,7 @@ fn suite_json(tests: &[TestName], metrics: Option<Metrics>) -> (bool, Value) {
         json!({
             "covered": covered,
             "tests_run": tests,
-            "metrics": measured.to_json(),
+            "metrics": measured,
         }),
     )
 }
@@ -3605,7 +3636,7 @@ fn measure_public_item(
                 covered,
                 json!({
                     "covered": covered,
-                    "metrics": measured.to_json(),
+                    "metrics": measured,
                 }),
             )
         },
@@ -5201,7 +5232,7 @@ mod tests {
             }
         }
 
-        mod to_json {
+        mod serialize {
             use super::{AxisCoverage, FunctionHit, Metrics, json};
 
             #[test]
@@ -5219,7 +5250,7 @@ mod tests {
                 let six: usize = 6;
                 let three: usize = 3;
                 assert_eq!(
-                    metrics.to_json(),
+                    serde_json::to_value(metrics).expect("serialize metrics"),
                     json!({
                         "functions": {"total": one, "missed": zero},
                         "lines": {"total": four, "missed": two},
@@ -5234,7 +5265,7 @@ mod tests {
                 let one: usize = 1;
                 let zero: usize = 0;
                 assert_eq!(
-                    Metrics::unobserved().to_json(),
+                    serde_json::to_value(Metrics::unobserved()).expect("serialize unobserved"),
                     json!({
                         "functions": {"total": one, "missed": one},
                         "lines": {"total": zero, "missed": zero},
@@ -7203,7 +7234,7 @@ mod proptests {
             }
         }
 
-        mod to_json {
+        mod serialize {
             #![expect(
                 clippy::disallowed_methods,
                 reason = "synthetic totals stay bounded above missed counts"
@@ -7236,7 +7267,7 @@ mod proptests {
                         lines: AxisCoverage::try_new(lm, lt).expect("valid"),
                         regions: AxisCoverage::try_new(rm, rt).expect("valid"),
                     };
-                    let value = metrics.to_json();
+                    let value = serde_json::to_value(metrics).expect("serialize metrics");
                     assert_eq!(value["functions"]["total"], 1usize);
                     assert_eq!(value["functions"]["missed"], usize::from(!hit));
                     assert_eq!(value["lines"]["total"], lt);
