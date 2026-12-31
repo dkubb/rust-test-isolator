@@ -622,12 +622,14 @@ fn build_mutant(
     )?))
 }
 
-/// List an artifact once, even if many selected functions share the same target.
-fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
-    let list = binary
-        .command()
-        .args(["--list", "--format", "terse"])
-        .output()?;
+/// List an artifact once using an explicit outer-interruption latch.
+fn listing_with_interrupt(
+    binary: &Binary,
+    interrupted: &AtomicBool,
+) -> Result<BTreeSet<TestName>, ExecutionError> {
+    let mut command = binary.command();
+    command.args(["--list", "--format", "terse"]);
+    let list = output_checked(&mut command, interrupted).map_err(map_subprocess_error)?;
     if !list.status.success() {
         return Err(ExecutionError::TestListingFailed {
             diagnostic: diagnostic(&list),
@@ -662,6 +664,12 @@ fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
         }
     }
     Ok(tests)
+}
+
+/// List an artifact once, even if many selected functions share the same target.
+fn listing(binary: &Binary) -> Result<BTreeSet<TestName>, ExecutionError> {
+    let interrupted = checkout::arm_interrupts()?;
+    listing_with_interrupt(binary, interrupted)
 }
 
 /// Match exact leaf test names under any prefix in `prefixes`.
@@ -2814,6 +2822,33 @@ cat artifacts
         ));
         assert!(!marker.exists());
     }
+
+    #[test]
+    #[ignore = "invoked in a subprocess by listing SIGTERM forwarding tests"]
+    fn assert_listing_forwards_sigterm() {
+        use super::{Binary, CheckoutError, ExecutionError, listing};
+        use crate::test_support::write_test_executable;
+        use std::ffi::OsString;
+
+        latch_real_sigterm();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("list-ran");
+        let script = dir.path().join("fake-libtest");
+        write_test_executable(&script, &format!("#!/bin/sh\n: > '{}'\n", marker.display()))
+            .expect("script");
+        let binary = Binary {
+            path: script,
+            package: dir.path().to_path_buf(),
+            library_path: OsString::new(),
+            cargo_env: Vec::new(),
+        };
+        let err = listing(&binary).expect_err("real SIGTERM must abort production listing");
+        assert!(matches!(
+            err,
+            ExecutionError::Checkout(CheckoutError::Interrupted)
+        ));
+        assert!(!marker.exists());
+    }
 }
 
 #[cfg(test)]
@@ -3425,6 +3460,52 @@ mod tests {
 
             super::super::test_support::run_ignored_probe(
                 "execution::harness::test_support::assert_run_build_forwards_sigterm",
+            );
+        }
+
+        #[test]
+        fn listing_forwards_interrupts() {
+            use super::super::{Binary, listing_with_interrupt};
+            use crate::checkout::CheckoutError;
+            use crate::test_support::write_test_executable;
+            use core::sync::atomic::AtomicBool;
+            use std::ffi::OsString;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let list_marker = dir.path().join("list-ran");
+            let script = dir.path().join("fake-libtest");
+            write_test_executable(
+                &script,
+                &format!(
+                    "#!/bin/sh\n: > '{}'\necho list-boom >&2\nexit 1\n",
+                    list_marker.display()
+                ),
+            )
+            .expect("write fake libtest");
+            let binary = Binary {
+                path: script,
+                package: dir.path().to_path_buf(),
+                library_path: OsString::new(),
+                cargo_env: Vec::new(),
+            };
+            let list_int = listing_with_interrupt(&binary, &AtomicBool::new(true))
+                .expect_err("latched listing must fail closed");
+            assert!(matches!(
+                list_int,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+            assert!(!list_marker.exists());
+
+            let list_fail = listing_with_interrupt(&binary, &AtomicBool::new(false))
+                .expect_err("failing listing executable must return TestListingFailed");
+            assert!(matches!(
+                &list_fail,
+                ExecutionError::TestListingFailed { diagnostic } if diagnostic.contains("list-boom")
+            ));
+            assert!(list_marker.exists());
+
+            super::super::test_support::run_ignored_probe(
+                "execution::harness::test_support::assert_listing_forwards_sigterm",
             );
         }
     }
@@ -4168,6 +4249,56 @@ mod proptests {
 
                 super::super::test_support::run_ignored_probe(
                     "execution::harness::test_support::assert_run_build_forwards_sigterm",
+                );
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "controlled listing fixtures must succeed"
+            )]
+            fn listing_forwards_interrupts(
+                token in "[a-z0-9]{2,8}",
+            ) {
+                use super::super::{Binary, ExecutionError, listing_with_interrupt};
+                use crate::test_support::write_test_executable;
+                use std::ffi::OsString;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let list_marker = dir.path().join(format!("list-{token}"));
+                let script = dir.path().join("fake-libtest");
+                write_test_executable(
+                    &script,
+                    &format!(
+                        "#!/bin/sh\n: > '{}'\necho 'boom-{token}' >&2\nexit 1\n",
+                        list_marker.display()
+                    ),
+                )
+                .expect("write fake libtest");
+                let binary = Binary {
+                    path: script,
+                    package: dir.path().to_path_buf(),
+                    library_path: OsString::new(),
+                    cargo_env: Vec::new(),
+                };
+                let list_int = matches!(
+                    listing_with_interrupt(&binary, &AtomicBool::new(true)),
+                    Err(ExecutionError::Checkout(CheckoutError::Interrupted))
+                );
+                prop_assert!(list_int);
+                prop_assert!(!list_marker.exists());
+
+                let list_fail = listing_with_interrupt(&binary, &AtomicBool::new(false));
+                let matched_fail = matches!(
+                    &list_fail,
+                    Err(ExecutionError::TestListingFailed { diagnostic })
+                        if diagnostic.contains(&format!("boom-{token}"))
+                );
+                prop_assert!(matched_fail);
+                prop_assert!(list_marker.exists());
+
+                super::super::test_support::run_ignored_probe(
+                    "execution::harness::test_support::assert_listing_forwards_sigterm",
                 );
             }
         }
