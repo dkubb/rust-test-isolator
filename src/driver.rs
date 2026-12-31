@@ -28,7 +28,9 @@ use self::report::{SkipReason, SkippedFile, SourceLocation};
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
 use crate::coverage::{self, CoverageError, TargetItem};
-pub use crate::coverage::{LineSpan, LineSpanError};
+pub use crate::coverage::{
+    AxisCoverage, AxisCoverageError, FunctionHit, LineSpan, LineSpanError, Metrics,
+};
 use crate::declaration::QualifiedDeclaration;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
