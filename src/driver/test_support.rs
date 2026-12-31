@@ -1816,6 +1816,23 @@ pub(super) fn skips_non_production_diff_files() -> TestResult {
 pub(super) fn zero_mutant_function() -> TestResult {
     use super::verify;
 
+    fn corrupt_run_journals(checkout_root: &Path) -> Result<(), DiscoveryError> {
+        let rti_dir = checkout_root.join("target/rti");
+        let entries =
+            fs::read_dir(&rti_dir).map_err(|source| DiscoveryError::CheckoutResolve { source })?;
+        for entry in entries {
+            let events_path = entry
+                .map_err(|source| DiscoveryError::CheckoutResolve { source })?
+                .path()
+                .join("events.jsonl");
+            if events_path.exists() {
+                fs::write(&events_path, "invalid journal\n")
+                    .map_err(|source| DiscoveryError::CheckoutResolve { source })?;
+            }
+        }
+        Ok(())
+    }
+
     let tools = Verification {
         inventory: |_| Ok(Vec::new()),
         foundation: |_, _| {
@@ -1839,7 +1856,8 @@ pub(super) fn zero_mutant_function() -> TestResult {
     command(&root, "git", &["add", "."])?;
     commit(&root, "initial")?;
 
-    let report = verify(&single_fn("src/lib.rs", "noop"), Ok(root), &tools);
+    let request = single_fn("src/lib.rs", "noop");
+    let report = verify(&request, Ok(root.clone()), &tools);
     ensure!(
         report["status"] == "passed"
             && report["mutants"] == json!([])
@@ -1855,6 +1873,93 @@ pub(super) fn zero_mutant_function() -> TestResult {
         .parent()
         .context("missing journal root")?;
     ensure!(Journal::replay(journal)? == Some(report));
+
+    // Failing journal append on a non-superseded run must retain confirmed zero_mutant_functions.
+    fs::remove_dir_all(root.join("target/rti"))?;
+    let failing_journal = Verification {
+        inventory: |checkout| {
+            corrupt_run_journals(checkout.root())?;
+            Ok(Vec::new())
+        },
+        ..tools
+    };
+    let incomplete = verify(&request, Ok(root.clone()), &failing_journal);
+    ensure!(
+        incomplete["status"] == "incomplete"
+            && incomplete["error"].is_string()
+            && incomplete["zero_mutant_functions"]
+                == json!([{
+                    "function": "noop",
+                    "file": "src/lib.rs",
+                    "reason": "no viable mutation sites",
+                }]),
+        "{incomplete}"
+    );
+
+    // Failing journal append after a superseding edit must discard zero_mutant_functions.
+    fs::remove_dir_all(root.join("target/rti"))?;
+    let superseded_journal = Verification {
+        inventory: |checkout| {
+            corrupt_run_journals(checkout.root())?;
+            fs::write(
+                checkout.root().join("src/lib.rs"),
+                "pub fn noop() { /* edited */ }\n",
+            )
+            .map_err(|source| DiscoveryError::CheckoutResolve { source })?;
+            Ok(Vec::new())
+        },
+        ..tools
+    };
+    let superseded = verify(&request, Ok(root), &superseded_journal);
+    ensure!(
+        superseded["status"] == "superseded"
+            && superseded["error"].is_string()
+            && superseded.get("zero_mutant_functions").is_none(),
+        "{superseded}"
+    );
+    Ok(())
+}
+
+/// Withdraw foundation claims and refuse journal publication when the journal rejects a blank check name.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "read named fields from the JSON report fixture"
+)]
+pub(super) fn foundation_journal_rejection() -> TestResult {
+    let tools = Verification {
+        inventory: unexpected_discovery,
+        foundation: |_, _| Ok(vec!["   ".to_owned()]),
+        evaluate: unexpected_evaluate,
+    };
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='decl_fx'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(root.join("src/lib.rs"), "pub struct Initial;\n")?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "initial")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub struct Initial;\npub struct Added;\n",
+    )?;
+
+    let report = run(None, Ok(root), &tools);
+    ensure!(
+        report["status"] == "incomplete"
+            && report["error"].is_string()
+            && report["foundation_checks"] == json!([]),
+        "{report}"
+    );
+    let journal = Path::new(report["events"].as_str().context("missing event path")?)
+        .parent()
+        .context("missing journal root")?;
+    ensure!(Journal::replay(journal)?.is_none());
     Ok(())
 }
 
