@@ -46,7 +46,9 @@ mod journal {
         }
     }
 
-    use super::super::test_support::{Run, mutant, mutant_id, report, tree_id};
+    use super::super::test_support::{
+        OTHER_TREE, PRIMARY_TREE, Run, distinct_tree, mutant, mutant_id, report, tree_id,
+    };
     use crate::Journal;
     use crate::checkout::GitTreeId;
     use crate::mutation::MutantId;
@@ -78,7 +80,7 @@ mod journal {
                 prop_assert_eq!(Journal::create(&blank_directory, &tree).unwrap_err().kind(),ErrorKind::InvalidData);
                 prop_assert_eq!(fs::read_dir(&blank_directory)?.count(),0);
                 fs::remove_dir(&blank_directory)?;
-                let run = Run::new(tree.as_inner())?;
+                let run = Run::new(&tree)?;
                 let rows = run.rows()?;
                 prop_assert_eq!(rows.len(), 1);
                 let header = &rows[0];
@@ -116,8 +118,8 @@ mod journal {
             #[test]
             fn detects_truncated_and_replaced_headers(prefix in "[a-z]{0,40}") {
                 use std::{fs, io::ErrorKind};
-                let source = tree_id("source");
-                let run = Run::new("source")?;
+                let source = tree_id(PRIMARY_TREE);
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 for bytes in [format!("{prefix}{{"), format!("{prefix}{{\n"), String::new()] {
                     fs::write(run.dir.path().join("events.jsonl"), bytes)?;
                     let err = Journal::open(run.dir.path(), &source).unwrap_err();
@@ -132,12 +134,8 @@ mod journal {
                 tree in any::<GitTreeId>(), detail in any::<i32>(), blank in "[ \t]{1,16}",
             ) {
                 use std::io::ErrorKind;
-                let other_tree = if tree.as_inner().starts_with('0') {
-                    GitTreeId::try_new("1".repeat(tree.as_inner().len())).unwrap()
-                } else {
-                    GitTreeId::try_new("0".repeat(tree.as_inner().len())).unwrap()
-                };
-                let run = Run::new(tree.as_inner())?;
+                let other_tree = distinct_tree(&tree);
+                let run = Run::new(&tree)?;
                 let rows = run.rows()?;
                 let reopened = Journal::open(run.dir.path(), &tree)?;
                 reopened.record("joined", None, &json!(detail))?;
@@ -183,7 +181,7 @@ mod journal {
             fn only_accepts_matching_published_suite_labels(
                 unit in any::<bool>(), property in any::<bool>(), corrupt in any::<bool>(), publish_unit in any::<bool>()
             ) {
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let name = |kill| if kill { "killed" } else { "survived" };
                 let mut row = json!({"id":"M","detail":"observed","evidence":{"suites":[name(unit),name(property)]}});
                 row["outcome"] = json!("suites");
@@ -213,7 +211,7 @@ mod journal {
                 prop_assert_eq!(serde_json::from_value::<CheckEvidence>(expected.clone())?, evidence);
                 let closed = unit_killed && property_killed;
                 let proposed = mutant("M", expected.clone(), closed);
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let mid = mutant_id("M");
                 run.log.record("mutant_verdict", Some(&mid), &proposed)?;
                 let rows = run.rows()?;
@@ -231,7 +229,7 @@ mod journal {
                 reason in "[A-Za-z].{0,32}",
             ) {
                 use std::io::ErrorKind;
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let checks = json!(names);
                 let diagnostic = json!(reason);
                 let mid = mutant_id("M");
@@ -267,10 +265,10 @@ mod journal {
             ) {
                 use std::io::ErrorKind;
                 let id_str = id.as_inner().as_str();
-                let run=Run::new(id_str)?;
+                let run=Run::new(&tree_id(PRIMARY_TREE))?;
                 let diagnostics=codes.iter().map(|code| json!({"code":format!("E{code:04}"),"spans":[]})).collect::<Vec<_>>();
                 let mut row=mutant(id_str,json!("structure"),true);
-                let positive=Run::new(id_str)?;
+                let positive=Run::new(&tree_id(PRIMARY_TREE))?;
                 let mut proof=mutant(id_str,json!("proof"),true);
                 proof["detail"]=json!({"verus":&codes});
                 for claim in [json!(false),json!(null),json!(codes)] {
@@ -279,7 +277,7 @@ mod journal {
                 }
                 proof["closed"]=json!(true);
                 positive.attest(&proof)?;
-                let verified=report(id_str,"passed",json!([proof]));
+                let verified=report(&tree_id(PRIMARY_TREE),"passed",json!([proof]));
                 positive.log.finish(&verified)?;
                 prop_assert_eq!(Journal::replay(positive.dir.path())?,Some(verified));
                 prop_assert_eq!(run.log.record("restored",None,&json!({"path":id_str})).unwrap_err().kind(),ErrorKind::InvalidData);
@@ -299,7 +297,7 @@ mod journal {
                 prop_assert_eq!(run.log.record("mutant_verdict",Some(&id),&row).unwrap_err().kind(),ErrorKind::InvalidData);
                 row["evidence"]=json!("structure");
                 run.attest(&row)?;
-                let terminal=report(id_str,"passed",json!([row]));
+                let terminal=report(&tree_id(PRIMARY_TREE),"passed",json!([row]));
                 run.log.finish(&terminal)?;
                 prop_assert_eq!(Journal::replay(run.dir.path())?,Some(terminal));
             }
@@ -309,7 +307,7 @@ mod journal {
             #[test]
             fn detects_corruption_at_each_run_boundary(bytes in usize::MIN..1026, ordinal in any::<u64>(), id in any::<MutantId>(), text in ".{1,32}", flag in any::<bool>()) {
                 use std::io::ErrorKind;
-                let run=Run::new(id.as_inner())?;
+                let run=Run::new(&tree_id(PRIMARY_TREE))?;
                 let payload=if flag { json!({"detail":text}) } else {json!([null,flag,bytes])};
                 run.log.record("run_finishes",Some(&id),&payload)?;
                 run.log.record("unchanged",None,&json!("x".repeat(bytes)))?;
@@ -341,7 +339,7 @@ mod journal {
                 use std::io::ErrorKind;
                 let activity = format!("activity.{name}");
                 let mid = mutant_id(&name);
-                let run = Run::new(&name)?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let header = run.rows()?;
                 for blank in ["", " ", "\t"] {
                     prop_assert_eq!(run.log.record(blank,None,&json!(payload)).unwrap_err().kind(),ErrorKind::InvalidData);
@@ -376,7 +374,7 @@ mod journal {
             #![proptest_config(config())]
             #[test]
             fn arbitrary_payloads_preserve_order_and_run_identity(payloads in prop::collection::vec(".{0,32}", 1..8)) {
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let id = mutant_id("id");
                 for text in &payloads { run.log.record("check",Some(&id), &json!(text.repeat(32)))?; }
                 let rows = run.rows()?;
@@ -389,7 +387,7 @@ mod journal {
                 for reserved in ["", "run_finished","mutant_result","run_started"] {
                     prop_assert!(run.log.record(reserved,None,&Value::Null).is_err());
                 }
-                let other_tree = tree_id("other");
+                let other_tree = tree_id(OTHER_TREE);
                 for (key, new) in [
                     ("working_tree", "other"),
                     ("working_tree", other_tree.as_inner().as_str()),
@@ -414,12 +412,12 @@ mod journal {
             #![proptest_config(config())]
             #[test]
             fn partial_reports_publish_exact_foundation_evidence_or_withdraw_every_claim(name in "[a-z]{1,12}", diagnostic in "[A-Z]{1,12}", publish in any::<bool>()) {
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let oracle = mutant("M", json!("proof"), true);
                 run.attest(&oracle)?;
                 let checks=json!([name]);
                 run.log.record("foundation_passed", None, &checks)?;
-                let mut result = report("tree","incomplete",json!([]));
+                let mut result = report(&tree_id(PRIMARY_TREE),"incomplete",json!([]));
                 result["error"] = json!(diagnostic);
                 result["foundation_checks"] = json!([format!("{name}! ")]);
                 prop_assert!(run.log.finish(&result).is_err());
@@ -441,10 +439,10 @@ mod journal {
                 killed in any::<bool>(),
             ) {
                 use std::io::ErrorKind;
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let row = mutant("M", if killed { json!("proof") } else { json!("open") }, killed);
                 run.attest(&row)?;
-                let mut completed = report("tree", if killed { "passed" } else { "survived" }, json!([row]));
+                let mut completed = report(&tree_id(PRIMARY_TREE), if killed { "passed" } else { "survived" }, json!([row]));
                 completed["error"] = json!(&diagnostic);
                 let err = run.log.finish(&completed).unwrap_err();
                 prop_assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -453,7 +451,7 @@ mod journal {
                     "reported status disagrees with the presence of a diagnostic"
                 );
 
-                let failed_run = Run::new("tree")?;
+                let failed_run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let failed_tests = json!({
                     "passed": false,
                     "unit_tests": 1,
@@ -462,7 +460,7 @@ mod journal {
                     "failures": [{"package": "demo", "target": "demo", "tests": 1, "output": "boom"}],
                 });
                 failed_run.log.record("tests_executed", None, &failed_tests)?;
-                let mut failed = report("tree", "failed", json!([]));
+                let mut failed = report(&tree_id(PRIMARY_TREE), "failed", json!([]));
                 failed["tests"] = failed_tests;
                 failed["error"] = json!(&diagnostic);
                 let failed_err = failed_run.log.finish(&failed).unwrap_err();
@@ -472,11 +470,11 @@ mod journal {
                     "reported status disagrees with the presence of a diagnostic"
                 );
 
-                let superseded_run = Run::new("tree")?;
+                let superseded_run = Run::new(&tree_id(PRIMARY_TREE))?;
                 superseded_run.log.record("source_superseded", None, &json!(&diagnostic))?;
                 let superseded_err = superseded_run
                     .log
-                    .finish(&report("tree", "superseded", json!([])))
+                    .finish(&report(&tree_id(PRIMARY_TREE), "superseded", json!([])))
                     .unwrap_err();
                 prop_assert_eq!(superseded_err.kind(), ErrorKind::InvalidData);
                 prop_assert_eq!(
@@ -487,16 +485,17 @@ mod journal {
 
             #[test]
             fn rejects_overlapping_mutant_and_zero_mutant_function_ownership(
+                tree in any::<GitTreeId>(),
                 file in "src/[a-z]{1,6}\\.rs",
                 func in "pkg::[a-z]{1,6}",
             ) {
                 use std::io::ErrorKind;
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree)?;
                 let mut row = mutant("M", json!("proof"), true);
                 row["file"] = json!(&file);
                 row["function"] = json!(&func);
                 run.attest(&row)?;
-                let mut overlapping = report("tree", "passed", json!([row]));
+                let mut overlapping = report(&tree, "passed", json!([row]));
                 overlapping["zero_mutant_functions"] = json!([{
                     "file": &file,
                     "function": &func,
@@ -510,7 +509,7 @@ mod journal {
                 );
 
                 let aliased_path = file.replacen("src/", "src/./", 1);
-                let mut aliased_zero = report("tree", "passed", json!([row]));
+                let mut aliased_zero = report(&tree, "passed", json!([row]));
                 aliased_zero["zero_mutant_functions"] = json!([{
                     "file": &aliased_path,
                     "function": &func,
@@ -521,12 +520,12 @@ mod journal {
                     ErrorKind::InvalidData
                 );
 
-                let aliased_run = Run::new("tree")?;
+                let aliased_run = Run::new(&tree)?;
                 let mut aliased_row = mutant("M", json!("proof"), true);
                 aliased_row["file"] = json!(&aliased_path);
                 aliased_row["function"] = json!(&func);
                 aliased_run.attest(&aliased_row)?;
-                let mut aliased_mutant = report("tree", "passed", json!([aliased_row]));
+                let mut aliased_mutant = report(&tree, "passed", json!([aliased_row]));
                 aliased_mutant["zero_mutant_functions"] = json!([{
                     "file": &file,
                     "function": &func,
@@ -537,14 +536,14 @@ mod journal {
                     ErrorKind::InvalidData
                 );
 
-                let empty_zero_run = Run::new("tree")?;
-                let mut empty_zero = report("tree", "passed", json!([]));
+                let empty_zero_run = Run::new(&tree)?;
+                let mut empty_zero = report(&tree, "passed", json!([]));
                 empty_zero["zero_mutant_functions"] = json!([]);
                 prop_assert_eq!(
                     empty_zero_run.log.finish(&empty_zero).unwrap_err().kind(),
                     ErrorKind::InvalidData
                 );
-                let mut blank_zero = report("tree", "passed", json!([]));
+                let mut blank_zero = report(&tree, "passed", json!([]));
                 blank_zero["zero_mutant_functions"] = json!([{
                     "file": " ",
                     "function": &func,
@@ -554,12 +553,12 @@ mod journal {
                     empty_zero_run.log.finish(&blank_zero).unwrap_err().kind(),
                     ErrorKind::InvalidData
                 );
-                let blank_mutant_run = Run::new("tree")?;
+                let blank_mutant_run = Run::new(&tree)?;
                 let mut blank_mutant_row = mutant("M", json!("proof"), true);
                 blank_mutant_row["file"] = json!(" ");
                 blank_mutant_row["function"] = json!(&func);
                 blank_mutant_run.attest(&blank_mutant_row)?;
-                let mut blank_mutant = report("tree", "passed", json!([blank_mutant_row]));
+                let mut blank_mutant = report(&tree, "passed", json!([blank_mutant_row]));
                 blank_mutant["zero_mutant_functions"] = json!([{
                     "file": &file,
                     "function": format!("{func}_other"),
@@ -573,7 +572,7 @@ mod journal {
                         .kind(),
                     ErrorKind::InvalidData
                 );
-                let mut only_zero = report("tree", "passed", json!([]));
+                let mut only_zero = report(&tree, "passed", json!([]));
                 only_zero["zero_mutant_functions"] = json!([{
                     "file": &file,
                     "function": &func,
@@ -595,7 +594,7 @@ mod journal {
 
                 let other = format!("{func}_other");
                 let other_file = file.replacen(".rs", "_other.rs", 1);
-                let mut disjoint = report("tree", "passed", json!([row]));
+                let mut disjoint = report(&tree, "passed", json!([row]));
                 disjoint["zero_mutant_functions"] = json!([
                     {
                         "file": &file,
@@ -615,10 +614,10 @@ mod journal {
             #[test]
             fn completed_selections_preserve_git_reference_bytes(padding in "[ \t]{0,4}", legal in prop_oneof![Just(""),Just("\u{a0}"),Just("\u{2003}"),Just("ref")], killed in any::<bool>()) {
                 use std::io::ErrorKind;
-                let run=Run::new("tree")?;
+                let run=Run::new(&tree_id(PRIMARY_TREE))?;
                 let row=mutant("M",if killed {json!("proof")} else {json!("open")},killed);
                 run.attest(&row)?;
-                let mut value=report("tree",if killed {"passed"} else {"survived"},json!([row]));
+                let mut value=report(&tree_id(PRIMARY_TREE),if killed {"passed"} else {"survived"},json!([row]));
                 let mut malformed=value.clone();
                 malformed["error"]=json!(&padding);
                 prop_assert_eq!(run.log.finish(&malformed).unwrap_err().kind(),ErrorKind::InvalidData);
@@ -634,13 +633,13 @@ mod journal {
                 let status = if unit && property { "passed" } else { "survived" };
                 let base = mutant("M",json!({"suites":[name(unit),name(property)]}),unit && property);
                 for (key, actual, other) in [("unit",name(unit),name(!unit)),("property",name(property),name(!property)),("outcome","suites","structure")] {
-                    let run = Run::new("tree")?;
+                    let run = Run::new(&tree_id(PRIMARY_TREE))?;
                     run.attest(&base)?;
                     let mut row=base.clone();
                     row[key]=json!(other);
-                    prop_assert!(run.log.finish(&report("tree",status,json!([row]))).is_err());
+                    prop_assert!(run.log.finish(&report(&tree_id(PRIMARY_TREE),status,json!([row]))).is_err());
                     row[key]=json!(actual);
-                    let valid=report("tree",status,json!([row]));
+                    let valid=report(&tree_id(PRIMARY_TREE),status,json!([row]));
                     run.log.finish(&valid)?;
                     prop_assert_eq!(Journal::replay(run.dir.path())?,Some(valid));
                 }
@@ -653,11 +652,11 @@ mod journal {
                 let expected = json!({"suites": [unit, property]});
                 let closed = unit_killed && property_killed;
                 let proposed = mutant("M", expected, closed);
-                let run = Run::new("tree")?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let other = mutant("another", json!("proof"), true);
                 run.attest(&other)?;
                 run.attest(&proposed)?;
-                let terminal = report("tree", if closed { "passed" } else { "survived" }, json!([proposed, other]));
+                let terminal = report(&tree_id(PRIMARY_TREE), if closed { "passed" } else { "survived" }, json!([proposed, other]));
                 run.log.finish(&terminal)?;
                 let rows = run.rows()?;
                 let projected: Vec<_> = rows.iter()
@@ -677,9 +676,9 @@ mod journal {
             #[test]
             fn validates_foundation_names_and_mutant_ids_before_io(name in "[a-z]{1,32}", n in any::<i32>()) {
                 use std::{fs,io::ErrorKind};
-                let run=Run::new(&name)?;
+                let run=Run::new(&tree_id(PRIMARY_TREE))?;
                 fs::remove_file(run.dir.path().join("events.jsonl"))?;
-                let mut terminal=report(&name,"incomplete",json!([]));
+                let mut terminal=report(&tree_id(PRIMARY_TREE),"incomplete",json!([]));
                 let row=mutant(&name,json!("proof"),true);
                 terminal["mutants"]=json!([mutant(&" ".repeat(name.len()),json!("proof"),true)]);
                 prop_assert_eq!(run.log.finish(&terminal).unwrap_err().kind(),ErrorKind::InvalidData);
@@ -705,19 +704,19 @@ mod journal {
                 let mid = mutant_id(&id);
                 let checks = json!([&id]);
                 for invalid in [json!([null]),json!([number]),json!([flag]),json!([" "]),json!([])] {
-                    let run = Run::new(&id)?;
-                    let mut proposed = report(&id,"passed",json!([]));
+                    let run = Run::new(&tree_id(PRIMARY_TREE))?;
+                    let mut proposed = report(&tree_id(PRIMARY_TREE),"passed",json!([]));
                     proposed["foundation_checks"]=invalid.clone();
                     run.reject_and_inject("foundation_passed",None,&invalid)?;
                     let previous=run.rows()?;
                     prop_assert!(run.log.finish(&proposed).is_err());
                     prop_assert_eq!(run.rows()?,previous);
                     run.log.record("source_superseded",None,&json!(&id))?;
-                    let mut aborted=report(&id,"superseded",json!([]));aborted["error"]=json!(&id);
+                    let mut aborted=report(&tree_id(PRIMARY_TREE),"superseded",json!([]));aborted["error"]=json!(&id);
                     prop_assert!(run.log.finish(&aborted).is_err());
                 }
                 for duplicate in [true,false] {
-                    let run=Run::new(&id)?;
+                    let run=Run::new(&tree_id(PRIMARY_TREE))?;
                     let scope=(!duplicate).then_some(&mid);
                     if duplicate {
                         run.log.record("foundation_passed",None,&checks)?;
@@ -725,12 +724,12 @@ mod journal {
                     } else {
                         run.reject_and_inject("foundation_passed",scope,&checks)?;
                     }
-                    let mut proposed=report(&id,"passed",json!([]));
+                    let mut proposed=report(&tree_id(PRIMARY_TREE),"passed",json!([]));
                     proposed["foundation_checks"]=checks.clone();
                     prop_assert!(run.log.finish(&proposed).is_err());
                 }
-                let revised=Run::new(&id)?;
-                let mut superseded=report(&id,"superseded",json!([]));
+                let revised=Run::new(&tree_id(PRIMARY_TREE))?;
+                let mut superseded=report(&tree_id(PRIMARY_TREE),"superseded",json!([]));
                 superseded["error"]=json!(&id);
                 prop_assert!(revised.log.finish(&superseded).is_err());
                 revised.log.record("foundation_passed",None,&checks)?;
@@ -742,25 +741,25 @@ mod journal {
                     changed["error"] = conflicting;
                     prop_assert!(revised.log.finish(&changed).is_err());
                 }
-                prop_assert!(revised.log.finish(&report(&id,"incomplete",json!([]))).is_err());
+                prop_assert!(revised.log.finish(&report(&tree_id(PRIMARY_TREE),"incomplete",json!([]))).is_err());
                 revised.log.finish(&superseded)?;
                 prop_assert_eq!(Journal::replay(revised.dir.path())?,Some(superseded));
-                let observed=Run::new(&id)?;
+                let observed=Run::new(&tree_id(PRIMARY_TREE))?;
                 let result=mutant(&id,json!("proof"),true);
                 for key in ["evidence", "detail"] {
-                    let missing=Run::new(&id)?;
+                    let missing=Run::new(&tree_id(PRIMARY_TREE))?;
                     let mut raw=result.clone(); raw.as_object_mut().unwrap().remove(key);
                     missing.log.record("restored",Some(&mid),&Value::Null)?;
                     missing.reject_and_inject("mutant_verdict",Some(&mid),&raw)?;
-                    prop_assert!(missing.log.finish(&report(&id,"passed",json!([result]))).is_err());
+                    prop_assert!(missing.log.finish(&report(&tree_id(PRIMARY_TREE),"passed",json!([result]))).is_err());
                 }
                 let mut raw=result.clone();raw["extra"]=json!(number);
                 observed.attest(&raw)?;
-                prop_assert!(observed.log.finish(&report(&id,"passed",json!([result]))).is_err());
-                let twice=Run::new(&id)?;
+                prop_assert!(observed.log.finish(&report(&tree_id(PRIMARY_TREE),"passed",json!([result]))).is_err());
+                let twice=Run::new(&tree_id(PRIMARY_TREE))?;
                 twice.attest(&result)?;
                 twice.log.record("restored",Some(&mid),&Value::Null)?;
-                prop_assert!(twice.log.finish(&report(&id,"incomplete",json!([result]))).is_err());
+                prop_assert!(twice.log.finish(&report(&tree_id(PRIMARY_TREE),"incomplete",json!([result]))).is_err());
             }
         }
 
@@ -770,12 +769,12 @@ mod journal {
             fn refuses_interior_projection_and_concatenated_records(id in "[a-z]{1,32}", detail in any::<i64>()) {
                 use std::{fs,io::ErrorKind};
                 let mid = mutant_id(&id);
-                let run = Run::new(&id)?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let proof = mutant(&id, json!("proof"), true);
                 run.attest(&proof)?;
                 run.log.record("operation", Some(&mid), &proof)?;
                 run.log.record("last", None, &json!(detail))?;
-                let proposal = report(&id, "passed", json!([proof]));
+                let proposal = report(&tree_id(PRIMARY_TREE), "passed", json!([proof]));
                 let rows = run.rows()?;
                 for (kind, scope, message) in [
                     ("mutant_result",json!(&id),"unexpected or mismatched projected mutant"),
@@ -803,8 +802,8 @@ mod journal {
             #[test]
             fn checked_status_agrees_with_every_mutant(id in "[a-z]{1,12}", prefix in any::<bool>()) {
                 use std::io::ErrorKind;
-                let shape=Run::new(&id)?;
-                let mut proposal=report(&id,"incomplete",json!([]));
+                let shape=Run::new(&tree_id(PRIMARY_TREE))?;
+                let mut proposal=report(&tree_id(PRIMARY_TREE),"incomplete",json!([]));
                 for key in ["selection","mutants","foundation_checks","status","working_tree"] {
                     let mut damaged=proposal.clone();
                     damaged[key]=json!(prefix);
@@ -814,8 +813,8 @@ mod journal {
                 shape.log.finish(&proposal)?;
                 prop_assert_eq!(Journal::replay(shape.dir.path())?,Some(proposal));
                 let proof = mutant(&id,json!("proof"),true);
-                let reported = report("source","passed",json!([proof]));
-                let foreign = Run::new("source")?;
+                let reported = report(&tree_id(PRIMARY_TREE),"passed",json!([proof]));
+                let foreign = Run::new(&tree_id(PRIMARY_TREE))?;
                 foreign.log.record("activity",None,&Value::Null)?;
                 foreign.attest(&proof)?;
                 let mut altered = foreign.rows()?;
@@ -823,8 +822,8 @@ mod journal {
                 foreign.overwrite(&altered,"\n")?;
                 prop_assert!(foreign.log.finish(&reported).is_err());
 
-                let sealed = Run::new("source")?;
-                let mut superseded = report("source","superseded",json!([]));
+                let sealed = Run::new(&tree_id(PRIMARY_TREE))?;
+                let mut superseded = report(&tree_id(PRIMARY_TREE),"superseded",json!([]));
                 superseded["error"] = json!("superseded: changed source");
                 sealed.log.record("source_superseded", None, &superseded["error"])?;
                 sealed.log.finish(&superseded)?;
@@ -836,8 +835,8 @@ mod journal {
                 sealed.overwrite(&rows,"\n")?;
                 prop_assert!(sealed.log.finish(&superseded).is_err());
 
-                let foundation = Run::new("source")?;
-                let mut foundation_report = report("source","passed",json!([]));
+                let foundation = Run::new(&tree_id(PRIMARY_TREE))?;
+                let mut foundation_report = report(&tree_id(PRIMARY_TREE),"passed",json!([]));
                 foundation_report["foundation_checks"] = json!([id]);
                 prop_assert!(foundation.log.finish(&foundation_report).is_err());
                 foundation.log.record("foundation_passed",None,&json!([id]))?;
@@ -845,7 +844,7 @@ mod journal {
                 let mid = mutant_id(&id);
                 let other_id = mutant_id("other-id");
                 for (restore, label, right_detail) in [(false,true,true),(true,false,true),(true,true,false)] {
-                    let trial = Run::new("source")?;
+                    let trial = Run::new(&tree_id(PRIMARY_TREE))?;
                     let mut observed = proof.clone();
                     if restore { trial.log.record("restored",Some(&mid),&Value::Null)?; }
                     if !label { observed["id"] = json!("other-id"); }
@@ -858,12 +857,12 @@ mod journal {
                     prop_assert!(trial.log.finish(&reported).is_err());
                 }
                 for completed_verdict in [false,true] {
-                    let trial = Run::new("source")?;
+                    let trial = Run::new(&tree_id(PRIMARY_TREE))?;
                     trial.attest(&proof)?;
                     if completed_verdict { trial.attest(&mutant("other-id",json!("proof"),true))?; }
                     else { trial.log.record("restored", Some(&other_id), &Value::Null)?; }
                     prop_assert!(trial.log.finish(&reported).is_err());
-                    let mut partial = report("source","incomplete",json!([proof]));
+                    let mut partial = report(&tree_id(PRIMARY_TREE),"incomplete",json!([proof]));
                     if completed_verdict {
                         prop_assert!(trial.log.finish(&partial).is_err());
                         partial["error"] = json!("restoration audit failed");
@@ -876,19 +875,19 @@ mod journal {
                     let label = |caught| if caught { "killed" } else { "survived" };
                     let evidence = json!({"suites":[label(unit),label(property)]});
                     let result = mutant(&id,evidence.clone(),killed);
-                    let run = Run::new("source")?;
+                    let run = Run::new(&tree_id(PRIMARY_TREE))?;
                     for invalid in [
-                        report("source",if killed {"survived"} else {"passed"},json!([result])),
-                        report("different","incomplete",json!([])),
-                        report("source","incomplete",json!([mutant(&id,evidence.clone(),!killed)])),
-                        report("source","incomplete",json!([result,result])),
-                        report("source","incomplete",json!([mutant("",evidence,killed)])),
-                        report("source","passed",json!([])),
+                        report(&tree_id(PRIMARY_TREE),if killed {"survived"} else {"passed"},json!([result])),
+                        report(&tree_id(OTHER_TREE),"incomplete",json!([])),
+                        report(&tree_id(PRIMARY_TREE),"incomplete",json!([mutant(&id,evidence.clone(),!killed)])),
+                        report(&tree_id(PRIMARY_TREE),"incomplete",json!([result,result])),
+                        report(&tree_id(PRIMARY_TREE),"incomplete",json!([mutant("",evidence,killed)])),
+                        report(&tree_id(PRIMARY_TREE),"passed",json!([])),
                     ] { prop_assert!(run.log.finish(&invalid).is_err()); }
                     let mut entries = vec![result];
                     if prefix { entries.insert(0,mutant("other-id",json!("structure"),true)); }
                     for observation in &entries { run.attest(observation)?; }
-                    let accepted = report("source",if killed {"passed"} else {"survived"},json!(entries));
+                    let accepted = report(&tree_id(PRIMARY_TREE),if killed {"passed"} else {"survived"},json!(entries));
                     run.log.finish(&accepted)?;
                     let finished_records = run.rows()?; prop_assert_eq!(&finished_records.last().unwrap()["details"]["status"], &accepted["status"]);
                 }
@@ -903,7 +902,7 @@ mod journal {
             #![proptest_config(config())]
             #[test]
             fn requires_the_projection_to_name_the_same_mutant(id in "[a-z]{1,32}") {
-                let run = Run::new(&id)?;
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 run.log.record("activity", None, &Value::Null)?;
                 let original = run.rows()?;
                 for (envelope, detail) in [(Value::Null, json!({})), (json!(&id),json!({})), (Value::Null,json!({"id":&id}))] {
@@ -920,7 +919,7 @@ mod journal {
         proptest! {
             #![proptest_config(config())]
             #[test]
-            fn valid_prefix_has_no_verdict_and_only_terminal_replays(tree in "[A-Z]{1,10}", payload in any::<i64>()) {
+            fn valid_prefix_has_no_verdict_and_only_terminal_replays(tree in any::<GitTreeId>(), payload in any::<i64>()) {
                 use std::io::ErrorKind;
                 let run = Run::new(&tree)?;
                 let proof = mutant("p",json!("proof"),true);
@@ -942,7 +941,7 @@ mod journal {
                 }
                 run.overwrite(&rows,"\n")?;
                 prop_assert_eq!(Journal::replay(run.dir.path())?,Some(terminal));
-                let other_tree = tree_id("alien-tree");
+                let other_tree = distinct_tree(&tree);
                 for (pos, key, value) in [
                     (1, "kind", json!("run_started")),
                     (1, "sequence", json!(3)),
