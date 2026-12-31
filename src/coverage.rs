@@ -481,8 +481,8 @@ pub(crate) struct TargetItem<'item> {
 pub(crate) struct Summary {
     /// Whether every selected function passed independent unit and property coverage.
     pub all_passed: bool,
-    /// Per-function JSON coverage rows.
-    pub rows: Vec<Value>,
+    /// Per-function typed coverage rows.
+    pub rows: Vec<CoverageRow>,
 }
 
 /// Summary of an aggregate test-only run (`--no-coverage --no-mutate`).
@@ -3834,27 +3834,14 @@ fn populate_client_cache(
     Ok(cache)
 }
 
-/// Format one suite's span metrics as JSON.
-fn suite_json(tests: &[TestName], metrics: Option<Metrics>) -> (bool, Value) {
-    let Some(measured) = metrics else {
-        return (
-            false,
-            json!({
-                "covered": false,
-                "tests_run": [],
-                "reason": "no matching tests found",
-            }),
-        );
-    };
-    let covered = measured.is_complete();
-    (
-        covered,
-        json!({
-            "covered": covered,
-            "tests_run": tests,
-            "metrics": measured,
-        }),
-    )
+/// Build a typed suite coverage result from measured span metrics.
+fn suite_coverage(tests: &[TestName], metrics: Option<Metrics>) -> SuiteCoverage {
+    metrics.map_or(SuiteCoverage::NoMatchingTests, |measured| {
+        SuiteCoverage::Measured {
+            metrics: measured,
+            tests_run: tests.to_vec(),
+        }
+    })
 }
 
 /// Measure standalone unit, property, and combined coverage for one public function.
@@ -3864,28 +3851,21 @@ fn measure_public_item(
     prefixes: Option<&ClientPrefixes>,
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
-) -> Result<(bool, Value), CoverageError> {
+) -> Result<CoverageRow, CoverageError> {
     let lines = span_lines(item.source, item.span);
     let Some(client_prefixes) = prefixes else {
-        let (_, unit_json) = suite_json(&[], None);
-        let (_, prop_json) = suite_json(&[], None);
-        let row = json!({
-            "file": item.file,
-            "function": item.identity,
-            "visibility": "public",
-            "package": item.package,
-            "target": item.target_name,
-            "span_lines": [*lines.start(), *lines.end()],
-            "passed": false,
-            "combined_passed": false,
-            "unit": unit_json,
-            "property": prop_json,
-            "combined": json!({
-                "covered": false,
-                "reason": "no matching unit or property tests found",
-            }),
+        return Ok(CoverageRow {
+            detail: CoverageDetail::Public {
+                combined: CombinedCoverage::NoMatchingTests,
+                property: SuiteCoverage::NoMatchingTests,
+                unit: SuiteCoverage::NoMatchingTests,
+            },
+            file: item.file.clone(),
+            function: item.identity.clone(),
+            package: item.package.clone(),
+            span_lines: lines,
+            target: item.target_name.clone(),
         });
-        return Ok((false, row));
     };
     let abs_file = root.join(item.file);
     let key = ClientKey {
@@ -3916,44 +3896,21 @@ fn measure_public_item(
         .and_then(|rows| rows.get(slot).copied());
     check_proc_macro_span_collapse(item, lines, unit_metric, &client.unit_collapsed)?;
     check_proc_macro_span_collapse(item, lines, prop_metric, &client.property_collapsed)?;
-    let (unit_ok, unit_json) = suite_json(&client.unit.0, unit_metric);
-    let (prop_ok, prop_json) = suite_json(&client.property.0, prop_metric);
-    let (combined_ok, combined_json) = combined_metric.map_or_else(
-        || {
-            (
-                false,
-                json!({
-                    "covered": false,
-                    "reason": "no matching unit or property tests found",
-                }),
-            )
+    Ok(CoverageRow {
+        detail: CoverageDetail::Public {
+            combined: combined_metric.map_or(
+                CombinedCoverage::NoMatchingTests,
+                CombinedCoverage::Measured,
+            ),
+            property: suite_coverage(&client.property.0, prop_metric),
+            unit: suite_coverage(&client.unit.0, unit_metric),
         },
-        |measured| {
-            let covered = measured.is_complete();
-            (
-                covered,
-                json!({
-                    "covered": covered,
-                    "metrics": measured,
-                }),
-            )
-        },
-    );
-    let passed = unit_ok && prop_ok;
-    let row = json!({
-        "file": item.file,
-        "function": item.identity,
-        "visibility": "public",
-        "package": item.package,
-        "target": item.target_name,
-        "span_lines": [*lines.start(), *lines.end()],
-        "passed": passed,
-        "combined_passed": combined_ok,
-        "unit": unit_json,
-        "property": prop_json,
-        "combined": combined_json,
-    });
-    Ok((passed, row))
+        file: item.file.clone(),
+        function: item.identity.clone(),
+        package: item.package.clone(),
+        span_lines: lines,
+        target: item.target_name.clone(),
+    })
 }
 
 /// Measure coverage of a private helper strictly through each public client method in its module.
@@ -3963,7 +3920,7 @@ fn measure_private_item(
     clients: &[ClientPrefixes],
     slot: usize,
     cache: &BTreeMap<ClientKey, ClientMetrics>,
-) -> Result<(bool, Value), CoverageError> {
+) -> Result<CoverageRow, CoverageError> {
     let lines = span_lines(item.source, item.span);
     let abs_file = root.join(item.file);
     let mut covering_clients = Vec::new();
@@ -4004,36 +3961,32 @@ fn measure_private_item(
             .and_then(|rows| rows.get(slot))
             .is_some_and(|measured| measured.is_complete());
         if unit_ok {
-            unit_clients.push(prefixes.unit());
+            unit_clients.push(prefixes.unit().clone());
         }
         if prop_ok {
-            property_clients.push(prefixes.property());
+            property_clients.push(prefixes.property().clone());
         }
         if unit_ok && prop_ok {
-            covering_clients.push(prefixes.unit());
+            covering_clients.push(prefixes.unit().clone());
         }
         if combined_ok {
-            combined_clients.push(prefixes.unit());
+            combined_clients.push(prefixes.unit().clone());
         }
     }
 
-    let passed = !covering_clients.is_empty();
-    let combined_passed = !combined_clients.is_empty();
-    let row = json!({
-        "file": item.file,
-        "function": item.identity,
-        "visibility": "private",
-        "package": item.package,
-        "target": item.target_name,
-        "span_lines": [*lines.start(), *lines.end()],
-        "passed": passed,
-        "combined_passed": combined_passed,
-        "covering_clients": covering_clients,
-        "unit_clients": unit_clients,
-        "property_clients": property_clients,
-        "combined_clients": combined_clients,
-    });
-    Ok((passed, row))
+    Ok(CoverageRow {
+        detail: CoverageDetail::Private {
+            combined_clients,
+            covering_clients,
+            property_clients,
+            unit_clients,
+        },
+        file: item.file.clone(),
+        function: item.identity.clone(),
+        package: item.package.clone(),
+        span_lines: lines,
+        target: item.target_name.clone(),
+    })
 }
 
 /// Run isolated unit and property coverage across every selected production owner.
@@ -4101,9 +4054,10 @@ pub(crate) fn run(
                 continue;
             }
         }
-        let (passed, row) = measure_public_item(root, item, prefixes.as_ref(), slot, &cache)?;
+        let row = measure_public_item(root, item, prefixes.as_ref(), slot, &cache)?;
+        let passed = row.passed();
         all_passed &= passed;
-        journal.record("coverage_measured", None, &row)?;
+        journal.record("coverage_measured", None, &serde_json::to_value(&row)?)?;
         rows.push(row);
         if fail_fast && !passed {
             return Ok(Summary { all_passed, rows });
@@ -4116,9 +4070,10 @@ pub(crate) fn run(
             reason = "borrow private client prefixes directly from &OwnerSuites"
         )]
         if let OwnerSuites::Private(clients) = item.suites {
-            let (passed, row) = measure_private_item(root, item, clients, slot, &cache)?;
+            let row = measure_private_item(root, item, clients, slot, &cache)?;
+            let passed = row.passed();
             all_passed &= passed;
-            journal.record("coverage_measured", None, &row)?;
+            journal.record("coverage_measured", None, &serde_json::to_value(&row)?)?;
             rows.push(row);
             if fail_fast && !passed {
                 return Ok(Summary { all_passed, rows });
@@ -4936,12 +4891,12 @@ pub fn uncovered(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         assert!(!summary.all_passed);
         assert_eq!(summary.rows.len(), 3);
-        assert_eq!(summary.rows[0]["function"], "covered");
-        assert_eq!(summary.rows[0]["passed"], true);
-        assert_eq!(summary.rows[1]["function"], "uncovered");
-        assert_eq!(summary.rows[1]["passed"], false);
-        assert_eq!(summary.rows[2]["function"], "helper");
-        assert_eq!(summary.rows[2]["passed"], true);
+        assert_eq!(summary.rows[0].function.as_inner(), "covered");
+        assert!(summary.rows[0].passed());
+        assert_eq!(summary.rows[1].function.as_inner(), "uncovered");
+        assert!(!summary.rows[1].passed());
+        assert_eq!(summary.rows[2].function.as_inner(), "helper");
+        assert!(summary.rows[2].passed());
     }
 
     /// Verify that `coverage::run(..., fail_fast = true)` stops scheduling clients at the first
@@ -5075,10 +5030,10 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
         .expect("fail-fast coverage run must stop before poisoned client");
         assert!(!ff_summary.all_passed);
         assert_eq!(ff_summary.rows.len(), 2);
-        assert_eq!(ff_summary.rows[0]["function"], "covered");
-        assert_eq!(ff_summary.rows[0]["passed"], true);
-        assert_eq!(ff_summary.rows[1]["function"], "uncovered");
-        assert_eq!(ff_summary.rows[1]["passed"], false);
+        assert_eq!(ff_summary.rows[0].function.as_inner(), "covered");
+        assert!(ff_summary.rows[0].passed());
+        assert_eq!(ff_summary.rows[1].function.as_inner(), "uncovered");
+        assert!(!ff_summary.rows[1].passed());
     }
 
     /// Build a library crate with zero `#[cfg(test)]` in `src/` and standalone external
@@ -5168,10 +5123,16 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
 
         assert!(summary.all_passed, "{summary:?}");
         assert_eq!(summary.rows.len(), 1);
-        assert_eq!(summary.rows[0]["passed"], true);
-        assert_eq!(summary.rows[0]["combined_passed"], true);
-        assert_eq!(summary.rows[0]["unit"]["covered"], true);
-        assert_eq!(summary.rows[0]["property"]["covered"], true);
+        assert!(summary.rows[0].passed());
+        assert!(summary.rows[0].combined_passed());
+        assert!(matches!(
+            &summary.rows[0].detail,
+            super::CoverageDetail::Public {
+                combined: _combined,
+                property,
+                unit,
+            } if unit.is_covered() && property.is_covered()
+        ));
     }
 
     /// Verify `plan_aggregate_tests` qualifies colliding identities by file path while leaving unique identities unqualified.
