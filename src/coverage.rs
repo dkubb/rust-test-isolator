@@ -531,11 +531,7 @@ struct InstrumentedBinary {
 
 /// Function-entry coverage outcome for one selected function span.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "exposed within the crate for unit and property verification"
-)]
-pub(crate) enum FunctionHit {
+pub enum FunctionHit {
     /// At least one monomorphization of the function executed.
     Hit,
     /// No monomorphization of the function executed or mapped into the span.
@@ -566,7 +562,7 @@ impl FunctionHit {
     spec = Self::spec_bounds
 )]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct AxisCoverage {
+pub struct AxisCoverage {
     /// Uncovered items observed on this axis.
     missed: usize,
     /// Total items observed on this axis.
@@ -576,7 +572,7 @@ pub(crate) struct AxisCoverage {
 verin::verus! {
     impl AxisCoverage {
         /// Specification predicate enforcing `missed <= total`.
-        pub(crate) open spec fn spec_bounds(missed: usize, total: usize) -> bool {
+        pub open spec fn spec_bounds(missed: usize, total: usize) -> bool {
             vstd::prelude::SpecOrd::spec_le(missed, total)
         }
 
@@ -689,11 +685,7 @@ verin::verus! {
 
 /// Per-axis coverage counts for one function's source span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "exposed within the crate for unit and property verification"
-)]
-pub(crate) struct Metrics {
+pub struct Metrics {
     /// Branch edges (`2` per branch region).
     pub branches: AxisCoverage,
     /// Function-entry coverage outcome (`total` is always `1` for a selected function).
@@ -722,7 +714,9 @@ impl Metrics {
     }
 
     /// Whether every measured axis has zero misses.
-    pub(crate) const fn is_complete(self) -> bool {
+    #[inline]
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
         self.function.is_hit()
             && self.lines.is_complete()
             && self.regions.is_complete()
