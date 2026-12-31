@@ -15,6 +15,41 @@
     reason = "fixture lengths are bounded and JSON indices are small positive integers"
 )]
 
+mod io {
+    mod error {
+        mod from {
+            mod events_error {
+                use super::super::super::super::super::EventsError;
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+                use std::io;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig {
+                        cases: 24,
+                        failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                        ..ProptestConfig::default()
+                    })]
+                    #[test]
+                    fn preserves_invalid_data_kind_and_message_across_variants(index in 0..5) {
+                        let variant = match index {
+                            0 => EventsError::SkippedNotArray,
+                            1 => EventsError::TestsPassedDisagrees,
+                            2 => EventsError::MutationClosureDisagrees,
+                            3 => EventsError::MutantRowFileInvalid,
+                            _ => EventsError::TruncatedEntry,
+                        };
+                        let expected = variant.to_string();
+                        let converted = io::Error::from(variant);
+                        prop_assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+                        prop_assert_eq!(converted.to_string(), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {
