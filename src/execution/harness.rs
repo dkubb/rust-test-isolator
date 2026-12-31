@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -81,16 +81,34 @@ fn map_subprocess_error(err: SubprocessError) -> ExecutionError {
     }
 }
 
-/// Acquire the campaign-wide exclusive lock serializing libtest execution across parallel workers.
-fn acquire_suite_lock(output: &Path) -> Result<File, ExecutionError> {
+/// Acquire the campaign-wide exclusive lock serializing libtest execution across parallel workers,
+/// polling `interrupted` so `SIGTERM` never stalls on a contended `flock(2)`.
+fn acquire_suite_lock_with_interrupt(
+    output: &Path,
+    interrupted: &AtomicBool,
+) -> Result<File, ExecutionError> {
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(output.join(SUITE_EXEC_LOCK))?;
-    lock_file.lock()?;
-    Ok(lock_file)
+    loop {
+        if interrupted.load(Ordering::Acquire) {
+            return Err(ExecutionError::Checkout(CheckoutError::Interrupted));
+        }
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::Error(err)) => return Err(ExecutionError::Io(err)),
+        }
+    }
+}
+
+/// Acquire the campaign-wide exclusive lock serializing libtest execution across parallel workers.
+fn acquire_suite_lock(output: &Path) -> Result<File, ExecutionError> {
+    let interrupted = checkout::arm_interrupts()?;
+    acquire_suite_lock_with_interrupt(output, interrupted)
 }
 
 /// Conventional exit status for a libtest assertion failure.
@@ -3005,6 +3023,21 @@ cat artifacts
         ));
         assert!(!marker.exists());
     }
+
+    #[test]
+    #[ignore = "invoked in a subprocess by acquire_suite_lock SIGTERM forwarding tests"]
+    fn assert_acquire_suite_lock_forwards_sigterm() {
+        use super::{CheckoutError, ExecutionError, acquire_suite_lock};
+
+        latch_real_sigterm();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = acquire_suite_lock(dir.path())
+            .expect_err("real SIGTERM must abort production acquire_suite_lock");
+        assert!(matches!(
+            err,
+            ExecutionError::Checkout(CheckoutError::Interrupted)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -3676,6 +3709,51 @@ mod tests {
         fn check_equivalent_forwards_sigterm() {
             super::super::test_support::run_ignored_probe(
                 "execution::harness::test_support::assert_check_equivalent_forwards_sigterm",
+            );
+        }
+
+        #[test]
+        fn acquire_suite_lock_forwards_interrupts() {
+            use super::super::acquire_suite_lock_with_interrupt;
+            use crate::checkout::CheckoutError;
+            use core::sync::atomic::{AtomicBool, Ordering};
+            use core::time::Duration;
+            use std::fs::OpenOptions;
+            use std::thread;
+            use std::time::Instant;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let held = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.path().join("suite-exec.lock"))
+                .expect("open lock");
+            held.lock().expect("hold lock");
+            let lock_flag = AtomicBool::new(false);
+            let started = Instant::now();
+            let lock_err = thread::scope(|scope| {
+                let flipper = scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(30));
+                    lock_flag.store(true, Ordering::Release);
+                });
+                let res = acquire_suite_lock_with_interrupt(dir.path(), &lock_flag);
+                flipper.join().expect("flipper");
+                res
+            })
+            .expect_err("contended lock must abort on interrupt");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(matches!(
+                lock_err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+            drop(held);
+            let acquired = acquire_suite_lock_with_interrupt(dir.path(), &AtomicBool::new(false))
+                .expect("uncontended lock succeeds");
+            drop(acquired);
+            super::super::test_support::run_ignored_probe(
+                "execution::harness::test_support::assert_acquire_suite_lock_forwards_sigterm",
             );
         }
     }
@@ -4483,6 +4561,55 @@ mod proptests {
             fn check_equivalent_forwards_sigterm(_dummy in Just(())) {
                 super::super::test_support::run_ignored_probe(
                     "execution::harness::test_support::assert_check_equivalent_forwards_sigterm",
+                );
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "controlled suite lock fixtures must succeed"
+            )]
+            fn acquire_suite_lock_forwards_interrupts(subdir in "[a-z]{2,8}") {
+                use super::super::{
+                    ExecutionError, acquire_suite_lock, acquire_suite_lock_with_interrupt,
+                };
+                use std::fs::OpenOptions;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let lock_dir = dir.path().join(&subdir);
+                fs::create_dir_all(&lock_dir).expect("create lock dir");
+                let held = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(lock_dir.join("suite-exec.lock"))
+                    .expect("open lock");
+                held.lock().expect("hold lock");
+                let lock_flag = AtomicBool::new(false);
+                let lock_res = thread::scope(|scope| {
+                    let flipper = scope.spawn(|| {
+                        thread::sleep(Duration::from_millis(25));
+                        lock_flag.store(true, Ordering::Release);
+                    });
+                    let res = acquire_suite_lock_with_interrupt(&lock_dir, &lock_flag);
+                    flipper.join().expect("flipper");
+                    res
+                });
+                let lock_int = matches!(
+                    lock_res,
+                    Err(ExecutionError::Checkout(CheckoutError::Interrupted))
+                );
+                prop_assert!(lock_int);
+                drop(held);
+                let acquired =
+                    acquire_suite_lock_with_interrupt(&lock_dir, &AtomicBool::new(false));
+                prop_assert!(acquired.is_ok());
+                drop(acquired);
+                let direct_lock = acquire_suite_lock(&lock_dir);
+                prop_assert!(direct_lock.is_ok());
+                super::super::test_support::run_ignored_probe(
+                    "execution::harness::test_support::assert_acquire_suite_lock_forwards_sigterm",
                 );
             }
         }
