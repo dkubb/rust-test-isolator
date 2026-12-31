@@ -114,6 +114,10 @@ pub enum Status {
     }
 
     /// Record a first receipt and retain that original witness on every duplicate.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "Verus-verified single-assignment transition for run-scoped receipts"
+    )]
     fn record_once<T>(slot: &mut Option<T>, receipt: T) -> (stored: bool)
         ensures
             stored == ((*vstd::prelude::old(slot)) is None),
@@ -172,6 +176,67 @@ pub enum Status {
             }
         }
     }
+
+    /// Lifecycle state of one mutant receipt in a run journal.
+    ///
+    /// A mutant enters the receipt map only when restored, and transitions at most once
+    /// from [`Self::Restored`] to [`Self::Observed`].
+    enum MutantReceipt<T> {
+        /// Working source was restored for this mutant; awaiting its oracle verdict.
+        Restored,
+        /// Oracle verdict payload was recorded after restoration.
+        Observed(T),
+    }
+
+    impl<T> MutantReceipt<T> {
+        /// Record the first oracle verdict for a restored mutant; reject duplicate verdicts.
+        fn record_verdict(&mut self, verdict: T) -> (stored: bool)
+            ensures
+                stored == (*vstd::prelude::old(self) is Restored),
+                *final(self) == if stored {
+                    Self::Observed(verdict)
+                } else {
+                    *vstd::prelude::old(self)
+                },
+        {
+            if matches!(self, Self::Observed(_)) {
+                false
+            } else {
+                *self = Self::Observed(verdict);
+                true
+            }
+        }
+
+        /// Whether this mutant receipt already holds an oracle verdict.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "Verus-verified predicate over the mutant receipt lifecycle"
+        )]
+        const fn is_observed(&self) -> (observed: bool)
+            ensures
+                observed == (*self is Observed),
+        {
+            matches!(self, Self::Observed(_))
+        }
+
+        /// Consume this mutant receipt and extract its observed verdict payload, if recorded.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "Verus-verified extractor for observed mutant verdict payloads"
+        )]
+        fn into_observed(self) -> (verdict: Option<T>)
+            ensures
+                match self {
+                    Self::Restored => verdict is None,
+                    Self::Observed(v) => verdict == Some(v),
+                },
+        {
+            match self {
+                Self::Restored => None,
+                Self::Observed(verdict) => Some(verdict),
+            }
+        }
+    }
 }
 
 /// A checked terminal report, retaining the original wire values for exact projection.
@@ -215,12 +280,12 @@ fn decode_entry(line: &str) -> io::Result<Entry> {
 /// Evidence accumulated before RTI projects the public report.
 #[derive(Default)]
 struct Receipts {
-    /// A restored mutation is awaiting its oracle until its value becomes present.
+    /// Per-mutant lifecycle state from restoration to observed oracle verdict.
     #[expect(
         clippy::absolute_paths,
         reason = "the map is private to the receipt fold"
     )]
-    mutants: alloc::collections::BTreeMap<MutantId, Option<Value>>,
+    mutants: alloc::collections::BTreeMap<MutantId, MutantReceipt<Value>>,
     /// Independent checks on declaration-only changes.
     foundation: Option<Value>,
     /// Diagnostic from an observed source change that superseded this run.
@@ -240,7 +305,7 @@ impl Receipts {
                 let id = entry
                     .mutant
                     .ok_or_else(|| invalid("restoration missing mutant ID"))?;
-                if self.mutants.insert(id, None).is_some() {
+                if self.mutants.insert(id, MutantReceipt::Restored).is_some() {
                     return Err(invalid("duplicate restoration"));
                 }
             }
@@ -252,7 +317,7 @@ impl Receipts {
                     .mutants
                     .get_mut(&id)
                     .ok_or_else(|| invalid("verdict missing prior restoration"))?;
-                if !record_once(state, entry.details) {
+                if !state.record_verdict(entry.details) {
                     return Err(invalid("duplicate oracle verdict"));
                 }
             }
@@ -307,7 +372,7 @@ impl Receipts {
             let observed = self
                 .mutants
                 .remove(id)
-                .flatten()
+                .and_then(MutantReceipt::into_observed)
                 .ok_or_else(|| invalid("missing oracle verdict"))?;
             let fields = observed
                 .as_object()
@@ -326,7 +391,7 @@ impl Receipts {
         {
             return Err(invalid("completed report omitted a restoration or verdict"));
         }
-        if !diagnosed && self.mutants.values().any(Option::is_some) {
+        if !diagnosed && self.mutants.values().any(MutantReceipt::is_observed) {
             return Err(invalid("report omitted a verdict without a diagnostic"));
         }
         Ok(())
