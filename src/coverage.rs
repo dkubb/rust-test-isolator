@@ -42,7 +42,7 @@ use core::num::NonZeroUsize;
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::env::{self, JoinPathsError};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -483,19 +483,6 @@ pub(crate) struct Summary {
     pub all_passed: bool,
     /// Per-function typed coverage rows.
     pub rows: Vec<CoverageRow>,
-}
-
-/// Summary of an aggregate test-only run (`--no-coverage --no-mutate`).
-#[derive(Debug)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "shared with the sibling driver module"
-)]
-pub(crate) struct TestSummary {
-    /// Whether every selected function had matching unit and property tests and all tests passed.
-    pub passed: bool,
-    /// Aggregate JSON summary recorded in the run report and event journal.
-    pub report: Value,
 }
 
 /// Resolved nightly LLVM coverage binaries.
@@ -4612,7 +4599,7 @@ pub(crate) fn run_tests(
     jobs: Option<NonZeroUsize>,
     fail_fast: bool,
     journal: &Journal,
-) -> Result<TestSummary, CoverageError> {
+) -> Result<TestsReport, CoverageError> {
     let target_dirs = artifacts::cargo_target(checkout.root(), cargo_target)?;
     let effective_target = target_dirs.effective();
     fs::create_dir_all(effective_target)?;
@@ -4660,35 +4647,38 @@ pub(crate) fn run_tests(
                                 executed_property = executed_property.wrapping_add(1);
                             }
                         }
-                        let incomplete: Vec<&str> = batch
+                        let incomplete_names: Vec<TestName> = batch
                             .iter()
                             .copied()
                             .filter(|name| !completed.contains(name))
-                            .map(|name| name.as_inner().as_str())
+                            .cloned()
                             .collect();
+                        let incomplete_list = incomplete_names
+                            .iter()
+                            .map(|name| name.as_inner().as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         let partial = diagnostic(&output);
                         let message = if partial.trim().is_empty() {
                             format!(
-                                "test batch timed out after {}s idle / {}s total; incomplete tests: {}",
+                                "test batch timed out after {}s idle / {}s total; incomplete tests: {incomplete_list}",
                                 budget.idle().as_secs(),
                                 budget.hard().as_secs(),
-                                incomplete.join(", ")
                             )
                         } else {
                             format!(
-                                "test batch timed out after {}s idle / {}s total; incomplete tests: {}\n{partial}",
+                                "test batch timed out after {}s idle / {}s total; incomplete tests: {incomplete_list}\n{partial}",
                                 budget.idle().as_secs(),
                                 budget.hard().as_secs(),
-                                incomplete.join(", ")
                             )
                         };
-                        failures.push(json!({
-                            "package": key.package,
-                            "target": target_name,
-                            "tests": batch.len(),
-                            "incomplete_tests": incomplete,
-                            "output": message,
-                        }));
+                        failures.push(TestBatchFailure {
+                            incomplete_tests: Some(incomplete_names),
+                            output: message,
+                            package: key.package.clone(),
+                            target: target_name.to_owned(),
+                            tests: batch.len(),
+                        });
                         if fail_fast {
                             break 'binaries;
                         }
@@ -4706,12 +4696,13 @@ pub(crate) fn run_tests(
                             }
                         }
                         if !output.status.success() || !verify_libtest_output(&stdout, &batch) {
-                            failures.push(json!({
-                                "package": key.package,
-                                "target": target_name,
-                                "tests": batch.len(),
-                                "output": diagnostic(&output),
-                            }));
+                            failures.push(TestBatchFailure {
+                                incomplete_tests: None,
+                                output: diagnostic(&output),
+                                package: key.package.clone(),
+                                target: target_name.to_owned(),
+                                tests: batch.len(),
+                            });
                             if fail_fast {
                                 break 'binaries;
                             }
@@ -4722,16 +4713,14 @@ pub(crate) fn run_tests(
         }
     }
 
-    let passed = plan.missing.is_empty() && failures.is_empty();
-    let report = json!({
-        "passed": passed,
-        "unit_tests": executed_unit,
-        "property_tests": executed_property,
-        "missing": plan.missing,
-        "failures": failures,
-    });
-    journal.record("tests_executed", None, &report)?;
-    Ok(TestSummary { passed, report })
+    let report = TestsReport {
+        failures,
+        missing: plan.missing,
+        property_tests: executed_property,
+        unit_tests: executed_unit,
+    };
+    journal.record("tests_executed", None, &serde_json::to_value(&report)?)?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -5393,10 +5382,10 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             let terminal = json!({
                 "working_tree": tree,
                 "selection": label,
-                "status": if summary.passed { "passed" } else { "failed" },
+                "status": if summary.passed() { "passed" } else { "failed" },
                 "mutants": [],
                 "foundation_checks": [],
-                "tests": summary.report,
+                "tests": summary,
             });
             journal.finish(&terminal).expect("finish journal");
             assert_eq!(
@@ -5423,9 +5412,9 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             ],
             false,
         );
-        assert!(passing.passed, "{passing:?}");
-        assert_eq!(passing.report["unit_tests"].as_u64(), Some(1));
-        assert_eq!(passing.report["property_tests"].as_u64(), Some(1));
+        assert!(passing.passed(), "{passing:?}");
+        assert_eq!(passing.unit_tests, 1);
+        assert_eq!(passing.property_tests, 1);
 
         let missing_suites = super::OwnerSuites::Public(Some(
             super::ClientPrefixes::from_contract::<&str, _>(&[], &["missing_prop"])
@@ -5436,11 +5425,8 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             &[make(&id_missing, &missing_suites)],
             false,
         );
-        assert!(!missing.passed, "{missing:?}");
-        assert_eq!(
-            missing.report["missing"],
-            json!(["missing property tests for missing_prop"])
-        );
+        assert!(!missing.passed(), "{missing:?}");
+        assert_eq!(missing.missing, ["missing property tests for missing_prop"]);
 
         let main_span = FunctionSpan::new(0, main_source.len()).expect("main span");
         let main_file = super::SourcePath::try_new("src/main.rs".to_owned()).expect("main file");
@@ -5460,21 +5446,21 @@ pub fn poisoned(x: i32) -> i32 {{\n    x\n}}\n\n\
             &[make(&id_missing, &missing_suites), main_missing],
             false,
         );
-        assert!(!colliding.passed, "{colliding:?}");
+        assert!(!colliding.passed(), "{colliding:?}");
         assert_eq!(
-            colliding.report["missing"],
-            json!([
+            colliding.missing,
+            [
                 "missing property tests for missing_prop in src/lib.rs",
                 "missing unit tests for missing_prop in src/main.rs",
-            ])
+            ]
         );
 
         let broken_suites = super::OwnerSuites::Public(Some(
             super::ClientPrefixes::from_contract::<&str, _>(&[], &["broken"]).expect("client"),
         ));
         let broken = run_case("run-agg-broken", &[make(&id_broken, &broken_suites)], true);
-        assert!(!broken.passed, "{broken:?}");
-        assert_eq!(broken.report["failures"].as_array().map(Vec::len), Some(1));
+        assert!(!broken.passed(), "{broken:?}");
+        assert_eq!(broken.failures.len(), 1);
     }
 }
 
