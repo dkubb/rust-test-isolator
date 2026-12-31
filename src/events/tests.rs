@@ -90,6 +90,60 @@ mod observation {
     }
 }
 
+mod is_valid_mutant_witness {
+    use super::super::is_valid_mutant_witness;
+    use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+    use serde_json::json;
+
+    #[test]
+    fn accepts_nonblank_strings_nonempty_objects_and_structure_diagnostic_arrays() {
+        let non_structure = [
+            CheckEvidence::Proof,
+            CheckEvidence::EquivalentByLint,
+            CheckEvidence::Open,
+            CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+        ];
+        for evidence in non_structure {
+            assert!(is_valid_mutant_witness(evidence, &json!("witness")));
+            assert!(is_valid_mutant_witness(evidence, &json!({"unit": "ok"})));
+            assert!(!is_valid_mutant_witness(evidence, &json!("")));
+            assert!(!is_valid_mutant_witness(evidence, &json!(" \t\n")));
+            assert!(!is_valid_mutant_witness(evidence, &json!({})));
+            assert!(!is_valid_mutant_witness(evidence, &json!(42)));
+            assert!(!is_valid_mutant_witness(evidence, &json!(true)));
+            assert!(!is_valid_mutant_witness(evidence, &json!(null)));
+            assert!(!is_valid_mutant_witness(
+                evidence,
+                &json!([{"message": "compiler error"}])
+            ));
+        }
+        assert!(is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!("rustc failed")
+        ));
+        assert!(is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!({"code": "E0308"})
+        ));
+        assert!(is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!([{"code": "E0308"}, {"message": "mismatched types"}])
+        ));
+        assert!(!is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!([])
+        ));
+        assert!(!is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!([{"code": "E0308"}, {}])
+        ));
+        assert!(!is_valid_mutant_witness(
+            CheckEvidence::Structure,
+            &json!([{"code": "E0308"}, "plain"])
+        ));
+    }
+}
+
 mod journal_event {
     mod activity {
         use super::super::super::test_support::mutant_id;
