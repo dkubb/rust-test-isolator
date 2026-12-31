@@ -504,29 +504,73 @@ fn has_valid_skipped(fields: &serde_json::Map<String, Value>) -> io::Result<bool
     clippy::single_call_fn,
     reason = "isolate optional zero-mutant validation from report checking"
 )]
-fn has_valid_zero_mutants(fields: &serde_json::Map<String, Value>) -> io::Result<bool> {
+fn has_valid_zero_mutants(
+    fields: &serde_json::Map<String, Value>,
+    mutants: &[Value],
+) -> io::Result<bool> {
+    use crate::workspace::SourcePath;
+
     let Some(entry) = fields.get("zero_mutant_functions") else {
         return Ok(false);
     };
     let items = entry
         .as_array()
         .ok_or_else(|| invalid("zero_mutant_functions must be an array"))?;
+    let mut mutant_keys = Vec::new();
+    if !items.is_empty() {
+        for row in mutants {
+            let Some(raw_file) = row.get("file") else {
+                continue;
+            };
+            let file = raw_file
+                .as_str()
+                .filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| invalid("mutant row file must be a canonical relative source path"))
+                .and_then(|path| {
+                    SourcePath::try_new(path.to_owned()).map_err(|_err| {
+                        invalid("mutant row file must be a canonical relative source path")
+                    })
+                })?;
+            if let Some(function) = row.get("function").and_then(Value::as_str) {
+                mutant_keys.push((file, function));
+            }
+        }
+    }
     for item in items {
-        if item
+        let Some(function) = item
             .get("function")
             .and_then(Value::as_str)
-            .is_none_or(|name| name.trim().is_empty())
-            || item
-                .get("file")
-                .and_then(Value::as_str)
-                .is_none_or(|file| file.trim().is_empty())
-            || item
-                .get("reason")
-                .and_then(Value::as_str)
-                .is_none_or(|reason| reason.trim().is_empty())
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return Err(invalid(
+                "zero_mutant_functions entry requires nonblank function, file, and reason",
+            ));
+        };
+        let Some(file) = item
+            .get("file")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .and_then(|path| SourcePath::try_new(path.to_owned()).ok())
+        else {
+            return Err(invalid(
+                "zero_mutant_functions entry requires nonblank function, file, and reason",
+            ));
+        };
+        if item
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_none_or(|reason| reason.trim().is_empty())
         {
             return Err(invalid(
                 "zero_mutant_functions entry requires nonblank function, file, and reason",
+            ));
+        }
+        if mutant_keys
+            .iter()
+            .any(|key| key.0 == file && key.1 == function)
+        {
+            return Err(invalid(
+                "function cannot appear in both mutants and zero_mutant_functions",
             ));
         }
     }
@@ -888,7 +932,7 @@ impl Journal {
         let tests_passed = tests_report.map(validate_tests_report).transpose()?;
         let has_coverage = coverage_rows.is_some_and(|items| !items.is_empty());
         let has_skipped = has_valid_skipped(fields)?;
-        let has_zero_mutants = has_valid_zero_mutants(fields)?;
+        let has_zero_mutants = has_valid_zero_mutants(fields, rows)?;
         if tests_report.is_some() && (!rows.is_empty() || has_coverage || has_zero_mutants) {
             return Err(invalid(
                 "aggregate tests report cannot be combined with coverage or mutation evidence",
