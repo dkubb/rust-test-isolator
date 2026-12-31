@@ -90,6 +90,114 @@ mod observation {
     }
 }
 
+mod journal_event {
+    mod activity {
+        use super::super::super::test_support::mutant_id;
+        use crate::{ActivityKind, JournalEvent};
+        use serde_json::json;
+        use std::io;
+
+        #[test]
+        fn constructs_valid_telemetry_and_rejects_blank_or_reserved_kinds() {
+            let mid = mutant_id("m-1");
+            let event =
+                JournalEvent::activity("scope_selected", Some(&mid), json!({"k": 1})).unwrap();
+            assert_eq!(
+                event,
+                JournalEvent::Activity {
+                    details: json!({"k": 1}),
+                    kind: ActivityKind::try_new("scope_selected".to_owned()).unwrap(),
+                    mutant: Some(mid),
+                }
+            );
+            let unscoped =
+                JournalEvent::activity("run_joined", None, serde_json::Value::Null).unwrap();
+            assert_eq!(
+                unscoped,
+                JournalEvent::Activity {
+                    details: serde_json::Value::Null,
+                    kind: ActivityKind::try_new("run_joined".to_owned()).unwrap(),
+                    mutant: None,
+                }
+            );
+            for invalid in [
+                "",
+                "   ",
+                "\t\n",
+                "run_started",
+                "restored",
+                "mutant_verdict",
+                "foundation_passed",
+                "source_superseded",
+                "tests_executed",
+                "mutant_result",
+                "run_finished",
+            ] {
+                let err =
+                    JournalEvent::activity(invalid, None, serde_json::Value::Null).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+}
+
+mod valid_activity_kind {
+    mod predicate {
+        mod check {
+            mod str {
+                use crate::{ActivityKind, ActivityKindError, BadActivityKind, ValidActivityKind};
+                use verin::Predicate as _;
+
+                #[test]
+                fn distinguishes_valid_blank_and_reserved_event_kinds() {
+                    for valid in [
+                        "scope_selected",
+                        "coverage_measured",
+                        "applied",
+                        "worker",
+                        "run_finishes",
+                        "activity.custom",
+                    ] {
+                        assert_eq!(ValidActivityKind::check(valid), Ok(()));
+                        assert_eq!(
+                            ActivityKind::try_new(valid.to_owned()).unwrap().as_inner(),
+                            valid
+                        );
+                    }
+                    for blank in ["", " ", "\t", "\u{00a0}\u{2003}"] {
+                        assert_eq!(ValidActivityKind::check(blank), Err(BadActivityKind::Blank));
+                        assert_eq!(
+                            ActivityKind::try_new(blank.to_owned()),
+                            Err(ActivityKindError::ValidActivityKind(BadActivityKind::Blank))
+                        );
+                    }
+                    for reserved in [
+                        "run_started",
+                        "restored",
+                        "mutant_verdict",
+                        "foundation_passed",
+                        "source_superseded",
+                        "tests_executed",
+                        "mutant_result",
+                        "run_finished",
+                    ] {
+                        assert_eq!(
+                            ValidActivityKind::check(reserved),
+                            Err(BadActivityKind::ReservedOrTyped)
+                        );
+                        assert_eq!(
+                            ActivityKind::try_new(reserved.to_owned()),
+                            Err(ActivityKindError::ValidActivityKind(
+                                BadActivityKind::ReservedOrTyped
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {

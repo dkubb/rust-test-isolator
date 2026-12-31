@@ -19,6 +19,7 @@
 extern crate alloc;
 
 use crate::Journal;
+use crate::NonBlankText;
 use crate::checkout::GitTreeId;
 use crate::mutation::MutantId;
 use alloc::string::String;
@@ -29,9 +30,122 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use verin::Predicate;
 
 /// Run header, always the first entry.
 const START: &str = "run_started";
+
+/// Rejection returned when a telemetry activity kind is blank or collides with a reserved or typed event.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
+pub enum BadActivityKind {
+    /// Activity name was empty or contained only Unicode whitespace.
+    #[error("activity kind must be nonblank")]
+    Blank,
+    /// Activity name matched a reserved lifecycle or typed receipt kind.
+    #[error("activity kind collides with a reserved or typed journal event")]
+    ReservedOrTyped,
+}
+
+/// Pure runtime predicate enforcing nonblank telemetry names disjoint from reserved and receipt kinds.
+#[derive(Clone, Copy, Debug)]
+pub struct ValidActivityKind;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "verin::Predicate supplies default internal helper methods"
+)]
+impl Predicate<str> for ValidActivityKind {
+    type Error = BadActivityKind;
+
+    #[inline]
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.trim().is_empty() {
+            Err(BadActivityKind::Blank)
+        } else if matches!(
+            value,
+            START
+                | "restored"
+                | "mutant_verdict"
+                | "foundation_passed"
+                | "source_superseded"
+                | "tests_executed"
+                | "mutant_result"
+                | "run_finished"
+        ) {
+            Err(BadActivityKind::ReservedOrTyped)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Nonblank telemetry activity name disjoint from reserved lifecycle and typed receipt event kinds.
+#[verin::domain(predicate(ValidActivityKind), error_copy)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ActivityKind(String);
+
+/// Typed activity or receipt appended to a run journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JournalEvent {
+    /// Non-receipt telemetry activity.
+    Activity {
+        /// Telemetry payload.
+        details: Value,
+        /// Nonblank telemetry name disjoint from reserved and receipt kinds.
+        kind: ActivityKind,
+        /// Optional mutant scope.
+        mutant: Option<MutantId>,
+    },
+    /// Source-independent foundation checks attested for declaration changes.
+    FoundationPassed {
+        /// First attested foundation check name (guarantees a non-empty receipt).
+        first: NonBlankText,
+        /// Remaining attested foundation check names in order.
+        rest: Vec<NonBlankText>,
+    },
+    /// Oracle verdict recorded for one mutant.
+    MutantVerdict {
+        /// Validated oracle verdict observation payload.
+        details: Value,
+        /// Observed mutant identifier (corroborated against `details["id"]`).
+        mutant: MutantId,
+    },
+    /// Working tree restored after testing one mutant.
+    Restored {
+        /// Optional restoration metadata (`null` or structured path/worker record).
+        details: Value,
+        /// Restored mutant identifier.
+        mutant: MutantId,
+    },
+    /// Working-tree edit superseded the active run.
+    SourceSuperseded {
+        /// Nonblank supersession diagnostic.
+        diagnostic: NonBlankText,
+    },
+    /// Aggregate test-only verification summary.
+    TestsExecuted {
+        /// Aggregate tests summary payload.
+        details: Value,
+    },
+}
+
+impl JournalEvent {
+    /// Build a validated telemetry [`JournalEvent::Activity`].
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidData`] if `kind` is blank or collides with a reserved or typed event name.
+    #[inline]
+    pub fn activity(kind: &str, mutant: Option<&MutantId>, details: Value) -> io::Result<Self> {
+        let validated = ActivityKind::try_new(kind.to_owned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(Self::Activity {
+            details,
+            kind: validated,
+            mutant: mutant.cloned(),
+        })
+    }
+}
+
 /// File path and source identity validated by this module.
 #[derive(Clone, Debug)]
 #[expect(
