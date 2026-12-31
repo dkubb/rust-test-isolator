@@ -59,10 +59,10 @@ enum TreeEntry {
 struct BatchReader {
     /// Running `git cat-file --batch` process.
     child: Child,
-    /// Stdin pipe dropped first so Git exits cleanly before `wait`.
+    /// Stdin pipe dropped first so Git sees EOF before `wait`.
     stdin: Option<ChildStdin>,
-    /// Buffered stdout pipe for framed blob replies.
-    stdout: BufReader<ChildStdout>,
+    /// Buffered stdout pipe closed before `wait` so unread output cannot deadlock drop.
+    stdout: Option<BufReader<ChildStdout>>,
 }
 
 impl BatchReader {
@@ -93,7 +93,7 @@ impl BatchReader {
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            stdout: Some(BufReader::new(stdout)),
         })
     }
 
@@ -103,10 +103,14 @@ impl BatchReader {
             .stdin
             .as_mut()
             .ok_or(CheckoutError::BatchReaderClosed)?;
+        let output = self
+            .stdout
+            .as_mut()
+            .ok_or(CheckoutError::BatchReaderClosed)?;
         writeln!(input, "{hash}")?;
         input.flush()?;
         let mut header = String::new();
-        let read = self.stdout.read_line(&mut header)?;
+        let read = output.read_line(&mut header)?;
         if read == 0 {
             return Err(CheckoutError::UnexpectedBlobEof { hash: hash.clone() });
         }
@@ -121,9 +125,9 @@ impl BatchReader {
             }
         };
         let mut bytes = vec![0; size];
-        self.stdout.read_exact(&mut bytes)?;
+        output.read_exact(&mut bytes)?;
         let mut terminator = [0; 1];
-        self.stdout.read_exact(&mut terminator)?;
+        output.read_exact(&mut terminator)?;
         if terminator != *b"\n" {
             return Err(CheckoutError::GitBlobUnterminated { hash: hash.clone() });
         }
@@ -134,6 +138,7 @@ impl BatchReader {
 impl Drop for BatchReader {
     fn drop(&mut self) {
         drop(self.stdin.take());
+        drop(self.stdout.take());
         drop(self.child.wait());
     }
 }
@@ -1612,11 +1617,15 @@ mod tests {
                 clippy::expect_used,
                 reason = "git fixture setup, BatchReader spawn, and pid check must succeed"
             )]
-            use super::super::super::{BatchReader, CheckoutError, capture};
+            use super::super::super::{BatchReader, CheckoutError, GitBlobId, capture, git};
             use crate::checkout::test_support::Fixture;
             use rustix::io::Errno;
             use rustix::process::{Pid, test_kill_process};
+            use std::io::Write as _;
             use std::process::{Command, Stdio};
+            use std::sync::mpsc;
+            use std::thread;
+            use std::time::Duration;
 
             #[test]
             fn kills_and_reaps_child_when_stdin_or_stdout_pipe_is_missing() {
@@ -1662,6 +1671,59 @@ mod tests {
                 let pid = Pid::from_raw(raw_pid).expect("non-zero pid");
                 assert_eq!(test_kill_process(pid), Ok(()));
                 drop(reader);
+                assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            fn closes_stdout_before_waiting_when_large_unread_payload_remains() {
+                const PAYLOAD_BYTES: usize = 256 * 1024;
+
+                let fixture = Fixture::create();
+                let _tree = capture(&fixture.paths, |_, _| ()).expect("capture");
+                let mut hash_child = git(&fixture.paths.root)
+                    .args(["hash-object", "--literally", "-t", "tag", "-w", "--stdin"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn git hash-object");
+                let mut stdin = hash_child.stdin.take().expect("hash-object stdin");
+                stdin
+                    .write_all(&vec![b'x'; PAYLOAD_BYTES])
+                    .expect("write oversized non-blob tag payload");
+                drop(stdin);
+                let out = hash_child.wait_with_output().expect("reap hash-object");
+                assert!(out.status.success(), "hash-object failed");
+                let oid_str = String::from_utf8(out.stdout)
+                    .expect("utf8 oid")
+                    .trim()
+                    .to_owned();
+                let oid = GitBlobId::try_new(oid_str).expect("valid oid");
+
+                let mut reader =
+                    BatchReader::spawn(&fixture.paths.root).expect("spawn batch reader");
+                let raw_pid = i32::try_from(reader.child.id()).expect("pid fits i32");
+                let pid = Pid::from_raw(raw_pid).expect("non-zero pid");
+                let err = reader
+                    .read_blob(&oid)
+                    .expect_err("non-blob tag object must fail header validation");
+                assert!(matches!(
+                    err,
+                    CheckoutError::GitBlobHeader {
+                        hash: _hash,
+                        header: _header,
+                    }
+                ));
+                let (tx, rx) = mpsc::channel();
+                let dropper = thread::spawn(move || {
+                    drop(reader);
+                    let _sent = tx.send(());
+                });
+                assert!(
+                    rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                    "dropping BatchReader with >pipe-buffer unread stdout deadlocked",
+                );
+                dropper.join().expect("dropper thread");
                 assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
             }
         }
@@ -2779,13 +2841,19 @@ mod proptests {
                 clippy::expect_used,
                 reason = "git fixture setup, BatchReader lifecycle, and pid check must succeed"
             )]
-            use super::super::super::{BatchReader, CheckoutError, capture};
+            use super::super::super::{BatchReader, CheckoutError, GitBlobId, capture, git};
             use crate::checkout::test_support::{Fixture, cases};
             use proptest::prelude::*;
             use rustix::io::Errno;
             use rustix::process::{Pid, test_kill_process};
+            use std::io::Write as _;
             use std::process::{Command, Stdio};
+            use std::sync::mpsc;
+            use std::thread;
+            use std::time::Duration;
 
+            const MIN_PAYLOAD_KB: usize = 192;
+            const MAX_PAYLOAD_KB: usize = 288;
             const MIN_SLEEP_SECS: u8 = 20;
             const MAX_SLEEP_SECS: u8 = 40;
 
@@ -2817,7 +2885,10 @@ mod proptests {
                 }
 
                 #[test]
-                fn reaps_child_process_after_drop_in_fresh_checkout(stem in "[a-z]{2,8}") {
+                fn reaps_child_process_after_drop_in_fresh_checkout(
+                    stem in "[a-z]{2,8}",
+                    payload_kb in MIN_PAYLOAD_KB..=MAX_PAYLOAD_KB,
+                ) {
                     let fixture = Fixture::create();
                     fixture.write(&format!("{stem}.txt"), b"seed");
                     let _tree = capture(&fixture.paths, |_, _| ()).expect("capture");
@@ -2827,6 +2898,52 @@ mod proptests {
                     prop_assert_eq!(test_kill_process(pid), Ok(()));
                     drop(reader);
                     prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+
+                    let mut hash_child = git(&fixture.paths.root)
+                        .args(["hash-object", "--literally", "-t", "tag", "-w", "--stdin"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("spawn git hash-object");
+                    let mut stdin = hash_child.stdin.take().expect("hash-object stdin");
+                    stdin
+                        .write_all(&vec![
+                            b'y';
+                            payload_kb
+                                .checked_mul(1024)
+                                .expect("payload size fits usize")
+                        ])
+                        .expect("write oversized tag payload");
+                    drop(stdin);
+                    let out = hash_child.wait_with_output().expect("reap hash-object");
+                    prop_assert!(out.status.success());
+                    let oid = GitBlobId::try_new(
+                        String::from_utf8(out.stdout).expect("utf8 oid").trim().to_owned(),
+                    )
+                    .expect("valid oid");
+
+                    let mut blocked = BatchReader::spawn(&fixture.paths.root).expect("spawn");
+                    let blocked_pid = Pid::from_raw(
+                        i32::try_from(blocked.child.id()).expect("pid fits i32"),
+                    )
+                    .expect("non-zero pid");
+                    let header_rejected = matches!(
+                        blocked.read_blob(&oid),
+                        Err(CheckoutError::GitBlobHeader {
+                            hash: _hash,
+                            header: _header,
+                        })
+                    );
+                    prop_assert!(header_rejected);
+                    let (tx, rx) = mpsc::channel();
+                    let dropper = thread::spawn(move || {
+                        drop(blocked);
+                        let _sent = tx.send(());
+                    });
+                    prop_assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+                    dropper.join().expect("dropper thread");
+                    prop_assert_eq!(test_kill_process(blocked_pid), Err(Errno::SRCH));
                 }
             }
         }
