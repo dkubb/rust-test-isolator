@@ -100,6 +100,109 @@ mod observation {
     }
 }
 
+mod journal_event {
+    mod activity {
+        use crate::mutation::MutantId;
+        use crate::{ActivityKind, JournalEvent};
+        use proptest::prelude::*;
+        use proptest::test_runner::FileFailurePersistence;
+        use serde_json::{Value, json};
+        use std::io;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 24,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                ..ProptestConfig::default()
+            })]
+            #[test]
+            fn builds_valid_activity_and_rejects_blank_or_reserved(
+                suffix in "[a-z0-9._-]{1,16}",
+                mutant in prop::option::of(any::<MutantId>()),
+                payload in any::<i64>(),
+                spaces in "[ \t\r\n]{0,6}",
+            ) {
+                let kind = format!("telemetry_{suffix}");
+                let event = JournalEvent::activity(&kind, mutant.as_ref(), json!(payload))?;
+                prop_assert_eq!(
+                    event,
+                    JournalEvent::Activity {
+                        details: json!(payload),
+                        kind: ActivityKind::try_new(kind).unwrap(),
+                        mutant,
+                    }
+                );
+                let blank_err = JournalEvent::activity(&spaces, None, Value::Null).unwrap_err();
+                prop_assert_eq!(blank_err.kind(), io::ErrorKind::InvalidData);
+                for reserved in [
+                    "run_started",
+                    "restored",
+                    "mutant_verdict",
+                    "foundation_passed",
+                    "source_superseded",
+                    "tests_executed",
+                    "mutant_result",
+                    "run_finished",
+                ] {
+                    let err = JournalEvent::activity(reserved, None, Value::Null).unwrap_err();
+                    prop_assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
+}
+
+mod valid_activity_kind {
+    mod predicate {
+        mod check {
+            mod str {
+                use crate::{ActivityKind, ActivityKindError, BadActivityKind, ValidActivityKind};
+                use proptest::prelude::*;
+                use proptest::test_runner::FileFailurePersistence;
+                use verin::Predicate as _;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig {
+                        cases: 24,
+                        failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                        ..ProptestConfig::default()
+                    })]
+                    #[test]
+                    fn classifies_generated_valid_blank_and_reserved_names(
+                        suffix in "[a-z0-9._-]{1,16}",
+                        spaces in "[ \t\r\n]{0,6}",
+                    ) {
+                        let valid = format!("evt_{suffix}");
+                        prop_assert_eq!(ValidActivityKind::check(&valid), Ok(()));
+                        let parsed = ActivityKind::try_new(valid.clone()).unwrap();
+                        prop_assert_eq!(parsed.as_inner(), &valid);
+                        prop_assert_eq!(ValidActivityKind::check(&spaces), Err(BadActivityKind::Blank));
+                        prop_assert_eq!(
+                            ActivityKind::try_new(spaces),
+                            Err(ActivityKindError::ValidActivityKind(BadActivityKind::Blank))
+                        );
+                        for reserved in [
+                            "run_started",
+                            "restored",
+                            "mutant_verdict",
+                            "foundation_passed",
+                            "source_superseded",
+                            "tests_executed",
+                            "mutant_result",
+                            "run_finished",
+                        ] {
+                            prop_assert_eq!(
+                                ValidActivityKind::check(reserved),
+                                Err(BadActivityKind::ReservedOrTyped)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {

@@ -28,7 +28,9 @@ pub mod selection;
 pub mod workspace;
 
 use core::{error::Error, ops::Range};
-pub use events::Status;
+pub use events::{
+    ActivityKind, ActivityKindError, BadActivityKind, JournalEvent, Status, ValidActivityKind,
+};
 pub use parser::ParseError;
 use verin::Predicate;
 
