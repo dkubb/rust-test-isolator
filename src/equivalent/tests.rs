@@ -511,6 +511,114 @@ mod baseline_with_interrupt {
     }
 }
 
+mod check_with_interrupt {
+    use super::super::EquivalentError;
+    use super::super::test_support::{TestResult, Trial, ensure};
+    use crate::checkout::CheckoutError;
+    use core::sync::atomic::AtomicBool;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "JSON field lookup returns null for absent fields"
+    )]
+    fn forwards_latched_interrupt_and_enforces_diagnostic_contract() -> TestResult {
+        const BAD_EXIT: i32 = 2;
+
+        let trial = Trial::new()?;
+        trial.prepare()?;
+        trial.reply(&[trial.artifact(), trial.diagnostic()], 101, false)?;
+        let err = trial.check_with_interrupt(&AtomicBool::new(true));
+        ensure(
+            matches!(
+                err,
+                Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+            ),
+            "latched check_with_interrupt must return CheckoutError::Interrupted",
+        )?;
+        let unlatched = AtomicBool::new(false);
+        let evidence = trial.check_with_interrupt(&unlatched)?;
+        ensure(
+            evidence.is_some(),
+            "unlatched check_with_interrupt must return equivalence evidence",
+        )?;
+
+        // Exit 0 with compiler error -> LintSucceededWithErrors.
+        trial.reply(&[trial.diagnostic()], 0, true)?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::LintSucceededWithErrors)
+            ),
+            "exit 0 with error must return LintSucceededWithErrors",
+        )?;
+
+        // Unexpected non-zero exit code -> UnexpectedLintExit.
+        trial.reply(&[trial.diagnostic()], BAD_EXIT, false)?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::UnexpectedLintExit { code }) if code == BAD_EXIT
+            ),
+            "exit 2 must return UnexpectedLintExit",
+        )?;
+
+        // Expected non-zero exit without compiler error -> LintFailedWithoutError.
+        trial.reply(&[], 101, false)?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::LintFailedWithoutError)
+            ),
+            "exit 101 without error must return LintFailedWithoutError",
+        )?;
+
+        // Error diagnostic lacking manifest_path -> InvalidLintManifest.
+        let mut missing_manifest = trial.diagnostic();
+        missing_manifest["manifest_path"] = json!(null);
+        trial.reply(&[missing_manifest], 101, false)?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::InvalidLintManifest)
+            ),
+            "missing diagnostic manifest_path must return InvalidLintManifest",
+        )?;
+
+        // Policy configuration drift between baseline and check -> PolicyConfigurationChanged.
+        let policy_path = trial.root().join(".rti-equivalents.toml");
+        let original_policy = fs::read_to_string(&policy_path)?;
+        fs::write(
+            &policy_path,
+            original_policy.replace("approved fixture substitution", "edited after baseline"),
+        )?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::PolicyConfigurationChanged { id }) if id.as_inner() == "M1"
+            ),
+            "policy drift must return PolicyConfigurationChanged",
+        )?;
+
+        // Claim disappears after baseline -> ClaimDisappeared; removing baseline -> Ok(None).
+        fs::write(&policy_path, "equivalent=[]\n")?;
+        ensure(
+            matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::ClaimDisappeared { id }) if id.as_inner() == "M1"
+            ),
+            "removed policy after baseline must return ClaimDisappeared",
+        )?;
+        fs::remove_file(trial.root().join("evidence/M1.policy-original.json"))?;
+        ensure(
+            trial.check_with_interrupt(&unlatched)?.is_none(),
+            "absent policy and baseline must return Ok(None)",
+        )
+    }
+}
+
 mod check {
     use super::super::EquivalentError;
     use super::super::test_support::{TestResult, Trial, ensure};
@@ -705,6 +813,13 @@ mod check {
         ensure(
             evidence["justification"] == json!(multiline),
             format!("unexpected serialized justification: {evidence}"),
+        )
+    }
+
+    #[test]
+    fn public_check_inherits_caller_process_group_on_sigterm() -> TestResult {
+        super::super::test_support::assert_public_sigterm_terminates_cargo(
+            "equivalent::test_support::probe_public_check_inherits_caller_process_group",
         )
     }
 }

@@ -1243,6 +1243,22 @@ fn baseline_equivalent(
     Ok(())
 }
 
+/// Check equivalence policy for a surviving mutant using the execution boundary's interrupt latch.
+fn check_equivalent(
+    cargo: &Path,
+    campaign: &Campaign,
+    item: &Challenge,
+) -> Result<Option<Value>, ExecutionError> {
+    let interrupted = checkout::arm_interrupts()?;
+    Ok(equivalent::check_with_interrupt(
+        &campaign.root,
+        cargo,
+        &campaign.output,
+        item,
+        interrupted,
+    )?)
+}
+
 /// Execute both independent suites for one applied mutant and publish its verdict receipt.
 fn check_mutant(
     cargo: &Path,
@@ -1317,7 +1333,7 @@ fn check_mutant(
         run_mutant_suites(campaign, id, unit_binary, prop_binary, &scope, journal)?
     };
     let equivalent_rule = if unit.failure.is_none() && property.failure.is_none() {
-        equivalent::check(&campaign.root, cargo, &campaign.output, item)?
+        check_equivalent(cargo, campaign, item)?
     } else {
         None
     };
@@ -2941,6 +2957,54 @@ cat artifacts
         ));
         assert!(!marker.exists());
     }
+
+    #[test]
+    #[ignore = "invoked in a subprocess by check_equivalent SIGTERM forwarding tests"]
+    fn assert_check_equivalent_forwards_sigterm() {
+        use super::{CheckoutError, ExecutionError, check_equivalent};
+        use crate::equivalent::EquivalentError;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("cargo-ran");
+        let (cargo, campaign, challenge) = equivalent_probe_fixture(dir.path(), &marker);
+        let policy_blob = git(
+            dir.path(),
+            &["hash-object", "--no-filters", "--", ".rti-equivalents.toml"],
+        );
+        let baseline_json = serde_json::json!({
+            "package_id": "subject-id",
+            "configuration": {
+                "policy_blob": policy_blob,
+                "dylint_library_blob": null,
+                "cargo_arguments": [
+                    "clippy",
+                    "--locked",
+                    "--message-format=json",
+                    "-p",
+                    "subject",
+                    "--lib",
+                    "--",
+                    "-D",
+                    "clippy::bool_comparison",
+                    "--remap-path-scope=macro,debuginfo,coverage,object"
+                ]
+            }
+        });
+        fs::write(
+            campaign.output.join("M1.policy-original.json"),
+            serde_json::to_vec(&baseline_json).expect("serialize baseline"),
+        )
+        .expect("write baseline receipt");
+        fs::write(dir.path().join("src/lib.rs"), "prefix aXc suffix").expect("apply mutation");
+        latch_real_sigterm();
+        let err = check_equivalent(&cargo, &campaign, &challenge)
+            .expect_err("real SIGTERM must abort production check_equivalent");
+        assert!(matches!(
+            err,
+            ExecutionError::Equivalent(EquivalentError::Checkout(CheckoutError::Interrupted))
+        ));
+        assert!(!marker.exists());
+    }
 }
 
 #[cfg(test)]
@@ -3605,6 +3669,13 @@ mod tests {
         fn baseline_equivalent_forwards_sigterm() {
             super::super::test_support::run_ignored_probe(
                 "execution::harness::test_support::assert_baseline_equivalent_forwards_sigterm",
+            );
+        }
+
+        #[test]
+        fn check_equivalent_forwards_sigterm() {
+            super::super::test_support::run_ignored_probe(
+                "execution::harness::test_support::assert_check_equivalent_forwards_sigterm",
             );
         }
     }
@@ -4405,6 +4476,13 @@ mod proptests {
             fn baseline_equivalent_forwards_sigterm(_dummy in Just(())) {
                 super::super::test_support::run_ignored_probe(
                     "execution::harness::test_support::assert_baseline_equivalent_forwards_sigterm",
+                );
+            }
+
+            #[test]
+            fn check_equivalent_forwards_sigterm(_dummy in Just(())) {
+                super::super::test_support::run_ignored_probe(
+                    "execution::harness::test_support::assert_check_equivalent_forwards_sigterm",
                 );
             }
         }

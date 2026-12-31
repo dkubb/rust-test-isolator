@@ -1,7 +1,7 @@
 //! Drive public policy checks against controlled Cargo JSON in a real temporary checkout.
 
 use super::alloc::sync::Arc;
-use super::{EquivalentError, baseline, baseline_with_interrupt, check};
+use super::{EquivalentError, baseline, baseline_with_interrupt, check, check_with_interrupt};
 use crate::SourceSubstitution;
 use crate::mutation::{Candidate, Challenge};
 use crate::test_support::write_test_executable;
@@ -275,6 +275,18 @@ impl Trial {
             &self.challenge,
         )
     }
+    pub(super) fn check_with_interrupt(
+        &self,
+        interrupted: &AtomicBool,
+    ) -> Result<Option<Value>, EquivalentError> {
+        check_with_interrupt(
+            self.root(),
+            &self.command,
+            &self.root().join("evidence"),
+            &self.challenge,
+            interrupted,
+        )
+    }
     pub(super) fn receipt(&self) -> TestResult<Value> {
         Ok(serde_json::from_slice(&fs::read(
             self.root().join("evidence/M1.policy-original.json"),
@@ -358,4 +370,24 @@ fn probe_public_baseline_inherits_caller_process_group() {
         ))
         .expect("replace cargo");
     let _outcome = trial.baseline();
+}
+
+#[test]
+#[ignore = "invoked in a subprocess by public check SIGTERM tests"]
+#[expect(
+    clippy::expect_used,
+    reason = "controlled subprocess probe must configure fixture and read env path"
+)]
+fn probe_public_check_inherits_caller_process_group() {
+    use std::env;
+
+    let pid_file = env::var(CARGO_PID_ENV).expect("cargo pid file env");
+    let trial = Trial::new().expect("trial");
+    trial.prepare().expect("prepare baseline and mutation");
+    trial
+        .replace_command(&format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > '{pid_file}.tmp' && mv '{pid_file}.tmp' '{pid_file}'\nexec sleep 30\n"
+        ))
+        .expect("replace cargo");
+    let _outcome = trial.check();
 }
