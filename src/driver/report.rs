@@ -219,6 +219,39 @@ impl Serialize for MutantReport {
     }
 }
 
+/// Closed reason explaining why a selected function yielded zero viable mutation sites.
+#[verin::closed_set]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ZeroMutantReason {
+    /// Mutation discovery generated no viable candidate inside the function span.
+    #[verin(wire = "no viable mutation sites")]
+    NoViableMutationSites,
+}
+
+/// Selected production function whose span yielded zero viable mutation sites.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ZeroMutantFunction {
+    /// Workspace-relative source file.
+    pub file: SourcePath,
+    /// Source-level qualified function identity.
+    pub function: FunctionIdentity,
+    /// Closed reason why no viable mutation sites were generated.
+    pub reason: ZeroMutantReason,
+}
+
+impl ZeroMutantFunction {
+    /// Record a selected function that yielded no viable mutation sites.
+    #[inline]
+    #[must_use]
+    pub const fn no_viable_sites(file: SourcePath, function: FunctionIdentity) -> Self {
+        Self {
+            file,
+            function,
+            reason: ZeroMutantReason::NoViableMutationSites,
+        }
+    }
+}
+
 /// Selected production function and its attributable test suites recorded in a run report.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScopeEntry {
@@ -451,6 +484,37 @@ mod tests {
                             {"file": "src/a.rs", "function": "alpha"},
                             {"file": "src/b.rs", "function": "beta"},
                         ],
+                    })
+                );
+            }
+        }
+    }
+
+    mod zero_mutant_function {
+        mod no_viable_sites {
+            #![expect(
+                clippy::expect_used,
+                reason = "fixed test identifiers are valid and JSON serialization is infallible"
+            )]
+            use super::super::super::{ZeroMutantFunction, ZeroMutantReason};
+            use crate::selection::FunctionIdentity;
+            use crate::workspace::SourcePath;
+            use serde_json::json;
+
+            #[test]
+            fn constructs_and_serializes_with_exact_wire_reason() {
+                let entry = ZeroMutantFunction::no_viable_sites(
+                    SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                    FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid fn"),
+                );
+                assert_eq!(entry.reason, ZeroMutantReason::NoViableMutationSites);
+                assert_eq!(entry.reason.as_str(), "no viable mutation sites");
+                assert_eq!(
+                    serde_json::to_value(&entry).expect("serialize zero mutant"),
+                    json!({
+                        "file": "src/lib.rs",
+                        "function": "pkg::noop",
+                        "reason": "no viable mutation sites",
                     })
                 );
             }
@@ -796,6 +860,54 @@ mod proptests {
                                 {"file": "src/a.rs", "function": first},
                                 {"file": "src/b.rs", "function": second},
                             ],
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod zero_mutant_function {
+        mod no_viable_sites {
+            #![expect(
+                clippy::expect_used,
+                reason = "generated identifiers are valid and JSON serialization is infallible"
+            )]
+            use super::super::super::{ZeroMutantFunction, ZeroMutantReason};
+            use crate::selection::FunctionIdentity;
+            use crate::workspace::SourcePath;
+            use proptest::prelude::*;
+            use proptest::test_runner::{Config, FileFailurePersistence};
+            use serde_json::json;
+
+            fn config() -> Config {
+                Config {
+                    cases: 24,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                        "proptest-regressions/lib.txt",
+                    ))),
+                    ..Config::default()
+                }
+            }
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn serializes_generated_function_and_file_with_closed_reason(
+                    file in "src/[a-z]{1,6}\\.rs",
+                    func in "fn_[a-z]{1,6}",
+                ) {
+                    let entry = ZeroMutantFunction::no_viable_sites(
+                        SourcePath::try_new(file.clone()).expect("valid path"),
+                        FunctionIdentity::try_new(func.clone()).expect("valid fn"),
+                    );
+                    prop_assert_eq!(entry.reason, ZeroMutantReason::NoViableMutationSites);
+                    prop_assert_eq!(
+                        serde_json::to_value(&entry).expect("serialize zero mutant"),
+                        json!({
+                            "file": file,
+                            "function": func,
+                            "reason": "no viable mutation sites",
                         })
                     );
                 }
