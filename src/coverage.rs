@@ -818,6 +818,77 @@ impl Serialize for CombinedCoverage {
     }
 }
 
+/// Standalone unit or property suite coverage outcome for one public function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SuiteCoverage {
+    /// Matching tests executed and produced LLVM coverage metrics.
+    Measured {
+        /// 4-axis LLVM coverage metrics inside the function span.
+        metrics: Metrics,
+        /// Exact test names executed in this suite.
+        tests_run: Vec<TestName>,
+    },
+    /// No matching tests existed for this suite.
+    NoMatchingTests,
+}
+
+impl SuiteCoverage {
+    /// Whether this suite executed matching tests and covered every axis.
+    #[inline]
+    #[must_use]
+    pub const fn is_covered(&self) -> bool {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow SuiteCoverage fields cleanly without ref patterns"
+        )]
+        match self {
+            Self::Measured {
+                metrics,
+                tests_run: _tests_run,
+            } => metrics.is_complete(),
+            Self::NoMatchingTests => false,
+        }
+    }
+}
+
+impl Serialize for SuiteCoverage {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'suite> {
+            covered: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metrics: Option<Metrics>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reason: Option<&'static str>,
+            tests_run: &'suite [TestName],
+        }
+
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow tests_run slice cleanly from &SuiteCoverage"
+        )]
+        match self {
+            Self::Measured { metrics, tests_run } => Wire {
+                covered: metrics.is_complete(),
+                metrics: Some(*metrics),
+                reason: None,
+                tests_run,
+            },
+            Self::NoMatchingTests => Wire {
+                covered: false,
+                metrics: None,
+                reason: Some("no matching tests found"),
+                tests_run: &[],
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
 /// Extract human-readable compiler diagnostics from a failed `--message-format=json` Cargo build,
 /// omitting raw `compiler-artifact` and build-lifecycle JSON lines.
 fn build_diagnostic(output: &Output) -> String {
@@ -5283,6 +5354,102 @@ mod tests {
         }
     }
 
+    mod suite_coverage {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test axis counts and test names are valid and JSON serialization is infallible"
+        )]
+        use super::super::{AxisCoverage, FunctionHit, Metrics, SuiteCoverage};
+        use crate::selection::TestName;
+        use serde_json::json;
+
+        mod is_covered {
+            use super::{AxisCoverage, FunctionHit, Metrics, SuiteCoverage, TestName};
+
+            #[test]
+            fn true_only_when_measured_and_complete() {
+                let complete = Metrics {
+                    branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                    regions: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+                };
+                let incomplete = Metrics {
+                    regions: AxisCoverage::try_new(1, 4).expect("1 <= 4"),
+                    ..complete
+                };
+                let test = TestName::try_new("tests::demo::case".to_owned()).expect("valid test");
+                assert!(
+                    SuiteCoverage::Measured {
+                        metrics: complete,
+                        tests_run: vec![test.clone()],
+                    }
+                    .is_covered()
+                );
+                assert!(
+                    !SuiteCoverage::Measured {
+                        metrics: incomplete,
+                        tests_run: vec![test],
+                    }
+                    .is_covered()
+                );
+                assert!(!SuiteCoverage::NoMatchingTests.is_covered());
+            }
+        }
+
+        mod serialize {
+            use super::{AxisCoverage, FunctionHit, Metrics, SuiteCoverage, TestName, json};
+
+            #[test]
+            fn serializes_measured_and_missing_variants_with_exact_wire_keys() {
+                let complete = Metrics {
+                    branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                    regions: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+                };
+                let test = TestName::try_new("tests::demo::case".to_owned()).expect("valid test");
+                assert_eq!(
+                    serde_json::to_value(SuiteCoverage::Measured {
+                        metrics: complete,
+                        tests_run: vec![test.clone()],
+                    })
+                    .expect("serialize measured"),
+                    json!({
+                        "covered": true,
+                        "tests_run": ["tests::demo::case"],
+                        "metrics": complete,
+                    })
+                );
+                let incomplete = Metrics {
+                    lines: AxisCoverage::try_new(1, 3).expect("1 <= 3"),
+                    ..complete
+                };
+                assert_eq!(
+                    serde_json::to_value(SuiteCoverage::Measured {
+                        metrics: incomplete,
+                        tests_run: vec![test],
+                    })
+                    .expect("serialize incomplete"),
+                    json!({
+                        "covered": false,
+                        "tests_run": ["tests::demo::case"],
+                        "metrics": incomplete,
+                    })
+                );
+                assert_eq!(
+                    serde_json::to_value(SuiteCoverage::NoMatchingTests)
+                        .expect("serialize missing"),
+                    json!({
+                        "covered": false,
+                        "tests_run": [],
+                        "reason": "no matching tests found",
+                    })
+                );
+            }
+        }
+    }
+
     mod metrics {
         //! Unit tests for `AxisCoverage`, `FunctionHit`, and `Metrics`.
         #![expect(
@@ -7455,6 +7622,185 @@ mod proptests {
                         json!({
                             "covered": false,
                             "reason": "no matching unit or property tests found",
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod suite_coverage {
+        #![expect(
+            clippy::disallowed_methods,
+            clippy::expect_used,
+            reason = "synthetic totals stay bounded above missed counts and JSON serialization is infallible"
+        )]
+        use super::super::{AxisCoverage, FunctionHit, Metrics, SuiteCoverage};
+        use crate::selection::TestName;
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        mod is_covered {
+            use super::{
+                AxisCoverage, Config, FunctionHit, Metrics, SuiteCoverage, TestName, any, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_metrics_completeness_and_rejects_missing(
+                    hit in any::<bool>(),
+                    lm in 0usize..5,
+                    lextra in 0usize..5,
+                    rm in 0usize..5,
+                    rextra in 0usize..5,
+                    bm in 0usize..5,
+                    bextra in 0usize..5,
+                    case_name in "[a-z]{1,6}",
+                ) {
+                    let metrics = Metrics {
+                        branches: AxisCoverage::try_new(bm, bm.saturating_add(bextra))
+                            .expect("valid"),
+                        function: if hit {
+                            FunctionHit::Hit
+                        } else {
+                            FunctionHit::Missed
+                        },
+                        lines: AxisCoverage::try_new(lm, lm.saturating_add(lextra)).expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rm.saturating_add(rextra))
+                            .expect("valid"),
+                    };
+                    let test =
+                        TestName::try_new(format!("tests::fn_a::{case_name}")).expect("valid test");
+                    let complete = Metrics {
+                        branches: AxisCoverage::try_new(0, bextra).expect("valid"),
+                        function: FunctionHit::Hit,
+                        lines: AxisCoverage::try_new(0, lextra).expect("valid"),
+                        regions: AxisCoverage::try_new(0, rextra).expect("valid"),
+                    };
+                    assert!(
+                        SuiteCoverage::Measured {
+                            metrics: complete,
+                            tests_run: vec![test.clone()],
+                        }
+                        .is_covered()
+                    );
+                    assert_eq!(
+                        SuiteCoverage::Measured {
+                            metrics,
+                            tests_run: vec![test],
+                        }
+                        .is_covered(),
+                        metrics.is_complete()
+                    );
+                    assert!(!SuiteCoverage::NoMatchingTests.is_covered());
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{
+                AxisCoverage, Config, FunctionHit, Metrics, SuiteCoverage, TestName, any, json,
+                proptest,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn emits_exact_wire_schema_for_measured_and_missing(
+                    hit in any::<bool>(),
+                    lm in 0usize..5,
+                    lextra in 1usize..5,
+                    rm in 0usize..5,
+                    rextra in 1usize..5,
+                    bm in 0usize..5,
+                    bextra in 1usize..5,
+                    case_name in "[a-z]{1,6}",
+                ) {
+                    let name = format!("tests::fn_a::{case_name}");
+                    let test = TestName::try_new(name.clone()).expect("valid test");
+                    let complete = Metrics {
+                        branches: AxisCoverage::try_new(0, bextra).expect("valid"),
+                        function: FunctionHit::Hit,
+                        lines: AxisCoverage::try_new(0, lextra).expect("valid"),
+                        regions: AxisCoverage::try_new(0, rextra).expect("valid"),
+                    };
+                    assert_eq!(
+                        serde_json::to_value(SuiteCoverage::Measured {
+                            metrics: complete,
+                            tests_run: vec![test.clone()],
+                        })
+                        .expect("serialize complete"),
+                        json!({
+                            "covered": true,
+                            "tests_run": [&name],
+                            "metrics": complete,
+                        })
+                    );
+                    for single_miss in [
+                        Metrics {
+                            function: FunctionHit::Missed,
+                            ..complete
+                        },
+                        Metrics {
+                            lines: AxisCoverage::try_new(1, lextra).expect("1 <= lextra"),
+                            ..complete
+                        },
+                        Metrics {
+                            regions: AxisCoverage::try_new(1, rextra).expect("1 <= rextra"),
+                            ..complete
+                        },
+                        Metrics {
+                            branches: AxisCoverage::try_new(1, bextra).expect("1 <= bextra"),
+                            ..complete
+                        },
+                    ] {
+                        assert_eq!(
+                            serde_json::to_value(SuiteCoverage::Measured {
+                                metrics: single_miss,
+                                tests_run: vec![test.clone()],
+                            })
+                            .expect("serialize single-axis miss"),
+                            json!({
+                                "covered": false,
+                                "tests_run": [&name],
+                                "metrics": single_miss,
+                            })
+                        );
+                    }
+                    let metrics = Metrics {
+                        branches: AxisCoverage::try_new(bm, bm.saturating_add(bextra))
+                            .expect("valid"),
+                        function: if hit {
+                            FunctionHit::Hit
+                        } else {
+                            FunctionHit::Missed
+                        },
+                        lines: AxisCoverage::try_new(lm, lm.saturating_add(lextra))
+                            .expect("valid"),
+                        regions: AxisCoverage::try_new(rm, rm.saturating_add(rextra))
+                            .expect("valid"),
+                    };
+                    assert_eq!(
+                        serde_json::to_value(SuiteCoverage::Measured {
+                            metrics,
+                            tests_run: vec![test],
+                        })
+                        .expect("serialize measured"),
+                        json!({
+                            "covered": metrics.is_complete(),
+                            "tests_run": [name],
+                            "metrics": metrics,
+                        })
+                    );
+                    assert_eq!(
+                        serde_json::to_value(SuiteCoverage::NoMatchingTests)
+                            .expect("serialize missing"),
+                        json!({
+                            "covered": false,
+                            "tests_run": [],
+                            "reason": "no matching tests found",
                         })
                     );
                 }

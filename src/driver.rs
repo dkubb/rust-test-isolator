@@ -30,7 +30,7 @@ use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparis
 use crate::coverage::{self, CoverageError, TargetItem};
 pub use crate::coverage::{
     AxisCoverage, AxisCoverageError, CombinedCoverage, FunctionHit, LineSpan, LineSpanError,
-    Metrics,
+    Metrics, SuiteCoverage,
 };
 use crate::declaration::QualifiedDeclaration;
 use crate::discovery::DiscoveryError;
