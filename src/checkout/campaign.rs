@@ -656,20 +656,62 @@ fn exited(child: &Child) -> Result<bool, CheckoutError> {
     Ok(retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), options))?.is_some())
 }
 
+/// Return whether `err` represents `ECHILD`, meaning this process no longer owns the child PID.
+fn is_echild_error(err: &CheckoutError) -> bool {
+    matches!(err, CheckoutError::Errno(errno) if *errno == Errno::CHILD)
+        || matches!(
+            err,
+            CheckoutError::Io(io_err)
+                if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+        )
+}
+
+/// Result of attempting a graceful `SIGTERM` stop on a supervised process group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopOutcome {
+    /// This process still owns the leader PID (or observed exit) and may safely escalate and reap.
+    Owned,
+    /// Polling returned `ECHILD`, meaning the leader PID is no longer owned and must not be signaled again.
+    LostOwnership,
+}
+
 /// Give the fork or parallel coordinator time to forward SIGTERM to its workers and clean scratch
-/// before escalating to SIGKILL (`verus-mutants` 10s < coordinator 11s < outer checkout 16s).
-fn stop(child: &Child) {
+/// before escalating to SIGKILL (`verus-mutants` 10s < coordinator 11s < outer checkout 16s),
+/// using an injectable exit-poll predicate.
+///
+/// Non-`ECHILD` polling errors still send `SIGTERM` and preserve the grace window so an owned
+/// leader can forward cancellation to independently grouped descendants, and ownership is
+/// re-checked once more at grace expiration before escalating to `SIGKILL`.
+fn stop_with_poll(
+    child: &Child,
+    grace: Duration,
+    mut poll: impl FnMut(&Child) -> Result<bool, CheckoutError>,
+) -> StopOutcome {
+    match poll(child) {
+        Ok(true) => return StopOutcome::Owned,
+        Err(err) if is_echild_error(&err) => return StopOutcome::LostOwnership,
+        Ok(false) | Err(_) => {}
+    }
     let _graceful = signal(child, Signal::TERM);
     let started = Instant::now();
-    while Duration::from_secs(16)
-        .checked_sub(started.elapsed())
-        .is_some()
-    {
-        if !matches!(exited(child), Ok(false)) {
-            return;
+    while grace.checked_sub(started.elapsed()).is_some() {
+        match poll(child) {
+            Ok(true) => return StopOutcome::Owned,
+            Err(err) if is_echild_error(&err) => return StopOutcome::LostOwnership,
+            Ok(false) | Err(_) => {}
         }
         thread::sleep(Duration::from_millis(25));
     }
+    match poll(child) {
+        Err(err) if is_echild_error(&err) => StopOutcome::LostOwnership,
+        Ok(_) | Err(_) => StopOutcome::Owned,
+    }
+}
+
+/// Give the fork or parallel coordinator time to forward SIGTERM to its workers and clean scratch
+/// before escalating to SIGKILL (`verus-mutants` 10s < coordinator 11s < outer checkout 16s).
+fn stop(child: &Child) -> StopOutcome {
+    stop_with_poll(child, Duration::from_secs(16), exited)
 }
 
 /// Send the last signal while the leader's PID is reserved, then reap it.
@@ -1006,10 +1048,11 @@ pub(super) fn run(
     };
     let completed = campaign.supervise(&listener, &child);
     drop(listener);
-    if completed.is_err() {
-        stop(&child);
-    }
-    let reaped = reap(&mut child);
+    let reaped = if completed.is_err() && matches!(stop(&child), StopOutcome::LostOwnership) {
+        Err(CheckoutError::Errno(Errno::CHILD))
+    } else {
+        reap(&mut child)
+    };
     if let Err(err) = completed {
         let diagnostic = match reaped {
             Ok(_) => err,
@@ -1103,10 +1146,13 @@ pub(super) fn run_with_timeout(
         }
         thread::sleep(Duration::from_millis(5));
     };
-    if !matches!(completed, Ok(SuperviseOutcome::Exited)) {
-        stop(&child);
-    }
-    let reaped = reap(&mut child);
+    let reaped = if !matches!(completed, Ok(SuperviseOutcome::Exited))
+        && matches!(stop(&child), StopOutcome::LostOwnership)
+    {
+        Err(CheckoutError::Errno(Errno::CHILD))
+    } else {
+        reap(&mut child)
+    };
     let outcome = match completed {
         Err(err) => {
             let diagnostic = match reaped {
@@ -1177,10 +1223,13 @@ pub(crate) fn run_bounded(
         }
         thread::sleep(Duration::from_millis(5));
     };
-    if !matches!(outcome, Ok(SuperviseOutcome::Exited)) {
-        stop(&child);
-    }
-    let status = reap(&mut child)?;
+    let status = if !matches!(outcome, Ok(SuperviseOutcome::Exited))
+        && matches!(stop(&child), StopOutcome::LostOwnership)
+    {
+        return Err(CheckoutError::Errno(Errno::CHILD));
+    } else {
+        reap(&mut child)?
+    };
     match outcome {
         Err(err) => Err(err),
         Ok(SuperviseOutcome::TimedOut) => Ok(TimedOutput::TimedOut(Output {
@@ -2244,6 +2293,43 @@ pub(super) mod test_support {
 
     #[test]
     #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
+    fn assert_leader_forwards_sigterm_to_isolated_descendant() {
+        use rustix::io::retry_on_intr;
+        use rustix::process::{Pid, Signal, kill_process_group};
+        use std::os::unix::process::CommandExt as _;
+        use std::path::PathBuf;
+
+        let ready = PathBuf::from(env::var_os("RTI_TEST_READY_FILE").expect("ready env"));
+        let desc_file = PathBuf::from(env::var_os("RTI_TEST_DESC_PID_FILE").expect("desc env"));
+        let forwarded =
+            PathBuf::from(env::var_os("RTI_TEST_FORWARDED_FILE").expect("forwarded env"));
+        let latched = arm_interrupts().expect("arm interrupts");
+        let mut desc = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn isolated descendant");
+        let tmp = desc_file.with_extension("tmp");
+        fs::write(&tmp, desc.id().to_string()).expect("write desc pid");
+        fs::rename(&tmp, &desc_file).expect("rename desc pid");
+        fs::write(&ready, b"ready").expect("write ready");
+        let started = Instant::now();
+        while !latched.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let received = latched.load(Ordering::Acquire);
+        if received {
+            // Sleep 40ms before forwarding so an immediate SIGKILL would kill this leader before cleanup.
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _killed = retry_on_intr(|| kill_process_group(Pid::from_child(&desc), Signal::KILL));
+        let _reaped = desc.wait();
+        assert!(received, "leader must receive SIGTERM before forwarding");
+        fs::write(&forwarded, b"forwarded").expect("write forwarded marker");
+    }
+
+    #[test]
+    #[ignore = "subprocess helper invoked explicitly via --exact --ignored"]
     fn assert_run_bounded_returns_interrupted_on_sigterm() {
         let sleep_secs = env::var("RTI_TEST_SLEEP_SECS").unwrap_or_else(|_| String::from("5"));
         let budget_secs: u64 = env::var("RTI_TEST_BUDGET_SECS")
@@ -3083,6 +3169,7 @@ mod tests {
         use super::super::{CheckoutError, TimedOutput, TimeoutBudget, run_bounded};
         use std::io::ErrorKind;
         use std::process::Command;
+        use std::time::{Duration, Instant};
 
         #[test]
         fn captures_output_on_normal_exit() {
@@ -3193,6 +3280,182 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr),
             );
             assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn stop_with_poll_propagates_echild_lost_ownership() {
+            use super::super::{StopOutcome, stop_with_poll};
+            use rustix::io::Errno;
+            use std::fs;
+            use std::os::unix::process::CommandExt as _;
+            use std::thread;
+
+            const EXIT_OK: i32 = 0;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            // Entry ECHILD returns LostOwnership without sending SIGTERM.
+            let entry_ready = dir.path().join("entry-ready");
+            let entry_marker = dir.path().join("entry-term");
+            let mut entry_cmd = Command::new("/bin/sh");
+            entry_cmd
+                .args([
+                    "-c",
+                    "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.12",
+                    "_",
+                ])
+                .arg(&entry_ready)
+                .arg(&entry_marker)
+                .process_group(0);
+            let mut entry_child = entry_cmd.spawn().expect("spawn entry echild");
+            let wait_entry = Instant::now();
+            while !entry_ready.exists() && wait_entry.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entry_ready.exists());
+            assert_eq!(
+                stop_with_poll(&entry_child, Duration::from_secs(5), |_| {
+                    Err(CheckoutError::Errno(Errno::CHILD))
+                }),
+                StopOutcome::LostOwnership
+            );
+            let entry_status = entry_child.wait().expect("reap entry child");
+            assert_eq!(entry_status.code(), Some(EXIT_OK));
+            assert!(!entry_marker.exists());
+
+            // Mid-grace ECHILD sends SIGTERM then returns LostOwnership without waiting out grace.
+            let mid_ready = dir.path().join("mid-ready");
+            let mid_marker = dir.path().join("mid-term");
+            let mut mid_cmd = Command::new("/bin/sh");
+            mid_cmd
+                .args([
+                    "-c",
+                    "trap 'sleep 0.05; printf term > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                    "_",
+                ])
+                .arg(&mid_ready)
+                .arg(&mid_marker)
+                .process_group(0);
+            let mut mid_child = mid_cmd.spawn().expect("spawn mid-grace echild");
+            let wait_mid = Instant::now();
+            while !mid_ready.exists() && wait_mid.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(mid_ready.exists());
+            let mut first_call = true;
+            let mid_started = Instant::now();
+            assert_eq!(
+                stop_with_poll(&mid_child, Duration::from_secs(5), |_| {
+                    if first_call {
+                        first_call = false;
+                        Ok(false)
+                    } else {
+                        Err(CheckoutError::Errno(Errno::CHILD))
+                    }
+                }),
+                StopOutcome::LostOwnership
+            );
+            assert!(mid_started.elapsed() < Duration::from_secs(2));
+            let mid_status = mid_child.wait().expect("reap mid-grace child");
+            assert_eq!(mid_status.code(), Some(EXIT_OK));
+            assert_eq!(
+                fs::read(&mid_marker).expect("SIGTERM reached child"),
+                b"term"
+            );
+
+            // Grace-end ECHILD (observed on the final check right before SIGKILL) returns LostOwnership.
+            let end_ready = dir.path().join("end-ready");
+            let mut end_cmd = Command::new("/bin/sh");
+            end_cmd
+                .args(["-c", "trap '' TERM; : > \"$1\"; sleep 0.12", "_"])
+                .arg(&end_ready)
+                .process_group(0);
+            let mut end_child = end_cmd.spawn().expect("spawn grace-end echild");
+            let wait_end = Instant::now();
+            while !end_ready.exists() && wait_end.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let grace = Duration::from_millis(40);
+            let grace_started = Instant::now();
+            assert_eq!(
+                stop_with_poll(&end_child, grace, |_| {
+                    if grace_started.elapsed() < grace {
+                        Ok(false)
+                    } else {
+                        Err(CheckoutError::Errno(Errno::CHILD))
+                    }
+                }),
+                StopOutcome::LostOwnership
+            );
+            let end_status = end_child.wait().expect("reap grace-end child");
+            assert_eq!(end_status.code(), Some(EXIT_OK));
+        }
+
+        #[test]
+        fn stop_with_poll_preserves_grace_for_isolated_descendant_on_poll_errors() {
+            use super::super::{StopOutcome, reap, stop_with_poll};
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::env;
+            use std::fs;
+            use std::os::unix::process::CommandExt as _;
+            use std::process::Stdio;
+            use std::thread;
+
+            const LEADER_PROBE: &str = "checkout::campaign::test_support::assert_leader_forwards_sigterm_to_isolated_descendant";
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            for entry_err in [true, false] {
+                let tag = if entry_err { "entry" } else { "mid" };
+                let ready = dir.path().join(format!("{tag}-ready"));
+                let desc_file = dir.path().join(format!("{tag}-desc.pid"));
+                let forwarded = dir.path().join(format!("{tag}-forwarded"));
+                let mut leader = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", LEADER_PROBE, "--ignored"])
+                    .env("RTI_TEST_READY_FILE", &ready)
+                    .env("RTI_TEST_DESC_PID_FILE", &desc_file)
+                    .env("RTI_TEST_FORWARDED_FILE", &forwarded)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .expect("spawn leader probe");
+                let wait = Instant::now();
+                while (!ready.exists() || !desc_file.exists())
+                    && wait.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(ready.exists() && desc_file.exists());
+                let mut first = true;
+                let outcome = stop_with_poll(&leader, Duration::from_millis(450), |_| {
+                    if !entry_err && first {
+                        first = false;
+                        Ok(false)
+                    } else {
+                        Err(CheckoutError::Errno(Errno::INVAL))
+                    }
+                });
+                let status = reap(&mut leader).expect("reap leader");
+                assert_eq!(outcome, StopOutcome::Owned);
+                assert!(
+                    status.success(),
+                    "leader must exit cleanly after forwarding"
+                );
+                assert_eq!(
+                    fs::read(&forwarded).expect("forwarded marker"),
+                    b"forwarded"
+                );
+                let desc_pid = Pid::from_raw(
+                    fs::read_to_string(&desc_file)
+                        .expect("desc pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid desc pid"),
+                )
+                .expect("positive desc pid");
+                assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
+            }
         }
     }
 
@@ -4036,6 +4299,7 @@ mod proptests {
         use proptest::prelude::*;
         use std::io::ErrorKind;
         use std::process::Command;
+        use std::time::{Duration, Instant};
 
         const MIN_EXIT_CODE: i32 = 1;
         const MAX_EXIT_CODE: i32 = 20;
@@ -4192,6 +4456,147 @@ mod proptests {
                     String::from_utf8_lossy(&out.stderr),
                 );
                 prop_assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            }
+
+            #[test]
+            fn stop_with_poll_propagates_echild_lost_ownership_across_tokens(
+                token in "[a-z0-9]{2,8}",
+            ) {
+                use super::super::{StopOutcome, reap, stop_with_poll};
+                use rustix::io::Errno;
+                use rustix::process::{Pid, test_kill_process};
+                use std::env;
+                use std::fs;
+                use std::os::unix::process::CommandExt as _;
+                use std::process::Stdio;
+                use std::thread;
+
+                const EXIT_OK: i32 = 0;
+                const LEADER_PROBE: &str = "checkout::campaign::test_support::assert_leader_forwards_sigterm_to_isolated_descendant";
+
+                let dir = tempfile::tempdir().expect("tempdir");
+
+                let entry_ready = dir.path().join("entry-ready");
+                let entry_marker = dir.path().join("entry-term");
+                let mut entry_cmd = Command::new("/bin/sh");
+                entry_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf \"%s\" \"$3\" > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                        "_",
+                    ])
+                    .arg(&entry_ready)
+                    .arg(&entry_marker)
+                    .arg(&token)
+                    .process_group(0);
+                let mut entry_child = entry_cmd.spawn().expect("spawn entry echild");
+                let wait_entry = Instant::now();
+                while !entry_ready.exists() && wait_entry.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let entry_outcome = stop_with_poll(&entry_child, Duration::from_secs(5), |_| {
+                    Err(CheckoutError::Errno(Errno::CHILD))
+                });
+                let entry_status = entry_child.wait().expect("reap entry child");
+                prop_assert_eq!(entry_outcome, StopOutcome::LostOwnership);
+                prop_assert_eq!(entry_status.code(), Some(EXIT_OK));
+                prop_assert!(!entry_marker.exists());
+
+                let mid_ready = dir.path().join("mid-ready");
+                let mid_marker = dir.path().join("mid-term");
+                let mut mid_cmd = Command::new("/bin/sh");
+                mid_cmd
+                    .args([
+                        "-c",
+                        "trap 'sleep 0.05; printf \"%s\" \"$3\" > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&mid_ready)
+                    .arg(&mid_marker)
+                    .arg(&token)
+                    .process_group(0);
+                let mut mid_child = mid_cmd.spawn().expect("spawn mid-grace echild");
+                let wait_mid = Instant::now();
+                while !mid_ready.exists() && wait_mid.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let mut first_call = true;
+                let mid_started = Instant::now();
+                let mid_outcome = stop_with_poll(&mid_child, Duration::from_secs(5), |_| {
+                    if first_call {
+                        first_call = false;
+                        Ok(false)
+                    } else {
+                        Err(CheckoutError::Errno(Errno::CHILD))
+                    }
+                });
+                let mid_status = mid_child.wait().expect("reap mid-grace child");
+                prop_assert_eq!(mid_outcome, StopOutcome::LostOwnership);
+                prop_assert!(mid_started.elapsed() < Duration::from_secs(2));
+                prop_assert_eq!(mid_status.code(), Some(EXIT_OK));
+                prop_assert_eq!(fs::read(&mid_marker).ok(), Some(token.as_bytes().to_vec()));
+
+                // Grace-end ECHILD returns LostOwnership right before SIGKILL.
+                let end_ready = dir.path().join("end-ready");
+                let mut end_cmd = Command::new("/bin/sh");
+                end_cmd
+                    .args(["-c", "trap '' TERM; : > \"$1\"; sleep 0.1", "_"])
+                    .arg(&end_ready)
+                    .process_group(0);
+                let mut end_child = end_cmd.spawn().expect("spawn grace-end echild");
+                let wait_end = Instant::now();
+                while !end_ready.exists() && wait_end.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let grace = Duration::from_millis(35);
+                let grace_started = Instant::now();
+                let end_outcome = stop_with_poll(&end_child, grace, |_| {
+                    if grace_started.elapsed() < grace {
+                        Ok(false)
+                    } else {
+                        Err(CheckoutError::Errno(Errno::CHILD))
+                    }
+                });
+                let end_status = end_child.wait().expect("reap grace-end child");
+                prop_assert_eq!(end_outcome, StopOutcome::LostOwnership);
+                prop_assert_eq!(end_status.code(), Some(EXIT_OK));
+
+                // Non-ECHILD poll error preserves grace so an isolated descendant receives forwarded SIGTERM.
+                let ready = dir.path().join("leader-ready");
+                let desc_file = dir.path().join("leader-desc.pid");
+                let forwarded = dir.path().join("leader-forwarded");
+                let mut leader = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", LEADER_PROBE, "--ignored"])
+                    .env("RTI_TEST_READY_FILE", &ready)
+                    .env("RTI_TEST_DESC_PID_FILE", &desc_file)
+                    .env("RTI_TEST_FORWARDED_FILE", &forwarded)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .expect("spawn leader");
+                let wait = Instant::now();
+                while (!ready.exists() || !desc_file.exists())
+                    && wait.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let leader_out = stop_with_poll(&leader, Duration::from_millis(450), |_| {
+                    Err(CheckoutError::Errno(Errno::INVAL))
+                });
+                let leader_status = reap(&mut leader).expect("reap leader");
+                prop_assert_eq!(leader_out, StopOutcome::Owned);
+                prop_assert!(leader_status.success());
+                prop_assert_eq!(fs::read(&forwarded).ok(), Some(b"forwarded".to_vec()));
+                let desc_pid = Pid::from_raw(
+                    fs::read_to_string(&desc_file)
+                        .expect("desc pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid desc pid"),
+                )
+                .expect("positive desc pid");
+                prop_assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
             }
         }
     }
