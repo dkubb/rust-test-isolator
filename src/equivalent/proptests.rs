@@ -484,6 +484,101 @@ mod baseline_with_interrupt {
     }
 }
 
+mod check_with_interrupt {
+    use super::super::EquivalentError;
+    use super::super::test_support::Trial;
+    use crate::checkout::CheckoutError;
+    use core::sync::atomic::AtomicBool;
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use serde_json::json;
+    use std::fs;
+
+    const MIN_BAD_EXIT: i32 = 2;
+    const MAX_BAD_EXIT: i32 = 99;
+
+    proptest! {
+        #![proptest_config(Config::with_cases(2))]
+        #[test]
+        #[expect(clippy::expect_used, reason = "controlled equivalence trial setup must succeed")]
+        #[expect(clippy::indexing_slicing, reason = "JSON field lookup returns null for absent fields")]
+        fn respects_interrupt_latch_across_replacements(
+            replacement in "a[A-Z]c",
+            bad_exit in MIN_BAD_EXIT..=MAX_BAD_EXIT,
+        ) {
+            let mut trial = Trial::new().expect("trial");
+            trial.substitute(&replacement).expect("substitute");
+            trial.reply(&[trial.artifact()], 0, true).expect("reply");
+            trial.baseline().expect("baseline");
+            fs::write(trial.root().join("src/lib.rs"), format!("prefix {replacement} suffix"))
+                .expect("write mutated");
+            trial.reply(&[trial.artifact(), trial.diagnostic()], 101, false).expect("reply");
+            let interrupted = matches!(
+                trial.check_with_interrupt(&AtomicBool::new(true)),
+                Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+            );
+            prop_assert!(interrupted);
+            let unlatched = AtomicBool::new(false);
+            let evidence = trial.check_with_interrupt(&unlatched).expect("check");
+            prop_assert!(evidence.is_some());
+
+            trial.reply(&[trial.diagnostic()], 0, true).expect("reply");
+            let succeeded_with_errors = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::LintSucceededWithErrors)
+            );
+            prop_assert!(succeeded_with_errors);
+
+            trial.reply(&[trial.diagnostic()], bad_exit, false).expect("reply");
+            let unexpected_exit = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::UnexpectedLintExit { code }) if code == bad_exit
+            );
+            prop_assert!(unexpected_exit);
+
+            trial.reply(&[], 101, false).expect("reply");
+            let failed_without_error = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::LintFailedWithoutError)
+            );
+            prop_assert!(failed_without_error);
+
+            let mut missing_manifest = trial.diagnostic();
+            missing_manifest["manifest_path"] = json!(null);
+            trial.reply(&[missing_manifest], 101, false).expect("reply");
+            let invalid_manifest = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::InvalidLintManifest)
+            );
+            prop_assert!(invalid_manifest);
+
+            let policy_path = trial.root().join(".rti-equivalents.toml");
+            let original_policy = fs::read_to_string(&policy_path).expect("read policy");
+            fs::write(
+                &policy_path,
+                original_policy.replace("approved fixture substitution", "drifted policy"),
+            )
+            .expect("drift policy");
+            let config_changed = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::PolicyConfigurationChanged { id }) if id.as_inner() == "M1"
+            );
+            prop_assert!(config_changed);
+
+            fs::write(&policy_path, "equivalent=[]\n").expect("clear policy");
+            let claim_disappeared = matches!(
+                trial.check_with_interrupt(&unlatched),
+                Err(EquivalentError::ClaimDisappeared { id }) if id.as_inner() == "M1"
+            );
+            prop_assert!(claim_disappeared);
+
+            fs::remove_file(trial.root().join("evidence/M1.policy-original.json"))
+                .expect("remove baseline");
+            prop_assert!(trial.check_with_interrupt(&unlatched).expect("absent").is_none());
+        }
+    }
+}
+
 mod check {
     use super::super::test_support::{TestResult, Trial, ensure};
     use core::ops::RangeInclusive;
@@ -651,6 +746,13 @@ mod check {
         trial.reply(&[], 0, true)?;
         ensure(trial.check()?.is_none(), "expected no evidence on exit 0")?;
         Ok(())
+    }
+
+    #[test]
+    fn public_check_inherits_caller_process_group_on_sigterm() -> TestResult {
+        super::super::test_support::assert_public_sigterm_terminates_cargo(
+            "equivalent::test_support::probe_public_check_inherits_caller_process_group",
+        )
     }
 }
 

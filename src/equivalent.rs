@@ -833,21 +833,18 @@ fn covers_edit(root: &Path, span: &Value, item: &Challenge, manifest: &Path) -> 
         && diagnostic_overlaps(diagnostic, edit)
 }
 
-/// Return evidence only when this exact mutant triggers the approved diagnostic on the edited bytes.
-///
-/// # Errors
-///
-/// Returns [`EquivalentError`] if the claimed policy, diagnostics, or original evidence cannot be attributed.
-#[inline]
+/// Return evidence only when this exact mutant triggers the approved diagnostic on the edited
+/// bytes, optionally forwarding outer interrupts from the execution boundary.
 #[expect(
     clippy::indexing_slicing,
     reason = "JSON field lookup returns null for absent fields"
 )]
-pub fn check(
+fn check_impl(
     root: &Path,
     cargo: &Path,
     output: &Path,
     item: &Challenge,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<Option<Value>, EquivalentError> {
     let id = &item.candidate.id;
     let baseline_path = output.join(format!("{id}.policy-original.json"));
@@ -866,7 +863,7 @@ pub fn check(
         return Err(EquivalentError::AppliedSourceDiffers { id: id.clone() });
     }
     let stem = format!("{id}.policy-mutant");
-    let checked = run_with_interrupt(root, cargo, output, &stem, &args, None)?;
+    let checked = run_with_interrupt(root, cargo, output, &stem, &args, interrupted)?;
     let errors: Vec<_> = checked
         .records
         .iter()
@@ -907,6 +904,37 @@ pub fn check(
         json!({"id":id,"lint":lint_code,"justification":rule.justification, "source_blob":rule.source_blob,
         "baseline":baseline, "diagnostics":errors, "exit":checked.code}),
     ))
+}
+
+/// Return evidence only when this exact mutant triggers the approved diagnostic on the edited
+/// bytes, using an explicit outer-interruption latch supplied by the execution boundary.
+///
+/// # Errors
+///
+/// Returns [`EquivalentError`] if the claimed policy, diagnostics, or original evidence cannot be attributed or was interrupted.
+pub(crate) fn check_with_interrupt(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+    interrupted: &AtomicBool,
+) -> Result<Option<Value>, EquivalentError> {
+    check_impl(root, cargo, output, item, Some(interrupted))
+}
+
+/// Return evidence only when this exact mutant triggers the approved diagnostic on the edited bytes.
+///
+/// # Errors
+///
+/// Returns [`EquivalentError`] if the claimed policy, diagnostics, or original evidence cannot be attributed.
+#[inline]
+pub fn check(
+    root: &Path,
+    cargo: &Path,
+    output: &Path,
+    item: &Challenge,
+) -> Result<Option<Value>, EquivalentError> {
+    check_impl(root, cargo, output, item, None)
 }
 
 /// A mutation that must be reassessed because its policy was added, updated or removed.
