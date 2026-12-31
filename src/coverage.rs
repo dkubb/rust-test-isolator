@@ -33,7 +33,7 @@ use crate::workspace::{
     ExternalTestTarget, ExternalTestTargets, PackageName, SourcePath, TargetKey, TargetKind,
     TargetName,
 };
-use crate::{FunctionSpan, Journal, SuiteClass};
+use crate::{FunctionSpan, Journal, JournalEvent, SuiteClass};
 use alloc::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use alloc::string::FromUtf8Error;
 use core::fmt;
@@ -4214,7 +4214,11 @@ pub(crate) fn run(
         let row = measure_public_item(root, item, prefixes.as_ref(), slot, &cache)?;
         let passed = row.passed();
         all_passed &= passed;
-        journal.record("coverage_measured", None, &serde_json::to_value(&row)?)?;
+        journal.record(&JournalEvent::activity(
+            "coverage_measured",
+            None,
+            serde_json::to_value(&row)?,
+        )?)?;
         rows.push(row);
         if fail_fast && !passed {
             return Ok(Summary { all_passed, rows });
@@ -4230,7 +4234,11 @@ pub(crate) fn run(
             let row = measure_private_item(root, item, clients, slot, &cache)?;
             let passed = row.passed();
             all_passed &= passed;
-            journal.record("coverage_measured", None, &serde_json::to_value(&row)?)?;
+            journal.record(&JournalEvent::activity(
+                "coverage_measured",
+                None,
+                serde_json::to_value(&row)?,
+            )?)?;
             rows.push(row);
             if fail_fast && !passed {
                 return Ok(Summary { all_passed, rows });
@@ -4825,7 +4833,9 @@ pub(crate) fn run_tests(
         property_tests: executed_property,
         unit_tests: executed_unit,
     };
-    journal.record("tests_executed", None, &serde_json::to_value(&report)?)?;
+    journal.record(&JournalEvent::TestsExecuted {
+        details: serde_json::to_value(&report)?,
+    })?;
     Ok(report)
 }
 

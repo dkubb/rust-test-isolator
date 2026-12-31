@@ -9,9 +9,9 @@
     reason = "the fixture constructs a JSON object before inserting its fields"
 )]
 
-use crate::Journal;
 use crate::checkout::GitTreeId;
 use crate::mutation::MutantId;
+use crate::{Journal, JournalEvent, NonBlankText};
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
@@ -63,6 +63,49 @@ pub(super) fn mutant_id(id: &str) -> MutantId {
     MutantId::try_new(id.to_owned()).expect("valid fixture mutant ID")
 }
 
+/// Construct a nonblank fixture string.
+#[expect(
+    clippy::expect_used,
+    reason = "fixture diagnostics and check names are nonblank"
+)]
+pub(super) fn nonblank(text: &str) -> NonBlankText {
+    NonBlankText::try_new(text.to_owned()).expect("nonblank fixture text")
+}
+
+/// Build a typed [`JournalEvent::FoundationPassed`] from a non-empty slice of nonblank check names.
+#[expect(
+    clippy::expect_used,
+    reason = "fixture foundation slices are non-empty and nonblank"
+)]
+pub(super) fn foundation_event(checks: &[&str]) -> JournalEvent {
+    let mut iter = checks.iter().map(|name| nonblank(name));
+    let first = iter.next().expect("non-empty fixture foundation checks");
+    JournalEvent::FoundationPassed {
+        first,
+        rest: iter.collect(),
+    }
+}
+
+/// Build a typed [`JournalEvent::SourceSuperseded`] from a nonblank diagnostic.
+pub(super) fn superseded_event(diagnostic: &str) -> JournalEvent {
+    JournalEvent::SourceSuperseded {
+        diagnostic: nonblank(diagnostic),
+    }
+}
+
+/// Build a typed [`JournalEvent::Activity`] from a valid telemetry name.
+#[expect(
+    clippy::expect_used,
+    reason = "fixture telemetry names are nonblank and non-reserved"
+)]
+pub(super) fn activity_event(
+    kind: &str,
+    mutant: Option<&MutantId>,
+    details: Value,
+) -> JournalEvent {
+    JournalEvent::activity(kind, mutant, details).expect("valid fixture activity")
+}
+
 impl Run {
     /// Starts a fresh journal.
     pub(super) fn new(tree: &GitTreeId) -> io::Result<Self> {
@@ -71,27 +114,14 @@ impl Run {
         Ok(Self { dir, log })
     }
 
-    /// Check the producer rejects this receipt, then simulate external receipt corruption.
-    pub(super) fn reject_and_inject(
+    /// Simulate external wire-level receipt corruption by appending one raw JSONL entry.
+    pub(super) fn inject_raw(
         &self,
         kind: &str,
         mutant: Option<&MutantId>,
         details: &Value,
     ) -> io::Result<()> {
         let mut rows = self.rows()?;
-        match self.log.record(kind, mutant, details) {
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-            other => {
-                return Err(io::Error::other(format!(
-                    "invalid receipt yielded {other:?}"
-                )));
-            }
-        }
-        if self.rows()? != rows {
-            return Err(io::Error::other(
-                "the rejected receipt modified the journal",
-            ));
-        }
         let mut raw = rows
             .first()
             .cloned()
@@ -127,9 +157,19 @@ impl Run {
     pub(super) fn attest(&self, result: &Value) -> io::Result<()> {
         let id = result["id"]
             .as_str()
-            .and_then(|raw| MutantId::try_new(raw.to_owned()).ok());
-        self.log.record("restored", id.as_ref(), &Value::Null)?;
-        self.log.record("mutant_verdict", id.as_ref(), result)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing fixture mutant ID"))
+            .and_then(|raw| {
+                MutantId::try_new(raw.to_owned())
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+            })?;
+        self.log.record(&JournalEvent::Restored {
+            details: Value::Null,
+            mutant: id.clone(),
+        })?;
+        self.log.record(&JournalEvent::MutantVerdict {
+            details: result.clone(),
+            mutant: id,
+        })
     }
 }
 

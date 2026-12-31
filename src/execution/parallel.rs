@@ -1596,11 +1596,17 @@ impl<'run> WorkerSupervisor<'run> {
                 });
             }
         };
-        self.journal.record(
-            phase.as_str(),
-            Some(id),
-            &json!({"path": path, "worker": worker}),
-        )?;
+        let details = json!({"path": path, "worker": worker});
+        let event = match phase {
+            LifecyclePhase::Restored => crate::JournalEvent::Restored {
+                details,
+                mutant: id.clone(),
+            },
+            LifecyclePhase::Applied | LifecyclePhase::Prepare | LifecyclePhase::Restoring => {
+                crate::JournalEvent::activity(phase.as_str(), Some(id), details)?
+            }
+        };
+        self.journal.record(&event)?;
         Ok(())
     }
 

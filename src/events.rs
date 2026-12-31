@@ -18,10 +18,9 @@
 
 extern crate alloc;
 
-use crate::Journal;
-use crate::NonBlankText;
 use crate::checkout::GitTreeId;
 use crate::mutation::MutantId;
+use crate::{Journal, NonBlankText};
 use alloc::string::String;
 use core::fmt::{self, Debug, Formatter};
 use serde::Serialize;
@@ -146,6 +145,69 @@ impl JournalEvent {
     }
 }
 
+/// Internal lifecycle, recorded, or projected event carried by an on-disk journal entry.
+#[derive(Debug)]
+enum StoredEvent {
+    /// Initial run header (sequence 0, no mutant, null details).
+    RunStarted,
+    /// Validated activity or receipt appended during the run.
+    Recorded(JournalEvent),
+    /// Projected public mutant row written during `Journal::finish`.
+    MutantResult {
+        /// Projected mutant identifier (matches `details["id"]`).
+        mutant: MutantId,
+        /// Projected public mutant row payload.
+        details: Value,
+    },
+    /// Terminal run summary written at the end of `Journal::finish`.
+    RunFinished {
+        /// Summary object without a `mutants` field.
+        summary: serde_json::Map<String, Value>,
+    },
+}
+
+/// Raw JSONL wire envelope decoded before full semantic receipt validation.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireEntry {
+    /// Contiguous ordinal assigned under the journal lock.
+    sequence: u64,
+    /// Wall clock time in milliseconds since the Unix epoch.
+    #[expect(
+        dead_code,
+        reason = "deserialized to enforce u64 wire typing and deny_unknown_fields on journal entries"
+    )]
+    unix_millis: u64,
+    /// Identity of the run directory.
+    run: String,
+    /// Content identity captured at the beginning of the run.
+    working_tree: GitTreeId,
+    /// Activity reported by the caller or a built-in lifecycle event.
+    kind: String,
+    /// Mutation ID for an activity scoped to a single mutation.
+    mutant: Option<MutantId>,
+    /// Recorded inputs, observations or terminal results.
+    details: Value,
+}
+
+/// Wire serializer preserving the exact canonical JSONL schema across RTI versions.
+#[derive(Serialize)]
+struct WireEntryRef<'entry> {
+    /// Contiguous ordinal assigned under the journal lock.
+    sequence: u64,
+    /// Wall clock time in milliseconds since the Unix epoch.
+    unix_millis: u64,
+    /// Identity of the run directory.
+    run: &'entry str,
+    /// Content identity captured at the beginning of the run.
+    working_tree: &'entry GitTreeId,
+    /// Activity reported by the caller or a built-in lifecycle event.
+    kind: &'entry str,
+    /// Mutation ID for an activity scoped to a single mutation.
+    mutant: Option<&'entry MutantId>,
+    /// Recorded inputs, observations or terminal results.
+    details: &'entry Value,
+}
 /// File path and source identity validated by this module.
 #[derive(Clone, Debug)]
 #[expect(
@@ -170,26 +232,6 @@ impl Debug for Journal {
             .field("working_tree", &self.identity.working_tree)
             .finish()
     }
-}
-
-/// On-disk representation of one completed activity.
-#[derive(Debug, serde::Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    /// Contiguous ordinal assigned under the journal lock.
-    sequence: u64,
-    /// Wall clock time in milliseconds since the Unix epoch.
-    unix_millis: u64,
-    /// Identity of the run directory.
-    run: String,
-    /// Content identity captured at the beginning of the run.
-    working_tree: GitTreeId,
-    /// Activity reported by the caller or a built-in lifecycle event.
-    kind: String,
-    /// Mutation ID for an activity scoped to a single mutation.
-    mutant: Option<MutantId>,
-    /// Recorded inputs, observations or terminal results.
-    details: Value,
 }
 
 /// Public run status accepted at the journal boundary.
@@ -227,11 +269,65 @@ pub enum Status {
         FailedTests,
     }
 
+    /// Lifecycle state of one mutant receipt in the journal stream.
+    enum MutantReceipt<T> {
+        /// The mutant was restored and is awaiting its oracle verdict.
+        Restored,
+        /// The mutant was restored and its oracle verdict was recorded.
+        Observed(T),
+    }
+
+    impl<T> MutantReceipt<T> {
+        /// Transition from restored to observed once, retaining the original verdict on duplicates.
+        fn record_verdict(&mut self, verdict: T) -> (stored: bool)
+            ensures
+                stored == (*vstd::prelude::old(self) is Restored),
+                *final(self) == if stored {
+                    Self::Observed(verdict)
+                } else {
+                    *vstd::prelude::old(self)
+                },
+        {
+            if matches!(self, Self::Observed(_)) {
+                false
+            } else {
+                *self = Self::Observed(verdict);
+                true
+            }
+        }
+
+        /// Whether an oracle verdict has been recorded for this restored mutant.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "Verus-proved receipt predicate isolated from Receipts::confirm"
+        )]
+        const fn is_observed(&self) -> (observed: bool)
+            ensures
+                observed == (*self is Observed),
+        {
+            matches!(self, Self::Observed(_))
+        }
+
+        /// Consume this receipt and return its recorded verdict if observed.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "Verus-proved receipt projection isolated from Receipts::confirm"
+        )]
+        fn into_observed(self) -> (verdict: Option<T>)
+            ensures
+                match self {
+                    Self::Restored => verdict is None,
+                    Self::Observed(v) => verdict == Some(v),
+                },
+        {
+            match self {
+                Self::Restored => None,
+                Self::Observed(verdict) => Some(verdict),
+            }
+        }
+    }
+
     /// Record a first receipt and retain that original witness on every duplicate.
-    #[expect(
-        clippy::single_call_fn,
-        reason = "Verus-verified single-assignment transition for run-scoped receipts"
-    )]
     fn record_once<T>(slot: &mut Option<T>, receipt: T) -> (stored: bool)
         ensures
             stored == ((*vstd::prelude::old(slot)) is None),
@@ -287,67 +383,6 @@ pub enum Status {
                 Self::Passed | Self::Survived | Self::Failed => !diagnosed,
                 Self::Incomplete => true,
                 Self::Superseded => diagnosed,
-            }
-        }
-    }
-
-    /// Lifecycle state of one mutant receipt in a run journal.
-    ///
-    /// A mutant enters the receipt map only when restored, and transitions at most once
-    /// from [`Self::Restored`] to [`Self::Observed`].
-    enum MutantReceipt<T> {
-        /// Working source was restored for this mutant; awaiting its oracle verdict.
-        Restored,
-        /// Oracle verdict payload was recorded after restoration.
-        Observed(T),
-    }
-
-    impl<T> MutantReceipt<T> {
-        /// Record the first oracle verdict for a restored mutant; reject duplicate verdicts.
-        fn record_verdict(&mut self, verdict: T) -> (stored: bool)
-            ensures
-                stored == (*vstd::prelude::old(self) is Restored),
-                *final(self) == if stored {
-                    Self::Observed(verdict)
-                } else {
-                    *vstd::prelude::old(self)
-                },
-        {
-            if matches!(self, Self::Observed(_)) {
-                false
-            } else {
-                *self = Self::Observed(verdict);
-                true
-            }
-        }
-
-        /// Whether this mutant receipt already holds an oracle verdict.
-        #[expect(
-            clippy::single_call_fn,
-            reason = "Verus-verified predicate over the mutant receipt lifecycle"
-        )]
-        const fn is_observed(&self) -> (observed: bool)
-            ensures
-                observed == (*self is Observed),
-        {
-            matches!(self, Self::Observed(_))
-        }
-
-        /// Consume this mutant receipt and extract its observed verdict payload, if recorded.
-        #[expect(
-            clippy::single_call_fn,
-            reason = "Verus-verified extractor for observed mutant verdict payloads"
-        )]
-        fn into_observed(self) -> (verdict: Option<T>)
-            ensures
-                match self {
-                    Self::Restored => verdict is None,
-                    Self::Observed(v) => verdict == Some(v),
-                },
-        {
-            match self {
-                Self::Restored => None,
-                Self::Observed(verdict) => Some(verdict),
             }
         }
     }
@@ -493,6 +528,9 @@ enum EventsError {
     /// Backwards-scan offset arithmetic overflowed.
     #[error("offset overflow")]
     OffsetOverflow,
+    /// Function appeared in both `mutants` and `zero_mutant_functions`.
+    #[error("function cannot appear in both mutants and zero_mutant_functions")]
+    OverlappingMutantAndZeroMutant,
     /// Published mutant row disagreed with the earlier oracle verdict receipt.
     #[error("oracle and final mutation evidence disagree")]
     OracleFinalDisagree,
@@ -598,15 +636,6 @@ enum EventsError {
     /// `zero_mutant_functions` entry lacked nonblank `function`, `file`, and `reason`.
     #[error("zero_mutant_functions entry requires nonblank function, file, and reason")]
     ZeroMutantsEntryInvalid,
-    /// Function appeared in both `mutants` and `zero_mutant_functions`.
-    #[error("function cannot appear in both mutants and zero_mutant_functions")]
-    OverlappingMutantAndZeroMutant,
-    /// Restoration entry lacked a `mutant` ID.
-    #[error("restoration missing mutant ID")]
-    RestorationMissingMutantId,
-    /// Verdict entry lacked a `mutant` ID.
-    #[error("verdict missing mutant ID")]
-    VerdictMissingMutantId,
     /// `zero_mutant_functions` field was not a JSON array.
     #[error("zero_mutant_functions must be an array")]
     ZeroMutantsNotArray,
@@ -659,8 +688,194 @@ impl TryFrom<RawObservation> for Observation {
     }
 }
 
+/// Serialize a non-empty foundation check list into its canonical JSON array wire payload.
+fn foundation_value(first: &NonBlankText, rest: &[NonBlankText]) -> Value {
+    let mut items = Vec::with_capacity(rest.len().wrapping_add(1));
+    items.push(Value::String(first.as_inner().clone()));
+    for check in rest {
+        items.push(Value::String(check.as_inner().clone()));
+    }
+    Value::Array(items)
+}
+
+/// Validate a `mutant_verdict` observation payload against its mutant ID and typed evidence.
+fn validate_mutant_verdict(mutant: &MutantId, details: &Value) -> io::Result<()> {
+    use serde::Deserialize as _;
+
+    if details.get("id").and_then(Value::as_str) != Some(mutant.as_inner().as_str()) {
+        return Err(EventsError::MismatchedOracleVerdict.into());
+    }
+    let supplied = details
+        .get("evidence")
+        .ok_or(EventsError::MissingOracleEvidence)?;
+    let evidence = crate::CheckEvidence::deserialize(supplied)?;
+    check_labels(details, evidence)?;
+    if details
+        .get("closed")
+        .is_some_and(|claim| claim.as_bool() != Some(evidence.closed()))
+    {
+        return Err(EventsError::OracleClosureDisagrees.into());
+    }
+    match details.get("detail") {
+        Some(witness) if witness.as_str().is_some_and(|text| !text.trim().is_empty()) => Ok(()),
+        Some(witness) if witness.as_object().is_some_and(|fields| !fields.is_empty()) => Ok(()),
+        Some(witness)
+            if matches!(evidence, crate::CheckEvidence::Structure)
+                && witness.as_array().is_some_and(|diagnostics| {
+                    !diagnostics.is_empty()
+                        && diagnostics
+                            .iter()
+                            .all(|entry| entry.as_object().is_some_and(|record| !record.is_empty()))
+                }) =>
+        {
+            Ok(())
+        }
+        _ => Err(EventsError::MissingOracleWitness.into()),
+    }
+}
+
+/// Validate payload invariants on a caller-supplied [`JournalEvent`] before writing to disk.
+#[expect(
+    clippy::pattern_type_mismatch,
+    reason = "match borrowed JournalEvent fields cleanly without ref patterns"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "isolate producer-side receipt validation from journal locking and I/O"
+)]
+fn validate_recorded_event(event: &JournalEvent) -> io::Result<()> {
+    match event {
+        JournalEvent::MutantVerdict { details, mutant } => validate_mutant_verdict(mutant, details),
+        JournalEvent::TestsExecuted { details } => validate_tests_report(details).map(|_| ()),
+        JournalEvent::Activity {
+            details: _details,
+            kind: _kind,
+            mutant: _mutant,
+        } => Ok(()),
+        JournalEvent::FoundationPassed {
+            first: _first,
+            rest: _rest,
+        } => Ok(()),
+        JournalEvent::Restored {
+            details: _details,
+            mutant: _mutant,
+        } => Ok(()),
+        JournalEvent::SourceSuperseded {
+            diagnostic: _diagnostic,
+        } => Ok(()),
+    }
+}
+
+impl StoredEvent {
+    /// Decode one wire `(kind, mutant, details)` triple into a strongly typed [`StoredEvent`].
+    #[expect(
+        clippy::single_call_fn,
+        reason = "boundary parser mapping legacy and current JSONL rows into StoredEvent"
+    )]
+    fn from_wire(
+        kind: String,
+        mutant: Option<MutantId>,
+        details: Value,
+        proposed: bool,
+    ) -> io::Result<Self> {
+        match kind.as_str() {
+            START => Ok(Self::RunStarted),
+            "mutant_result" => {
+                let id = mutant.ok_or(EventsError::ResultMissingMutantId)?;
+                if proposed
+                    || details.get("id").and_then(Value::as_str) != Some(id.as_inner().as_str())
+                {
+                    return Err(EventsError::UnexpectedProjectedMutant.into());
+                }
+                Ok(Self::MutantResult {
+                    mutant: id,
+                    details,
+                })
+            }
+            "run_finished" => {
+                if proposed || mutant.is_some() {
+                    return Err(EventsError::UnexpectedTerminalEvent.into());
+                }
+                let Value::Object(summary) = details else {
+                    return Err(EventsError::MalformedRunSummary.into());
+                };
+                if summary.contains_key("mutants") {
+                    return Err(EventsError::TerminalSummaryHasMutants.into());
+                }
+                Ok(Self::RunFinished { summary })
+            }
+            "restored" => {
+                let id = mutant.ok_or(EventsError::MissingMutantId)?;
+                Ok(Self::Recorded(JournalEvent::Restored {
+                    details,
+                    mutant: id,
+                }))
+            }
+            "mutant_verdict" => {
+                let id = mutant.ok_or(EventsError::MissingMutantId)?;
+                validate_mutant_verdict(&id, &details)?;
+                Ok(Self::Recorded(JournalEvent::MutantVerdict {
+                    details,
+                    mutant: id,
+                }))
+            }
+            "foundation_passed" => {
+                if mutant.is_some() {
+                    return Err(EventsError::MutantScopedRunReceipt.into());
+                }
+                let raw_checks = foundation_checks(&details)?;
+                let mut parsed = Vec::with_capacity(raw_checks.len());
+                for item in raw_checks {
+                    let name = item
+                        .as_str()
+                        .ok_or(EventsError::InvalidFoundationCheckName)?;
+                    let check = NonBlankText::try_new(name.to_owned())
+                        .map_err(|_blank| EventsError::InvalidFoundationCheckName)?;
+                    parsed.push(check);
+                }
+                let mut iter = parsed.into_iter();
+                let first = iter.next().ok_or(EventsError::EmptyFoundationReceipt)?;
+                let rest = iter.collect();
+                Ok(Self::Recorded(JournalEvent::FoundationPassed {
+                    first,
+                    rest,
+                }))
+            }
+            "source_superseded" => {
+                if mutant.is_some() {
+                    return Err(EventsError::MutantScopedRunReceipt.into());
+                }
+                let raw = details
+                    .as_str()
+                    .ok_or(EventsError::MissingSupersessionDiagnostic)?;
+                let diagnostic = NonBlankText::try_new(raw.to_owned())
+                    .map_err(|_blank| EventsError::MissingSupersessionDiagnostic)?;
+                Ok(Self::Recorded(JournalEvent::SourceSuperseded {
+                    diagnostic,
+                }))
+            }
+            "tests_executed" => {
+                if mutant.is_some() {
+                    return Err(EventsError::MutantScopedRunReceipt.into());
+                }
+                let _passed = validate_tests_report(&details)?;
+                Ok(Self::Recorded(JournalEvent::TestsExecuted { details }))
+            }
+            _ => {
+                let validated = ActivityKind::try_new(kind)
+                    .map_err(|_invalid| EventsError::InvalidActivityName)?;
+                Ok(Self::Recorded(JournalEvent::Activity {
+                    details,
+                    kind: validated,
+                    mutant,
+                }))
+            }
+        }
+    }
+}
+
 /// Decode exactly one complete JSON Lines record while preserving underlying read errors.
-fn decode_entry(line: &str) -> io::Result<Entry> {
+fn decode_wire_entry(line: &str) -> io::Result<WireEntry> {
     if !line.ends_with('\n') {
         return Err(EventsError::TruncatedEntry.into());
     }
@@ -691,40 +906,52 @@ struct Receipts {
 
 impl Receipts {
     /// Advance a mutation from restored to observed, preserving unique identities.
-    fn observe(&mut self, entry: Entry) -> io::Result<()> {
-        if entry.kind != START {
-            check_activity(&entry.kind, entry.mutant.as_ref(), &entry.details)?;
-        }
-        match entry.kind.as_str() {
-            "restored" => {
-                let id = entry
-                    .mutant
-                    .ok_or(EventsError::RestorationMissingMutantId)?;
-                if self.mutants.insert(id, MutantReceipt::Restored).is_some() {
+    fn observe(&mut self, event: JournalEvent) -> io::Result<()> {
+        match event {
+            JournalEvent::Restored {
+                details: _details,
+                mutant,
+            } => {
+                if self
+                    .mutants
+                    .insert(mutant, MutantReceipt::Restored)
+                    .is_some()
+                {
                     return Err(EventsError::DuplicateRestoration.into());
                 }
             }
-            "mutant_verdict" => {
-                let id = entry.mutant.ok_or(EventsError::VerdictMissingMutantId)?;
+            JournalEvent::MutantVerdict { details, mutant } => {
                 let state = self
                     .mutants
-                    .get_mut(&id)
+                    .get_mut(&mutant)
                     .ok_or(EventsError::VerdictMissingRestoration)?;
-                if !state.record_verdict(entry.details) {
+                if !state.record_verdict(details) {
                     return Err(EventsError::DuplicateOracleVerdict.into());
                 }
             }
-            "foundation_passed" | "source_superseded" | "tests_executed" => {
-                let receipt = match entry.kind.as_str() {
-                    "source_superseded" => &mut self.source_change,
-                    "tests_executed" => &mut self.tests,
-                    _ => &mut self.foundation,
-                };
-                if !record_once(receipt, entry.details) {
+            JournalEvent::FoundationPassed { first, rest } => {
+                if !record_once(&mut self.foundation, foundation_value(&first, &rest)) {
                     return Err(EventsError::DuplicateRunReceipt.into());
                 }
             }
-            _ => {}
+            JournalEvent::SourceSuperseded { diagnostic } => {
+                if !record_once(
+                    &mut self.source_change,
+                    Value::String(diagnostic.into_inner()),
+                ) {
+                    return Err(EventsError::DuplicateRunReceipt.into());
+                }
+            }
+            JournalEvent::TestsExecuted { details } => {
+                if !record_once(&mut self.tests, details) {
+                    return Err(EventsError::DuplicateRunReceipt.into());
+                }
+            }
+            JournalEvent::Activity {
+                details: _details,
+                kind: _kind,
+                mutant: _mutant,
+            } => {}
         }
         Ok(())
     }
@@ -819,69 +1046,6 @@ fn check_labels(row: &Value, evidence: crate::CheckEvidence) -> io::Result<()> {
         return Err(EventsError::PropertyLabelDisagrees.into());
     }
     Ok(())
-}
-
-/// Validate each recognized receipt before publishing it or admitting it during replay.
-/// Other nonblank activity names carry telemetry and confer no evidence.
-fn check_activity(kind: &str, mutant: Option<&MutantId>, details: &Value) -> io::Result<()> {
-    use serde::Deserialize as _;
-
-    if kind.trim().is_empty() || matches!(kind, START | "mutant_result" | "run_finished") {
-        return Err(EventsError::InvalidActivityName.into());
-    }
-    match kind {
-        "restored" | "mutant_verdict" if mutant.is_none() => {
-            Err(EventsError::MissingMutantId.into())
-        }
-        "mutant_verdict" => {
-            if details.get("id").and_then(Value::as_str) != mutant.map(|id| id.as_inner().as_str())
-            {
-                return Err(EventsError::MismatchedOracleVerdict.into());
-            }
-            let supplied = details
-                .get("evidence")
-                .ok_or(EventsError::MissingOracleEvidence)?;
-            let evidence = crate::CheckEvidence::deserialize(supplied)?;
-            check_labels(details, evidence)?;
-            if details
-                .get("closed")
-                .is_some_and(|claim| claim.as_bool() != Some(evidence.closed()))
-            {
-                return Err(EventsError::OracleClosureDisagrees.into());
-            }
-            match details.get("detail") {
-                Some(witness) if witness.as_str().is_some_and(|text| !text.trim().is_empty()) => {
-                    Ok(())
-                }
-                Some(witness) if witness.as_object().is_some_and(|fields| !fields.is_empty()) => {
-                    Ok(())
-                }
-                Some(witness)
-                    if matches!(evidence, crate::CheckEvidence::Structure)
-                        && witness.as_array().is_some_and(|diagnostics| {
-                            !diagnostics.is_empty()
-                                && diagnostics.iter().all(|entry| {
-                                    entry.as_object().is_some_and(|record| !record.is_empty())
-                                })
-                        }) =>
-                {
-                    Ok(())
-                }
-                _ => Err(EventsError::MissingOracleWitness.into()),
-            }
-        }
-        "source_superseded" | "foundation_passed" | "tests_executed" if mutant.is_some() => {
-            Err(EventsError::MutantScopedRunReceipt.into())
-        }
-        "source_superseded" if details.as_str().is_none_or(|text| text.trim().is_empty()) => {
-            Err(EventsError::MissingSupersessionDiagnostic.into())
-        }
-        "foundation_passed" if foundation_checks(details)?.is_empty() => {
-            Err(EventsError::EmptyFoundationReceipt.into())
-        }
-        "tests_executed" => validate_tests_report(details).map(|_| ()),
-        _ => Ok(()),
-    }
 }
 
 /// Validate the aggregate `tests` report object and return whether it passed.
@@ -1089,7 +1253,7 @@ impl Journal {
         }
         let mut header =
             tempfile::Builder::new().make_in(run_dir, |path| File::create_new(path))?;
-        journal.append(header.as_file_mut(), 0, START, None, &Value::Null)?;
+        journal.append(header.as_file_mut(), 0, &StoredEvent::RunStarted)?;
         header.as_file().sync_data()?;
         header.persist_noclobber(&journal.identity.path)?;
         Ok(journal)
@@ -1117,7 +1281,7 @@ impl Journal {
         file.lock_shared()?;
         let mut header = String::new();
         BufReader::new(&file).read_line(&mut header)?;
-        let entry = decode_entry(&header)?;
+        let entry = decode_wire_entry(&header)?;
         if entry.kind != START
             || entry.sequence != 0
             || entry.run != run
@@ -1138,17 +1302,17 @@ impl Journal {
         ))
     }
 
-    /// Appends a timestamped activity and any evidence collected.
+    /// Appends a timestamped typed [`JournalEvent`] and any evidence collected.
     ///
     /// Checks the supplied receipt and the end of the journal. The producer records one
     /// restoration before each mutant verdict and emits each run-wide receipt once.
     ///
     /// # Errors
-    /// Returns an error for reserved event names, completed runs or persistence failures.
-    pub fn record(&self, kind: &str, mutant: Option<&MutantId>, details: &Value) -> io::Result<()> {
-        check_activity(kind, mutant, details)?;
+    /// Returns an error for invalid receipt payloads, completed runs, or persistence failures.
+    pub fn record(&self, event: &JournalEvent) -> io::Result<()> {
+        validate_recorded_event(event)?;
         let (mut file, sequence) = self.writer()?;
-        self.append(&mut file, sequence, kind, mutant, details)
+        self.append(&mut file, sequence, &StoredEvent::Recorded(event.clone()))
     }
 
     /// Commits the final report. Each mutant gets an individual evidence record.
@@ -1166,9 +1330,10 @@ impl Journal {
             self.append(
                 &mut projection,
                 sequence,
-                "mutant_result",
-                Some(&entry.0),
-                entry.1,
+                &StoredEvent::MutantResult {
+                    mutant: entry.0.clone(),
+                    details: entry.1.clone(),
+                },
             )?;
             sequence = next(sequence)?;
         }
@@ -1177,9 +1342,7 @@ impl Journal {
         self.append(
             &mut projection,
             sequence,
-            "run_finished",
-            None,
-            &Value::Object(summary),
+            &StoredEvent::RunFinished { summary },
         )?;
         file.write_all(&projection)?;
         file.sync_data()
@@ -1194,8 +1357,8 @@ impl Journal {
         journal.check_receipts(&mut file, None)
     }
 
-    /// Binds an entry to this run, source and physical header position.
-    fn check_entry(&self, entry: &Entry, first: bool) -> io::Result<()> {
+    /// Binds a wire entry to this run, source and physical header position.
+    fn check_wire_entry(&self, entry: &WireEntry, first: bool) -> io::Result<()> {
         let valid_activity = match (first, entry.kind.as_str()) {
             (true, START) => entry.mutant.is_none() && entry.details.is_null(),
             (true, _) | (_, START | "") => false,
@@ -1229,47 +1392,32 @@ impl Journal {
         let mut mutants = Vec::new();
         let mut terminal = None;
         while reader.read_line(&mut line)? != 0 {
-            let entry = decode_entry(&line)?;
-            if entry.sequence != expected {
+            let wire = decode_wire_entry(&line)?;
+            if wire.sequence != expected {
                 return Err(EventsError::NoncontiguousSequence.into());
             }
-            self.check_entry(&entry, expected == 0)?;
+            self.check_wire_entry(&wire, expected == 0)?;
             if terminal.is_some() {
                 return Err(EventsError::ActivityFollowedTerminal.into());
             }
-            match entry.kind.as_str() {
-                "mutant_result" => {
-                    let id = entry
-                        .mutant
-                        .as_ref()
-                        .ok_or(EventsError::ResultMissingMutantId)?;
-                    if proposed.is_some()
-                        || entry.details.get("id").and_then(Value::as_str)
-                            != Some(id.as_inner().as_str())
-                    {
-                        return Err(EventsError::UnexpectedProjectedMutant.into());
-                    }
-                    mutants.push(entry.details);
+            let event =
+                StoredEvent::from_wire(wire.kind, wire.mutant, wire.details, proposed.is_some())?;
+            match event {
+                StoredEvent::RunStarted => {}
+                StoredEvent::MutantResult {
+                    mutant: _mutant,
+                    details,
+                } => mutants.push(details),
+                StoredEvent::RunFinished { mut summary } => {
+                    let _inserted =
+                        summary.insert("mutants".to_owned(), Value::Array(mem::take(&mut mutants)));
+                    terminal = Some(Value::Object(summary));
                 }
-                "run_finished" => {
-                    let mut summary = entry.details;
-                    if proposed.is_some() || entry.mutant.is_some() {
-                        return Err(EventsError::UnexpectedTerminalEvent.into());
-                    }
-                    let existing = summary
-                        .as_object_mut()
-                        .ok_or(EventsError::MalformedRunSummary)?
-                        .insert("mutants".to_owned(), Value::Array(mem::take(&mut mutants)));
-                    if existing.is_some() {
-                        return Err(EventsError::TerminalSummaryHasMutants.into());
-                    }
-                    terminal = Some(summary);
-                }
-                _ => {
+                StoredEvent::Recorded(recorded) => {
                     if !mutants.is_empty() {
                         return Err(EventsError::ActivityFollowedProjectedResults.into());
                     }
-                    receipts.observe(entry)?;
+                    receipts.observe(recorded)?;
                 }
             }
             expected = next(expected)?;
@@ -1420,13 +1568,13 @@ impl Journal {
         file.lock()?;
         let length = file.metadata()?.len();
         let (offset, tail) = last_entry(&mut file, length)?;
-        self.check_entry(&tail, offset == 0)?;
+        self.check_wire_entry(&tail, offset == 0)?;
         if matches!(tail.kind.as_str(), "run_finished" | "mutant_result") {
             return Err(EventsError::RunAlreadyFinished.into());
         }
         if offset != 0 {
             let (previous_offset, previous) = last_entry(&mut file, offset)?;
-            self.check_entry(&previous, previous_offset == 0)?;
+            self.check_wire_entry(&previous, previous_offset == 0)?;
             if matches!(previous.kind.as_str(), "run_finished" | "mutant_result")
                 || tail.sequence != next(previous.sequence)?
             {
@@ -1436,32 +1584,65 @@ impl Journal {
                 file.rewind()?;
                 let mut header = String::new();
                 BufReader::new(&file).read_line(&mut header)?;
-                self.check_entry(&decode_entry(&header)?, true)?;
+                self.check_wire_entry(&decode_wire_entry(&header)?, true)?;
             }
         }
         Ok((file, next(tail.sequence)?))
     }
 
     /// Writes a single newline-terminated JSON record before releasing the caller’s lock.
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow StoredEvent payloads cleanly without ref patterns"
+    )]
     fn append(
         &self,
         file: &mut impl io::Write,
         sequence: u64,
-        kind: &str,
-        mutant: Option<&MutantId>,
-        details: &Value,
+        event: &StoredEvent,
     ) -> io::Result<()> {
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
-        let entry = Entry {
+        let owned_details;
+        let (kind, mutant, details): (&str, Option<&MutantId>, &Value) = match event {
+            StoredEvent::RunStarted => (START, None, &Value::Null),
+            StoredEvent::MutantResult { mutant, details } => {
+                ("mutant_result", Some(mutant), details)
+            }
+            StoredEvent::RunFinished { summary } => {
+                owned_details = Value::Object(summary.clone());
+                ("run_finished", None, &owned_details)
+            }
+            StoredEvent::Recorded(recorded) => match recorded {
+                JournalEvent::Activity {
+                    details,
+                    kind,
+                    mutant,
+                } => (kind.as_inner().as_str(), mutant.as_ref(), details),
+                JournalEvent::FoundationPassed { first, rest } => {
+                    owned_details = foundation_value(first, rest);
+                    ("foundation_passed", None, &owned_details)
+                }
+                JournalEvent::MutantVerdict { details, mutant } => {
+                    ("mutant_verdict", Some(mutant), details)
+                }
+                JournalEvent::Restored { details, mutant } => ("restored", Some(mutant), details),
+                JournalEvent::SourceSuperseded { diagnostic } => {
+                    owned_details = Value::String(diagnostic.as_inner().clone());
+                    ("source_superseded", None, &owned_details)
+                }
+                JournalEvent::TestsExecuted { details } => ("tests_executed", None, details),
+            },
+        };
+        let entry = WireEntryRef {
             sequence,
             unix_millis: u64::try_from(elapsed.as_millis()).map_err(io::Error::other)?,
-            run: self.identity.run.clone(),
-            working_tree: self.identity.working_tree.clone(),
-            kind: kind.to_owned(),
-            mutant: mutant.cloned(),
-            details: details.clone(),
+            run: &self.identity.run,
+            working_tree: &self.identity.working_tree,
+            kind,
+            mutant,
+            details,
         };
         let mut bytes = serde_json::to_vec(&entry)?;
         bytes.push(b'\n');
@@ -1477,7 +1658,7 @@ fn next(sequence: u64) -> io::Result<u64> {
 }
 
 /// Return the last complete entry and its byte offset in the specified file prefix.
-fn last_entry(file: &mut File, len: u64) -> io::Result<(u64, Entry)> {
+fn last_entry(file: &mut File, len: u64) -> io::Result<(u64, WireEntry)> {
     use core::num::NonZeroU64;
     use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 
@@ -1511,7 +1692,7 @@ fn last_entry(file: &mut File, len: u64) -> io::Result<(u64, Entry)> {
     file.seek(SeekFrom::Start(end))?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line)?;
-    Ok((end, decode_entry(&line)?))
+    Ok((end, decode_wire_entry(&line)?))
 }
 
 #[cfg(test)]

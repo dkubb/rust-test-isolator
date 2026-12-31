@@ -52,7 +52,10 @@ use crate::workspace::{
         normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
     },
 };
-use crate::{EditSpan, Journal, Status, SuiteClass, contains_edit, format_error_chain};
+use crate::{
+    EditSpan, Journal, JournalEvent, NonBlankText, Status, SuiteClass, contains_edit,
+    format_error_chain,
+};
 use alloc::collections::BTreeSet;
 use alloc::collections::{BTreeMap, btree_map::Entry};
 use alloc::string::FromUtf8Error;
@@ -837,7 +840,9 @@ fn foreground(
         let message = format_error_chain(&error);
         if superseded {
             report.record_superseded(message.clone());
-            journal.record("source_superseded", None, &Value::String(message))?;
+            let diagnostic = NonBlankText::try_new(message)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            journal.record(&JournalEvent::SourceSuperseded { diagnostic })?;
         } else {
             report.record_incomplete(message);
         }
@@ -1706,11 +1711,11 @@ fn include_policy(
             }
         }
     }
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "policy_mutations_selected",
         None,
-        &json!({"mutants":selected,"requires_named_lint":required}),
-    )?;
+        json!({"mutants":selected,"requires_named_lint":required}),
+    )?)?;
     Ok(())
 }
 
@@ -1896,11 +1901,11 @@ fn nominal_check(
         return Ok(None);
     }
     let left = comparison.left_endpoint();
-    journal.record(
+    journal.record(&JournalEvent::activity(
         "nominal_parent_requested",
         None,
-        &json!({"left_endpoint":left,"names":names}),
-    )?;
+        json!({"left_endpoint":left,"names":names}),
+    )?)?;
     Ok(nominal::qualify(checkout, left, &names, project)?)
 }
 
@@ -2079,11 +2084,11 @@ fn run_mutations(
     } = challenges(scope, project, &inventory, changes, &shorthand_table)?;
     if !zero_mutants.is_empty() {
         report.zero_mutant_functions = zero_mutants;
-        journal.record(
+        journal.record(&JournalEvent::activity(
             "zero_mutant_functions",
             None,
-            &serde_json::to_value(&report.zero_mutant_functions)?,
-        )?;
+            serde_json::to_value(&report.zero_mutant_functions)?,
+        )?)?;
     }
     if let Some(change) = policy_change {
         include_policy(
@@ -2145,7 +2150,11 @@ fn record_selected_scope(
     if let Some(description) = nominal {
         selected_scope["nominal_check"] = json!(description);
     }
-    journal.record("scope_selected", None, &selected_scope)?;
+    journal.record(&JournalEvent::activity(
+        "scope_selected",
+        None,
+        selected_scope,
+    )?)?;
     Ok(())
 }
 
@@ -2167,7 +2176,17 @@ fn record_foundation_checks(
         return Err(DriverError::EmptyFoundationReceipt);
     }
     checks.extend(nominal);
-    journal.record("foundation_passed", None, &serde_json::to_value(&checks)?)?;
+    let validated = checks
+        .iter()
+        .map(|name| {
+            NonBlankText::try_new(name.clone())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut iter = validated.into_iter();
+    let first = iter.next().ok_or(DriverError::EmptyFoundationReceipt)?;
+    let rest = iter.collect();
+    journal.record(&JournalEvent::FoundationPassed { first, rest })?;
     report.foundation_checks = checks;
     checkout.check()?;
     Ok(())

@@ -551,7 +551,17 @@ impl Campaign<'_> {
             }
         };
         if let Some(log) = &self.journal {
-            log.record(phase.as_str(), Some(id), &serde_json::json!({"path":file}))?;
+            let details = serde_json::json!({"path": file});
+            let event = match phase {
+                LifecyclePhase::Restored => crate::JournalEvent::Restored {
+                    details,
+                    mutant: id.clone(),
+                },
+                LifecyclePhase::Applied | LifecyclePhase::Prepare | LifecyclePhase::Restoring => {
+                    crate::JournalEvent::activity(phase.as_str(), Some(id), details)?
+                }
+            };
+            log.record(&event)?;
         }
         Ok(())
     }

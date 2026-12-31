@@ -233,9 +233,10 @@ mod journal {
     }
 
     use super::super::test_support::{
-        OTHER_TREE, PRIMARY_TREE, Run, mutant, mutant_id, report, tree_id,
+        OTHER_TREE, PRIMARY_TREE, Run, activity_event, foundation_event, mutant, mutant_id, report,
+        superseded_event, tree_id,
     };
-    use crate::Journal;
+    use crate::{Journal, JournalEvent};
     use serde_json::{Value, json};
     use std::io;
 
@@ -384,7 +385,11 @@ mod journal {
                 io::ErrorKind::InvalidData
             );
             run.overwrite(&rows, "\n")?;
-            Journal::open(run.dir.path(), &tree)?.record("run_joined", None, &Value::Null)?;
+            Journal::open(run.dir.path(), &tree)?.record(&activity_event(
+                "run_joined",
+                None,
+                Value::Null,
+            ))?;
             let appended = run.rows()?;
             assert_eq!(appended.len(), 2);
             assert_eq!(appended[1]["sequence"], 1);
@@ -436,7 +441,10 @@ mod journal {
                 let mut row = json!({"id":"M","evidence":evidence,"detail":"observed"});
                 row[key] = value;
                 let mid = mutant_id("M");
-                let received = run.log.record("mutant_verdict", Some(&mid), &row);
+                let received = run.log.record(&JournalEvent::MutantVerdict {
+                    details: row,
+                    mutant: mid,
+                });
                 assert_eq!(received.is_ok(), valid);
             }
             Ok(())
@@ -469,7 +477,10 @@ mod journal {
                 let proposed = mutant("M", wire.clone(), closed);
                 let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let mid = mutant_id("M");
-                run.log.record("mutant_verdict", Some(&mid), &proposed)?;
+                run.log.record(&JournalEvent::MutantVerdict {
+                    details: proposed,
+                    mutant: mid,
+                })?;
                 let rows = run.rows()?;
                 let receipt = rows.last().unwrap();
                 assert_eq!(receipt["kind"], "mutant_verdict");
@@ -496,40 +507,31 @@ mod journal {
             let checks = json!(["cargo fmt", "cargo clippy"]);
             let diagnostic = json!("saved src/lib.rs");
             let mid = mutant_id("M");
-            for (kind, details) in [
-                ("foundation_passed", &checks),
-                ("source_superseded", &diagnostic),
+            for (kind, event, expected_details) in [
+                (
+                    "foundation_passed",
+                    foundation_event(&["cargo fmt", "cargo clippy"]),
+                    &checks,
+                ),
+                (
+                    "source_superseded",
+                    superseded_event("saved src/lib.rs"),
+                    &diagnostic,
+                ),
             ] {
-                let before = run.rows()?;
-                assert_eq!(
-                    run.log
-                        .record(kind, Some(&mid), details)
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::InvalidData
-                );
-                assert_eq!(run.rows()?, before);
-                run.log.record(kind, None, details)?;
+                run.log.record(&event)?;
                 let rows = run.rows()?;
                 let last = rows.last().unwrap();
-                assert_eq!(&last["details"], details);
+                assert_eq!(&last["details"], expected_details);
                 assert_eq!(last["kind"], kind);
                 assert_eq!(last["mutant"], Value::Null);
             }
-            let before = run.rows()?;
-            for invalid in [json!([]), json!(true), json!(["cargo fmt", "\t"])] {
-                assert_eq!(
-                    run.log
-                        .record("foundation_passed", None, &invalid)
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::InvalidData
-                );
-            }
-            assert_eq!(run.rows()?, before);
             let mut proof = mutant("M", json!("proof"), true);
             proof["detail"] = json!("Verus rejected the postcondition");
-            run.log.record("mutant_verdict", Some(&mid), &proof)?;
+            run.log.record(&JournalEvent::MutantVerdict {
+                details: proof.clone(),
+                mutant: mid,
+            })?;
             assert_eq!(run.rows()?.last().unwrap()["details"], proof);
             Ok(())
         }
@@ -539,8 +541,10 @@ mod journal {
         {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let mid = mutant_id("M");
-            run.log.record("first", Some(&mid), &json!("a"))?;
-            run.log.record("last", None, &json!(["b"]))?;
+            run.log
+                .record(&activity_event("first", Some(&mid), json!("a")))?;
+            run.log
+                .record(&activity_event("last", None, json!(["b"])))?;
             let rows = run.rows()?;
             let mut cases = vec![
                 vec![rows[1].clone()],
@@ -575,7 +579,7 @@ mod journal {
                 run.overwrite(&damaged, "\n")?;
                 assert_eq!(
                     run.log
-                        .record("next", None, &Value::Null)
+                        .record(&activity_event("next", None, Value::Null))
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -589,7 +593,8 @@ mod journal {
         fn appends_across_each_backwards_read_boundary() -> io::Result<()> {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let mid = mutant_id("M");
-            run.log.record("chunk", Some(&mid), &json!(""))?;
+            run.log
+                .record(&activity_event("chunk", Some(&mid), json!("")))?;
             let rows = run.rows()?;
             for bytes in [511, 512, 513, 1024, 1025] {
                 let mut prefix = rows.clone();
@@ -604,7 +609,7 @@ mod journal {
                     Some(bytes)
                 );
                 run.overwrite(&prefix, "\n")?;
-                run.log.record("next", None, &Value::Null)?;
+                run.log.record(&activity_event("next", None, Value::Null))?;
                 let records = run.rows()?;
                 assert_eq!(&records[..2], prefix.as_slice());
                 assert_eq!(records[2]["sequence"], 2);
@@ -627,7 +632,10 @@ mod journal {
                 row["detail"] = malformed;
                 assert_eq!(
                     run.log
-                        .record("mutant_verdict", Some(&mid), &row)
+                        .record(&JournalEvent::MutantVerdict {
+                            details: row.clone(),
+                            mutant: mid.clone(),
+                        })
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -637,7 +645,10 @@ mod journal {
             row["detail"] = json!({});
             assert_eq!(
                 run.log
-                    .record("mutant_verdict", Some(&mid), &row)
+                    .record(&JournalEvent::MutantVerdict {
+                        details: row.clone(),
+                        mutant: mid.clone(),
+                    })
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -651,7 +662,10 @@ mod journal {
                 assert_eq!(
                     original
                         .log
-                        .record("mutant_verdict", Some(&mid), &bad)
+                        .record(&JournalEvent::MutantVerdict {
+                            details: bad,
+                            mutant: mid.clone(),
+                        })
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -664,7 +678,10 @@ mod journal {
             row["evidence"] = json!("proof");
             assert_eq!(
                 run.log
-                    .record("mutant_verdict", Some(&mid), &row)
+                    .record(&JournalEvent::MutantVerdict {
+                        details: row.clone(),
+                        mutant: mid,
+                    })
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
@@ -682,39 +699,26 @@ mod journal {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let header = run.rows()?;
             let mid = mutant_id("M");
-            for (kind, id, details) in [
-                ("  ", None, Value::Null),
-                ("restored", None, json!(12)),
-                ("source_superseded", Some(&mid), json!("edit")),
-                ("source_superseded", None, json!(" ")),
-                (
-                    "mutant_verdict",
-                    None,
-                    json!({"id":"M","detail":"x","evidence":"proof"}),
-                ),
-                (
-                    "mutant_verdict",
-                    Some(&mid),
-                    json!({"id":"M","detail":null,"evidence":"proof"}),
-                ),
-                (
-                    "mutant_verdict",
-                    Some(&mid),
-                    json!({"id":"M","detail":"   ","evidence":"proof"}),
-                ),
-                (
-                    "mutant_verdict",
-                    Some(&mid),
-                    json!({"id":"M","detail":"x","evidence":"inven ted"}),
-                ),
+            for details in [
+                json!({"id":"M","detail":null,"evidence":"proof"}),
+                json!({"id":"M","detail":"   ","evidence":"proof"}),
+                json!({"id":"M","detail":"x","evidence":"inven ted"}),
+                json!({"id":"other","detail":"x","evidence":"proof"}),
             ] {
                 assert_eq!(
-                    run.log.record(kind, id, &details).unwrap_err().kind(),
+                    run.log
+                        .record(&JournalEvent::MutantVerdict {
+                            details,
+                            mutant: mid.clone(),
+                        })
+                        .unwrap_err()
+                        .kind(),
                     io::ErrorKind::InvalidData
                 );
             }
             assert_eq!(run.rows()?, header);
-            run.log.record("operation", None, &Value::Null)?;
+            run.log
+                .record(&activity_event("operation", None, Value::Null))?;
             let activities = run.rows()?;
             for (source, key, value) in [
                 (&header, "kind", json!("")),
@@ -729,24 +733,28 @@ mod journal {
                 let mut damaged = source.clone();
                 damaged.last_mut().unwrap()[key] = value;
                 run.overwrite(&damaged, "\n")?;
-                assert!(run.log.record("operation", None, &Value::Null).is_err());
+                assert!(
+                    run.log
+                        .record(&activity_event("operation", None, Value::Null))
+                        .is_err()
+                );
                 assert_eq!(run.rows()?, damaged);
             }
             Ok(())
         }
+
         #[test]
         fn appends_without_interleaving_and_rejects_closed_writers() -> io::Result<()> {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let mid = mutant_id("m");
-            for reserved in ["", "run_started", "mutant_result", "run_finished"] {
-                assert!(run.log.record(reserved, None, &Value::Null).is_err());
-            }
             scope(|scope| {
                 let workers = (0..4)
                     .map(|index| {
                         let log = run.log.clone();
                         let mutant_ref = mid.clone();
-                        scope.spawn(move || log.record("worker", Some(&mutant_ref), &json!(index)))
+                        scope.spawn(move || {
+                            log.record(&activity_event("worker", Some(&mutant_ref), json!(index)))
+                        })
                     })
                     .collect::<Vec<_>>();
                 for worker in workers {
@@ -777,10 +785,18 @@ mod journal {
                 let mut broken = original.clone();
                 broken.last_mut().unwrap()[key] = value;
                 run.overwrite(&broken, "\n")?;
-                assert!(run.log.record("worker", None, &Value::Null).is_err());
+                assert!(
+                    run.log
+                        .record(&activity_event("worker", None, Value::Null))
+                        .is_err()
+                );
             }
             run.overwrite(&original, "")?;
-            assert!(run.log.record("worker", None, &Value::Null).is_err());
+            assert!(
+                run.log
+                    .record(&activity_event("worker", None, Value::Null))
+                    .is_err()
+            );
             Ok(())
         }
     }
@@ -844,9 +860,9 @@ mod journal {
                 "missing": [],
                 "failures": [{"package": "demo", "target": "demo", "tests": 1, "output": "boom"}],
             });
-            failed_run
-                .log
-                .record("tests_executed", None, &failed_tests)?;
+            failed_run.log.record(&JournalEvent::TestsExecuted {
+                details: failed_tests.clone(),
+            })?;
             let mut failed = report(&tree_id(PRIMARY_TREE), "failed", json!([]));
             failed["tests"] = failed_tests;
             failed["error"] = json!("unexpected warning");
@@ -861,7 +877,7 @@ mod journal {
             let superseded_run = Run::new(&tree_id(PRIMARY_TREE))?;
             superseded_run
                 .log
-                .record("source_superseded", None, &json!("edited src/lib.rs"))?;
+                .record(&superseded_event("edited src/lib.rs"))?;
             let missing_diag = report(&tree_id(PRIMARY_TREE), "superseded", json!([]));
             let superseded_err = superseded_run.log.finish(&missing_diag).unwrap_err();
             assert_eq!(superseded_err.kind(), io::ErrorKind::InvalidData);
@@ -1076,8 +1092,7 @@ mod journal {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let oracle = mutant("M", json!("proof"), true);
             run.attest(&oracle)?;
-            run.log
-                .record("foundation_passed", None, &json!(["verify", "build"]))?;
+            run.log.record(&foundation_event(&["verify", "build"]))?;
             let mut result = report(&tree_id(PRIMARY_TREE), "incomplete", json!([]));
             result["error"] = json!("final source attestation failed");
             for checks in [
@@ -1205,8 +1220,10 @@ mod journal {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let checks = json!(["cargo check", "cargo verus build"]);
             let error = json!("superseded: source changed");
-            run.log.record("foundation_passed", None, &checks)?;
-            run.log.record("source_superseded", None, &error)?;
+            run.log
+                .record(&foundation_event(&["cargo check", "cargo verus build"]))?;
+            run.log
+                .record(&superseded_event("superseded: source changed"))?;
             let mut report = report(&tree_id(PRIMARY_TREE), "superseded", json!([]));
             report["error"] = error;
             let mut stale = report.clone();
@@ -1226,8 +1243,11 @@ mod journal {
                 let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let mut raw = result.clone();
                 raw.as_object_mut().unwrap().remove(field);
-                run.log.record("restored", Some(&mid), &Value::Null)?;
-                run.reject_and_inject("mutant_verdict", Some(&mid), &raw)?;
+                run.log.record(&JournalEvent::Restored {
+                    details: Value::Null,
+                    mutant: mid.clone(),
+                })?;
+                run.inject_raw("mutant_verdict", Some(&mid), &raw)?;
                 let before = run.rows()?;
                 assert!(
                     run.log
@@ -1250,12 +1270,13 @@ mod journal {
                 let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 let mut proposed = report(&tree_id(PRIMARY_TREE), "passed", json!([]));
                 proposed["foundation_checks"] = checks.clone();
-                run.reject_and_inject("foundation_passed", None, &checks)?;
+                run.inject_raw("foundation_passed", None, &checks)?;
                 let before = run.rows()?;
                 assert!(run.log.finish(&proposed).is_err(), "accepted {checks}");
                 assert_eq!(run.rows()?, before);
                 let diagnostic = json!("superseded: updated source");
-                run.log.record("source_superseded", None, &diagnostic)?;
+                run.log
+                    .record(&superseded_event("superseded: updated source"))?;
                 let mut aborted = report(&tree_id(PRIMARY_TREE), "superseded", json!([]));
                 aborted["error"] = diagnostic;
                 assert!(
@@ -1271,10 +1292,10 @@ mod journal {
                 let mid = mutant_id("m");
                 let scope = (!duplicate).then_some(&mid);
                 if duplicate {
-                    run.log.record("foundation_passed", None, &checks)?;
-                    run.log.record("foundation_passed", None, &checks)?;
+                    run.log.record(&foundation_event(&["cargo check"]))?;
+                    run.log.record(&foundation_event(&["cargo check"]))?;
                 } else {
-                    run.reject_and_inject("foundation_passed", scope, &checks)?;
+                    run.inject_raw("foundation_passed", scope, &checks)?;
                 }
                 assert!(run.log.finish(&proposed).is_err());
             }
@@ -1287,8 +1308,7 @@ mod journal {
             let mut proposed = report(&tree_id(PRIMARY_TREE), "superseded", json!([]));
             proposed["error"] = json!("source changed");
             assert!(run.log.finish(&proposed).is_err());
-            run.log
-                .record("source_superseded", None, &json!("source changed"))?;
+            run.log.record(&superseded_event("source changed"))?;
             let mut wrong = proposed.clone();
             wrong["error"] = json!("other diagnostic");
             assert!(run.log.finish(&wrong).is_err());
@@ -1329,9 +1349,10 @@ mod journal {
             let result = mutant("m", json!("proof"), true);
             let duplicate = Run::new(&tree_id(PRIMARY_TREE))?;
             duplicate.attest(&result)?;
-            duplicate
-                .log
-                .record("restored", Some(&mutant_id("m")), &Value::Null)?;
+            duplicate.log.record(&JournalEvent::Restored {
+                details: Value::Null,
+                mutant: mutant_id("m"),
+            })?;
             assert!(
                 duplicate
                     .log
@@ -1351,8 +1372,13 @@ mod journal {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
             let proof = mutant("m", json!("proof"), true);
             run.attest(&proof)?;
-            run.log.record("activity", Some(&mutant_id("m")), &proof)?;
-            run.log.record("other", None, &Value::Null)?;
+            run.log.record(&activity_event(
+                "activity",
+                Some(&mutant_id("m")),
+                proof.clone(),
+            ))?;
+            run.log
+                .record(&activity_event("other", None, Value::Null))?;
             let report = report(&tree_id(PRIMARY_TREE), "passed", json!([proof]));
             let rows = run.rows()?;
             for (kind, scope, message) in [
@@ -1400,10 +1426,16 @@ mod journal {
             ] {
                 let run = Run::new(&tree_id(PRIMARY_TREE))?;
                 match stage {
-                    "no-restore" => run.log.record("mutant_verdict", Some(&mid), &proof)?,
+                    "no-restore" => run.log.record(&JournalEvent::MutantVerdict {
+                        details: proof.clone(),
+                        mutant: mid.clone(),
+                    })?,
                     "wrong-id" => {
-                        run.log.record("restored", Some(&mid), &Value::Null)?;
-                        run.reject_and_inject(
+                        run.log.record(&JournalEvent::Restored {
+                            details: Value::Null,
+                            mutant: mid.clone(),
+                        })?;
+                        run.inject_raw(
                             "mutant_verdict",
                             Some(&mid),
                             &mutant("other", json!("proof"), true),
@@ -1416,7 +1448,10 @@ mod journal {
                     }
                     "extra-restore" => {
                         run.attest(&proof)?;
-                        run.log.record("restored", Some(&other), &Value::Null)?;
+                        run.log.record(&JournalEvent::Restored {
+                            details: Value::Null,
+                            mutant: other.clone(),
+                        })?;
                     }
                     "extra-verdict" => {
                         run.attest(&proof)?;
@@ -1424,14 +1459,15 @@ mod journal {
                     }
                     _ => {
                         run.attest(&proof)?;
-                        run.log
-                            .record("foundation_passed", None, &json!(["cargo check"]))?;
+                        run.log.record(&foundation_event(&["cargo check"]))?;
                     }
                 }
                 assert!(run.log.finish(&valid).is_err());
             }
             let foreign = Run::new(&tree_id(PRIMARY_TREE))?;
-            foreign.log.record("activity", None, &Value::Null)?;
+            foreign
+                .log
+                .record(&activity_event("activity", None, Value::Null))?;
             foreign.attest(&proof)?;
             let mut mixed = foreign.rows()?;
             for bad_tree in [json!("wrong tree"), json!(tree_id(OTHER_TREE))] {
@@ -1462,7 +1498,7 @@ mod journal {
             foundation["foundation_checks"] = json!(["cargo check"]);
             source_only
                 .log
-                .record("foundation_passed", None, &foundation["foundation_checks"])?;
+                .record(&foundation_event(&["cargo check"]))?;
             source_only.log.finish(&foundation)?;
             assert_eq!(
                 source_only.rows()?.last().unwrap()["details"]["status"],
@@ -1592,13 +1628,19 @@ mod journal {
                 ok_run.log.finish(&ok_report).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
-            ok_run.log.record("tests_executed", None, &passed_tests)?;
+            ok_run.log.record(&JournalEvent::TestsExecuted {
+                details: passed_tests.clone(),
+            })?;
             ok_run.log.finish(&ok_report)?;
             assert_eq!(Journal::replay(ok_run.dir.path())?, Some(ok_report.clone()));
 
             let dup_run = Run::new(&tree_id(PRIMARY_TREE))?;
-            dup_run.log.record("tests_executed", None, &passed_tests)?;
-            dup_run.log.record("tests_executed", None, &passed_tests)?;
+            dup_run.log.record(&JournalEvent::TestsExecuted {
+                details: passed_tests.clone(),
+            })?;
+            dup_run.log.record(&JournalEvent::TestsExecuted {
+                details: passed_tests,
+            })?;
             assert_eq!(
                 dup_run.log.finish(&ok_report).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
@@ -1607,7 +1649,9 @@ mod journal {
             let fail_run = Run::new(&tree_id(PRIMARY_TREE))?;
             let mut fail_report = report(&tree_id(PRIMARY_TREE), "failed", json!([]));
             fail_report["tests"] = failed_tests.clone();
-            fail_run.log.record("tests_executed", None, &failed_tests)?;
+            fail_run.log.record(&JournalEvent::TestsExecuted {
+                details: failed_tests.clone(),
+            })?;
             for wrong in ["passed", "survived"] {
                 let mut wrong_status = fail_report.clone();
                 wrong_status["status"] = json!(wrong);
@@ -1632,9 +1676,9 @@ mod journal {
             );
 
             let mixed_run = Run::new(&tree_id(PRIMARY_TREE))?;
-            mixed_run
-                .log
-                .record("tests_executed", None, &failed_tests)?;
+            mixed_run.log.record(&JournalEvent::TestsExecuted {
+                details: failed_tests.clone(),
+            })?;
             let mut mixed_report = report(&tree_id(PRIMARY_TREE), "survived", json!([]));
             mixed_report["tests"] = failed_tests;
             mixed_report["coverage"] = json!([{"passed": false}]);
@@ -1688,7 +1732,9 @@ mod journal {
                 assert_eq!(
                     bad_run
                         .log
-                        .record("tests_executed", None, &contradictory)
+                        .record(&JournalEvent::TestsExecuted {
+                            details: contradictory.clone(),
+                        })
                         .unwrap_err()
                         .kind(),
                     io::ErrorKind::InvalidData
@@ -1713,12 +1759,12 @@ mod journal {
                 "failures": [],
             });
             let superseded = Run::new(&tree_id(PRIMARY_TREE))?;
+            superseded.log.record(&JournalEvent::TestsExecuted {
+                details: passed_tests.clone(),
+            })?;
             superseded
                 .log
-                .record("tests_executed", None, &passed_tests)?;
-            superseded
-                .log
-                .record("source_superseded", None, &json!("changed src/lib.rs"))?;
+                .record(&superseded_event("changed src/lib.rs"))?;
             let mut superseded_with_tests = report(&tree_id(PRIMARY_TREE), "superseded", json!([]));
             superseded_with_tests["error"] = json!("changed src/lib.rs");
             superseded_with_tests["tests"] = passed_tests;
@@ -1743,6 +1789,7 @@ mod journal {
 
     mod replay {
         use super::*;
+        use std::path::{Path, PathBuf};
 
         #[test]
         fn replays_mutants_in_the_published_order() -> io::Result<()> {
@@ -1758,9 +1805,197 @@ mod journal {
         }
 
         #[test]
+        fn replays_legacy_wire_journal_deterministically() -> io::Result<()> {
+            use std::fs;
+            let dir = tempfile::tempdir()?;
+            let run_dir = dir.path().join("run-legacy");
+            fs::create_dir_all(&run_dir)?;
+            let tree = PRIMARY_TREE;
+            let base: u64 = 1_700_000_000_000;
+            let lines = [
+                json!({"sequence":0,"unix_millis":base,"run":"run-legacy","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                json!({"sequence":1,"unix_millis":base.checked_add(1).unwrap(),"run":"run-legacy","working_tree":tree,"kind":"scope_selected","mutant":null,"details":{"functions":[]}}),
+                json!({"sequence":2,"unix_millis":base.checked_add(2).unwrap(),"run":"run-legacy","working_tree":tree,"kind":"restored","mutant":"m-1","details":{"path":"src/lib.rs"}}),
+                json!({"sequence":3,"unix_millis":base.checked_add(3).unwrap(),"run":"run-legacy","working_tree":tree,"kind":"mutant_verdict","mutant":"m-1","details":{"id":"m-1","evidence":"proof","closed":true,"detail":"verus rejected"}}),
+                json!({"sequence":4,"unix_millis":base.checked_add(4).unwrap(),"run":"run-legacy","working_tree":tree,"kind":"mutant_result","mutant":"m-1","details":{"id":"m-1","evidence":"proof","closed":true,"detail":"verus rejected"}}),
+                json!({"sequence":5,"unix_millis":base.checked_add(5).unwrap(),"run":"run-legacy","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"passed","foundation_checks":[]}}),
+            ];
+            let mut body = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            body.push('\n');
+            fs::write(run_dir.join("events.jsonl"), body)?;
+            let expected = json!({
+                "working_tree": tree,
+                "selection": "HEAD",
+                "status": "passed",
+                "foundation_checks": [],
+                "mutants": [{"id":"m-1","evidence":"proof","closed":true,"detail":"verus rejected"}],
+            });
+            assert_eq!(Journal::replay(&run_dir)?, Some(expected));
+            assert_eq!(
+                Journal::replay(&dir.path().join("missing-run"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            Ok(())
+        }
+
+        fn write_legacy_stream(dir: &Path, name: &str, lines: &[Value]) -> io::Result<PathBuf> {
+            use std::fs;
+
+            let run_dir = dir.join(name);
+            fs::create_dir_all(&run_dir)?;
+            let mut body = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            body.push('\n');
+            fs::write(run_dir.join("events.jsonl"), body)?;
+            Ok(run_dir)
+        }
+
+        #[test]
+        fn replays_legacy_tests_superseded_and_foundation_journals() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let tree = PRIMARY_TREE;
+            let base: u64 = 1_700_000_000_000;
+            let t1 = base.checked_add(1).unwrap();
+            let t2 = base.checked_add(2).unwrap();
+
+            let tests_payload = json!({
+                "passed": true,
+                "unit_tests": 2,
+                "property_tests": 1,
+                "missing": [],
+                "failures": [],
+            });
+            let tests_dir = write_legacy_stream(
+                dir.path(),
+                "run-legacy-tests",
+                &[
+                    json!({"sequence":0,"unix_millis":base,"run":"run-legacy-tests","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                    json!({"sequence":1,"unix_millis":t1,"run":"run-legacy-tests","working_tree":tree,"kind":"tests_executed","mutant":null,"details":&tests_payload}),
+                    json!({"sequence":2,"unix_millis":t2,"run":"run-legacy-tests","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"passed","foundation_checks":[],"tests":&tests_payload}}),
+                ],
+            )?;
+            assert_eq!(
+                Journal::replay(&tests_dir)?,
+                Some(json!({
+                    "working_tree": tree,
+                    "selection": "HEAD",
+                    "status": "passed",
+                    "foundation_checks": [],
+                    "tests": tests_payload,
+                    "mutants": [],
+                }))
+            );
+
+            let sup_dir = write_legacy_stream(
+                dir.path(),
+                "run-legacy-superseded",
+                &[
+                    json!({"sequence":0,"unix_millis":base,"run":"run-legacy-superseded","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                    json!({"sequence":1,"unix_millis":t1,"run":"run-legacy-superseded","working_tree":tree,"kind":"source_superseded","mutant":null,"details":"edited src/lib.rs"}),
+                    json!({"sequence":2,"unix_millis":t2,"run":"run-legacy-superseded","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"superseded","error":"edited src/lib.rs","foundation_checks":[]}}),
+                ],
+            )?;
+            assert_eq!(
+                Journal::replay(&sup_dir)?,
+                Some(json!({
+                    "working_tree": tree,
+                    "selection": "HEAD",
+                    "status": "superseded",
+                    "error": "edited src/lib.rs",
+                    "foundation_checks": [],
+                    "mutants": [],
+                }))
+            );
+
+            let fnd_dir = write_legacy_stream(
+                dir.path(),
+                "run-legacy-foundation",
+                &[
+                    json!({"sequence":0,"unix_millis":base,"run":"run-legacy-foundation","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                    json!({"sequence":1,"unix_millis":t1,"run":"run-legacy-foundation","working_tree":tree,"kind":"foundation_passed","mutant":null,"details":["cargo check"]}),
+                    json!({"sequence":2,"unix_millis":t2,"run":"run-legacy-foundation","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"passed","foundation_checks":["cargo check"]}}),
+                ],
+            )?;
+            assert_eq!(
+                Journal::replay(&fnd_dir)?,
+                Some(json!({
+                    "working_tree": tree,
+                    "selection": "HEAD",
+                    "status": "passed",
+                    "foundation_checks": ["cargo check"],
+                    "mutants": [],
+                }))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn replays_legacy_incomplete_and_rejects_contradictory_passed_journal() -> io::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let tree = PRIMARY_TREE;
+            let base: u64 = 1_700_000_000_000;
+            let t1 = base.checked_add(1).unwrap();
+            let t2 = base.checked_add(2).unwrap();
+            let t3 = base.checked_add(3).unwrap();
+            let t4 = base.checked_add(4).unwrap();
+
+            let inc_verdict =
+                json!({"id":"m-1","evidence":"proof","closed":true,"detail":"verus rejected"});
+            let inc_dir = write_legacy_stream(
+                dir.path(),
+                "run-legacy-incomplete",
+                &[
+                    json!({"sequence":0,"unix_millis":base,"run":"run-legacy-incomplete","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                    json!({"sequence":1,"unix_millis":t1,"run":"run-legacy-incomplete","working_tree":tree,"kind":"restored","mutant":"m-1","details":null}),
+                    json!({"sequence":2,"unix_millis":t2,"run":"run-legacy-incomplete","working_tree":tree,"kind":"mutant_verdict","mutant":"m-1","details":&inc_verdict}),
+                    json!({"sequence":3,"unix_millis":t3,"run":"run-legacy-incomplete","working_tree":tree,"kind":"mutant_result","mutant":"m-1","details":&inc_verdict}),
+                    json!({"sequence":4,"unix_millis":t4,"run":"run-legacy-incomplete","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"incomplete","error":"interrupted","foundation_checks":[]}}),
+                ],
+            )?;
+            assert_eq!(
+                Journal::replay(&inc_dir)?,
+                Some(json!({
+                    "working_tree": tree,
+                    "selection": "HEAD",
+                    "status": "incomplete",
+                    "error": "interrupted",
+                    "foundation_checks": [],
+                    "mutants": [inc_verdict],
+                }))
+            );
+
+            let bad_dir = write_legacy_stream(
+                dir.path(),
+                "run-legacy-bad-passed",
+                &[
+                    json!({"sequence":0,"unix_millis":base,"run":"run-legacy-bad-passed","working_tree":tree,"kind":"run_started","mutant":null,"details":null}),
+                    json!({"sequence":1,"unix_millis":t1,"run":"run-legacy-bad-passed","working_tree":tree,"kind":"foundation_passed","mutant":null,"details":["cargo check"]}),
+                    json!({"sequence":2,"unix_millis":t2,"run":"run-legacy-bad-passed","working_tree":tree,"kind":"run_finished","mutant":null,"details":{"working_tree":tree,"selection":"HEAD","status":"passed","error":"contradictory error","foundation_checks":["cargo check"]}}),
+                ],
+            )?;
+            let err = Journal::replay(&bad_dir).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                "reported status disagrees with the presence of a diagnostic"
+            );
+            Ok(())
+        }
+
+        #[test]
         fn rejects_unidentified_projected_results() -> io::Result<()> {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
-            run.log.record("worker", None, &Value::Null)?;
+            run.log
+                .record(&activity_event("worker", None, Value::Null))?;
             let mut rows = run.rows()?;
             let projected = rows.last_mut().unwrap();
             projected["kind"] = json!("mutant_result");
@@ -1772,11 +2007,43 @@ mod journal {
             );
             Ok(())
         }
+
+        #[test]
+        fn rejects_malformed_wire_receipts_on_replay() -> io::Result<()> {
+            let mid = mutant_id("M");
+            for (kind, mutant_opt, details) in [
+                ("restored", None, json!({"path": "src/lib.rs"})),
+                (
+                    "mutant_verdict",
+                    None,
+                    json!({"id": "M", "evidence": "proof", "detail": "x"}),
+                ),
+                ("source_superseded", Some(&mid), json!("edited")),
+                ("source_superseded", None, json!("   ")),
+                ("tests_executed", Some(&mid), json!({})),
+                ("foundation_passed", Some(&mid), json!(["cargo check"])),
+                ("foundation_passed", None, json!([])),
+                ("  ", None, Value::Null),
+            ] {
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
+                run.inject_raw(kind, mutant_opt, &details)?;
+                assert_eq!(
+                    Journal::replay(run.dir.path()).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "expected replay rejection for ({kind:?}, {mutant_opt:?}, {details})"
+                );
+            }
+            Ok(())
+        }
+
         #[test]
         fn reconstructs_terminal_evidence_and_rejects_damaged_streams() -> io::Result<()> {
             let run = Run::new(&tree_id(PRIMARY_TREE))?;
-            run.log
-                .record("checked", Some(&mutant_id("m")), &json!("x".repeat(1025)))?;
+            run.log.record(&activity_event(
+                "checked",
+                Some(&mutant_id("m")),
+                json!("x".repeat(1025)),
+            ))?;
             assert_eq!(Journal::replay(run.dir.path())?, None);
             let result = report(
                 &tree_id(PRIMARY_TREE),
