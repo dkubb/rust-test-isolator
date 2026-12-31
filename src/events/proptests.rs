@@ -50,6 +50,56 @@ mod io {
     }
 }
 
+mod observation {
+    mod try_from {
+        mod raw_observation {
+            use super::super::super::super::{EventsError, Observation, RawObservation};
+            use crate::mutation::MutantId;
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+            use proptest::prelude::*;
+            use proptest::test_runner::FileFailurePersistence;
+
+            proptest! {
+                #![proptest_config(ProptestConfig {
+                    cases: 24,
+                    failure_persistence: Some(Box::new(FileFailurePersistence::Direct("proptest-regressions/lib.txt"))),
+                    ..ProptestConfig::default()
+                })]
+                #[test]
+                fn accepts_only_matching_closure_for_generated_observations(
+                    id in any::<MutantId>(),
+                    variant in 0..8,
+                    closed in any::<bool>(),
+                ) {
+                    let evidence = match variant {
+                        0 => CheckEvidence::Proof,
+                        1 => CheckEvidence::Structure,
+                        2 => CheckEvidence::EquivalentByLint,
+                        3 => CheckEvidence::Open,
+                        4 => CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed),
+                        5 => CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
+                        6 => CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
+                        _ => CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived),
+                    };
+                    let decoded = Observation::try_from(RawObservation {
+                        id: id.clone(),
+                        evidence,
+                        closed,
+                    });
+                    if closed == evidence.closed() {
+                        let obs = decoded.unwrap();
+                        prop_assert_eq!(obs.closed(), evidence.closed());
+                        prop_assert_eq!(obs.evidence, evidence);
+                        prop_assert_eq!(obs.id, id);
+                    } else {
+                        prop_assert!(matches!(decoded, Err(EventsError::MutationClosureDisagrees)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 mod journal {
 
     mod debug {
@@ -644,6 +694,42 @@ mod journal {
                 ]);
                 run.log.finish(&disjoint)?;
                 prop_assert_eq!(Journal::replay(run.dir.path())?, Some(disjoint));
+            }
+
+            #[test]
+            fn preserves_duplicate_id_precedence_and_rejects_inconsistent_closure_for_generated_ids(
+                id in "[a-z][a-z0-9-]{0,8}",
+                closed in any::<bool>(),
+            ) {
+                use std::io::ErrorKind;
+
+                let run = Run::new(&tree_id(PRIMARY_TREE))?;
+                let valid = mutant(&id, json!("proof"), true);
+                run.attest(&valid)?;
+
+                let mut inconsistent_dup = valid.clone();
+                inconsistent_dup["closed"] = json!(false);
+                let dup_report = report(&tree_id(PRIMARY_TREE), "passed", json!([valid, inconsistent_dup]));
+                let dup_err = run.log.finish(&dup_report).unwrap_err();
+                prop_assert_eq!(dup_err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    dup_err.to_string(),
+                    "missing or duplicated mutation identity"
+                );
+
+                let single_run = Run::new(&tree_id(PRIMARY_TREE))?;
+                let attested = mutant(&id, json!(if closed { "proof" } else { "open" }), closed);
+                single_run.attest(&attested)?;
+                let mut flipped = attested;
+                flipped["closed"] = json!(!closed);
+                let status = if closed { "passed" } else { "survived" };
+                let bad_report = report(&tree_id(PRIMARY_TREE), status, json!([flipped]));
+                let closure_err = single_run.log.finish(&bad_report).unwrap_err();
+                prop_assert_eq!(closure_err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    closure_err.to_string(),
+                    "mutation closure disagrees with its evidence"
+                );
             }
 
             #[test]
