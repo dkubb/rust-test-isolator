@@ -2423,24 +2423,57 @@ pub(super) mod test_support {
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(5);
         let latched = arm_interrupts().expect("register interrupt handler");
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &process::id().to_string()])
-                .status()
-                .expect("send SIGTERM")
-                .success()
-        );
-        let start = Instant::now();
-        while !latched.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
-            thread::yield_now();
-        }
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep \"$1\"", "_", &sleep_secs]);
-        let outcome = super::run_bounded(
-            &mut cmd,
-            super::TimeoutBudget::from_scaled_secs(budget_secs, 1, budget_secs),
-        );
+        let dir = tempfile::tempdir().expect("signal probe tempdir");
+        let ready = dir.path().join("ready");
+        let marker = dir.path().join("term-received");
+        let ready_watch = ready.clone();
+        let pid = process::id().to_string();
+        let started = Instant::now();
+        let outcome = thread::scope(|scope| {
+            let sender = scope.spawn(move || {
+                let wait_start = Instant::now();
+                while !ready_watch.exists() && wait_start.elapsed() < Duration::from_secs(4) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    Command::new("/bin/kill")
+                        .args(["-TERM", &pid])
+                        .status()
+                        .expect("send SIGTERM")
+                        .success()
+                );
+                let latch_start = Instant::now();
+                while !latched.load(Ordering::Acquire)
+                    && latch_start.elapsed() < Duration::from_secs(1)
+                {
+                    thread::yield_now();
+                }
+            });
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "trap 'printf term > \"$2\"; exit 0' TERM; sleep \"$3\" & : > \"$1\"; wait",
+                "_",
+            ])
+            .arg(&ready)
+            .arg(&marker)
+            .arg(&sleep_secs);
+            let result = super::run_bounded(
+                &mut cmd,
+                super::TimeoutBudget::from_scaled_secs(budget_secs, 1, budget_secs),
+            );
+            sender.join().expect("signal sender finished");
+            result
+        });
         assert!(matches!(outcome, Err(super::CheckoutError::Interrupted)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "interrupted run_bounded must stop child well before sleep/timeout",
+        );
+        assert_eq!(
+            fs::read(&marker).expect("child must receive SIGTERM during stop"),
+            b"term"
+        );
     }
 }
 
@@ -3448,15 +3481,24 @@ mod tests {
         #[test]
         fn terminates_on_idle_timeout_before_hard_deadline() {
             let mut silent = Command::new("/bin/sh");
-            silent.args(["-c", "sleep 0.6"]);
+            // Emit readiness line after installing trap so idle_deadline starts once trap is armed.
+            silent.args([
+                "-c",
+                "trap 'printf term-caught; exit 0' TERM; sleep 30 & printf 'armed\\n'; wait",
+            ]);
+            let started = Instant::now();
             let timed_out = run_bounded(
                 &mut silent,
-                TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
+                TimeoutBudget::try_new(450, 5_000).expect("valid budget"),
             )
             .expect("idle timeout returns TimedOut");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "idle timeout must fire well before the hard deadline",
+            );
             assert!(matches!(
                 timed_out,
-                TimedOutput::TimedOut(output) if output.stdout.is_empty()
+                TimedOutput::TimedOut(output) if output.stdout == b"armed\nterm-caught"
             ));
         }
 
@@ -4934,9 +4976,9 @@ mod proptests {
 
         const MIN_EXIT_CODE: i32 = 1;
         const MAX_EXIT_CODE: i32 = 20;
-        const MIN_SLEEP_SECS: u8 = 2;
-        const MAX_SLEEP_SECS: u8 = 6;
-        const MIN_BUDGET_SECS: u8 = 4;
+        const MIN_SLEEP_SECS: u8 = 5;
+        const MAX_SLEEP_SECS: u8 = 8;
+        const MIN_BUDGET_SECS: u8 = 5;
         const MAX_BUDGET_SECS: u8 = 8;
 
         proptest! {
@@ -4989,15 +5031,23 @@ mod proptests {
                 token in "[a-z0-9]{1,8}",
             ) {
                 let mut stalling = Command::new("/bin/sh");
-                stalling.args(["-c", "printf '%s' \"$1\"; sleep 0.6", "_", &token]);
+                stalling.args([
+                    "-c",
+                    "trap 'printf term-caught; exit 0' TERM; sleep 30 & printf '%s\\n' \"$1\"; wait",
+                    "_",
+                    &token,
+                ]);
+                let started = Instant::now();
                 let outcome = run_bounded(
                     &mut stalling,
-                    TimeoutBudget::try_new(80, 5_000).expect("valid budget"),
+                    TimeoutBudget::try_new(450, 5_000).expect("valid budget"),
                 )
                 .expect("idle timeout returns TimedOut");
+                prop_assert!(started.elapsed() < Duration::from_secs(3));
+                let expected = format!("{token}\nterm-caught");
                 match outcome {
                     TimedOutput::TimedOut(output) => {
-                        prop_assert_eq!(output.stdout, token.as_bytes());
+                        prop_assert_eq!(output.stdout, expected.as_bytes());
                     }
                     TimedOutput::Exited(output) => {
                         return Err(TestCaseError::fail(format!(
