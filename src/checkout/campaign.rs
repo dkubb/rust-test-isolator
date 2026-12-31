@@ -1181,14 +1181,61 @@ pub(super) fn run_with_timeout(
     })
 }
 
-/// Run a non-mutating command in its own process group with interrupt polling and idle/hard timeouts.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "re-exported to sibling modules by the checkout facade"
-)]
-pub(crate) fn run_bounded(
+/// Combine a supervision result with its process-group reap result so
+/// supervision failures are never discarded behind a cleanup error.
+pub(super) fn combine_supervision_and_reap<T>(
+    supervised: Result<T, CheckoutError>,
+    reaped: Result<ExitStatus, CheckoutError>,
+) -> Result<(T, ExitStatus), CheckoutError> {
+    match (supervised, reaped) {
+        (Ok(outcome), Ok(status)) => Ok((outcome, status)),
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(err), Ok(_)) => Err(err),
+        (Err(err), Err(cleanup)) => Err(CheckoutError::ProcessCleanupFailed {
+            cleanup: Box::new(cleanup),
+            err: Box::new(err),
+        }),
+    }
+}
+
+/// Outcome of supervising a process-group child, explicitly distinguishing leader
+/// ownership loss (`ECHILD` from the leader `waitid` probe) from unrelated errors.
+enum SupervisionOutcome<T> {
+    /// The leader exited normally and still needs process-group cleanup and reaping.
+    Exited(T),
+    /// Supervision stopped early (timeout, interrupt, watch, or callback error) while the
+    /// leader may still be running and owned by this process.
+    NeedsStop(Result<T, CheckoutError>),
+    /// Polling the leader child itself returned `ECHILD`, so this process no longer owns
+    /// the leader PID/PGID and must neither signal nor reap it.
+    LostOwnership(CheckoutError),
+}
+
+/// Stop (when needed) and reap a supervised child, skipping signaling and reaping only when
+/// leader polling itself observed `ECHILD` ownership loss.
+fn finish_supervised_child<T>(
+    child: &mut Child,
+    outcome: SupervisionOutcome<T>,
+    stop_fn: impl FnOnce(&Child) -> StopOutcome,
+) -> Result<(T, ExitStatus), CheckoutError> {
+    match outcome {
+        SupervisionOutcome::LostOwnership(err) => Err(err),
+        SupervisionOutcome::Exited(value) => combine_supervision_and_reap(Ok(value), reap(child)),
+        SupervisionOutcome::NeedsStop(supervised) => {
+            let reaped = match stop_fn(child) {
+                StopOutcome::Owned => reap(child),
+                StopOutcome::LostOwnership => Err(CheckoutError::Errno(Errno::CHILD)),
+            };
+            combine_supervision_and_reap(supervised, reaped)
+        }
+    }
+}
+
+/// Run a non-mutating command in its own process group using an injectable exit-poll predicate.
+fn run_bounded_with_poll(
     command: &mut Command,
     budget: TimeoutBudget,
+    mut poll: impl FnMut(&Child) -> Result<bool, CheckoutError>,
 ) -> Result<TimedOutput, CheckoutError> {
     command.env_remove("RTI_PARENT_EVIDENCE");
     let stdout = tempfile::tempfile()?;
@@ -1202,12 +1249,15 @@ pub(crate) fn run_bounded(
     let hard_deadline = now.checked_add(budget.hard());
     let mut idle_deadline = now.checked_add(budget.idle());
     let mut last_bytes: u64 = 0;
-    let outcome = loop {
+    let completed = loop {
         if let Err(err) = interruption() {
-            break Err(err);
+            break SupervisionOutcome::NeedsStop(Err(err));
         }
-        if exited(&child)? {
-            break Ok(SuperviseOutcome::Exited);
+        match poll(&child) {
+            Ok(true) => break SupervisionOutcome::Exited(SuperviseOutcome::Exited),
+            Ok(false) => {}
+            Err(err) if is_echild_error(&err) => break SupervisionOutcome::LostOwnership(err),
+            Err(err) => break SupervisionOutcome::NeedsStop(Err(err)),
         }
         if let Ok(meta) = stdout.metadata()
             && meta.len() > last_bytes
@@ -1219,30 +1269,32 @@ pub(crate) fn run_bounded(
         if hard_deadline.is_some_and(|limit| current >= limit)
             || idle_deadline.is_some_and(|limit| current >= limit)
         {
-            break Ok(SuperviseOutcome::TimedOut);
+            break SupervisionOutcome::NeedsStop(Ok(SuperviseOutcome::TimedOut));
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let status = if !matches!(outcome, Ok(SuperviseOutcome::Exited))
-        && matches!(stop(&child), StopOutcome::LostOwnership)
-    {
-        return Err(CheckoutError::Errno(Errno::CHILD));
-    } else {
-        reap(&mut child)?
+    let (outcome, status) = finish_supervised_child(&mut child, completed, stop)?;
+    let captured = Output {
+        status,
+        stdout: bytes(stdout)?,
+        stderr: bytes(error_file)?,
     };
-    match outcome {
-        Err(err) => Err(err),
-        Ok(SuperviseOutcome::TimedOut) => Ok(TimedOutput::TimedOut(Output {
-            status,
-            stdout: bytes(stdout)?,
-            stderr: bytes(error_file)?,
-        })),
-        Ok(SuperviseOutcome::Exited) => Ok(TimedOutput::Exited(Output {
-            status,
-            stdout: bytes(stdout)?,
-            stderr: bytes(error_file)?,
-        })),
-    }
+    Ok(match outcome {
+        SuperviseOutcome::TimedOut => TimedOutput::TimedOut(captured),
+        SuperviseOutcome::Exited => TimedOutput::Exited(captured),
+    })
+}
+
+/// Run a non-mutating command in its own process group with interrupt polling and idle/hard timeouts.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "re-exported to sibling modules by the checkout facade"
+)]
+pub(crate) fn run_bounded(
+    command: &mut Command,
+    budget: TimeoutBudget,
+) -> Result<TimedOutput, CheckoutError> {
+    run_bounded_with_poll(command, budget, exited)
 }
 
 #[cfg(test)]
@@ -2369,6 +2421,79 @@ mod tests {
         }
     }
 
+    /// Evidence for `combine_supervision_and_reap`.
+    mod combine_supervision_and_reap {
+        #![expect(
+            clippy::expect_used,
+            reason = "pure error-combination fixtures assert exact outcomes"
+        )]
+        use super::super::{CheckoutError, combine_supervision_and_reap};
+        use std::io;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        #[test]
+        fn preserves_outcome_and_status_when_both_succeed() {
+            const OUTCOME_TAG: u8 = 42;
+
+            let status = ExitStatus::from_raw(0);
+            let (outcome, reaped) =
+                combine_supervision_and_reap(Ok("exited"), Ok(status)).expect("both ok");
+            assert_eq!(outcome, "exited");
+            assert_eq!(reaped, status);
+
+            let nonzero = ExitStatus::from_raw(7 << 8);
+            let (timed, reaped_nonzero) =
+                combine_supervision_and_reap(Ok(OUTCOME_TAG), Ok(nonzero))
+                    .expect("both ok nonzero");
+            assert_eq!(timed, OUTCOME_TAG);
+            assert_eq!(reaped_nonzero, nonzero);
+        }
+
+        #[test]
+        fn returns_cleanup_error_when_supervision_succeeded() {
+            let err = combine_supervision_and_reap(
+                Ok("exited"),
+                Err(CheckoutError::Io(io::Error::other("reap failed"))),
+            )
+            .expect_err("reap failure must surface");
+            assert!(matches!(
+                &err,
+                CheckoutError::Io(io_err) if io_err.to_string() == "reap failed"
+            ));
+        }
+
+        #[test]
+        fn returns_primary_supervision_error_when_reap_succeeded() {
+            let err = combine_supervision_and_reap::<()>(
+                Err(CheckoutError::Interrupted),
+                Ok(ExitStatus::from_raw(0)),
+            )
+            .expect_err("supervision failure must surface");
+            assert!(matches!(err, CheckoutError::Interrupted));
+        }
+
+        #[test]
+        fn combines_both_errors_into_process_cleanup_failed_without_swapping() {
+            let combined = combine_supervision_and_reap::<()>(
+                Err(CheckoutError::Interrupted),
+                Err(CheckoutError::Io(io::Error::other("wait failed"))),
+            )
+            .expect_err("dual failure must produce ProcessCleanupFailed");
+            assert!(matches!(
+                &combined,
+                CheckoutError::ProcessCleanupFailed { cleanup, err }
+                    if matches!(cleanup.as_ref(), CheckoutError::Io(io_err) if io_err.to_string() == "wait failed")
+                        && matches!(err.as_ref(), CheckoutError::Interrupted)
+            ));
+            let chain = crate::format_error_chain(&combined);
+            assert_eq!(
+                chain,
+                "process cleanup failed: wait failed: incomplete: RTI interrupted"
+            );
+        }
+    }
+
     /// Evidence for `interruption`.
     mod interruption {
         /// Exercise the fixed boundary values.
@@ -3283,6 +3408,131 @@ mod tests {
         }
 
         #[test]
+        fn stops_and_reaps_live_child_on_poll_error() {
+            use super::super::run_bounded_with_poll;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::fs;
+            use std::io;
+            use std::thread;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            for use_io in [false, true] {
+                let ready = dir.path().join(format!("ready-{use_io}"));
+                let marker = dir.path().join(format!("term-{use_io}"));
+                let mut live_cmd = Command::new("/bin/sh");
+                live_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&ready)
+                    .arg(&marker);
+                let mut recorded_pid = None;
+                let poll_err = run_bounded_with_poll(
+                    &mut live_cmd,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    |child| {
+                        let started = Instant::now();
+                        while !ready.exists() && started.elapsed() < Duration::from_secs(4) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        assert!(ready.exists(), "child armed SIGTERM trap");
+                        recorded_pid = Some(child.id());
+                        if use_io {
+                            Err(CheckoutError::Io(io::Error::other("poll-io")))
+                        } else {
+                            Err(CheckoutError::Errno(Errno::INVAL))
+                        }
+                    },
+                )
+                .err()
+                .expect("injected poll error must propagate");
+                if use_io {
+                    assert!(matches!(
+                        &poll_err,
+                        CheckoutError::Io(io_err) if io_err.to_string() == "poll-io"
+                    ));
+                } else {
+                    assert!(matches!(poll_err, CheckoutError::Errno(Errno::INVAL)));
+                }
+                let live_pid = Pid::from_raw(
+                    i32::try_from(recorded_pid.expect("poll saw child")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                assert_eq!(test_kill_process(live_pid), Err(Errno::SRCH));
+                assert_eq!(fs::read(&marker).expect("stop sent SIGTERM"), b"term");
+            }
+        }
+
+        #[test]
+        fn skips_signaling_unowned_pid_on_echild_poll_error() {
+            use super::super::run_bounded_with_poll;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, WaitOptions, waitpid};
+            use std::io;
+            use std::thread;
+
+            const EXIT_OK: i32 = 0;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            for use_io in [false, true] {
+                let echild_ready = dir.path().join(format!("echild-ready-{use_io}"));
+                let echild_marker = dir.path().join(format!("echild-term-{use_io}"));
+                let mut echild_cmd = Command::new("/bin/sh");
+                echild_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                        "_",
+                    ])
+                    .arg(&echild_ready)
+                    .arg(&echild_marker);
+                let mut echild_pid = None;
+                let echild_err = run_bounded_with_poll(
+                    &mut echild_cmd,
+                    TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                    |child| {
+                        let started = Instant::now();
+                        while !echild_ready.exists() && started.elapsed() < Duration::from_secs(4) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        assert!(echild_ready.exists(), "echild fixture armed trap");
+                        echild_pid = Some(child.id());
+                        if use_io {
+                            Err(CheckoutError::Io(io::Error::from_raw_os_error(
+                                Errno::CHILD.raw_os_error(),
+                            )))
+                        } else {
+                            Err(CheckoutError::Errno(Errno::CHILD))
+                        }
+                    },
+                )
+                .err()
+                .expect("ECHILD must propagate");
+                if use_io {
+                    assert!(matches!(
+                        &echild_err,
+                        CheckoutError::Io(io_err)
+                            if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                    ));
+                } else {
+                    assert!(matches!(echild_err, CheckoutError::Errno(Errno::CHILD)));
+                }
+                let unowned_pid = Pid::from_raw(
+                    i32::try_from(echild_pid.expect("poll saw echild")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                let (_reaped_pid, status) = waitpid(Some(unowned_pid), WaitOptions::empty())
+                    .expect("waitpid reaps un-signaled test fixture")
+                    .expect("child exited cleanly");
+                assert_eq!(status.exit_status(), Some(EXIT_OK));
+                assert!(!echild_marker.exists(), "ECHILD must not send SIGTERM");
+            }
+        }
+
+        #[test]
         fn stop_with_poll_propagates_echild_lost_ownership() {
             use super::super::{StopOutcome, stop_with_poll};
             use rustix::io::Errno;
@@ -3457,6 +3707,140 @@ mod tests {
                 assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
             }
         }
+
+        #[test]
+        fn stop_with_poll_and_finish_supervised_child_handle_owned_and_lost_paths() {
+            use super::super::{
+                StopOutcome, SupervisionOutcome, finish_supervised_child, stop_with_poll,
+            };
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::io;
+            use std::os::unix::process::CommandExt as _;
+
+            const EXIT_OK: i32 = 0;
+
+            let mut short_cmd = Command::new("/bin/sh");
+            short_cmd.args(["-c", "exit 0"]).process_group(0);
+            let mut short_child = short_cmd.spawn().expect("spawn short");
+            assert_eq!(
+                stop_with_poll(&short_child, Duration::from_millis(40), |_| Ok(true)),
+                StopOutcome::Owned
+            );
+            let mut first_ok = true;
+            assert_eq!(
+                stop_with_poll(&short_child, Duration::from_secs(5), |_| {
+                    if first_ok {
+                        first_ok = false;
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    }
+                }),
+                StopOutcome::Owned
+            );
+            assert_eq!(
+                stop_with_poll(&short_child, Duration::from_millis(30), |_| Ok(false)),
+                StopOutcome::Owned
+            );
+            let _reaped = short_child.wait().expect("reap short");
+
+            // finish_supervised_child skips reap on StopOutcome::LostOwnership (both Ok and Err primary).
+            for with_primary_err in [false, true] {
+                let mut live = Command::new("/bin/sh");
+                live.args(["-c", "sleep 0.08"]).process_group(0);
+                let mut live_child = live.spawn().expect("spawn unowned live child");
+                let supervised = if with_primary_err {
+                    SupervisionOutcome::NeedsStop(Err(CheckoutError::Interrupted))
+                } else {
+                    SupervisionOutcome::NeedsStop(Ok(()))
+                };
+                let res = finish_supervised_child(&mut live_child, supervised, |_| {
+                    StopOutcome::LostOwnership
+                });
+                if with_primary_err {
+                    assert!(matches!(
+                        res,
+                        Err(CheckoutError::ProcessCleanupFailed { err, cleanup })
+                            if matches!(*err, CheckoutError::Interrupted)
+                                && matches!(*cleanup, CheckoutError::Errno(Errno::CHILD))
+                    ));
+                } else {
+                    assert!(matches!(res, Err(CheckoutError::Errno(Errno::CHILD))));
+                }
+                let clean_status = live_child
+                    .wait()
+                    .expect("child was NOT reaped or SIGKILLed");
+                assert_eq!(clean_status.code(), Some(EXIT_OK));
+            }
+
+            // Unrelated Io(ECHILD) inside NeedsStop (e.g. from a lifecycle git helper) MUST still
+            // stop and reap a live runner rather than inferring leader ownership loss.
+            let mut runner = Command::new("/bin/sh");
+            runner.args(["-c", "sleep 30"]).process_group(0);
+            let mut runner_child = runner.spawn().expect("spawn live runner");
+            let runner_pid = Pid::from_raw(i32::try_from(runner_child.id()).expect("pid"))
+                .expect("positive pid");
+            let mut stop_ran = false;
+            let unrelated_err = finish_supervised_child(
+                &mut runner_child,
+                SupervisionOutcome::<()>::NeedsStop(Err(CheckoutError::Io(
+                    io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()),
+                ))),
+                |_| {
+                    stop_ran = true;
+                    StopOutcome::Owned
+                },
+            )
+            .expect_err("unrelated Io(ECHILD) must propagate");
+            assert!(
+                stop_ran,
+                "unrelated Io(ECHILD) must still stop the live runner"
+            );
+            assert_eq!(test_kill_process(runner_pid), Err(Errno::SRCH));
+            assert!(matches!(
+                &unrelated_err,
+                CheckoutError::Io(io_err)
+                    if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+            ));
+        }
+
+        #[test]
+        fn finish_supervised_child_reaps_exited_without_stopping() {
+            use super::super::{StopOutcome, SupervisionOutcome, exited, finish_supervised_child};
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::os::unix::process::CommandExt as _;
+            use std::thread;
+
+            const SAMPLE_VAL: u8 = 42;
+
+            let mut fast = Command::new("/bin/sh");
+            fast.args(["-c", "exit 0"]).process_group(0);
+            let mut fast_child = fast.spawn().expect("spawn fast");
+            let wait_fast = Instant::now();
+            while !exited(&fast_child).expect("poll fast child")
+                && wait_fast.elapsed() < Duration::from_secs(4)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let fast_pid =
+                Pid::from_raw(i32::try_from(fast_child.id()).expect("pid")).expect("positive pid");
+            let mut stop_called = false;
+            let (val, fast_status) = finish_supervised_child(
+                &mut fast_child,
+                SupervisionOutcome::Exited(SAMPLE_VAL),
+                |_| {
+                    stop_called = true;
+                    StopOutcome::Owned
+                },
+            )
+            .expect("Exited reaps cleanly");
+            assert!(!stop_called);
+            assert_eq!(val, SAMPLE_VAL);
+            assert!(fast_status.success());
+            assert_eq!(test_kill_process(fast_pid), Err(Errno::SRCH));
+        }
     }
 
     /// Evidence for `TimeoutBudget`.
@@ -3543,6 +3927,75 @@ mod proptests {
         proptest::proptest! {
         #![proptest_config(cases(2))]
         #[test] fn preserves_its_contract(name in "[a-k]{1,9}") { super::super::test_support::signals(&name); }
+        }
+    }
+
+    /// Evidence for `combine_supervision_and_reap`.
+    mod combine_supervision_and_reap {
+        #![expect(
+            clippy::expect_used,
+            reason = "pure error-combination properties assert exact outcomes"
+        )]
+        use super::super::{CheckoutError, combine_supervision_and_reap};
+        use crate::checkout::test_support::cases;
+        use proptest::prelude::*;
+        use std::io;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+
+        const MIN_EXIT_CODE: i32 = 0;
+        const MAX_EXIT_CODE: i32 = 125;
+
+        proptest! {
+            #![proptest_config(cases(64))]
+            #[test]
+            fn preserves_all_four_supervision_and_reap_combinations(
+                outcome in "[a-z0-9]{1,12}",
+                exit_code in MIN_EXIT_CODE..=MAX_EXIT_CODE,
+                sup_msg in "sup_[a-z0-9]{1,12}",
+                cleanup_msg in "reap_[a-z0-9]{1,12}",
+            ) {
+                let status = ExitStatus::from_raw(exit_code << 8);
+
+                let (got_outcome, got_status) =
+                    combine_supervision_and_reap(Ok(outcome.as_str()), Ok(status))
+                        .expect("Ok+Ok must return both values");
+                prop_assert_eq!(got_outcome, outcome.as_str());
+                prop_assert_eq!(got_status, status);
+
+                let only_cleanup = combine_supervision_and_reap(
+                    Ok(outcome.as_str()),
+                    Err(CheckoutError::Io(io::Error::other(cleanup_msg.clone()))),
+                )
+                .expect_err("Ok+Err must return cleanup error");
+                prop_assert!(matches!(
+                    &only_cleanup,
+                    CheckoutError::Io(io_err) if io_err.to_string() == cleanup_msg
+                ));
+
+                let only_sup = combine_supervision_and_reap::<&str>(
+                    Err(CheckoutError::Io(io::Error::other(sup_msg.clone()))),
+                    Ok(status),
+                )
+                .expect_err("Err+Ok must return supervision error");
+                prop_assert!(matches!(
+                    &only_sup,
+                    CheckoutError::Io(io_err) if io_err.to_string() == sup_msg
+                ));
+
+                let both = combine_supervision_and_reap::<&str>(
+                    Err(CheckoutError::Io(io::Error::other(sup_msg.clone()))),
+                    Err(CheckoutError::Io(io::Error::other(cleanup_msg.clone()))),
+                )
+                .expect_err("Err+Err must return ProcessCleanupFailed");
+                let combined_ok = matches!(
+                    &both,
+                    CheckoutError::ProcessCleanupFailed { cleanup, err }
+                        if matches!(cleanup.as_ref(), CheckoutError::Io(io_err) if io_err.to_string() == cleanup_msg)
+                            && matches!(err.as_ref(), CheckoutError::Io(io_err) if io_err.to_string() == sup_msg)
+                );
+                prop_assert!(combined_ok);
+            }
         }
     }
 
@@ -4459,6 +4912,122 @@ mod proptests {
             }
 
             #[test]
+            fn stops_and_reaps_child_on_injected_poll_error(
+                token in "[a-z0-9]{2,8}",
+            ) {
+                use super::super::run_bounded_with_poll;
+                use rustix::io::Errno;
+                use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+                use std::fs;
+                use std::io;
+                use std::thread;
+
+                const EXIT_OK: i32 = 0;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+
+                for use_io in [false, true] {
+                    let ready = dir.path().join(format!("ready-{use_io}"));
+                    let marker = dir.path().join(format!("term-{use_io}"));
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "trap 'printf \"%s\" \"$3\" > \"$2\"; exit 0' TERM; sleep 30 & : > \"$1\"; wait",
+                        "_",
+                    ])
+                    .arg(&ready)
+                    .arg(&marker)
+                    .arg(&token);
+                    let mut recorded_pid = None;
+                    let outcome = run_bounded_with_poll(
+                        &mut cmd,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        |child| {
+                            let started = Instant::now();
+                            while !ready.exists() && started.elapsed() < Duration::from_secs(4) {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            recorded_pid = Some(child.id());
+                            if use_io {
+                                Err(CheckoutError::Io(io::Error::other("poll-io")))
+                            } else {
+                                Err(CheckoutError::Errno(Errno::INVAL))
+                            }
+                        },
+                    );
+                    let is_expected_err = if use_io {
+                        matches!(
+                            &outcome,
+                            Err(CheckoutError::Io(io_err)) if io_err.to_string() == "poll-io"
+                        )
+                    } else {
+                        matches!(outcome, Err(CheckoutError::Errno(Errno::INVAL)))
+                    };
+                    prop_assert!(is_expected_err);
+                    let pid = Pid::from_raw(
+                        i32::try_from(recorded_pid.expect("poll saw child")).expect("pid fits i32"),
+                    )
+                    .expect("positive pid");
+                    prop_assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+                    prop_assert_eq!(fs::read(&marker).ok(), Some(token.as_bytes().to_vec()));
+                }
+
+                for use_io in [false, true] {
+                    let echild_ready = dir.path().join(format!("echild-ready-{use_io}"));
+                    let echild_marker = dir.path().join(format!("echild-term-{use_io}"));
+                    let mut echild_cmd = Command::new("/bin/sh");
+                    echild_cmd
+                        .args([
+                            "-c",
+                            "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                            "_",
+                        ])
+                        .arg(&echild_ready)
+                        .arg(&echild_marker);
+                    let mut echild_pid = None;
+                    let echild_outcome = run_bounded_with_poll(
+                        &mut echild_cmd,
+                        TimeoutBudget::try_new(5_000, 5_000).expect("valid budget"),
+                        |child| {
+                            let started = Instant::now();
+                            while !echild_ready.exists()
+                                && started.elapsed() < Duration::from_secs(4)
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            echild_pid = Some(child.id());
+                            if use_io {
+                                Err(CheckoutError::Io(io::Error::from_raw_os_error(
+                                    Errno::CHILD.raw_os_error(),
+                                )))
+                            } else {
+                                Err(CheckoutError::Errno(Errno::CHILD))
+                            }
+                        },
+                    );
+                    let is_expected_echild = if use_io {
+                        matches!(
+                            &echild_outcome,
+                            Err(CheckoutError::Io(io_err))
+                                if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                        )
+                    } else {
+                        matches!(echild_outcome, Err(CheckoutError::Errno(Errno::CHILD)))
+                    };
+                    prop_assert!(is_expected_echild);
+                    let unowned_pid = Pid::from_raw(
+                        i32::try_from(echild_pid.expect("poll saw echild")).expect("pid fits i32"),
+                    )
+                    .expect("positive pid");
+                    let (_reaped_pid, status) = waitpid(Some(unowned_pid), WaitOptions::empty())
+                        .expect("reap echild test child")
+                        .expect("child exited cleanly");
+                    prop_assert_eq!(status.exit_status(), Some(EXIT_OK));
+                    prop_assert!(!echild_marker.exists());
+                }
+            }
+
+            #[test]
             fn stop_with_poll_propagates_echild_lost_ownership_across_tokens(
                 token in "[a-z0-9]{2,8}",
             ) {
@@ -4597,6 +5166,92 @@ mod proptests {
                 )
                 .expect("positive desc pid");
                 prop_assert_eq!(test_kill_process(desc_pid), Err(Errno::SRCH));
+            }
+
+            #[test]
+            fn stop_with_poll_and_finish_supervised_child_preserve_owned_and_lost_paths(
+                token in "[a-z0-9]{2,8}",
+                with_primary_err in any::<bool>(),
+            ) {
+                use super::super::{
+                    StopOutcome, SupervisionOutcome, finish_supervised_child, stop_with_poll,
+                };
+                use rustix::io::Errno;
+                use rustix::process::{Pid, test_kill_process};
+                use std::io;
+                use std::os::unix::process::CommandExt as _;
+
+                const EXIT_OK: i32 = 0;
+
+                let mut short_cmd = Command::new("/bin/sh");
+                short_cmd.args(["-c", "exit 0"]).process_group(0);
+                let mut short_child = short_cmd.spawn().expect("spawn short");
+                let out_entry_ok = stop_with_poll(&short_child, Duration::from_millis(30), |_| Ok(true));
+                let mut first_ok = true;
+                let out_mid_ok = stop_with_poll(&short_child, Duration::from_secs(5), |_| {
+                    if first_ok {
+                        first_ok = false;
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    }
+                });
+                let out_expired = stop_with_poll(&short_child, Duration::from_millis(30), |_| Ok(false));
+                let _reaped = short_child.wait().expect("reap short");
+                prop_assert_eq!(out_entry_ok, StopOutcome::Owned);
+                prop_assert_eq!(out_mid_ok, StopOutcome::Owned);
+                prop_assert_eq!(out_expired, StopOutcome::Owned);
+
+                // Unrelated Io(ECHILD) in NeedsStop still stops and reaps a live runner.
+                let mut runner = Command::new("/bin/sh");
+                runner.args(["-c", "sleep 30"]).process_group(0);
+                let mut runner_child = runner.spawn().expect("spawn runner");
+                let runner_pid = Pid::from_raw(i32::try_from(runner_child.id()).expect("pid"))
+                    .expect("positive pid");
+                let mut stop_ran = false;
+                let unrelated = finish_supervised_child(
+                    &mut runner_child,
+                    SupervisionOutcome::<()>::NeedsStop(Err(CheckoutError::Io(
+                        io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()),
+                    ))),
+                    |_| {
+                        stop_ran = true;
+                        StopOutcome::Owned
+                    },
+                );
+                prop_assert!(stop_ran);
+                prop_assert_eq!(test_kill_process(runner_pid), Err(Errno::SRCH));
+                let unrelated_ok = matches!(
+                    &unrelated,
+                    Err(CheckoutError::Io(io_err))
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                );
+                prop_assert!(unrelated_ok);
+
+                let mut live = Command::new("/bin/sh");
+                live.args(["-c", "sleep 0.08"]).process_group(0);
+                let mut live_child = live.spawn().expect("spawn live child");
+                let supervised = if with_primary_err {
+                    SupervisionOutcome::NeedsStop(Err(CheckoutError::Interrupted))
+                } else {
+                    SupervisionOutcome::NeedsStop(Ok(token))
+                };
+                let res = finish_supervised_child(&mut live_child, supervised, |_| {
+                    StopOutcome::LostOwnership
+                });
+                let clean_status = live_child.wait().expect("child not reaped on LostOwnership");
+                prop_assert_eq!(clean_status.code(), Some(EXIT_OK));
+                let matched = if with_primary_err {
+                    matches!(
+                        res,
+                        Err(CheckoutError::ProcessCleanupFailed { err, cleanup })
+                            if matches!(*err, CheckoutError::Interrupted)
+                                && matches!(*cleanup, CheckoutError::Errno(Errno::CHILD))
+                    )
+                } else {
+                    matches!(res, Err(CheckoutError::Errno(Errno::CHILD)))
+                };
+                prop_assert!(matched);
             }
         }
     }
