@@ -380,34 +380,64 @@ fn object(root: &Path, identity: &GitBlobId) -> Result<Vec<u8>, NominalError> {
     git(root, &["cat-file", "blob", identity.as_inner()])
 }
 
-/// Compute a single local fingerprint of all inherited compiler inputs without writing their values to disk.
-fn ambient_inputs(root: &Path) -> Result<Vec<u8>, NominalError> {
+/// Stream sorted environment entries into a spawned digest command on a scoped writer thread while
+/// draining stdout and stderr concurrently so large diagnostics never deadlock on OS pipe buffers.
+fn ambient_inputs_with_command(
+    command: &mut Command,
+    entries: BTreeMap<OsString, OsString>,
+) -> Result<Vec<u8>, NominalError> {
     use std::process::Stdio;
+    use std::thread;
 
-    let sorted: BTreeMap<_, _> = env::vars_os()
-        .filter(|entry| entry.0 != "RTI_PARENT_EVIDENCE")
-        .collect();
-    let mut child = git_command(root)
-        .args(["hash-object", "--stdin", "--no-filters"])
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or(NominalError::MissingGitDigestInput)?;
-    for (key, value) in sorted {
-        input.write_all(key.as_encoded_bytes())?;
-        input.write_all(&[0])?;
-        input.write_all(value.as_encoded_bytes())?;
-        input.write_all(&[0])?;
-    }
-    drop(input);
-    success(
-        child.wait_with_output()?,
-        "fingerprint active compiler inputs",
-    )
+    let Some(mut input) = child.stdin.take() else {
+        let _killed = child.kill();
+        let _reaped = child.wait();
+        return Err(NominalError::MissingGitDigestInput);
+    };
+    let (write_result, output_result) = thread::scope(|scope| {
+        let writer = scope.spawn(move || -> io::Result<()> {
+            for (key, value) in entries {
+                input.write_all(key.as_encoded_bytes())?;
+                input.write_all(&[0])?;
+                input.write_all(value.as_encoded_bytes())?;
+                input.write_all(&[0])?;
+            }
+            drop(input);
+            Ok(())
+        });
+        let collected = child.wait_with_output();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("git digest writer thread panicked")));
+        (written, collected)
+    });
+    let output = output_result?;
+    let digest = success(output, "fingerprint active compiler inputs")?;
+    write_result?;
+    Ok(digest)
+}
+
+/// Hash sorted environment entries via `git hash-object --stdin`, always reaping `git` before returning errors.
+fn ambient_inputs_from_entries(
+    root: &Path,
+    entries: BTreeMap<OsString, OsString>,
+) -> Result<Vec<u8>, NominalError> {
+    let mut command = git_command(root);
+    command.args(["hash-object", "--stdin", "--no-filters"]);
+    ambient_inputs_with_command(&mut command, entries)
+}
+
+/// Compute a single local fingerprint of all inherited compiler inputs without writing their values to disk.
+fn ambient_inputs(root: &Path) -> Result<Vec<u8>, NominalError> {
+    let sorted: BTreeMap<_, _> = env::vars_os()
+        .filter(|entry| entry.0 != "RTI_PARENT_EVIDENCE")
+        .collect();
+    ambient_inputs_from_entries(root, sorted)
 }
 
 /// Keep the combined environment fingerprint local to the physical Git worktree that captured the receipt.

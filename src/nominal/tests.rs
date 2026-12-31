@@ -52,6 +52,86 @@ mod capture {
     fn binds_the_source_and_both_compiler_targets() {
         super::super::test_support::receipt("parent_gate", "u16");
     }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "temporary non-git directory setup must succeed"
+    )]
+    fn reaps_git_child_and_surfaces_stderr_ahead_of_broken_pipe() {
+        use super::super::{
+            BTreeMap, NominalError, ambient_inputs, ambient_inputs_from_entries,
+            ambient_inputs_with_command,
+        };
+        use core::time::Duration;
+        use std::ffi::OsString;
+        use std::path::Path;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+
+        // Exceed OS pipe buffer (>128 KiB) so write_all hits BrokenPipe when git exits early.
+        const OVERSIZED_BYTES: usize = 256 * 1024;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nonexistent-git-root");
+        let mut entries = BTreeMap::new();
+        let _prev = entries.insert(
+            OsString::from("OVERSIZED"),
+            OsString::from("x".repeat(OVERSIZED_BYTES)),
+        );
+        let err = ambient_inputs_from_entries(&missing, entries)
+            .expect_err("invalid git -C root must fail with git stderr");
+        assert!(matches!(
+            &err,
+            NominalError::CommandFailed {
+                phase: "fingerprint active compiler inputs",
+                stderr,
+            } if !stderr.is_empty()
+        ));
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let env_digest = ambient_inputs(repo_root).expect("ambient env digest");
+        let empty_digest =
+            ambient_inputs_from_entries(repo_root, BTreeMap::new()).expect("empty env digest");
+        assert_ne!(
+            env_digest, empty_digest,
+            "ambient_inputs must hash inherited non-RTI_PARENT_EVIDENCE environment variables",
+        );
+
+        // Concurrent >128 KiB stdin write + >128 KiB stderr emission before reading stdin must
+        // drain without pipe deadlock and preserve stderr diagnostic precedence.
+        let (done_tx, done_rx) = mpsc::channel();
+        let chunk = "e".repeat(1024);
+        let concurrent_handle = thread::spawn(move || {
+            let mut large_entries = BTreeMap::new();
+            let _inserted = large_entries.insert(
+                OsString::from("LARGE_ENV"),
+                OsString::from("v".repeat(OVERSIZED_BYTES)),
+            );
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "i=0; while [ \"$i\" -lt 192 ]; do printf '%s' \"$1\" >&2; i=$((i + 1)); done; cat >/dev/null; exit 1",
+                "_",
+                &chunk,
+            ]);
+            let res = ambient_inputs_with_command(&mut cmd, large_entries);
+            let _sent = done_tx.send(res);
+        });
+        let concurrent_err = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent large stdin and large stderr must not deadlock")
+            .expect_err("non-zero digest command must return CommandFailed");
+        concurrent_handle.join().expect("concurrent writer thread");
+        assert!(matches!(
+            &concurrent_err,
+            NominalError::CommandFailed {
+                phase: "fingerprint active compiler inputs",
+                stderr,
+            } if stderr.len() >= 192 * 1024
+        ));
+    }
 }
 
 mod expand_verus {

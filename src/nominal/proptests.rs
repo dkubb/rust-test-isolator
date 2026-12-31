@@ -54,12 +54,91 @@ mod capture {
         }
     }
 
+    const MIN_OVERSIZED_KB: usize = 192;
+    const MAX_OVERSIZED_KB: usize = 288;
+
     use proptest::sample::select;
     proptest::proptest! {
         #![proptest_config(super::super::test_support::cases())]
         #[test]
         fn binds_each_generated_project(name in "p[a-z]{1,5}", word in select(vec!["u8","u16","u64","i32"])) {
             super::super::test_support::receipt(&name,word);
+        }
+
+        #[test]
+        #[expect(
+            clippy::expect_used,
+            reason = "temporary non-git directory setup must succeed"
+        )]
+        fn surfaces_git_stderr_ahead_of_broken_pipe_for_oversized_entries(
+            key in "[A-Z]{2,8}",
+            payload_kb in MIN_OVERSIZED_KB..=MAX_OVERSIZED_KB,
+        ) {
+            use super::super::{
+                BTreeMap, NominalError, ambient_inputs, ambient_inputs_from_entries,
+                ambient_inputs_with_command,
+            };
+            use core::time::Duration;
+            use std::ffi::OsString;
+            use std::path::Path;
+            use std::process::Command;
+            use std::sync::mpsc;
+            use std::thread;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let missing = dir.path().join("nonexistent-git-root");
+            let bytes = payload_kb
+                .checked_mul(1024)
+                .expect("payload size fits usize");
+            let mut entries = BTreeMap::new();
+            let _prev = entries.insert(OsString::from(key), OsString::from("v".repeat(bytes)));
+            let outcome = ambient_inputs_from_entries(&missing, entries);
+            let matched = matches!(
+                &outcome,
+                Err(NominalError::CommandFailed {
+                    phase: "fingerprint active compiler inputs",
+                    stderr,
+                }) if !stderr.is_empty()
+            );
+            proptest::prop_assert!(matched);
+
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let env_digest = ambient_inputs(repo_root).expect("ambient env digest");
+            let empty_digest =
+                ambient_inputs_from_entries(repo_root, BTreeMap::new()).expect("empty env digest");
+            proptest::prop_assert_ne!(env_digest, empty_digest);
+
+            // Concurrent >128 KiB stdin write + >128 KiB stderr must drain without pipe deadlock.
+            let (done_tx, done_rx) = mpsc::channel();
+            let chunk = "e".repeat(1024);
+            let concurrent_handle = thread::spawn(move || {
+                let mut large_entries = BTreeMap::new();
+                let _inserted = large_entries.insert(
+                    OsString::from("LARGE_ENV"),
+                    OsString::from("v".repeat(bytes)),
+                );
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "i=0; while [ \"$i\" -lt 192 ]; do printf '%s' \"$1\" >&2; i=$((i + 1)); done; cat >/dev/null; exit 1",
+                    "_",
+                    &chunk,
+                ]);
+                let res = ambient_inputs_with_command(&mut cmd, large_entries);
+                let _sent = done_tx.send(res);
+            });
+            let concurrent_outcome = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("concurrent large stdin and large stderr must not deadlock");
+            concurrent_handle.join().expect("concurrent writer thread");
+            let concurrent_matched = matches!(
+                &concurrent_outcome,
+                Err(NominalError::CommandFailed {
+                    phase: "fingerprint active compiler inputs",
+                    stderr,
+                }) if stderr.len() >= 192 * 1024
+            );
+            proptest::prop_assert!(concurrent_matched);
         }
     }
 }
