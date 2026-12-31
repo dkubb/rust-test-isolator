@@ -2148,6 +2148,30 @@ fn record_selected_scope(
     Ok(())
 }
 
+/// Record source-independent foundation checks for changed declarations before updating `report`.
+#[expect(
+    clippy::single_call_fn,
+    reason = "keep foundation check recording separate from assess orchestration"
+)]
+fn record_foundation_checks(
+    checkout: &Checkout,
+    project: &Value,
+    nominal: Option<String>,
+    journal: &Journal,
+    tools: &Verification,
+    report: &mut RunReport,
+) -> Result<(), DriverError> {
+    let mut checks = (tools.foundation)(checkout, project)?;
+    if checks.is_empty() {
+        return Err(DriverError::EmptyFoundationReceipt);
+    }
+    checks.extend(nominal);
+    journal.record("foundation_passed", None, &serde_json::to_value(&checks)?)?;
+    report.foundation_checks = checks;
+    checkout.check()?;
+    Ok(())
+}
+
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::pattern_type_mismatch,
@@ -2193,14 +2217,7 @@ fn assess(
         .flatten();
     record_selected_scope(journal, report, &scope.declarations, nominal.as_deref())?;
     if !scope.declarations.is_empty() {
-        let mut checks = (tools.foundation)(checkout, project)?;
-        if checks.is_empty() {
-            return Err(DriverError::EmptyFoundationReceipt);
-        }
-        checks.extend(nominal);
-        journal.record("foundation_passed", None, &serde_json::to_value(&checks)?)?;
-        report.foundation_checks = checks;
-        checkout.check()?;
+        record_foundation_checks(checkout, project, nominal, journal, tools, report)?;
     }
     let policy_change = changes
         .iter()
