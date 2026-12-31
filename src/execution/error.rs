@@ -212,12 +212,6 @@ pub enum ExecutionError {
         /// Mutant identifier whose baseline scope file was missing.
         id: MutantId,
     },
-    /// Spawned test subprocess lacked a piped stderr handle.
-    #[error("missing child stderr pipe")]
-    MissingChildStderrPipe,
-    /// Spawned test subprocess lacked a piped stdout handle.
-    #[error("missing child stdout pipe")]
-    MissingChildStdoutPipe,
     /// Proxied `cargo-verus` invocation omitted its inner Cargo subcommand argument.
     #[error("missing inner Cargo command")]
     MissingInnerCargoCommand,
@@ -334,12 +328,6 @@ pub enum ExecutionError {
         /// Mutant identifier with a pre-existing receipt.
         id: MutantId,
     },
-    /// Background thread draining a test subprocess stderr pipe panicked.
-    #[error("stderr reader panicked")]
-    StderrReaderPanicked,
-    /// Background thread draining a test subprocess stdout pipe panicked.
-    #[error("stdout reader panicked")]
-    StdoutReaderPanicked,
     /// Worker thread running one of the mutant test suites panicked.
     #[error("{suite} suite worker panicked")]
     SuiteWorkerPanicked {

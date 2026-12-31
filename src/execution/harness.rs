@@ -2,6 +2,7 @@
 
 use super::compiler::type_rejection;
 use super::{Campaign, Challenge, ExecutionError, diagnostic, receipt};
+use crate::checkout::CheckoutError;
 use crate::coverage::{
     bin_exe_env, build_script_env, build_script_linked_paths, package_cargo_env,
 };
@@ -11,16 +12,20 @@ use crate::workspace::{ExternalTestTarget, TargetKind, TargetName};
 use crate::{CheckEvidence, Journal, PropertyOutcome, SuiteClass, UnitOutcome};
 use crate::{artifacts, checkout, equivalent};
 use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use rustix::io::{Errno, retry_on_intr};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::Instant;
 
@@ -755,62 +760,196 @@ fn test_timeout_secs() -> NonZeroU64 {
         .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS)
 }
 
-/// Run one test subprocess with a wall-clock timeout, draining stdout and stderr without deadlock.
+/// Return whether an I/O error is `ECHILD`, meaning this process no longer owns the child PID.
+fn is_echild_io(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+}
+
+/// Report whether `child` exited without reaping it so its process group can still be signaled.
+fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
+    let options = WaitIdOptions::EXITED
+        .union(WaitIdOptions::NOHANG)
+        .union(WaitIdOptions::NOWAIT);
+    let info = retry_on_intr(|| waitid(WaitId::Pid(Pid::from_child(child)), options))
+        .map_err(io::Error::from)?;
+    Ok(info.is_some())
+}
+
+/// Terminate the child's process group (including grandchildren holding stdio pipes) and fallback-kill the leader.
+fn kill_child_group(child: &mut Child) {
+    let _ignored = retry_on_intr(|| kill_process_group(Pid::from_child(child), Signal::KILL));
+    let _killed = child.kill();
+}
+
+/// Read an anonymous capture file from offset 0 into memory.
+#[expect(
+    clippy::verbose_file_reads,
+    reason = "anonymous tempfile has no path for fs::read"
+)]
+fn read_capture(mut file: File) -> io::Result<Vec<u8>> {
+    let _pos = file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    let _read = file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Outcome of polling a process-group-isolated subprocess.
+///
+/// Parameterized by timeout marker `T`: `()` for bounded test runs and `Infallible` for
+/// unbounded commands so timeout arms are statically uninhabited on unbounded callers.
+enum WaitOutcome<T> {
+    /// The child exited before any timeout and without interruption.
+    Exited,
+    /// The optional wall-clock timeout elapsed while the child was still running.
+    TimedOut(T),
+    /// An outer termination signal (`SIGTERM`/`SIGINT`) arrived.
+    Interrupted {
+        /// Whether polling confirmed this process still owns the leader PID (false on `ECHILD`).
+        owned: bool,
+    },
+    /// Polling the child failed with an OS error.
+    PollError(io::Error),
+}
+
+/// Spawn `command` in its own process group with explicit `stdin` and anonymous temp-file stdout
+/// and stderr capture.
+fn spawn_isolated(command: &mut Command, stdin: Stdio) -> io::Result<(Child, File, File)> {
+    let stdout_file = tempfile::tempfile()?;
+    let stderr_file = tempfile::tempfile()?;
+    let child = command
+        .process_group(0)
+        .stdin(stdin)
+        .stdout(Stdio::from(stdout_file.try_clone()?))
+        .stderr(Stdio::from(stderr_file.try_clone()?))
+        .spawn()?;
+    Ok((child, stdout_file, stderr_file))
+}
+
+/// Poll an isolated child until exit, optional timeout expiry, outer interruption, or poll error.
+fn poll_isolated_child<T>(
+    child: &Child,
+    limit: Option<(Duration, T)>,
+    interrupted: &AtomicBool,
+    mut poll: impl FnMut(&Child) -> io::Result<bool>,
+) -> WaitOutcome<T>
+where
+    T: Copy,
+{
+    let start = Instant::now();
+    loop {
+        if interrupted.load(Ordering::Acquire) {
+            let owned = match poll(child) {
+                Ok(_) => true,
+                Err(err) => !is_echild_io(&err),
+            };
+            return WaitOutcome::Interrupted { owned };
+        }
+        match poll(child) {
+            Ok(true) => {
+                if interrupted.load(Ordering::Acquire) {
+                    return WaitOutcome::Interrupted { owned: true };
+                }
+                return WaitOutcome::Exited;
+            }
+            Ok(false) => {}
+            Err(err) => return WaitOutcome::PollError(err),
+        }
+        if let Some((budget, token)) = limit
+            && start.elapsed() >= budget
+        {
+            if interrupted.load(Ordering::Acquire) {
+                return WaitOutcome::Interrupted { owned: true };
+            }
+            return WaitOutcome::TimedOut(token);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Terminate any remaining process-group members, reap an exited child, and read its capture files.
+fn collect_exited_output(
+    child: &mut Child,
+    stdout_file: File,
+    stderr_file: File,
+) -> io::Result<Output> {
+    kill_child_group(child);
+    let exit_status = child.wait()?;
+    let stdout = read_capture(stdout_file)?;
+    let stderr = read_capture(stderr_file)?;
+    Ok(Output {
+        status: exit_status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Terminate and reap an isolated child process group when this process still owns its leader PID.
+fn abort_isolated_child(child: &mut Child, owned: bool) {
+    if owned {
+        kill_child_group(child);
+        let _reaped = child.wait();
+    }
+}
+
+/// Run one test subprocess in its own process group with explicit `stdin`, an injectable
+/// exit-poll predicate, and anonymous temp-file stdio capture.
+fn run_with_timeout_with_stdin(
+    command: &mut Command,
+    stdin: Stdio,
+    limit: Duration,
+    interrupted: &AtomicBool,
+    poll: impl FnMut(&Child) -> io::Result<bool>,
+) -> Result<Option<Output>, ExecutionError> {
+    if interrupted.load(Ordering::Acquire) {
+        return Err(ExecutionError::Checkout(CheckoutError::Interrupted));
+    }
+    let (mut child, stdout_file, stderr_file) = spawn_isolated(command, stdin)?;
+    match poll_isolated_child(&child, Some((limit, ())), interrupted, poll) {
+        WaitOutcome::Exited => Ok(Some(collect_exited_output(
+            &mut child,
+            stdout_file,
+            stderr_file,
+        )?)),
+        WaitOutcome::TimedOut(()) => {
+            kill_child_group(&mut child);
+            let _reaped = child.wait()?;
+            Ok(None)
+        }
+        WaitOutcome::Interrupted { owned } => {
+            abort_isolated_child(&mut child, owned);
+            Err(ExecutionError::Checkout(CheckoutError::Interrupted))
+        }
+        WaitOutcome::PollError(wait_err) => {
+            abort_isolated_child(&mut child, !is_echild_io(&wait_err));
+            Err(ExecutionError::Io(wait_err))
+        }
+    }
+}
+
+/// Run one test subprocess in its own process group with `Stdio::null()` stdin, an injectable
+/// exit-poll predicate, and anonymous temp-file stdio capture.
+fn run_with_timeout_with_poll(
+    command: &mut Command,
+    limit: Duration,
+    interrupted: &AtomicBool,
+    poll: impl FnMut(&Child) -> io::Result<bool>,
+) -> Result<Option<Output>, ExecutionError> {
+    run_with_timeout_with_stdin(command, Stdio::null(), limit, interrupted, poll)
+}
+
+/// Run one test subprocess with a wall-clock timeout and outer-interrupt forwarding.
+///
+/// The 5ms poll loop sends `SIGKILL` to the owned test process group within `verus-mutants`'s
+/// 10s `SIGTERM` grace window (matching `checkout::campaign`'s 10s runner grace). If the oracle
+/// process itself is stalled past the runner's `SIGTERM` grace window, the runner's `SIGKILL`
+/// terminates the oracle before it can kill its child group, leaving the isolated test or Cargo
+/// build running.
 fn run_with_timeout(
     command: &mut Command,
     limit: Duration,
 ) -> Result<Option<Output>, ExecutionError> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut child_out = child
-        .stdout
-        .take()
-        .ok_or(ExecutionError::MissingChildStdoutPipe)?;
-    let mut child_err = child
-        .stderr
-        .take()
-        .ok_or(ExecutionError::MissingChildStderrPipe)?;
-    let start = Instant::now();
-    let mut status = None;
-    let (out_bytes, err_bytes) =
-        thread::scope(|scope| -> Result<(Vec<u8>, Vec<u8>), ExecutionError> {
-            let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                let _read = child_out.read_to_end(&mut buf)?;
-                Ok(buf)
-            });
-            let err_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                let _read = child_err.read_to_end(&mut buf)?;
-                Ok(buf)
-            });
-            loop {
-                if let Some(exited) = child.try_wait()? {
-                    status = Some(exited);
-                    break;
-                }
-                if start.elapsed() >= limit {
-                    let _killed = child.kill();
-                    let _reaped = child.wait();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            let stdout = out_handle
-                .join()
-                .map_err(|_panic| ExecutionError::StdoutReaderPanicked)??;
-            let stderr = err_handle
-                .join()
-                .map_err(|_panic| ExecutionError::StderrReaderPanicked)??;
-            Ok((stdout, stderr))
-        })?;
-    Ok(status.map(|exit_status| Output {
-        status: exit_status,
-        stdout: out_bytes,
-        stderr: err_bytes,
-    }))
+    let interrupted = checkout::arm_interrupts()?;
+    run_with_timeout_with_poll(command, limit, interrupted, child_exited_without_reaping)
 }
 
 /// Execute exact tests serially within one suite, recording the first failure.
@@ -1548,6 +1687,7 @@ mod test_support {
     use crate::test_support::write_test_executable;
     use crate::workspace::{PackageName, TargetName};
     use crate::{EditSpan, SourceSubstitution};
+    use rustix::process::Pid;
     use serde_json::Value;
     use std::collections::BTreeSet;
     use std::process::Command;
@@ -2396,6 +2536,127 @@ cat artifacts
         .expect("external baseline");
         assert_worker_and_mutant_checks(cargo, &root, &campaign, loaded, &out, &journal);
     }
+
+    /// Return whether `pid` has exited (either reaped with `ESRCH` or a zombie `Z` under a
+    /// non-reaping container PID 1). Never treats empty stdout from a failed `/bin/ps` as exited.
+    pub(super) fn process_terminated(pid: Pid) -> bool {
+        use rustix::io::Errno;
+        use rustix::process::test_kill_process;
+
+        if test_kill_process(pid) == Err(Errno::SRCH) {
+            return true;
+        }
+        let is_zombie = Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", &pid.as_raw_nonzero().to_string()])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            });
+        is_zombie || test_kill_process(pid) == Err(Errno::SRCH)
+    }
+
+    /// Poll briefly until a `SIGKILL`-terminated descendant is reaped or transitions to zombie `Z`.
+    pub(super) fn wait_for_terminated_descendant(pid: Pid) -> bool {
+        use core::time::Duration;
+        use std::thread;
+        use std::time::Instant;
+
+        let started = Instant::now();
+        while !process_terminated(pid) && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        process_terminated(pid)
+    }
+
+    #[test]
+    #[ignore = "invoked in a subprocess by SIGTERM forwarding tests"]
+    fn assert_run_with_timeout_forwards_sigterm_to_process_group() {
+        use super::{CheckoutError, ExecutionError, run_with_timeout};
+        use crate::checkout::arm_interrupts;
+        use core::sync::atomic::Ordering;
+        use core::time::Duration;
+        use rustix::io::Errno;
+        use rustix::process::{Pid, test_kill_process};
+        use std::process;
+        use std::thread;
+        use std::time::Instant;
+
+        let latched = arm_interrupts().expect("register interrupt handler");
+        let dir = tempfile::tempdir().expect("sigterm tempdir");
+        let parent_file = dir.path().join("parent.pid");
+        let grand_file = dir.path().join("grand.pid");
+        let parent_watch = parent_file.clone();
+        let grand_watch = grand_file.clone();
+        let self_pid = process::id().to_string();
+        let started = Instant::now();
+        let outcome = thread::scope(|scope| {
+            let sender = scope.spawn(move || {
+                let wait_start = Instant::now();
+                while (!parent_watch.exists() || !grand_watch.exists())
+                    && wait_start.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(
+                    parent_watch.exists() && grand_watch.exists(),
+                    "test child and grandchild spawned before SIGTERM",
+                );
+                assert!(
+                    Command::new("/bin/kill")
+                        .args(["-TERM", &self_pid])
+                        .status()
+                        .expect("send SIGTERM")
+                        .success()
+                );
+                let latch_start = Instant::now();
+                while !latched.load(Ordering::Acquire)
+                    && latch_start.elapsed() < Duration::from_secs(1)
+                {
+                    thread::yield_now();
+                }
+            });
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "printf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                 sleep 30 & g=$!; \
+                 printf '%s' \"$g\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"; \
+                 wait",
+                "_",
+            ])
+            .arg(&parent_file)
+            .arg(&grand_file);
+            let res = run_with_timeout(&mut cmd, Duration::from_secs(10));
+            sender.join().expect("signal sender thread");
+            res
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SIGTERM must abort run_with_timeout promptly",
+        );
+        assert!(matches!(
+            outcome,
+            Err(ExecutionError::Checkout(CheckoutError::Interrupted))
+        ));
+        let parent_pid = Pid::from_raw(
+            fs::read_to_string(&parent_file)
+                .expect("parent pid")
+                .trim()
+                .parse::<i32>()
+                .expect("valid parent pid"),
+        )
+        .expect("positive parent pid");
+        let grand_pid = Pid::from_raw(
+            fs::read_to_string(&grand_file)
+                .expect("grand pid")
+                .trim()
+                .parse::<i32>()
+                .expect("valid grand pid"),
+        )
+        .expect("positive grand pid");
+        assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+        assert!(wait_for_terminated_descendant(grand_pid));
+    }
 }
 
 #[cfg(test)]
@@ -2527,6 +2788,454 @@ mod tests {
                 } if stdout.contains("timed out")
             ));
         }
+
+        #[test]
+        fn run_with_timeout_kills_process_group_and_reaps_on_timeout() {
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::fs;
+            use std::process::Command;
+            use std::time::Instant;
+
+            let mut fast = Command::new("/bin/sh");
+            fast.args(["-c", "printf out-ok; printf err-ok >&2"]);
+            let output = super::super::run_with_timeout(&mut fast, Duration::from_secs(5))
+                .expect("fast command succeeds")
+                .expect("fast command exits before timeout");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"out-ok");
+            assert_eq!(output.stderr, b"err-ok");
+
+            let mut missing = Command::new("/nonexistent-rti-harness-binary");
+            let spawn_err = super::super::run_with_timeout(&mut missing, Duration::from_secs(5))
+                .expect_err("missing binary must return Io error");
+            assert!(matches!(spawn_err, ExecutionError::Io(_)));
+
+            // Grandchild inheriting stdout/stderr must also be terminated on timeout.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let parent_pid_file = dir.path().join("parent.pid");
+            let grand_pid_file = dir.path().join("grand.pid");
+            let mut hanging = Command::new("/bin/sh");
+            hanging
+                .args([
+                    "-c",
+                    "printf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                     sleep 30 & g=$!; \
+                     printf '%s' \"$g\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"; \
+                     printf 'ready\\n'; wait",
+                    "_",
+                ])
+                .arg(&parent_pid_file)
+                .arg(&grand_pid_file);
+            let started = Instant::now();
+            let timed_out =
+                super::super::run_with_timeout(&mut hanging, Duration::from_millis(500))
+                    .expect("timeout run succeeds");
+            assert!(timed_out.is_none());
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "timeout with grandchild holding stdio must not hang for 30s",
+            );
+            let parent_pid = Pid::from_raw(
+                fs::read_to_string(&parent_pid_file)
+                    .expect("parent PID file written atomically")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid parent PID"),
+            )
+            .expect("positive parent PID");
+            let grand_pid = Pid::from_raw(
+                fs::read_to_string(&grand_pid_file)
+                    .expect("grandchild PID file written atomically")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid grandchild PID"),
+            )
+            .expect("positive grandchild PID");
+            assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+            assert!(super::super::test_support::wait_for_terminated_descendant(
+                grand_pid
+            ));
+        }
+
+        #[test]
+        fn run_with_timeout_kills_process_group_on_poll_error() {
+            use core::sync::atomic::AtomicBool;
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::fs;
+            use std::io;
+            use std::process::Command;
+            use std::thread;
+            use std::time::Instant;
+
+            let unlatched = AtomicBool::new(false);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let grand_pid_file = dir.path().join("poll-grand.pid");
+            let mut live = Command::new("/bin/sh");
+            live.args([
+                "-c",
+                "sleep 30 & g=$!; printf '%s' \"$g\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+                "_",
+            ])
+            .arg(&grand_pid_file);
+            let mut child_pid_raw = None;
+            let started = Instant::now();
+            let err = super::super::run_with_timeout_with_poll(
+                &mut live,
+                Duration::from_secs(5),
+                &unlatched,
+                |child| {
+                    let wait_ready = Instant::now();
+                    while !grand_pid_file.exists() && wait_ready.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(
+                        grand_pid_file.exists(),
+                        "grandchild spawned before poll error"
+                    );
+                    child_pid_raw = Some(child.id());
+                    Err(io::Error::other("poll failed"))
+                },
+            )
+            .expect_err("injected poll error must propagate");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "poll error must kill process group promptly",
+            );
+            assert!(matches!(
+                &err,
+                ExecutionError::Io(io_err) if io_err.to_string() == "poll failed"
+            ));
+            let parent_pid = Pid::from_raw(
+                i32::try_from(child_pid_raw.expect("poll observed child")).expect("pid fits i32"),
+            )
+            .expect("positive parent PID");
+            let grand_pid = Pid::from_raw(
+                fs::read_to_string(&grand_pid_file)
+                    .expect("grandchild PID file")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid grandchild PID"),
+            )
+            .expect("positive grandchild PID");
+            assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+            assert!(super::super::test_support::wait_for_terminated_descendant(
+                grand_pid
+            ));
+        }
+
+        #[test]
+        fn run_with_timeout_skips_signal_and_stdio_wait_on_echild() {
+            use core::sync::atomic::AtomicBool;
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+            use std::fs;
+            use std::io::{self, pipe};
+            use std::process::{Command, Stdio};
+            use std::thread;
+            use std::time::Instant;
+
+            const EXIT_OK: i32 = 0;
+
+            let unlatched = AtomicBool::new(false);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let echild_ready = dir.path().join("echild-ready");
+            let echild_marker = dir.path().join("echild-term");
+            let grand_file = dir.path().join("echild-grand.pid");
+            let grand_ready = dir.path().join("echild-grand.ready");
+            // Duplicate fd 0 onto fd 3 before backgrounding so POSIX /bin/sh does not redirect
+            // the background `cat` to /dev/null; dropping write_end terminates it cleanly.
+            let (read_end, write_end) = pipe().expect("create owned pipe");
+            let mut echild_cmd = Command::new("/bin/sh");
+            echild_cmd
+                .args([
+                    "-c",
+                    "trap 'printf term > \"$2\"; exit 9' TERM; \
+                     exec 3<&0; ( : > \"$4\"; exec cat <&3 ) & g=$!; \
+                     printf '%s' \"$g\" > \"$3.tmp\" && mv \"$3.tmp\" \"$3\"; \
+                     : > \"$1\"; sleep 0.12",
+                    "_",
+                ])
+                .arg(&echild_ready)
+                .arg(&echild_marker)
+                .arg(&grand_file)
+                .arg(&grand_ready);
+            let mut echild_pid_raw = None;
+            let mut poll_returned_at = None;
+            let echild_err = super::super::run_with_timeout_with_stdin(
+                &mut echild_cmd,
+                Stdio::from(read_end),
+                Duration::from_secs(5),
+                &unlatched,
+                |child| {
+                    let wait_ready = Instant::now();
+                    while (!echild_ready.exists() || !grand_file.exists() || !grand_ready.exists())
+                        && wait_ready.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(
+                        echild_ready.exists() && grand_file.exists() && grand_ready.exists(),
+                        "echild fixture armed trap and live pipe-backed cat"
+                    );
+                    echild_pid_raw = Some(child.id());
+                    poll_returned_at = Some(Instant::now());
+                    Err(io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()))
+                },
+            )
+            .expect_err("ECHILD must propagate");
+            let echild_return_elapsed = poll_returned_at.expect("poll ran").elapsed();
+            assert!(
+                echild_return_elapsed < Duration::from_millis(500),
+                "ECHILD must not block waiting for grandchild holding stdout/stderr",
+            );
+            assert!(matches!(
+                &echild_err,
+                ExecutionError::Io(io_err)
+                    if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+            ));
+            let grand_pid = Pid::from_raw(
+                fs::read_to_string(&grand_file)
+                    .expect("grand pid")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid grand pid"),
+            )
+            .expect("positive grand pid");
+            assert_eq!(test_kill_process(grand_pid), Ok(()));
+            assert!(
+                !super::super::test_support::process_terminated(grand_pid),
+                "grandchild holding stdout/stderr must remain alive (non-zombie) on ECHILD",
+            );
+            let unowned_pid = Pid::from_raw(
+                i32::try_from(echild_pid_raw.expect("poll saw echild")).expect("pid fits i32"),
+            )
+            .expect("positive pid");
+            let (_reaped_pid, status) = waitpid(Some(unowned_pid), WaitOptions::empty())
+                .expect("reap un-signaled echild fixture")
+                .expect("child exited cleanly");
+            drop(write_end);
+            assert!(super::super::test_support::wait_for_terminated_descendant(
+                grand_pid
+            ));
+            assert_eq!(status.exit_status(), Some(EXIT_OK));
+            assert!(!echild_marker.exists(), "ECHILD must not kill the process");
+        }
+
+        #[test]
+        fn run_with_timeout_rechecks_interrupt_and_echild_before_signaling() {
+            use crate::checkout::CheckoutError;
+            use core::sync::atomic::{AtomicBool, Ordering};
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, WaitOptions, waitpid};
+            use std::io;
+            use std::process::Command;
+            use std::thread;
+            use std::time::Instant;
+
+            const EXIT_OK: i32 = 0;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            // 1. Interrupt arriving after ECHILD ownership loss must NOT signal the unowned PID.
+            let ready = dir.path().join("int-echild-ready");
+            let marker = dir.path().join("int-echild-term");
+            let flag = AtomicBool::new(false);
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.12",
+                "_",
+            ])
+            .arg(&ready)
+            .arg(&marker);
+            let mut pid_raw = None;
+            let mut first = true;
+            let err = super::super::run_with_timeout_with_poll(
+                &mut cmd,
+                Duration::from_secs(5),
+                &flag,
+                |child| {
+                    if first {
+                        first = false;
+                        let wait_ready = Instant::now();
+                        while !ready.exists() && wait_ready.elapsed() < Duration::from_secs(4) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        pid_raw = Some(child.id());
+                        flag.store(true, Ordering::Release);
+                        Ok(false)
+                    } else {
+                        Err(io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()))
+                    }
+                },
+            )
+            .expect_err("interrupt with ECHILD must return Interrupted");
+            assert!(matches!(
+                err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+            let unowned_pid = Pid::from_raw(
+                i32::try_from(pid_raw.expect("poll observed child")).expect("pid fits i32"),
+            )
+            .expect("positive pid");
+            let (_reaped, status) = waitpid(Some(unowned_pid), WaitOptions::empty())
+                .expect("reap un-signaled child")
+                .expect("child exited cleanly");
+            assert_eq!(status.exit_status(), Some(EXIT_OK));
+            assert!(!marker.exists(), "interrupt after ECHILD must not signal");
+
+            // 2. Interrupt latched during poll returning Ok(true) must return Interrupted, not Ok(Some).
+            let exit_flag = AtomicBool::new(false);
+            let mut fast = Command::new("/bin/sh");
+            fast.args(["-c", "exit 0"]);
+            let exit_err = super::super::run_with_timeout_with_poll(
+                &mut fast,
+                Duration::from_secs(5),
+                &exit_flag,
+                |_| {
+                    exit_flag.store(true, Ordering::Release);
+                    Ok(true)
+                },
+            )
+            .expect_err("interrupt latched before Exited must return Interrupted");
+            assert!(matches!(
+                exit_err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+
+            // 3. Interrupt latched during poll right at timeout expiry must return Interrupted, not Ok(None).
+            let timeout_flag = AtomicBool::new(false);
+            let mut sleeper = Command::new("/bin/sh");
+            sleeper.args(["-c", "sleep 30"]);
+            let timeout_err = super::super::run_with_timeout_with_poll(
+                &mut sleeper,
+                Duration::ZERO,
+                &timeout_flag,
+                |_| {
+                    timeout_flag.store(true, Ordering::Release);
+                    Ok(false)
+                },
+            )
+            .expect_err("interrupt latched before TimedOut must return Interrupted");
+            assert!(matches!(
+                timeout_err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+        }
+
+        #[test]
+        fn run_with_timeout_forwards_interrupts_to_process_group() {
+            use crate::checkout::CheckoutError;
+            use core::sync::atomic::{AtomicBool, Ordering};
+            use core::time::Duration;
+            use rustix::io::Errno;
+            use rustix::process::{Pid, test_kill_process};
+            use std::env;
+            use std::fs;
+            use std::process::Command;
+            use std::thread;
+            use std::time::Instant;
+
+            const PROBE: &str = "execution::harness::test_support::assert_run_with_timeout_forwards_sigterm_to_process_group";
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pre_marker = dir.path().join("pre-spawn-marker");
+            let latched = AtomicBool::new(true);
+            let mut pre_cmd = Command::new("/bin/sh");
+            pre_cmd.args(["-c", ": > \"$1\"", "_"]).arg(&pre_marker);
+            let pre_err = super::super::run_with_timeout_with_poll(
+                &mut pre_cmd,
+                Duration::from_secs(5),
+                &latched,
+                super::super::child_exited_without_reaping,
+            )
+            .expect_err("pre-latched interrupt must fail closed");
+            assert!(matches!(
+                pre_err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+            assert!(!pre_marker.exists());
+
+            let parent_file = dir.path().join("int-parent.pid");
+            let grand_file = dir.path().join("int-grand.pid");
+            let int_flag = AtomicBool::new(false);
+            let started = Instant::now();
+            let int_err = thread::scope(|scope| {
+                let flipper = scope.spawn(|| {
+                    let wait_start = Instant::now();
+                    while (!parent_file.exists() || !grand_file.exists())
+                        && wait_start.elapsed() < Duration::from_secs(4)
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    int_flag.store(true, Ordering::Release);
+                });
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                     sleep 30 & g=$!; \
+                     printf '%s' \"$g\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"; \
+                     wait",
+                    "_",
+                ])
+                .arg(&parent_file)
+                .arg(&grand_file);
+                let res = super::super::run_with_timeout_with_poll(
+                    &mut cmd,
+                    Duration::from_secs(10),
+                    &int_flag,
+                    super::super::child_exited_without_reaping,
+                );
+                flipper.join().expect("interrupt flipper");
+                res
+            })
+            .expect_err("mid-flight interrupt must propagate");
+            assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(matches!(
+                int_err,
+                ExecutionError::Checkout(CheckoutError::Interrupted)
+            ));
+            let parent_pid = Pid::from_raw(
+                fs::read_to_string(&parent_file)
+                    .expect("parent pid")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid parent pid"),
+            )
+            .expect("positive parent pid");
+            let grand_pid = Pid::from_raw(
+                fs::read_to_string(&grand_file)
+                    .expect("grand pid")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("valid grand pid"),
+            )
+            .expect("positive grand pid");
+            assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+            assert!(super::super::test_support::wait_for_terminated_descendant(
+                grand_pid
+            ));
+
+            let probe = Command::new(env::current_exe().expect("test binary"))
+                .args(["--exact", PROBE, "--ignored"])
+                .output()
+                .expect("run SIGTERM forwarding probe");
+            assert!(
+                probe.status.success(),
+                "SIGTERM forwarding probe failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&probe.stdout),
+                String::from_utf8_lossy(&probe.stderr),
+            );
+            assert!(String::from_utf8_lossy(&probe.stdout).contains("1 passed"));
+        }
     }
 
     mod has_result {
@@ -2621,10 +3330,411 @@ mod tests {
 mod proptests {
     //! Protocol properties independent of the selected function's name.
     mod check {
-        //! Scope matching remains exact for varying function names.
-        proptest::proptest! {
+        //! Scope matching and subprocess timeout teardown remain exact across generated inputs.
+        use crate::checkout::CheckoutError;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use core::time::Duration;
+        use proptest::prelude::*;
+        use rustix::io::Errno;
+        use rustix::process::{Pid, WaitOptions, test_kill_process, waitpid};
+        use std::env;
+        use std::fs;
+        use std::io::{self, pipe};
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::Instant;
+
+        proptest! {
             #![proptest_config(super::super::super::test_support::cases(3))]
-            #[test] fn owner_names(owner in "fn_[a-z][a-z0-9_]{0,6}"){super::super::test_support::scenario(&owner);}
+            #[test]
+            fn owner_names(owner in "fn_[a-z][a-z0-9_]{0,6}") {
+                super::super::test_support::scenario(&owner);
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "controlled shell timeout fixtures must spawn and write PID files cleanly"
+            )]
+            fn run_with_timeout_reaps_process_group_on_timeout_and_poll_error(
+                token in "[a-z0-9]{2,8}",
+            ) {
+                const EXIT_OK: i32 = 0;
+
+                let unlatched = AtomicBool::new(false);
+
+                let mut fast = Command::new("/bin/sh");
+                fast.args(["-c", "printf '%s' \"$1\"; printf '%s' \"$1\" >&2", "_", &token]);
+                let output = super::super::run_with_timeout(&mut fast, Duration::from_secs(5))
+                    .expect("fast command succeeds")
+                    .expect("fast command exits before timeout");
+                prop_assert!(output.status.success());
+                prop_assert_eq!(output.stdout, token.as_bytes());
+                prop_assert_eq!(output.stderr, token.as_bytes());
+
+                let mut missing = Command::new(format!("/nonexistent-rti-harness-{token}"));
+                let spawn_err =
+                    super::super::run_with_timeout(&mut missing, Duration::from_secs(5));
+                prop_assert!(matches!(spawn_err, Err(super::super::ExecutionError::Io(_))));
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let parent_file = dir.path().join("parent.pid");
+                let grand_file = dir.path().join("grand.pid");
+                let mut hanging = Command::new("/bin/sh");
+                hanging
+                    .args([
+                        "-c",
+                        "printf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                         sleep 30 & g=$!; \
+                         printf '%s' \"$g\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"; \
+                         printf '%s\\n' \"$3\"; wait",
+                        "_",
+                    ])
+                    .arg(&parent_file)
+                    .arg(&grand_file)
+                    .arg(&token);
+                let started = Instant::now();
+                let timed =
+                    super::super::run_with_timeout(&mut hanging, Duration::from_millis(500))
+                        .expect("timeout run succeeds");
+                prop_assert!(timed.is_none());
+                prop_assert!(started.elapsed() < Duration::from_secs(3));
+                let parent_pid = Pid::from_raw(
+                    fs::read_to_string(&parent_file)
+                        .expect("parent pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid parent pid"),
+                )
+                .expect("positive parent pid");
+                let grand_pid = Pid::from_raw(
+                    fs::read_to_string(&grand_file)
+                        .expect("grand pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid grand pid"),
+                )
+                .expect("positive grand pid");
+                prop_assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+                prop_assert!(super::super::test_support::wait_for_terminated_descendant(
+                    grand_pid
+                ));
+
+                // Injected non-ECHILD poll error kills process group and returns Io error.
+                let poll_grand = dir.path().join("poll-grand.pid");
+                let mut live = Command::new("/bin/sh");
+                live.args([
+                    "-c",
+                    "sleep 30 & g=$!; printf '%s' \"$g\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; wait",
+                    "_",
+                ])
+                .arg(&poll_grand);
+                let mut live_pid_raw = None;
+                let poll_started = Instant::now();
+                let poll_err = super::super::run_with_timeout_with_poll(
+                    &mut live,
+                    Duration::from_secs(5),
+                    &unlatched,
+                    |child| {
+                        let wait_ready = Instant::now();
+                        while !poll_grand.exists() && wait_ready.elapsed() < Duration::from_secs(4)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        live_pid_raw = Some(child.id());
+                        Err(io::Error::other("poll failed"))
+                    },
+                );
+                prop_assert!(poll_started.elapsed() < Duration::from_secs(3));
+                prop_assert!(matches!(poll_err, Err(super::super::ExecutionError::Io(_))));
+                let live_pid = Pid::from_raw(
+                    i32::try_from(live_pid_raw.expect("poll saw child")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                let live_grand = Pid::from_raw(
+                    fs::read_to_string(&poll_grand)
+                        .expect("poll grand pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid poll grand pid"),
+                )
+                .expect("positive poll grand pid");
+                prop_assert_eq!(test_kill_process(live_pid), Err(Errno::SRCH));
+                prop_assert!(super::super::test_support::wait_for_terminated_descendant(
+                    live_grand
+                ));
+
+                // ECHILD propagates promptly without signaling the unowned PID or hanging on grandchild stdio.
+                let echild_ready = dir.path().join("echild-ready");
+                let echild_marker = dir.path().join("echild-term");
+                let echild_grand_file = dir.path().join("echild-grand.pid");
+                let echild_grand_ready = dir.path().join("echild-grand.ready");
+                let (read_end, write_end) = pipe().expect("owned pipe");
+                let mut echild_cmd = Command::new("/bin/sh");
+                echild_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 9' TERM; \
+                         exec 3<&0; ( : > \"$4\"; exec cat <&3 ) & g=$!; \
+                         printf '%s' \"$g\" > \"$3.tmp\" && mv \"$3.tmp\" \"$3\"; \
+                         : > \"$1\"; sleep 0.1",
+                        "_",
+                    ])
+                    .arg(&echild_ready)
+                    .arg(&echild_marker)
+                    .arg(&echild_grand_file)
+                    .arg(&echild_grand_ready);
+                let mut echild_pid_raw = None;
+                let mut poll_returned_at = None;
+                let echild_res = super::super::run_with_timeout_with_stdin(
+                    &mut echild_cmd,
+                    Stdio::from(read_end),
+                    Duration::from_secs(5),
+                    &unlatched,
+                    |child| {
+                        let wait_ready = Instant::now();
+                        while (!echild_ready.exists()
+                            || !echild_grand_file.exists()
+                            || !echild_grand_ready.exists())
+                            && wait_ready.elapsed() < Duration::from_secs(4)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        echild_pid_raw = Some(child.id());
+                        poll_returned_at = Some(Instant::now());
+                        Err(io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()))
+                    },
+                );
+                let echild_return_elapsed = poll_returned_at.expect("poll ran").elapsed();
+                prop_assert!(echild_return_elapsed < Duration::from_millis(500));
+                let echild_grand_pid = Pid::from_raw(
+                    fs::read_to_string(&echild_grand_file)
+                        .expect("echild grand pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid echild grand pid"),
+                )
+                .expect("positive echild grand pid");
+                prop_assert_eq!(test_kill_process(echild_grand_pid), Ok(()));
+                prop_assert!(!super::super::test_support::process_terminated(
+                    echild_grand_pid
+                ));
+                let unowned_pid = Pid::from_raw(
+                    i32::try_from(echild_pid_raw.expect("poll saw echild")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                let (_reaped_pid, status) = waitpid(Some(unowned_pid), WaitOptions::empty())
+                    .expect("reap echild test child")
+                    .expect("child exited cleanly");
+                drop(write_end);
+                prop_assert!(super::super::test_support::wait_for_terminated_descendant(
+                    echild_grand_pid
+                ));
+                let is_echild = matches!(
+                    &echild_res,
+                    Err(super::super::ExecutionError::Io(io_err))
+                        if io_err.raw_os_error() == Some(Errno::CHILD.raw_os_error())
+                );
+                prop_assert!(is_echild);
+                prop_assert_eq!(status.exit_status(), Some(EXIT_OK));
+                prop_assert!(!echild_marker.exists());
+            }
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "controlled interrupt fixtures must spawn and write PID files cleanly"
+            )]
+            fn run_with_timeout_forwards_interrupts_and_rechecks_races(
+                token in "[a-z0-9]{2,8}",
+            ) {
+                const PROBE: &str = "execution::harness::test_support::assert_run_with_timeout_forwards_sigterm_to_process_group";
+                const EXIT_OK: i32 = 0;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let pre_marker = dir.path().join(format!("pre-{token}"));
+                let latched = AtomicBool::new(true);
+                let mut pre_cmd = Command::new("/bin/sh");
+                pre_cmd.args(["-c", ": > \"$1\"", "_"]).arg(&pre_marker);
+                let pre_res = super::super::run_with_timeout_with_poll(
+                    &mut pre_cmd,
+                    Duration::from_secs(5),
+                    &latched,
+                    super::super::child_exited_without_reaping,
+                );
+                let pre_int = matches!(
+                    pre_res,
+                    Err(super::super::ExecutionError::Checkout(
+                        CheckoutError::Interrupted
+                    ))
+                );
+                prop_assert!(pre_int);
+                prop_assert!(!pre_marker.exists());
+
+                // Interrupt + ECHILD skips signaling.
+                let echild_ready = dir.path().join("ie-ready");
+                let echild_marker = dir.path().join("ie-term");
+                let ie_flag = AtomicBool::new(false);
+                let mut ie_cmd = Command::new("/bin/sh");
+                ie_cmd
+                    .args([
+                        "-c",
+                        "trap 'printf term > \"$2\"; exit 9' TERM; : > \"$1\"; sleep 0.1",
+                        "_",
+                    ])
+                    .arg(&echild_ready)
+                    .arg(&echild_marker);
+                let mut ie_pid_raw = None;
+                let mut first = true;
+                let ie_res = super::super::run_with_timeout_with_poll(
+                    &mut ie_cmd,
+                    Duration::from_secs(5),
+                    &ie_flag,
+                    |child| {
+                        if first {
+                            first = false;
+                            let wait = Instant::now();
+                            while !echild_ready.exists() && wait.elapsed() < Duration::from_secs(4)
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            ie_pid_raw = Some(child.id());
+                            ie_flag.store(true, Ordering::Release);
+                            Ok(false)
+                        } else {
+                            Err(io::Error::from_raw_os_error(Errno::CHILD.raw_os_error()))
+                        }
+                    },
+                );
+                let ie_pid = Pid::from_raw(
+                    i32::try_from(ie_pid_raw.expect("saw child")).expect("pid fits i32"),
+                )
+                .expect("positive pid");
+                let (_reaped, ie_status) = waitpid(Some(ie_pid), WaitOptions::empty())
+                    .expect("reap ie child")
+                    .expect("exited cleanly");
+                let ie_int = matches!(
+                    ie_res,
+                    Err(super::super::ExecutionError::Checkout(
+                        CheckoutError::Interrupted
+                    ))
+                );
+                prop_assert!(ie_int);
+                prop_assert_eq!(ie_status.exit_status(), Some(EXIT_OK));
+                prop_assert!(!echild_marker.exists());
+
+                // Interrupt latched during poll before Exited or TimedOut returns Interrupted.
+                let exit_flag = AtomicBool::new(false);
+                let mut fast = Command::new("/bin/sh");
+                fast.args(["-c", "exit 0"]);
+                let exit_res = super::super::run_with_timeout_with_poll(
+                    &mut fast,
+                    Duration::from_secs(5),
+                    &exit_flag,
+                    |_| {
+                        exit_flag.store(true, Ordering::Release);
+                        Ok(true)
+                    },
+                );
+                let exit_int = matches!(
+                    exit_res,
+                    Err(super::super::ExecutionError::Checkout(
+                        CheckoutError::Interrupted
+                    ))
+                );
+                prop_assert!(exit_int);
+
+                let to_flag = AtomicBool::new(false);
+                let mut sleeper = Command::new("/bin/sh");
+                sleeper.args(["-c", "sleep 30"]);
+                let to_res = super::super::run_with_timeout_with_poll(
+                    &mut sleeper,
+                    Duration::ZERO,
+                    &to_flag,
+                    |_| {
+                        to_flag.store(true, Ordering::Release);
+                        Ok(false)
+                    },
+                );
+                let to_int = matches!(
+                    to_res,
+                    Err(super::super::ExecutionError::Checkout(
+                        CheckoutError::Interrupted
+                    ))
+                );
+                prop_assert!(to_int);
+
+                let parent_file = dir.path().join("int-parent.pid");
+                let grand_file = dir.path().join("int-grand.pid");
+                let int_flag = AtomicBool::new(false);
+                let started = Instant::now();
+                let int_res = thread::scope(|scope| {
+                    let flipper = scope.spawn(|| {
+                        let wait_start = Instant::now();
+                        while (!parent_file.exists() || !grand_file.exists())
+                            && wait_start.elapsed() < Duration::from_secs(4)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        int_flag.store(true, Ordering::Release);
+                    });
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "printf '%s' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; \
+                         sleep 30 & g=$!; \
+                         printf '%s' \"$g\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"; \
+                         wait",
+                        "_",
+                    ])
+                    .arg(&parent_file)
+                    .arg(&grand_file);
+                    let res = super::super::run_with_timeout_with_poll(
+                        &mut cmd,
+                        Duration::from_secs(10),
+                        &int_flag,
+                        super::super::child_exited_without_reaping,
+                    );
+                    flipper.join().expect("flipper");
+                    res
+                });
+                prop_assert!(started.elapsed() < Duration::from_secs(3));
+                let got_int = matches!(
+                    int_res,
+                    Err(super::super::ExecutionError::Checkout(
+                        CheckoutError::Interrupted
+                    ))
+                );
+                prop_assert!(got_int);
+                let parent_pid = Pid::from_raw(
+                    fs::read_to_string(&parent_file)
+                        .expect("parent pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid parent pid"),
+                )
+                .expect("positive parent pid");
+                let grand_pid = Pid::from_raw(
+                    fs::read_to_string(&grand_file)
+                        .expect("grand pid")
+                        .trim()
+                        .parse::<i32>()
+                        .expect("valid grand pid"),
+                )
+                .expect("positive grand pid");
+                prop_assert_eq!(test_kill_process(parent_pid), Err(Errno::SRCH));
+                prop_assert!(super::super::test_support::wait_for_terminated_descendant(
+                    grand_pid
+                ));
+
+                let probe = Command::new(env::current_exe().expect("test binary"))
+                    .args(["--exact", PROBE, "--ignored"])
+                    .output()
+                    .expect("run SIGTERM forwarding probe");
+                prop_assert!(probe.status.success());
+                prop_assert!(String::from_utf8_lossy(&probe.stdout).contains("1 passed"));
+            }
+
         }
     }
 
