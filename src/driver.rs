@@ -1,11 +1,8 @@
 //! Select the requested changes and bind their evidence to the working checkout.
 
-#![cfg_attr(
-    test,
-    expect(
-        clippy::self_named_module_files,
-        reason = "separate fixture support uses the source-named module layout"
-    )
+#![expect(
+    clippy::self_named_module_files,
+    reason = "the driver module follows the repository's named-file layout"
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
@@ -21,6 +18,10 @@
 )]
 extern crate alloc;
 
+mod report;
+
+use self::report::{SkipReason, SkippedFile, SourceLocation};
+
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
 use crate::coverage::{self, CoverageError, TargetItem};
 use crate::declaration::QualifiedDeclaration;
@@ -35,9 +36,8 @@ use crate::workspace::{
     ExternalTestTargets, PackageName, PathError, SourcePath, TargetKey, TargetKind, WorkspaceError,
     all_production_targets_at,
     graph::{
-        NonProductionReason, external_test_targets, is_non_workspace_manifest,
-        non_production_rust_reason, normalize_relative, testable_target_sources,
-        workspace_member_packages, workspace_relative,
+        external_test_targets, is_non_workspace_manifest, non_production_rust_reason,
+        normalize_relative, testable_target_sources, workspace_member_packages, workspace_relative,
     },
 };
 use crate::{EditSpan, Journal, SuiteClass, contains_edit, format_error_chain};
@@ -939,43 +939,6 @@ fn verifies_functions(
     package_verifies(project, &target.package)
 }
 
-/// Closed classification explaining why diff scoping skipped a non-production file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SkipReason {
-    /// Non-Rust auxiliary file outside strict Cargo/toolchain configuration.
-    AuxiliaryNonRustFile,
-    /// Non-production, ineligible, or non-workspace Rust source file.
-    NonProduction(NonProductionReason),
-    /// Standalone `Cargo.toml` outside the active workspace member set.
-    NonWorkspaceCargoManifest,
-}
-
-impl SkipReason {
-    /// Stable human-readable label emitted in JSON and journal `skipped` entries.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::AuxiliaryNonRustFile => "auxiliary non-Rust file",
-            Self::NonProduction(reason) => reason.as_str(),
-            Self::NonWorkspaceCargoManifest => "non-workspace Cargo manifest",
-        }
-    }
-}
-
-/// A changed path outside testable workspace production targets that diff scoping skipped cleanly.
-struct SkippedFile {
-    /// Workspace-relative path of the skipped change.
-    path: PathBuf,
-    /// Classification explaining why RTI skipped this file.
-    reason: SkipReason,
-}
-
-impl SkippedFile {
-    /// Render this skipped entry for the run report and event journal.
-    fn describe(&self) -> Value {
-        json!({"path": self.path, "reason": self.reason.as_str()})
-    }
-}
-
 /// Functions and declarations selected by the diff, with each owner's captured source.
 struct Scope {
     /// Working production functions reached by the selected source or test changes.
@@ -1832,22 +1795,13 @@ vstd::prelude::verus! {
     }
 }
 
-/// 1-based line and character column computed from a UTF-8 byte offset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SourceLocation {
-    /// 1-based line number within the source file.
-    line: NonZeroUsize,
-    /// 1-based character column within `line`.
-    column: NonZeroUsize,
-}
-
 /// Compute 1-based line and column for a UTF-8 byte offset within `source`.
 fn byte_offset_location(source: &str, offset: usize) -> Option<SourceLocation> {
     let prefix = source.get(..offset)?;
     let line = NonZeroUsize::MIN.checked_add(prefix.matches('\n').count())?;
     let line_tail = prefix.rsplit('\n').next().unwrap_or(prefix);
     let column = NonZeroUsize::MIN.checked_add(line_tail.chars().count())?;
-    Some(SourceLocation { line, column })
+    Some(SourceLocation { column, line })
 }
 
 /// Build the JSON report row for one corroborated mutant observation.
@@ -2226,6 +2180,11 @@ fn run_mutations(
     results(plan, observations, &sources, completion, report)
 }
 
+/// Render a skipped file entry for the run report and event journal.
+fn describe_skipped_file(skipped: &SkippedFile) -> Value {
+    json!({"path": skipped.path, "reason": skipped.reason.as_str()})
+}
+
 /// Execute baseline and scoped challenges, leaving recovery and terminal publication to the caller.
 #[expect(
     clippy::indexing_slicing,
@@ -2267,7 +2226,7 @@ fn assess(
     report["scope"] = json!(scope.owners.iter().map(Owner::describe).collect::<Vec<_>>());
     let mut selected_scope = json!({"functions":report["scope"],"declarations":scope.declarations});
     if !scope.skipped.is_empty() {
-        let skipped_rows: Vec<_> = scope.skipped.iter().map(SkippedFile::describe).collect();
+        let skipped_rows: Vec<_> = scope.skipped.iter().map(describe_skipped_file).collect();
         report["skipped"] = json!(skipped_rows);
         selected_scope["skipped"] = report["skipped"].clone();
     }
