@@ -38,6 +38,29 @@ mod capture {
     }
 
     #[test]
+    fn enforces_expansion_completeness_matrix() {
+        use super::super::ExpansionPresence;
+
+        for has_library in [false, true] {
+            for has_tests in [false, true] {
+                for has_verus in [false, true] {
+                    let presence = ExpansionPresence {
+                        has_library,
+                        has_tests,
+                        has_verus,
+                    };
+                    for verified in [false, true] {
+                        assert_eq!(
+                            presence.is_complete(verified),
+                            has_library && has_tests && (has_verus == verified)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn identifies_the_selected_verifier() {
         super::super::test_support::verifier_identity("stable");
     }

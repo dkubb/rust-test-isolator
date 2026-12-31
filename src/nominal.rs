@@ -340,6 +340,29 @@ struct Receipt {
     expansions: BTreeMap<ExpansionPhase, GitBlobId>,
 }
 
+vstd::prelude::verus! {
+    /// Presence flags summarizing which expansion phases a receipt contains.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct ExpansionPresence {
+        /// Whether the library expansion blob is present.
+        has_library: bool,
+        /// Whether the test expansion blob is present.
+        has_tests: bool,
+        /// Whether the Verus expansion blob is present.
+        has_verus: bool,
+    }
+
+    impl ExpansionPresence {
+        /// Verify that a receipt's observed expansion phases match the exact required phase set.
+        const fn is_complete(self, verified: bool) -> (complete: bool)
+            ensures
+                complete == (self.has_library && self.has_tests && (self.has_verus == verified)),
+        {
+            self.has_library && self.has_tests && (self.has_verus == verified)
+        }
+    }
+}
+
 /// Require a completed external operation and retain its diagnostic on failure.
 fn success(output: Output, phase: &'static str) -> Result<Vec<u8>, NominalError> {
     if !output.status.success() {
@@ -1164,11 +1187,12 @@ fn enforced(
     let metadata: Value = serde_json::from_slice(&object(root, &receipt.project)?)?;
     let package = library_package(&metadata)?;
     let verified = verifier_enabled(package)?;
-    let mut expected = BTreeSet::from([ExpansionPhase::Library, ExpansionPhase::Tests]);
-    if verified {
-        expected.insert(ExpansionPhase::Verus);
-    }
-    if expected != receipt.expansions.keys().copied().collect() {
+    let phases = ExpansionPresence {
+        has_library: receipt.expansions.contains_key(&ExpansionPhase::Library),
+        has_tests: receipt.expansions.contains_key(&ExpansionPhase::Tests),
+        has_verus: receipt.expansions.contains_key(&ExpansionPhase::Verus),
+    };
+    if !phases.is_complete(verified) {
         return Err(NominalError::IncompleteEvidence);
     }
     if configuration(checkout, verified)? != receipt.configuration {

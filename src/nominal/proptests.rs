@@ -5,6 +5,7 @@
 )]
 mod capture {
     use super::super::Receipt;
+    use proptest::prelude::any;
     use serde_json::{from_value, json, to_value};
 
     proptest::proptest! {
@@ -34,6 +35,27 @@ mod capture {
                 proptest::prop_assert!(read(&invalid, &sha1).is_err());
                 proptest::prop_assert!(read(&sha1, &invalid).is_err());
             }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(super::super::test_support::cases())]
+        #[test]
+        fn checks_expansion_presence_for_generated_flags(
+            has_library in any::<bool>(),
+            has_tests in any::<bool>(),
+            has_verus in any::<bool>(),
+            verified in any::<bool>(),
+        ) {
+            let presence = super::super::ExpansionPresence {
+                has_library,
+                has_tests,
+                has_verus,
+            };
+            proptest::prop_assert_eq!(
+                presence.is_complete(verified),
+                has_library && has_tests && (has_verus == verified)
+            );
         }
     }
 
