@@ -26,7 +26,7 @@ mod report;
 
 pub use self::report::{
     MutantReport, ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason, SkippedFile,
-    SourceLocation,
+    SourceLocation, ZeroMutantFunction, ZeroMutantReason,
 };
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
