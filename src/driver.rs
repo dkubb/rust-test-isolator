@@ -2102,7 +2102,7 @@ fn run_tests_only(
     jobs: Option<NonZeroUsize>,
     fail_fast: bool,
     journal: &Journal,
-) -> Result<coverage::TestSummary, DriverError> {
+) -> Result<TestsReport, DriverError> {
     let external_by_package = package_external_tests(project, scope)?;
     let shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
     let items = build_target_items(scope, &external_by_package)?;
@@ -2291,8 +2291,9 @@ fn assess(
     let mutation_jobs = match mode {
         ExecutionMode::FastTests { fail_fast, jobs } => {
             let summary = run_tests_only(checkout, project, &scope, jobs, fail_fast, journal)?;
-            report["tests"] = summary.report;
-            report["status"] = json!(if summary.passed { "passed" } else { "failed" });
+            let passed = summary.passed();
+            report["tests"] = serde_json::to_value(summary)?;
+            report["status"] = json!(if passed { "passed" } else { "failed" });
             return Ok(());
         }
         ExecutionMode::Coverage {
