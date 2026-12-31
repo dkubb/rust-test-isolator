@@ -627,22 +627,46 @@ impl Campaign<'_> {
         }
     }
 
-    /// Continuously process filesystem events and source lifecycle callbacks.
-    fn supervise(&mut self, listener: &UnixListener, child: &Child) -> Result<(), CheckoutError> {
+    /// Continuously process filesystem events and source lifecycle callbacks using an injectable
+    /// exit-poll predicate.
+    fn supervise_with_poll(
+        &mut self,
+        listener: &UnixListener,
+        child: &Child,
+        mut poll: impl FnMut(&Child) -> Result<bool, CheckoutError>,
+    ) -> SupervisionOutcome<()> {
         loop {
-            self.checkout
+            if let Err(err) = self
+                .checkout
                 .watch
-                .check(self.active.as_ref().map(Active::access))?;
-            match listener.accept() {
-                Ok((stream, _)) => self.serve(stream)?,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => (),
-                Err(err) => return Err(CheckoutError::Io(err)),
+                .check(self.active.as_ref().map(Active::access))
+            {
+                return SupervisionOutcome::NeedsStop(Err(err));
             }
-            if exited(child)? {
-                return Ok(());
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(err) = self.serve(stream) {
+                        return SupervisionOutcome::NeedsStop(Err(err));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => (),
+                Err(err) => return SupervisionOutcome::NeedsStop(Err(CheckoutError::Io(err))),
+            }
+            match poll(child) {
+                Ok(true) => return SupervisionOutcome::Exited(()),
+                Ok(false) => {}
+                Err(err) if is_echild_error(&err) => {
+                    return SupervisionOutcome::LostOwnership(err);
+                }
+                Err(err) => return SupervisionOutcome::NeedsStop(Err(err)),
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Continuously process filesystem events and source lifecycle callbacks.
+    fn supervise(&mut self, listener: &UnixListener, child: &Child) -> SupervisionOutcome<()> {
+        self.supervise_with_poll(listener, child, exited)
     }
 }
 
@@ -1048,23 +1072,21 @@ pub(super) fn run(
     };
     let completed = campaign.supervise(&listener, &child);
     drop(listener);
-    let reaped = if completed.is_err() && matches!(stop(&child), StopOutcome::LostOwnership) {
-        Err(CheckoutError::Errno(Errno::CHILD))
-    } else {
-        reap(&mut child)
+    let supervised_failed = matches!(
+        completed,
+        SupervisionOutcome::NeedsStop(Err(_)) | SupervisionOutcome::LostOwnership(_)
+    );
+    let ((), status) = match finish_supervised_child(&mut child, completed, stop) {
+        Ok(pair) => pair,
+        Err(diagnostic) => {
+            let failure = if supervised_failed {
+                recover_after_failure(checkout, campaign.active.as_ref(), diagnostic)
+            } else {
+                diagnostic
+            };
+            return checkout.watch.remember(Err(failure));
+        }
     };
-    if let Err(err) = completed {
-        let diagnostic = match reaped {
-            Ok(_) => err,
-            Err(cleanup) => CheckoutError::ProcessCleanupFailed {
-                cleanup: Box::new(cleanup),
-                err: Box::new(err),
-            },
-        };
-        let failure = recover_after_failure(checkout, campaign.active.as_ref(), diagnostic);
-        return checkout.watch.remember(Err(failure));
-    }
-    let status = checkout.watch.remember(reaped)?;
     let error_bytes = bytes(error_file);
     if let Some(active) = &campaign.active {
         // The runner can exit before the source watcher delivers its last write.
@@ -1641,18 +1663,36 @@ pub(super) mod test_support {
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");
-        campaign
-            .supervise(&listener, &child)
-            .expect("finished campaign");
+        assert!(matches!(
+            campaign.supervise(&listener, &child),
+            super::SupervisionOutcome::Exited(())
+        ));
         // Independent OS observation after the supervisor has noticed completion.
         let reserved = waitid(WaitId::Pid(pid), options);
         let status = child.wait().expect("reap the reserved group leader");
         assert!(matches!(
-            error.expect_err("unexpected accept failure"),
-            super::CheckoutError::Io(err) if err.kind() == expected.kind()
+            error,
+            super::SupervisionOutcome::NeedsStop(Err(super::CheckoutError::Io(err)))
+                if err.kind() == expected.kind()
         ));
         assert!(reserved.expect("the leader was still waitable").is_some());
         assert!(status.success());
+        // Polling an already-reaped leader returns real kernel ECHILD -> LostOwnership.
+        assert!(matches!(
+            campaign.supervise(&listener, &child),
+            super::SupervisionOutcome::LostOwnership(super::CheckoutError::Errno(
+                super::Errno::CHILD
+            ))
+        ));
+        // Non-ECHILD poll errors classify as NeedsStop rather than LostOwnership.
+        assert!(matches!(
+            campaign.supervise_with_poll(&listener, &child, |_| {
+                Err(super::CheckoutError::Errno(super::Errno::INVAL))
+            }),
+            super::SupervisionOutcome::NeedsStop(Err(super::CheckoutError::Errno(
+                super::Errno::INVAL
+            )))
+        ));
         request_progress(&mut campaign, &listener, name);
     }
 
