@@ -889,6 +889,181 @@ impl Serialize for SuiteCoverage {
     }
 }
 
+/// Public standalone or private client-attributed coverage measurements for one function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoverageDetail {
+    /// Private helper attributed through its public module clients.
+    Private {
+        /// Public client unit prefixes whose combined suite covered this helper.
+        combined_clients: Vec<TestPrefix>,
+        /// Public client unit prefixes whose unit and property suites both covered this helper.
+        covering_clients: Vec<TestPrefix>,
+        /// Public client property prefixes that covered this helper.
+        property_clients: Vec<TestPrefix>,
+        /// Public client unit prefixes that covered this helper.
+        unit_clients: Vec<TestPrefix>,
+    },
+    /// Public production function measured against standalone unit, property, and combined suites.
+    Public {
+        /// Merged unit and property coverage metrics.
+        combined: CombinedCoverage,
+        /// Standalone property suite coverage.
+        property: SuiteCoverage,
+        /// Standalone unit suite coverage.
+        unit: SuiteCoverage,
+    },
+}
+
+/// Per-function isolated coverage result recorded in a run report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoverageRow {
+    /// Public standalone or private client-attributed coverage detail.
+    pub detail: CoverageDetail,
+    /// Workspace-relative source file containing the function.
+    pub file: SourcePath,
+    /// Source-level qualified function identity.
+    pub function: FunctionIdentity,
+    /// Owning Cargo package name.
+    pub package: PackageName,
+    /// Inclusive 1-based start and end line span of the function.
+    pub span_lines: LineSpan,
+    /// Owning Cargo target name.
+    pub target: TargetName,
+}
+
+impl CoverageRow {
+    /// Whether this function satisfied its required standalone unit and property coverage.
+    #[inline]
+    #[must_use]
+    pub const fn passed(&self) -> bool {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow CoverageDetail fields cleanly without ref patterns"
+        )]
+        match &self.detail {
+            CoverageDetail::Private {
+                combined_clients: _combined_clients,
+                covering_clients,
+                property_clients: _property_clients,
+                unit_clients: _unit_clients,
+            } => !covering_clients.is_empty(),
+            CoverageDetail::Public {
+                combined: _combined,
+                property,
+                unit,
+            } => unit.is_covered() && property.is_covered(),
+        }
+    }
+
+    /// Whether combined unit and property execution covered this function.
+    #[inline]
+    #[must_use]
+    pub const fn combined_passed(&self) -> bool {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow CoverageDetail fields cleanly without ref patterns"
+        )]
+        match &self.detail {
+            CoverageDetail::Private {
+                combined_clients,
+                covering_clients: _covering_clients,
+                property_clients: _property_clients,
+                unit_clients: _unit_clients,
+            } => !combined_clients.is_empty(),
+            CoverageDetail::Public {
+                combined,
+                property: _property,
+                unit: _unit,
+            } => combined.is_covered(),
+        }
+    }
+}
+
+impl Serialize for CoverageRow {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct PublicWire<'row> {
+            file: &'row SourcePath,
+            function: &'row FunctionIdentity,
+            visibility: &'static str,
+            package: &'row PackageName,
+            target: &'row TargetName,
+            span_lines: [usize; 2],
+            passed: bool,
+            combined_passed: bool,
+            unit: &'row SuiteCoverage,
+            property: &'row SuiteCoverage,
+            combined: CombinedCoverage,
+        }
+
+        #[derive(Serialize)]
+        struct PrivateWire<'row> {
+            file: &'row SourcePath,
+            function: &'row FunctionIdentity,
+            visibility: &'static str,
+            package: &'row PackageName,
+            target: &'row TargetName,
+            span_lines: [usize; 2],
+            passed: bool,
+            combined_passed: bool,
+            covering_clients: &'row [TestPrefix],
+            unit_clients: &'row [TestPrefix],
+            property_clients: &'row [TestPrefix],
+            combined_clients: &'row [TestPrefix],
+        }
+
+        let span_lines = [*self.span_lines.start(), *self.span_lines.end()];
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow CoverageDetail fields cleanly without ref patterns"
+        )]
+        match &self.detail {
+            CoverageDetail::Public {
+                combined,
+                property,
+                unit,
+            } => PublicWire {
+                file: &self.file,
+                function: &self.function,
+                visibility: "public",
+                package: &self.package,
+                target: &self.target,
+                span_lines,
+                passed: self.passed(),
+                combined_passed: self.combined_passed(),
+                unit,
+                property,
+                combined: *combined,
+            }
+            .serialize(serializer),
+            CoverageDetail::Private {
+                combined_clients,
+                covering_clients,
+                property_clients,
+                unit_clients,
+            } => PrivateWire {
+                file: &self.file,
+                function: &self.function,
+                visibility: "private",
+                package: &self.package,
+                target: &self.target,
+                span_lines,
+                passed: self.passed(),
+                combined_passed: self.combined_passed(),
+                covering_clients,
+                unit_clients,
+                property_clients,
+                combined_clients,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
 /// Extract human-readable compiler diagnostics from a failed `--message-format=json` Cargo build,
 /// omitting raw `compiler-artifact` and build-lifecycle JSON lines.
 fn build_diagnostic(output: &Output) -> String {
@@ -5450,6 +5625,222 @@ mod tests {
         }
     }
 
+    mod coverage_row {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test identities and line spans are valid and JSON serialization is infallible"
+        )]
+        use super::super::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage,
+        };
+        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use serde_json::json;
+
+        fn sample_row(detail: CoverageDetail) -> CoverageRow {
+            CoverageRow {
+                detail,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn"),
+                package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                span_lines: LineSpan::try_new(10, 20).expect("1 <= 10 <= 20"),
+                target: TargetName::try_new("pkg".to_owned()).expect("valid target"),
+            }
+        }
+
+        fn complete_metrics() -> Metrics {
+            Metrics {
+                branches: AxisCoverage::try_new(0, 2).expect("0 <= 2"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(0, 3).expect("0 <= 3"),
+                regions: AxisCoverage::try_new(0, 4).expect("0 <= 4"),
+            }
+        }
+
+        mod passed {
+            use super::{
+                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, TestPrefix,
+                complete_metrics, sample_row,
+            };
+
+            #[test]
+            fn checks_both_public_suites_or_nonempty_private_covering_clients() {
+                let covered = SuiteCoverage::Measured {
+                    metrics: complete_metrics(),
+                    tests_run: vec![
+                        TestName::try_new("tests::demo::case".to_owned()).expect("valid test"),
+                    ],
+                };
+                let missing = SuiteCoverage::NoMatchingTests;
+
+                assert!(
+                    sample_row(CoverageDetail::Public {
+                        combined: CombinedCoverage::Measured(complete_metrics()),
+                        property: covered.clone(),
+                        unit: covered.clone(),
+                    })
+                    .passed()
+                );
+                assert!(
+                    !sample_row(CoverageDetail::Public {
+                        combined: CombinedCoverage::Measured(complete_metrics()),
+                        property: missing.clone(),
+                        unit: covered.clone(),
+                    })
+                    .passed()
+                );
+                assert!(
+                    !sample_row(CoverageDetail::Public {
+                        combined: CombinedCoverage::Measured(complete_metrics()),
+                        property: covered,
+                        unit: missing,
+                    })
+                    .passed()
+                );
+                let unit_prefix =
+                    TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
+                let prop_prefix =
+                    TestPrefix::try_new("proptests::pub_fn::".to_owned()).expect("prefix");
+                assert!(
+                    sample_row(CoverageDetail::Private {
+                        combined_clients: vec![unit_prefix.clone()],
+                        covering_clients: vec![unit_prefix.clone()],
+                        property_clients: vec![prop_prefix],
+                        unit_clients: vec![unit_prefix.clone()],
+                    })
+                    .passed()
+                );
+                assert!(
+                    !sample_row(CoverageDetail::Private {
+                        combined_clients: vec![unit_prefix],
+                        covering_clients: Vec::new(),
+                        property_clients: Vec::new(),
+                        unit_clients: Vec::new(),
+                    })
+                    .passed()
+                );
+            }
+        }
+
+        mod combined_passed {
+            use super::{
+                CombinedCoverage, CoverageDetail, SuiteCoverage, TestPrefix, complete_metrics,
+                sample_row,
+            };
+
+            #[test]
+            fn checks_combined_metrics_for_public_or_combined_clients_for_private() {
+                let prefix = TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
+                assert!(
+                    sample_row(CoverageDetail::Public {
+                        combined: CombinedCoverage::Measured(complete_metrics()),
+                        property: SuiteCoverage::NoMatchingTests,
+                        unit: SuiteCoverage::NoMatchingTests,
+                    })
+                    .combined_passed()
+                );
+                assert!(
+                    !sample_row(CoverageDetail::Public {
+                        combined: CombinedCoverage::NoMatchingTests,
+                        property: SuiteCoverage::NoMatchingTests,
+                        unit: SuiteCoverage::NoMatchingTests,
+                    })
+                    .combined_passed()
+                );
+                assert!(
+                    sample_row(CoverageDetail::Private {
+                        combined_clients: vec![prefix.clone()],
+                        covering_clients: Vec::new(),
+                        property_clients: Vec::new(),
+                        unit_clients: Vec::new(),
+                    })
+                    .combined_passed()
+                );
+                assert!(
+                    !sample_row(CoverageDetail::Private {
+                        combined_clients: Vec::new(),
+                        covering_clients: Vec::new(),
+                        property_clients: Vec::new(),
+                        unit_clients: vec![prefix],
+                    })
+                    .combined_passed()
+                );
+            }
+        }
+
+        mod serialize {
+            use super::{
+                CombinedCoverage, CoverageDetail, SuiteCoverage, TestName, TestPrefix,
+                complete_metrics, json, sample_row,
+            };
+
+            #[test]
+            fn emits_exact_wire_schema_for_public_and_private_rows() {
+                let metrics = complete_metrics();
+                let unit = SuiteCoverage::Measured {
+                    metrics,
+                    tests_run: vec![
+                        TestName::try_new("tests::demo::u".to_owned()).expect("valid test"),
+                    ],
+                };
+                let property = SuiteCoverage::NoMatchingTests;
+                let combined = CombinedCoverage::Measured(metrics);
+                let public_row = sample_row(CoverageDetail::Public {
+                    combined,
+                    property: property.clone(),
+                    unit: unit.clone(),
+                });
+                let start: usize = 10;
+                let end: usize = 20;
+                assert_eq!(
+                    serde_json::to_value(&public_row).expect("serialize public row"),
+                    json!({
+                        "file": "src/lib.rs",
+                        "function": "pkg::demo",
+                        "visibility": "public",
+                        "package": "pkg",
+                        "target": "pkg",
+                        "span_lines": [start, end],
+                        "passed": false,
+                        "combined_passed": true,
+                        "unit": unit,
+                        "property": property,
+                        "combined": combined,
+                    })
+                );
+
+                let unit_prefix =
+                    TestPrefix::try_new("tests::pub_fn::".to_owned()).expect("prefix");
+                let prop_prefix =
+                    TestPrefix::try_new("proptests::pub_fn::".to_owned()).expect("prefix");
+                let private_row = sample_row(CoverageDetail::Private {
+                    combined_clients: vec![unit_prefix.clone()],
+                    covering_clients: vec![unit_prefix.clone()],
+                    property_clients: vec![prop_prefix],
+                    unit_clients: vec![unit_prefix],
+                });
+                assert_eq!(
+                    serde_json::to_value(&private_row).expect("serialize private row"),
+                    json!({
+                        "file": "src/lib.rs",
+                        "function": "pkg::demo",
+                        "visibility": "private",
+                        "package": "pkg",
+                        "target": "pkg",
+                        "span_lines": [start, end],
+                        "passed": true,
+                        "combined_passed": true,
+                        "covering_clients": ["tests::pub_fn::"],
+                        "unit_clients": ["tests::pub_fn::"],
+                        "property_clients": ["proptests::pub_fn::"],
+                        "combined_clients": ["tests::pub_fn::"],
+                    })
+                );
+            }
+        }
+    }
+
     mod metrics {
         //! Unit tests for `AxisCoverage`, `FunctionHit`, and `Metrics`.
         #![expect(
@@ -7801,6 +8192,321 @@ mod proptests {
                             "covered": false,
                             "tests_run": [],
                             "reason": "no matching tests found",
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    mod coverage_row {
+        #![expect(
+            clippy::disallowed_methods,
+            clippy::expect_used,
+            reason = "synthetic line spans and identities are valid and JSON serialization is infallible"
+        )]
+        use super::super::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage,
+        };
+        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use proptest::prelude::*;
+        use proptest::test_runner::Config;
+        use serde_json::json;
+
+        fn suite_for(covered: bool) -> SuiteCoverage {
+            if covered {
+                SuiteCoverage::Measured {
+                    metrics: Metrics {
+                        branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                        function: FunctionHit::Hit,
+                        lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                        regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                    },
+                    tests_run: vec![
+                        TestName::try_new("tests::demo::case".to_owned()).expect("valid test"),
+                    ],
+                }
+            } else {
+                SuiteCoverage::NoMatchingTests
+            }
+        }
+
+        fn combined_for(covered: bool) -> CombinedCoverage {
+            if covered {
+                CombinedCoverage::Measured(Metrics {
+                    branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                    function: FunctionHit::Hit,
+                    lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                    regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                })
+            } else {
+                CombinedCoverage::NoMatchingTests
+            }
+        }
+
+        fn row_with(start: usize, extra: usize, detail: CoverageDetail) -> CoverageRow {
+            CoverageRow {
+                detail,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path"),
+                function: FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn"),
+                package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                span_lines: LineSpan::try_new(start, start.saturating_add(extra)).expect("valid"),
+                target: TargetName::try_new("pkg".to_owned()).expect("valid target"),
+            }
+        }
+
+        mod passed {
+            use super::{
+                Config, CoverageDetail, TestPrefix, any, combined_for, proptest, row_with,
+                suite_for,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_public_conjunction_and_private_nonempty_clients(
+                    unit_ok in any::<bool>(),
+                    prop_ok in any::<bool>(),
+                    comb_ok in any::<bool>(),
+                    has_covering in any::<bool>(),
+                    has_combined in any::<bool>(),
+                ) {
+                    let public_row = row_with(
+                        1,
+                        2,
+                        CoverageDetail::Public {
+                            combined: combined_for(comb_ok),
+                            property: suite_for(prop_ok),
+                            unit: suite_for(unit_ok),
+                        },
+                    );
+                    assert_eq!(public_row.passed(), unit_ok && prop_ok);
+
+                    let unit_prefix =
+                        TestPrefix::try_new("tests::c::".to_owned()).expect("unit prefix");
+                    let prop_prefix =
+                        TestPrefix::try_new("proptests::c::".to_owned()).expect("prop prefix");
+                    let private_row = row_with(
+                        1,
+                        2,
+                        CoverageDetail::Private {
+                            combined_clients: (has_covering || has_combined)
+                                .then(|| unit_prefix.clone())
+                                .into_iter()
+                                .collect(),
+                            covering_clients: has_covering
+                                .then(|| unit_prefix.clone())
+                                .into_iter()
+                                .collect(),
+                            property_clients: has_covering
+                                .then_some(prop_prefix)
+                                .into_iter()
+                                .collect(),
+                            unit_clients: has_covering
+                                .then_some(unit_prefix)
+                                .into_iter()
+                                .collect(),
+                        },
+                    );
+                    assert_eq!(private_row.passed(), has_covering);
+                }
+            }
+        }
+
+        mod combined_passed {
+            use super::{
+                Config, CoverageDetail, TestPrefix, any, combined_for, proptest, row_with,
+                suite_for,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn matches_combined_coverage_across_visibilities(
+                    unit_ok in any::<bool>(),
+                    prop_ok in any::<bool>(),
+                    comb_ok in any::<bool>(),
+                    has_covering in any::<bool>(),
+                    has_combined in any::<bool>(),
+                ) {
+                    let public_row = row_with(
+                        1,
+                        2,
+                        CoverageDetail::Public {
+                            combined: combined_for(comb_ok),
+                            property: suite_for(prop_ok),
+                            unit: suite_for(unit_ok),
+                        },
+                    );
+                    assert_eq!(public_row.combined_passed(), comb_ok);
+
+                    let unit_prefix =
+                        TestPrefix::try_new("tests::c::".to_owned()).expect("unit prefix");
+                    let prop_prefix =
+                        TestPrefix::try_new("proptests::c::".to_owned()).expect("prop prefix");
+                    let combined_present = has_covering || has_combined;
+                    let private_row = row_with(
+                        1,
+                        2,
+                        CoverageDetail::Private {
+                            combined_clients: combined_present
+                                .then(|| unit_prefix.clone())
+                                .into_iter()
+                                .collect(),
+                            covering_clients: has_covering
+                                .then(|| unit_prefix.clone())
+                                .into_iter()
+                                .collect(),
+                            property_clients: has_covering
+                                .then_some(prop_prefix)
+                                .into_iter()
+                                .collect(),
+                            unit_clients: has_covering
+                                .then_some(unit_prefix)
+                                .into_iter()
+                                .collect(),
+                        },
+                    );
+                    assert_eq!(private_row.combined_passed(), combined_present);
+                }
+            }
+        }
+
+        mod serialize {
+            use super::{
+                Config, CoverageDetail, TestPrefix, any, combined_for, json, proptest, row_with,
+                suite_for,
+            };
+
+            proptest! {
+                #![proptest_config(Config::with_cases(32))]
+                #[test]
+                fn emits_consistent_derived_flags_for_public_and_private(
+                    start in 1usize..50,
+                    extra in 0usize..20,
+                    unit_ok in any::<bool>(),
+                    prop_ok in any::<bool>(),
+                    comb_ok in any::<bool>(),
+                    has_covering in any::<bool>(),
+                    has_combined in any::<bool>(),
+                    client in "[a-z]{1,6}",
+                ) {
+                    let end = start.saturating_add(extra);
+                    let unit = suite_for(unit_ok);
+                    let property = suite_for(prop_ok);
+                    let combined = combined_for(comb_ok);
+                    let public_row = row_with(
+                        start,
+                        extra,
+                        CoverageDetail::Public {
+                            combined,
+                            property: property.clone(),
+                            unit: unit.clone(),
+                        },
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&public_row).expect("serialize public"),
+                        json!({
+                            "file": "src/lib.rs",
+                            "function": "pkg::demo",
+                            "visibility": "public",
+                            "package": "pkg",
+                            "target": "pkg",
+                            "span_lines": [start, end],
+                            "passed": unit_ok && prop_ok,
+                            "combined_passed": comb_ok,
+                            "unit": unit,
+                            "property": property,
+                            "combined": combined,
+                        })
+                    );
+
+                    let unit_only =
+                        TestPrefix::try_new(format!("tests::{client}_u::")).expect("unit prefix");
+                    let prop_only = TestPrefix::try_new(format!("proptests::{client}_p::"))
+                        .expect("prop prefix");
+                    let both_unit = TestPrefix::try_new(format!("tests::{client}_both::"))
+                        .expect("both unit prefix");
+                    let both_prop = TestPrefix::try_new(format!("proptests::{client}_both::"))
+                        .expect("both prop prefix");
+                    let comb_client = TestPrefix::try_new(format!("tests::{client}_comb::"))
+                        .expect("comb prefix");
+                    let covering_clients: Vec<_> =
+                        has_covering.then(|| both_unit.clone()).into_iter().collect();
+                    let unit_clients = if has_covering {
+                        vec![both_unit.clone(), unit_only.clone()]
+                    } else {
+                        vec![unit_only.clone()]
+                    };
+                    let property_clients = if has_covering {
+                        vec![both_prop.clone(), prop_only.clone()]
+                    } else {
+                        vec![prop_only.clone()]
+                    };
+                    let combined_present = has_covering || has_combined;
+                    let combined_clients: Vec<_> = if has_covering {
+                        vec![both_unit.clone(), comb_client.clone()]
+                    } else if has_combined {
+                        vec![comb_client.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let private_row = row_with(
+                        start,
+                        extra,
+                        CoverageDetail::Private {
+                            combined_clients: combined_clients.clone(),
+                            covering_clients: covering_clients.clone(),
+                            property_clients: property_clients.clone(),
+                            unit_clients: unit_clients.clone(),
+                        },
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&private_row).expect("serialize private"),
+                        json!({
+                            "file": "src/lib.rs",
+                            "function": "pkg::demo",
+                            "visibility": "private",
+                            "package": "pkg",
+                            "target": "pkg",
+                            "span_lines": [start, end],
+                            "passed": has_covering,
+                            "combined_passed": combined_present,
+                            "covering_clients": covering_clients,
+                            "unit_clients": unit_clients,
+                            "property_clients": property_clients,
+                            "combined_clients": combined_clients,
+                        })
+                    );
+
+                    // Deterministic 4-vector witness exercising all four private client lists at once.
+                    let witness = row_with(
+                        start,
+                        extra,
+                        CoverageDetail::Private {
+                            combined_clients: vec![both_unit.clone(), comb_client.clone()],
+                            covering_clients: vec![both_unit.clone()],
+                            property_clients: vec![both_prop.clone(), prop_only.clone()],
+                            unit_clients: vec![both_unit.clone(), unit_only.clone()],
+                        },
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&witness).expect("serialize private witness"),
+                        json!({
+                            "file": "src/lib.rs",
+                            "function": "pkg::demo",
+                            "visibility": "private",
+                            "package": "pkg",
+                            "target": "pkg",
+                            "span_lines": [start, end],
+                            "passed": true,
+                            "combined_passed": true,
+                            "covering_clients": [&both_unit],
+                            "unit_clients": [&both_unit, &unit_only],
+                            "property_clients": [&both_prop, &prop_only],
+                            "combined_clients": [&both_unit, &comb_client],
                         })
                     );
                 }
