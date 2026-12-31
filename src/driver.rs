@@ -24,7 +24,7 @@ extern crate alloc;
 
 mod report;
 
-pub use self::report::{SkipReason, SkippedFile, SourceLocation};
+pub use self::report::{MutantReport, SkipReason, SkippedFile, SourceLocation};
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
 use crate::coverage::{self, CoverageError, TargetItem};
