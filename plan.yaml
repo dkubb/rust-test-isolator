@@ -213,8 +213,10 @@ tasks:
 - id: WAVEC-JOURNAL-NOMINAL
   title: 'Step 4 Wave C: harden events journal and nominal configuration verin/verus! boundaries'
   description: 'Replace untyped (kind, mutant, details), overloaded Receipts.mutants, and duplicated Observation.closed in src/events.rs with tagged JournalEvent and MutantReceipt backed by GitTreeId and MutantId. Preserve replay of journals written by earlier RTI versions (whose production working-tree IDs come from checkout.tree() as valid Git tree IDs) and replace non-OID test fixture values such as "source" in events::tests journal replay fixtures (src/events/tests.rs) with valid Git tree IDs. Tighten Journal::finish to reject Status::Passed with a nonblank error and close remaining cross-field contradictions in RunReport and CoverageDetail::Private deferred from PR #94 (deriving covering_clients from per-client unit/property results and tightening RunReport terminal outcome/evidence states). Replace the string-prefix security gate in nominal::Receipt::configuration (enforced() in src/nominal.rs) with a structured CompilerConfiguration separating tool_blobs, rustc_version, cargo_configs, custom_env, and verus settings with Verus-proved invariants. Acceptance: deterministic replay of prior and new events.jsonl runs preserved, zero Verus escapes or auto-triggers, zero #[non_exhaustive], atomic commits, and all repo verification gates pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - WAVEB-BOUNDARY-DECODE
   - WAVEC-TYPED-REPORT
+  git_branch: dkubb/refactor/wave-c-journal-nominal
+  evidence: 'Rebased and merged PR #95 (0e82a3d5..988f7e8a, 16 canonical atomic commits) onto main after Round 4 convergence (Opus LGTM with 0 P0/0 P1 across all 16 commits and 2386 historical journals replayed byte-identically, Fresh Neon LGTM with 0 P0/0 P1/0 P2, Sol 0 P0 reconciling all 149/149 closed mutants and 18 Run E rows); hosted CI run 52977245245 passed 4/4 (531 Verus verified + live_verus_soundness, 1419 lib + 22 bin tests, exact pushed HEAD-tree native RTI runs L2qEg8/G17RjR/xeISXb/nZT9nD/GQagy9 closing 129 suites-killed + 20 structural = 149 mutants across 44 owners with 0 survivors).'
