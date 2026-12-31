@@ -486,6 +486,133 @@ mod journal {
             }
 
             #[test]
+            fn rejects_overlapping_mutant_and_zero_mutant_function_ownership(
+                file in "src/[a-z]{1,6}\\.rs",
+                func in "pkg::[a-z]{1,6}",
+            ) {
+                use std::io::ErrorKind;
+                let run = Run::new("tree")?;
+                let mut row = mutant("M", json!("proof"), true);
+                row["file"] = json!(&file);
+                row["function"] = json!(&func);
+                run.attest(&row)?;
+                let mut overlapping = report("tree", "passed", json!([row]));
+                overlapping["zero_mutant_functions"] = json!([{
+                    "file": &file,
+                    "function": &func,
+                    "reason": "no viable mutation sites",
+                }]);
+                let err = run.log.finish(&overlapping).unwrap_err();
+                prop_assert_eq!(err.kind(), ErrorKind::InvalidData);
+                prop_assert_eq!(
+                    err.to_string(),
+                    "function cannot appear in both mutants and zero_mutant_functions"
+                );
+
+                let aliased_path = file.replacen("src/", "src/./", 1);
+                let mut aliased_zero = report("tree", "passed", json!([row]));
+                aliased_zero["zero_mutant_functions"] = json!([{
+                    "file": &aliased_path,
+                    "function": &func,
+                    "reason": "no viable mutation sites",
+                }]);
+                prop_assert_eq!(
+                    run.log.finish(&aliased_zero).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+
+                let aliased_run = Run::new("tree")?;
+                let mut aliased_row = mutant("M", json!("proof"), true);
+                aliased_row["file"] = json!(&aliased_path);
+                aliased_row["function"] = json!(&func);
+                aliased_run.attest(&aliased_row)?;
+                let mut aliased_mutant = report("tree", "passed", json!([aliased_row]));
+                aliased_mutant["zero_mutant_functions"] = json!([{
+                    "file": &file,
+                    "function": &func,
+                    "reason": "no viable mutation sites",
+                }]);
+                prop_assert_eq!(
+                    aliased_run.log.finish(&aliased_mutant).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+
+                let empty_zero_run = Run::new("tree")?;
+                let mut empty_zero = report("tree", "passed", json!([]));
+                empty_zero["zero_mutant_functions"] = json!([]);
+                prop_assert_eq!(
+                    empty_zero_run.log.finish(&empty_zero).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+                let mut blank_zero = report("tree", "passed", json!([]));
+                blank_zero["zero_mutant_functions"] = json!([{
+                    "file": " ",
+                    "function": &func,
+                    "reason": "no viable mutation sites",
+                }]);
+                prop_assert_eq!(
+                    empty_zero_run.log.finish(&blank_zero).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+                let blank_mutant_run = Run::new("tree")?;
+                let mut blank_mutant_row = mutant("M", json!("proof"), true);
+                blank_mutant_row["file"] = json!(" ");
+                blank_mutant_row["function"] = json!(&func);
+                blank_mutant_run.attest(&blank_mutant_row)?;
+                let mut blank_mutant = report("tree", "passed", json!([blank_mutant_row]));
+                blank_mutant["zero_mutant_functions"] = json!([{
+                    "file": &file,
+                    "function": format!("{func}_other"),
+                    "reason": "no viable mutation sites",
+                }]);
+                prop_assert_eq!(
+                    blank_mutant_run
+                        .log
+                        .finish(&blank_mutant)
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::InvalidData
+                );
+                let mut only_zero = report("tree", "passed", json!([]));
+                only_zero["zero_mutant_functions"] = json!([{
+                    "file": &file,
+                    "function": &func,
+                    "reason": "no viable mutation sites",
+                }]);
+                empty_zero_run.log.finish(&only_zero)?;
+                prop_assert_eq!(Journal::replay(empty_zero_run.dir.path())?, Some(only_zero));
+                let mut tampered = empty_zero_run.rows()?;
+                tampered
+                    .last_mut()
+                    .unwrap()["details"]["zero_mutant_functions"][0]["file"] = json!(" ");
+                empty_zero_run.overwrite(&tampered, "\n")?;
+                prop_assert_eq!(
+                    Journal::replay(empty_zero_run.dir.path())
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::InvalidData
+                );
+
+                let other = format!("{func}_other");
+                let other_file = file.replacen(".rs", "_other.rs", 1);
+                let mut disjoint = report("tree", "passed", json!([row]));
+                disjoint["zero_mutant_functions"] = json!([
+                    {
+                        "file": &file,
+                        "function": &other,
+                        "reason": "no viable mutation sites",
+                    },
+                    {
+                        "file": &other_file,
+                        "function": &func,
+                        "reason": "no viable mutation sites",
+                    },
+                ]);
+                run.log.finish(&disjoint)?;
+                prop_assert_eq!(Journal::replay(run.dir.path())?, Some(disjoint));
+            }
+
+            #[test]
             fn completed_selections_preserve_git_reference_bytes(padding in "[ \t]{0,4}", legal in prop_oneof![Just(""),Just("\u{a0}"),Just("\u{2003}"),Just("ref")], killed in any::<bool>()) {
                 use std::io::ErrorKind;
                 let run=Run::new("tree")?;

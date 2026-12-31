@@ -694,6 +694,147 @@ mod journal {
         }
 
         #[test]
+        fn rejects_overlapping_mutant_and_zero_mutant_function_ownership() -> io::Result<()> {
+            let run = Run::new("tree")?;
+            let mut row = mutant("M", json!("proof"), true);
+            row["file"] = json!("src/lib.rs");
+            row["function"] = json!("pkg::f");
+            run.attest(&row)?;
+
+            let mut overlapping = report("tree", "passed", json!([row]));
+            overlapping["zero_mutant_functions"] = json!([{
+                "file": "src/lib.rs",
+                "function": "pkg::f",
+                "reason": "no viable mutation sites",
+            }]);
+            let err = run.log.finish(&overlapping).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                "function cannot appear in both mutants and zero_mutant_functions"
+            );
+            assert_eq!(run.rows()?.len(), 3);
+
+            let mut aliased_zero = report("tree", "passed", json!([row]));
+            aliased_zero["zero_mutant_functions"] = json!([{
+                "file": "src/./lib.rs",
+                "function": "pkg::f",
+                "reason": "no viable mutation sites",
+            }]);
+            assert_eq!(
+                run.log.finish(&aliased_zero).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let aliased_run = Run::new("tree")?;
+            let mut aliased_row = mutant("M", json!("proof"), true);
+            aliased_row["file"] = json!("src/./lib.rs");
+            aliased_row["function"] = json!("pkg::f");
+            aliased_run.attest(&aliased_row)?;
+            let mut aliased_mutant = report("tree", "passed", json!([aliased_row]));
+            aliased_mutant["zero_mutant_functions"] = json!([{
+                "file": "src/lib.rs",
+                "function": "pkg::f",
+                "reason": "no viable mutation sites",
+            }]);
+            assert_eq!(
+                aliased_run.log.finish(&aliased_mutant).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            // Legacy mutant rows omitting `file` remain compatible alongside canonical zero-mutant entries.
+            let legacy_run = Run::new("tree")?;
+            let legacy_row = mutant("M", json!("proof"), true);
+            legacy_run.attest(&legacy_row)?;
+            let mut legacy_with_zero = report("tree", "passed", json!([legacy_row]));
+            legacy_with_zero["zero_mutant_functions"] = json!([{
+                "file": "src/lib.rs",
+                "function": "pkg::noop",
+                "reason": "no viable mutation sites",
+            }]);
+            legacy_run.log.finish(&legacy_with_zero)?;
+
+            let mut disjoint = report("tree", "passed", json!([row]));
+            disjoint["zero_mutant_functions"] = json!([
+                {
+                    "file": "src/lib.rs",
+                    "function": "pkg::other",
+                    "reason": "no viable mutation sites",
+                },
+                {
+                    "file": "src/other.rs",
+                    "function": "pkg::f",
+                    "reason": "no viable mutation sites",
+                },
+            ]);
+            run.log.finish(&disjoint)?;
+            assert_eq!(Journal::replay(run.dir.path())?, Some(disjoint));
+            Ok(())
+        }
+
+        #[test]
+        fn rejects_empty_and_whitespace_zero_mutant_files() -> io::Result<()> {
+            // Empty zero_mutant_functions provides no evidence for a pass; a non-empty entry does.
+            let empty_zero_run = Run::new("tree")?;
+            let mut empty_zero = report("tree", "passed", json!([]));
+            empty_zero["zero_mutant_functions"] = json!([]);
+            assert_eq!(
+                empty_zero_run.log.finish(&empty_zero).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            // Reject whitespace-only filenames in zero_mutant_functions and mutant rows on finish and replay.
+            let mut blank_zero = report("tree", "passed", json!([]));
+            blank_zero["zero_mutant_functions"] = json!([{
+                "file": " ",
+                "function": "pkg::noop",
+                "reason": "no viable mutation sites",
+            }]);
+            assert_eq!(
+                empty_zero_run.log.finish(&blank_zero).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let blank_mutant_run = Run::new("tree")?;
+            let mut blank_mutant_row = mutant("M", json!("proof"), true);
+            blank_mutant_row["file"] = json!(" ");
+            blank_mutant_row["function"] = json!("pkg::f");
+            blank_mutant_run.attest(&blank_mutant_row)?;
+            let mut blank_mutant = report("tree", "passed", json!([blank_mutant_row]));
+            blank_mutant["zero_mutant_functions"] = json!([{
+                "file": "src/lib.rs",
+                "function": "pkg::other",
+                "reason": "no viable mutation sites",
+            }]);
+            assert_eq!(
+                blank_mutant_run
+                    .log
+                    .finish(&blank_mutant)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let mut only_zero = report("tree", "passed", json!([]));
+            only_zero["zero_mutant_functions"] = json!([{
+                "file": "src/lib.rs",
+                "function": "pkg::noop",
+                "reason": "no viable mutation sites",
+            }]);
+            empty_zero_run.log.finish(&only_zero)?;
+            assert_eq!(Journal::replay(empty_zero_run.dir.path())?, Some(only_zero));
+            let mut tampered = empty_zero_run.rows()?;
+            tampered.last_mut().unwrap()["details"]["zero_mutant_functions"][0]["file"] =
+                json!(" ");
+            empty_zero_run.overwrite(&tampered, "\n")?;
+            assert_eq!(
+                Journal::replay(empty_zero_run.dir.path())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            Ok(())
+        }
+
+        #[test]
         fn requires_a_diagnostic_to_withdraw_a_verdict_without_foundation() -> io::Result<()> {
             let run = Run::new("tree")?;
             let oracle = mutant("M", json!("open"), false);
