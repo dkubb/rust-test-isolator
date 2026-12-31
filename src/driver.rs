@@ -1559,7 +1559,7 @@ struct MutationPlan {
     /// Selected mutations keyed by candidate ID.
     plan: BTreeMap<MutantId, Planned>,
     /// Selected functions whose spans yielded zero viable mutation sites.
-    zero_mutants: Vec<Value>,
+    zero_mutants: Vec<ZeroMutantFunction>,
 }
 
 /// Attach each native mutation to its unique changed function in the actual checkout.
@@ -1632,11 +1632,10 @@ fn challenges(
             found = true;
         }
         if !found {
-            zero_mutants.push(json!({
-                "function": function.identity,
-                "file": function.file,
-                "reason": "no viable mutation sites",
-            }));
+            zero_mutants.push(ZeroMutantFunction::no_viable_sites(
+                function.file.clone(),
+                function.identity.clone(),
+            ));
         }
     }
     Ok(MutationPlan { plan, zero_mutants })
