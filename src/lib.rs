@@ -487,7 +487,9 @@ verin::verus! {
         }
 
         /// The public outcome name and suite results are projections of the same oracle observation.
-        const fn report_labels(self) -> (labels: (&'static str, Option<(UnitOutcome, PropertyOutcome)>))
+        #[inline]
+        #[must_use]
+        pub const fn report_labels(self) -> (labels: (&'static str, Option<(UnitOutcome, PropertyOutcome)>))
             ensures
                 match self {
                     Self::EquivalentByLint => labels == ("equivalent_by_lint", None),
@@ -823,6 +825,56 @@ mod tests {
                 );
             }
         }
+
+        mod report_labels {
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+
+            #[test]
+            fn projects_exact_outcome_and_optional_suite_pair_for_each_variant() {
+                assert_eq!(
+                    CheckEvidence::EquivalentByLint.report_labels(),
+                    ("equivalent_by_lint", None)
+                );
+                assert_eq!(CheckEvidence::Open.report_labels(), ("open", None));
+                assert_eq!(CheckEvidence::Proof.report_labels(), ("proof", None));
+                assert_eq!(
+                    CheckEvidence::Structure.report_labels(),
+                    ("structure", None)
+                );
+                assert_eq!(
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Killed)
+                        .report_labels(),
+                    (
+                        "suites",
+                        Some((UnitOutcome::Killed, PropertyOutcome::Killed))
+                    )
+                );
+                assert_eq!(
+                    CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived)
+                        .report_labels(),
+                    (
+                        "suites",
+                        Some((UnitOutcome::Killed, PropertyOutcome::Survived))
+                    )
+                );
+                assert_eq!(
+                    CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed)
+                        .report_labels(),
+                    (
+                        "suites",
+                        Some((UnitOutcome::Survived, PropertyOutcome::Killed))
+                    )
+                );
+                assert_eq!(
+                    CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived)
+                        .report_labels(),
+                    (
+                        "suites",
+                        Some((UnitOutcome::Survived, PropertyOutcome::Survived))
+                    )
+                );
+            }
+        }
     }
 
     mod contains_edit {
@@ -1136,6 +1188,35 @@ mod proptests {
                             prop_assert_eq!(evidence.closed(), expected);
                         }
                     }
+                }
+            }
+        }
+
+        mod report_labels {
+            use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
+            use proptest::prelude::*;
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(16))]
+                #[test]
+                fn agrees_with_report_labels_projection_table(
+                    unit in any::<UnitOutcome>(),
+                    property in any::<PropertyOutcome>(),
+                ) {
+                    let non_suites = [
+                        (CheckEvidence::EquivalentByLint, "equivalent_by_lint"),
+                        (CheckEvidence::Open, "open"),
+                        (CheckEvidence::Proof, "proof"),
+                        (CheckEvidence::Structure, "structure"),
+                    ];
+                    for (evidence, outcome) in non_suites {
+                        prop_assert_eq!(evidence.report_labels(), (outcome, None));
+                    }
+                    prop_assert_eq!(
+                        CheckEvidence::Suites(unit, property).report_labels(),
+                        ("suites", Some((unit, property)))
+                    );
                 }
             }
         }
