@@ -1,6 +1,10 @@
 //! Select the requested changes and bind their evidence to the working checkout.
 
 #![expect(
+    clippy::pub_use,
+    reason = "re-export typed coverage and report models through the driver facade"
+)]
+#![expect(
     clippy::self_named_module_files,
     reason = "the driver module follows the repository's named-file layout"
 )]
@@ -24,6 +28,7 @@ use self::report::{SkipReason, SkippedFile, SourceLocation};
 
 use crate::checkout::{Change, Checkout, CheckoutError, CheckoutFailure, Comparison, git_command};
 use crate::coverage::{self, CoverageError, TargetItem};
+pub use crate::coverage::{LineSpan, LineSpanError};
 use crate::declaration::QualifiedDeclaration;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
