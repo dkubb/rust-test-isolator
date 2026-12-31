@@ -373,6 +373,115 @@ mod baseline {
         )?;
         Ok(())
     }
+
+    #[test]
+    fn interrupts_equivalent_lint_command_across_generated_stems() -> TestResult {
+        use crate::checkout::CheckoutError;
+        use crate::equivalent::{EquivalentError, Invocation, run_with_interrupt};
+        use core::sync::atomic::AtomicBool;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir()?;
+        for stem in ["alpha", "beta", "gamma"] {
+            let marker = dir.path().join(format!("marker-{stem}"));
+            let invocation = Invocation {
+                arguments: vec![
+                    String::from("-c"),
+                    String::from(": > \"$1\""),
+                    String::from("_"),
+                    marker.to_string_lossy().into_owned(),
+                ],
+                dylint_flags: None,
+            };
+            let latched = AtomicBool::new(true);
+            let outcome = run_with_interrupt(
+                dir.path(),
+                Path::new("/bin/sh"),
+                dir.path(),
+                stem,
+                &invocation,
+                Some(&latched),
+            );
+            ensure(
+                matches!(
+                    outcome,
+                    Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+                ),
+                "latched interrupt must fail closed with CheckoutError::Interrupted",
+            )?;
+            ensure(
+                !marker.exists(),
+                "command must not execute when interrupted",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_baseline_inherits_caller_process_group_on_sigterm() -> TestResult {
+        super::super::test_support::assert_public_sigterm_terminates_cargo(
+            "equivalent::test_support::probe_public_baseline_inherits_caller_process_group",
+        )
+    }
+}
+
+mod baseline_with_interrupt {
+    use super::super::EquivalentError;
+    use super::super::test_support::Trial;
+    use crate::checkout::CheckoutError;
+    use core::sync::atomic::AtomicBool;
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use serde_json::json;
+    use std::fs;
+
+    proptest! {
+        #![proptest_config(Config::with_cases(2))]
+        #[test]
+        #[expect(clippy::expect_used, reason = "controlled equivalence trial setup must succeed")]
+        #[expect(clippy::indexing_slicing, reason = "JSON field lookup returns null for absent fields")]
+        fn respects_interrupt_latch_across_replacements(replacement in "a[A-Z]c") {
+            let mut trial = Trial::new().expect("trial");
+            trial.substitute(&replacement).expect("substitute");
+            trial.reply(&[trial.artifact()], 0, true).expect("reply");
+            let interrupted = matches!(
+                trial.baseline_with_interrupt(&AtomicBool::new(true)),
+                Err(EquivalentError::Checkout(CheckoutError::Interrupted))
+            );
+            prop_assert!(interrupted);
+            prop_assert!(!trial.root().join("evidence/M1.policy-original.json").exists());
+            let unlatched = AtomicBool::new(false);
+            let ok = trial.baseline_with_interrupt(&unlatched).is_ok();
+            prop_assert!(ok);
+            prop_assert!(trial.root().join("evidence/M1.policy-original.json").exists());
+
+            let mut no_manifest = trial.artifact();
+            no_manifest["manifest_path"] = json!(null);
+            trial.reply(&[no_manifest], 0, true).expect("reply");
+            prop_assert!(matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::MissingCargoManifestPath)
+            ));
+
+            let mut no_pkg = trial.artifact();
+            no_pkg["package_id"] = json!(null);
+            trial.reply(&[no_pkg], 0, true).expect("reply");
+            prop_assert!(matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::MissingCargoPackageId)
+            ));
+
+            trial.reply(&[], 0, true).expect("reply");
+            prop_assert!(matches!(
+                trial.baseline_with_interrupt(&unlatched),
+                Err(EquivalentError::AmbiguousOrAbsentPackage)
+            ));
+
+            fs::write(trial.root().join(".rti-equivalents.toml"), "equivalent=[]\n")
+                .expect("empty policy");
+            prop_assert!(trial.baseline_with_interrupt(&unlatched).is_ok());
+        }
+    }
 }
 
 mod check {

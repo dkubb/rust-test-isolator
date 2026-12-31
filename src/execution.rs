@@ -34,7 +34,8 @@ mod test_support;
 mod verify;
 pub use error::{ExecutionError, IncompleteMutant};
 pub(crate) use harness::{
-    ArtifactPackageIdError, LibtestStatus, has_result, parse_optional_package_id, result_body,
+    ArtifactPackageIdError, LibtestStatus, SubprocessError, has_result, output_checked,
+    parse_optional_package_id, result_body,
 };
 pub use harness::{PackageId, PackageIdError};
 pub use parallel::{ParallelBudget, Schedule, parallel_coordinator};
