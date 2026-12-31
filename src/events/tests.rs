@@ -628,6 +628,72 @@ mod journal {
         }
 
         #[test]
+        fn rejects_diagnostics_on_completed_statuses_and_missing_diagnostic_on_superseded()
+        -> io::Result<()> {
+            let passed_run = Run::new("tree")?;
+            let proof = mutant("M", json!("proof"), true);
+            passed_run.attest(&proof)?;
+            let mut passed = report("tree", "passed", json!([proof]));
+            passed["error"] = json!("unexpected warning");
+            let passed_err = passed_run.log.finish(&passed).unwrap_err();
+            assert_eq!(passed_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                passed_err.to_string(),
+                "reported status disagrees with the presence of a diagnostic"
+            );
+            assert_eq!(passed_run.rows()?.len(), 3);
+
+            let survived_run = Run::new("tree")?;
+            let open = mutant("M", json!("open"), false);
+            survived_run.attest(&open)?;
+            let mut survived = report("tree", "survived", json!([open]));
+            survived["error"] = json!("unexpected warning");
+            let survived_err = survived_run.log.finish(&survived).unwrap_err();
+            assert_eq!(survived_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                survived_err.to_string(),
+                "reported status disagrees with the presence of a diagnostic"
+            );
+            assert_eq!(survived_run.rows()?.len(), 3);
+
+            let failed_run = Run::new("tree")?;
+            let failed_tests = json!({
+                "passed": false,
+                "unit_tests": 1,
+                "property_tests": 1,
+                "missing": [],
+                "failures": [{"package": "demo", "target": "demo", "tests": 1, "output": "boom"}],
+            });
+            failed_run
+                .log
+                .record("tests_executed", None, &failed_tests)?;
+            let mut failed = report("tree", "failed", json!([]));
+            failed["tests"] = failed_tests;
+            failed["error"] = json!("unexpected warning");
+            let failed_err = failed_run.log.finish(&failed).unwrap_err();
+            assert_eq!(failed_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                failed_err.to_string(),
+                "reported status disagrees with the presence of a diagnostic"
+            );
+            assert_eq!(failed_run.rows()?.len(), 2);
+
+            let superseded_run = Run::new("tree")?;
+            superseded_run
+                .log
+                .record("source_superseded", None, &json!("edited src/lib.rs"))?;
+            let missing_diag = report("tree", "superseded", json!([]));
+            let superseded_err = superseded_run.log.finish(&missing_diag).unwrap_err();
+            assert_eq!(superseded_err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                superseded_err.to_string(),
+                "reported status disagrees with the presence of a diagnostic"
+            );
+            assert_eq!(superseded_run.rows()?.len(), 2);
+            Ok(())
+        }
+
+        #[test]
         fn requires_a_diagnostic_to_withdraw_a_verdict_without_foundation() -> io::Result<()> {
             let run = Run::new("tree")?;
             let oracle = mutant("M", json!("open"), false);

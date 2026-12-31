@@ -155,6 +155,22 @@ pub enum Status {
         {
             empty && diagnosed && matches!(self, Self::Incomplete | Self::Superseded)
         }
+
+        /// Only incomplete and superseded runs may carry a terminal diagnostic; superseded runs require one.
+        const fn permits_diagnostic(self, diagnosed: bool) -> (permitted: bool)
+            ensures
+                permitted == match self {
+                    Self::Passed | Self::Survived | Self::Failed => !diagnosed,
+                    Self::Incomplete => true,
+                    Self::Superseded => diagnosed,
+                },
+        {
+            match self {
+                Self::Passed | Self::Survived | Self::Failed => !diagnosed,
+                Self::Incomplete => true,
+                Self::Superseded => diagnosed,
+            }
+        }
     }
 }
 
@@ -517,6 +533,32 @@ fn has_valid_zero_mutants(fields: &serde_json::Map<String, Value>) -> io::Result
     Ok(!items.is_empty())
 }
 
+/// Validate the optional terminal `error` diagnostic against the reported `status`.
+#[expect(
+    clippy::single_call_fn,
+    reason = "isolate diagnostic validation from terminal report checking"
+)]
+fn check_diagnostic(status: Status, fields: &serde_json::Map<String, Value>) -> io::Result<()> {
+    let diagnosed = match fields.get("error") {
+        None => false,
+        Some(error) => {
+            if error
+                .as_str()
+                .is_none_or(|message| message.trim().is_empty())
+            {
+                return Err(invalid("report diagnostic must be a nonblank string"));
+            }
+            true
+        }
+    };
+    if !status.permits_diagnostic(diagnosed) {
+        return Err(invalid(
+            "reported status disagrees with the presence of a diagnostic",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the source-independent check names shared by receipts and terminal reports.
 fn foundation_checks(value: &Value) -> io::Result<&[Value]> {
     let checks = value
@@ -817,13 +859,7 @@ impl Journal {
                 .get("status")
                 .ok_or_else(|| invalid("missing report status"))?,
         )?;
-        if fields.get("error").is_some_and(|error| {
-            error
-                .as_str()
-                .is_none_or(|message| message.trim().is_empty())
-        }) {
-            return Err(invalid("report diagnostic must be a nonblank string"));
-        }
+        check_diagnostic(status, fields)?;
         // Git accepts refs composed of non-ASCII whitespace. A rejected ref must still be journaled.
         if matches!(status, Status::Passed | Status::Survived | Status::Failed)
             && selection.trim_ascii().is_empty()
