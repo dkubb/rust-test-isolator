@@ -56,11 +56,7 @@ enum CfgPredicate {
 
 /// Classification explaining why a Rust source outside testable production targets is skipped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "shared with driver diff-scope filtering"
-)]
-pub(crate) enum NonProductionReason {
+pub enum NonProductionReason {
     /// Cargo library or binary target disabled by features or `test = false`.
     IneligibleCargoTarget,
     /// Non-production Cargo target (integration test, example, benchmark, or build script).
@@ -71,7 +67,9 @@ pub(crate) enum NonProductionReason {
 
 impl NonProductionReason {
     /// Stable human-readable label recorded in run reports for skipped non-production files.
-    pub(crate) const fn as_str(self) -> &'static str {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::IneligibleCargoTarget => "ineligible Cargo target",
             Self::NonProductionCargoTarget => "non-production Cargo target",
