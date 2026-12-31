@@ -1,8 +1,8 @@
 //! Typed run-report primitives and models produced by foreground verification.
 
 use crate::mutation::MutantId;
-use crate::selection::FunctionIdentity;
-use crate::workspace::{NonProductionReason, SourcePath};
+use crate::selection::{FunctionIdentity, TestPrefix};
+use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName};
 use crate::{CheckEvidence, PropertyOutcome, UnitOutcome};
 use core::fmt::{self, Display};
 use core::num::NonZeroUsize;
@@ -151,6 +151,25 @@ impl Serialize for MutantReport {
         }
         .serialize(serializer)
     }
+}
+
+/// Selected production function and its attributable test suites recorded in a run report.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ScopeEntry {
+    /// Workspace-relative source file.
+    pub file: SourcePath,
+    /// Source-level qualified function identity.
+    pub function: FunctionIdentity,
+    /// Local function or method identifier.
+    pub name: String,
+    /// Owning Cargo package name.
+    pub package: PackageName,
+    /// Attributable property test prefixes.
+    pub property_prefixes: Vec<TestPrefix>,
+    /// Owning Cargo target name.
+    pub target: TargetName,
+    /// Attributable unit test prefixes.
+    pub unit_prefixes: Vec<TestPrefix>,
 }
 
 #[cfg(test)]
