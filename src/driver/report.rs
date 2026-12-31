@@ -312,6 +312,72 @@ pub struct RunReport {
     pub zero_mutant_functions: Vec<ZeroMutantFunction>,
 }
 
+impl RunReport {
+    /// Initialize an incomplete report carrying the canonical selection label and scope metadata for `request`.
+    #[inline]
+    #[must_use]
+    pub(super) fn for_request(request: &Request<'_>) -> Self {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow Request::Functions cleanly without ref patterns"
+        )]
+        let selection = match request {
+            Request::AllFunctions => "all public functions".to_owned(),
+            Request::Diff(reference) => (*reference)
+                .unwrap_or("HEAD versus working source")
+                .to_owned(),
+            Request::Functions(selectors) => selectors
+                .iter()
+                .map(|selector| format!("{} in {}", selector.identity(), selector.file()))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        Self {
+            coverage: None,
+            error: None,
+            events: None,
+            foundation_checks: Vec::new(),
+            mutants: Vec::new(),
+            scope: Vec::new(),
+            scope_request: ScopeRequest::from_request(request),
+            selection,
+            skipped: Vec::new(),
+            status: Status::Incomplete,
+            tests: None,
+            working_tree: None,
+            zero_mutant_functions: Vec::new(),
+        }
+    }
+
+    /// Record an incomplete diagnostic while retaining already-confirmed evidence.
+    #[inline]
+    pub(super) fn record_incomplete(&mut self, error: String) {
+        self.status = Status::Incomplete;
+        self.error = Some(error);
+    }
+
+    /// Record a superseded diagnostic and discard all evidence invalidated by newer edits.
+    #[inline]
+    pub(super) fn record_superseded(&mut self, error: String) {
+        self.mutants.clear();
+        self.foundation_checks.clear();
+        self.coverage = None;
+        self.tests = None;
+        self.skipped.clear();
+        self.zero_mutant_functions.clear();
+        self.status = Status::Superseded;
+        self.error = Some(error);
+    }
+
+    /// Withdraw unattested mutation, foundation, and aggregate test claims without dropping the diagnostic.
+    #[inline]
+    pub(super) fn withdraw_unattested(&mut self) {
+        self.mutants.clear();
+        self.foundation_checks.clear();
+        self.tests = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     mod mutant_report {
@@ -558,6 +624,292 @@ mod tests {
                         "reason": "no viable mutation sites",
                     })
                 );
+            }
+        }
+    }
+
+    mod run_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "fixed test report fixtures are valid and JSON serialization is infallible"
+        )]
+        use super::super::{
+            MutantReport, RunReport, ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason,
+            SkippedFile, ZeroMutantFunction,
+        };
+        use crate::CheckEvidence;
+        use crate::Status;
+        use crate::checkout::GitTreeId;
+        use crate::coverage::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage, TestsReport,
+        };
+        use crate::driver::{FunctionSelector, FunctionSelectors, Request};
+        use crate::mutation::MutantId;
+        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        fn sample_tree() -> GitTreeId {
+            GitTreeId::try_new("0123456789abcdef0123456789abcdef01234567".to_owned())
+                .expect("valid git tree id")
+        }
+
+        fn complete_metrics() -> Metrics {
+            Metrics {
+                branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+            }
+        }
+
+        fn populated_coverage_report() -> RunReport {
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
+            let demo_fn = FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn");
+            let noop_fn = FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid fn");
+            let package = PackageName::try_new("pkg".to_owned()).expect("valid pkg");
+            let target = TargetName::try_new("pkg".to_owned()).expect("valid target");
+            let unit_prefix = TestPrefix::try_new("tests::demo::".to_owned()).expect("valid");
+            let prop_prefix = TestPrefix::try_new("proptests::demo::".to_owned()).expect("valid");
+            let noop_unit = TestPrefix::try_new("tests::noop::".to_owned()).expect("valid");
+            let noop_prop = TestPrefix::try_new("proptests::noop::".to_owned()).expect("valid");
+            let mut report = RunReport::for_request(&Request::Diff(Some("HEAD")));
+            report.status = Status::Passed;
+            report.working_tree = Some(sample_tree());
+            report.scope.push(ScopeEntry {
+                file: file.clone(),
+                function: demo_fn.clone(),
+                name: "demo".to_owned(),
+                package: package.clone(),
+                property_prefixes: vec![prop_prefix],
+                target: target.clone(),
+                unit_prefixes: vec![unit_prefix],
+            });
+            report.scope.push(ScopeEntry {
+                file: file.clone(),
+                function: noop_fn.clone(),
+                name: "noop".to_owned(),
+                package: package.clone(),
+                property_prefixes: vec![noop_prop],
+                target: target.clone(),
+                unit_prefixes: vec![noop_unit],
+            });
+            report.foundation_checks.push("cargo check".to_owned());
+            report.mutants.push(MutantReport {
+                detail: json!("proof witness"),
+                evidence: CheckEvidence::Proof,
+                file: file.clone(),
+                function: demo_fn.clone(),
+                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                location: None,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            });
+            let unit_test = TestName::try_new("tests::demo::unit_case".to_owned()).expect("valid");
+            let prop_test =
+                TestName::try_new("proptests::demo::prop_case".to_owned()).expect("valid");
+            report.coverage = Some(vec![CoverageRow {
+                detail: CoverageDetail::Public {
+                    combined: CombinedCoverage::Measured(complete_metrics()),
+                    property: SuiteCoverage::Measured {
+                        metrics: complete_metrics(),
+                        tests_run: vec![prop_test],
+                    },
+                    unit: SuiteCoverage::Measured {
+                        metrics: complete_metrics(),
+                        tests_run: vec![unit_test],
+                    },
+                },
+                file: file.clone(),
+                function: demo_fn,
+                package,
+                span_lines: LineSpan::try_new(1, 5).expect("valid span"),
+                target,
+            }]);
+            report.skipped.push(SkippedFile {
+                path: PathBuf::from("README.md"),
+                reason: SkipReason::AuxiliaryNonRustFile,
+            });
+            report
+                .zero_mutant_functions
+                .push(ZeroMutantFunction::no_viable_sites(file, noop_fn));
+            report.events = Some(PathBuf::from("target/rti/run-1/events.jsonl"));
+            report
+        }
+
+        fn populated_fast_report() -> RunReport {
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
+            let function = FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn");
+            let package = PackageName::try_new("pkg".to_owned()).expect("valid pkg");
+            let target = TargetName::try_new("pkg".to_owned()).expect("valid target");
+            let unit_prefix = TestPrefix::try_new("tests::demo::".to_owned()).expect("valid");
+            let prop_prefix = TestPrefix::try_new("proptests::demo::".to_owned()).expect("valid");
+            let mut report = RunReport::for_request(&Request::AllFunctions);
+            report.status = Status::Passed;
+            report.working_tree = Some(sample_tree());
+            report.scope.push(ScopeEntry {
+                file,
+                function,
+                name: "demo".to_owned(),
+                package,
+                property_prefixes: vec![prop_prefix],
+                target,
+                unit_prefixes: vec![unit_prefix],
+            });
+            report.tests = Some(TestsReport {
+                failures: Vec::new(),
+                missing: Vec::new(),
+                property_tests: 1,
+                unit_tests: 1,
+            });
+            report.events = Some(PathBuf::from("target/rti/run-2/events.jsonl"));
+            report
+        }
+
+        mod for_request {
+            use super::{
+                FunctionSelector, FunctionSelectors, Request, RunReport, ScopeFunctionRequest,
+                ScopeRequest, Status, json,
+            };
+
+            #[test]
+            fn initializes_selection_scope_request_and_exact_default_wire_shape() {
+                let default_diff = RunReport::for_request(&Request::Diff(None));
+                assert_eq!(default_diff.selection, "HEAD versus working source");
+                assert_eq!(default_diff.scope_request, None);
+                assert_eq!(default_diff.status, Status::Incomplete);
+                assert_eq!(
+                    serde_json::to_value(&default_diff).expect("serialize default diff"),
+                    json!({
+                        "status": "incomplete",
+                        "selection": "HEAD versus working source",
+                        "working_tree": null,
+                        "scope": [],
+                        "mutants": [],
+                        "foundation_checks": [],
+                    })
+                );
+
+                let ref_diff = RunReport::for_request(&Request::Diff(Some("HEAD~1..HEAD")));
+                assert_eq!(ref_diff.selection, "HEAD~1..HEAD");
+                assert_eq!(ref_diff.scope_request, None);
+
+                let all = RunReport::for_request(&Request::AllFunctions);
+                assert_eq!(all.selection, "all public functions");
+                assert_eq!(all.scope_request, Some(ScopeRequest::AllFunctions));
+
+                let single =
+                    RunReport::for_request(&Request::Functions(FunctionSelectors::single(
+                        FunctionSelector::try_new("src/a.rs", "alpha").expect("valid"),
+                    )));
+                assert_eq!(single.selection, "alpha in src/a.rs");
+                assert_eq!(
+                    single.scope_request,
+                    Some(ScopeRequest::Function {
+                        file: "src/a.rs".to_owned(),
+                        function: "alpha".to_owned(),
+                    })
+                );
+
+                let mut batch = FunctionSelectors::single(
+                    FunctionSelector::try_new("src/b.rs", "beta").expect("valid"),
+                );
+                assert!(
+                    batch.insert(FunctionSelector::try_new("src/a.rs", "alpha").expect("valid"))
+                );
+                let multi = RunReport::for_request(&Request::Functions(batch));
+                assert_eq!(multi.selection, "alpha in src/a.rs, beta in src/b.rs");
+                assert_eq!(
+                    multi.scope_request,
+                    Some(ScopeRequest::Functions {
+                        functions: vec![
+                            ScopeFunctionRequest {
+                                file: "src/a.rs".to_owned(),
+                                function: "alpha".to_owned(),
+                            },
+                            ScopeFunctionRequest {
+                                file: "src/b.rs".to_owned(),
+                                function: "beta".to_owned(),
+                            },
+                        ],
+                    })
+                );
+            }
+        }
+
+        mod record_incomplete {
+            use super::{Status, populated_coverage_report, populated_fast_report};
+
+            #[test]
+            fn marks_incomplete_with_diagnostic_while_retaining_all_evidence_and_metadata() {
+                for base in [populated_coverage_report(), populated_fast_report()] {
+                    let mut actual = base.clone();
+                    actual.record_incomplete("interrupted".to_owned());
+                    let mut expected = base;
+                    expected.status = Status::Incomplete;
+                    expected.error = Some("interrupted".to_owned());
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+
+        mod record_superseded {
+            use super::{RunReport, Status, populated_coverage_report, populated_fast_report};
+
+            #[test]
+            fn discards_invalidated_evidence_while_preserving_scope_tree_request_and_events() {
+                for base in [populated_coverage_report(), populated_fast_report()] {
+                    let mut actual = base.clone();
+                    actual.record_superseded("superseded: edit".to_owned());
+                    let expected = RunReport {
+                        coverage: None,
+                        error: Some("superseded: edit".to_owned()),
+                        events: base.events,
+                        foundation_checks: Vec::new(),
+                        mutants: Vec::new(),
+                        scope: base.scope,
+                        scope_request: base.scope_request,
+                        selection: base.selection,
+                        skipped: Vec::new(),
+                        status: Status::Superseded,
+                        tests: None,
+                        working_tree: base.working_tree,
+                        zero_mutant_functions: Vec::new(),
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+
+        mod withdraw_unattested {
+            use super::{RunReport, populated_coverage_report, populated_fast_report};
+
+            #[test]
+            fn clears_mutants_foundation_and_tests_while_preserving_scope_tree_request_and_events()
+            {
+                for mut base in [populated_coverage_report(), populated_fast_report()] {
+                    base.error = Some("prior cause".to_owned());
+                    let mut actual = base.clone();
+                    actual.withdraw_unattested();
+                    let expected = RunReport {
+                        coverage: base.coverage,
+                        error: base.error,
+                        events: base.events,
+                        foundation_checks: Vec::new(),
+                        mutants: Vec::new(),
+                        scope: base.scope,
+                        scope_request: base.scope_request,
+                        selection: base.selection,
+                        skipped: base.skipped,
+                        status: base.status,
+                        tests: None,
+                        working_tree: base.working_tree,
+                        zero_mutant_functions: base.zero_mutant_functions,
+                    };
+                    assert_eq!(actual, expected);
+                }
             }
         }
     }
@@ -951,6 +1303,368 @@ mod proptests {
                             "reason": "no viable mutation sites",
                         })
                     );
+                }
+            }
+        }
+    }
+
+    mod run_report {
+        #![expect(
+            clippy::expect_used,
+            reason = "generated report fixtures are valid and JSON serialization is infallible"
+        )]
+        use super::super::{
+            MutantReport, RunReport, ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason,
+            SkippedFile, ZeroMutantFunction,
+        };
+        use crate::CheckEvidence;
+        use crate::Status;
+        use crate::checkout::GitTreeId;
+        use crate::coverage::{
+            AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
+            Metrics, SuiteCoverage, TestsReport,
+        };
+        use crate::driver::{FunctionSelector, FunctionSelectors, Request};
+        use crate::mutation::MutantId;
+        use crate::selection::{FunctionIdentity, TestName, TestPrefix};
+        use crate::workspace::{PackageName, SourcePath, TargetName};
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, FileFailurePersistence};
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        fn config() -> Config {
+            Config {
+                cases: 24,
+                failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                    "proptest-regressions/lib.txt",
+                ))),
+                ..Config::default()
+            }
+        }
+
+        fn sample_tree() -> GitTreeId {
+            GitTreeId::try_new("0123456789abcdef0123456789abcdef01234567".to_owned())
+                .expect("valid git tree id")
+        }
+
+        fn complete_metrics() -> Metrics {
+            Metrics {
+                branches: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                function: FunctionHit::Hit,
+                lines: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+                regions: AxisCoverage::try_new(0, 1).expect("0 <= 1"),
+            }
+        }
+
+        fn populated_coverage_report(name: &str) -> RunReport {
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
+            let demo_fn = FunctionIdentity::try_new(name.to_owned()).expect("valid fn");
+            let noop_name = format!("{name}_noop");
+            let noop_fn = FunctionIdentity::try_new(noop_name.clone()).expect("valid noop fn");
+            let package = PackageName::try_new("pkg".to_owned()).expect("valid pkg");
+            let target = TargetName::try_new("pkg".to_owned()).expect("valid target");
+            let unit_prefix =
+                TestPrefix::try_new(format!("tests::{name}::")).expect("valid unit prefix");
+            let prop_prefix =
+                TestPrefix::try_new(format!("proptests::{name}::")).expect("valid prop prefix");
+            let noop_unit =
+                TestPrefix::try_new(format!("tests::{noop_name}::")).expect("valid noop unit");
+            let noop_prop =
+                TestPrefix::try_new(format!("proptests::{noop_name}::")).expect("valid noop prop");
+            let mut report = RunReport::for_request(&Request::Diff(Some(name)));
+            report.status = Status::Passed;
+            report.working_tree = Some(sample_tree());
+            report.scope.push(ScopeEntry {
+                file: file.clone(),
+                function: demo_fn.clone(),
+                name: name.to_owned(),
+                package: package.clone(),
+                property_prefixes: vec![prop_prefix],
+                target: target.clone(),
+                unit_prefixes: vec![unit_prefix],
+            });
+            report.scope.push(ScopeEntry {
+                file: file.clone(),
+                function: noop_fn.clone(),
+                name: noop_name,
+                package: package.clone(),
+                property_prefixes: vec![noop_prop],
+                target: target.clone(),
+                unit_prefixes: vec![noop_unit],
+            });
+            report.foundation_checks.push("cargo check".to_owned());
+            report.mutants.push(MutantReport {
+                detail: json!("proof witness"),
+                evidence: CheckEvidence::Proof,
+                file: file.clone(),
+                function: demo_fn.clone(),
+                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                location: None,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            });
+            let unit_test =
+                TestName::try_new(format!("tests::{name}::unit_case")).expect("valid unit test");
+            let prop_test = TestName::try_new(format!("proptests::{name}::prop_case"))
+                .expect("valid prop test");
+            report.coverage = Some(vec![CoverageRow {
+                detail: CoverageDetail::Public {
+                    combined: CombinedCoverage::Measured(complete_metrics()),
+                    property: SuiteCoverage::Measured {
+                        metrics: complete_metrics(),
+                        tests_run: vec![prop_test],
+                    },
+                    unit: SuiteCoverage::Measured {
+                        metrics: complete_metrics(),
+                        tests_run: vec![unit_test],
+                    },
+                },
+                file: file.clone(),
+                function: demo_fn,
+                package,
+                span_lines: LineSpan::try_new(1, 5).expect("valid span"),
+                target,
+            }]);
+            report.skipped.push(SkippedFile {
+                path: PathBuf::from("README.md"),
+                reason: SkipReason::AuxiliaryNonRustFile,
+            });
+            report
+                .zero_mutant_functions
+                .push(ZeroMutantFunction::no_viable_sites(file, noop_fn));
+            report.events = Some(PathBuf::from("target/rti/run-1/events.jsonl"));
+            report
+        }
+
+        fn populated_fast_report(name: &str) -> RunReport {
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
+            let function = FunctionIdentity::try_new(name.to_owned()).expect("valid fn");
+            let package = PackageName::try_new("pkg".to_owned()).expect("valid pkg");
+            let target = TargetName::try_new("pkg".to_owned()).expect("valid target");
+            let unit_prefix =
+                TestPrefix::try_new(format!("tests::{name}::")).expect("valid unit prefix");
+            let prop_prefix =
+                TestPrefix::try_new(format!("proptests::{name}::")).expect("valid prop prefix");
+            let mut report = RunReport::for_request(&Request::AllFunctions);
+            report.status = Status::Passed;
+            report.working_tree = Some(sample_tree());
+            report.scope.push(ScopeEntry {
+                file,
+                function,
+                name: name.to_owned(),
+                package,
+                property_prefixes: vec![prop_prefix],
+                target,
+                unit_prefixes: vec![unit_prefix],
+            });
+            report.tests = Some(TestsReport {
+                failures: Vec::new(),
+                missing: Vec::new(),
+                property_tests: 1,
+                unit_tests: 1,
+            });
+            report.events = Some(PathBuf::from("target/rti/run-2/events.jsonl"));
+            report
+        }
+
+        mod for_request {
+            use super::{
+                FunctionSelector, FunctionSelectors, Request, RunReport, ScopeFunctionRequest,
+                ScopeRequest, Status, config, prop_assert, prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn initializes_incomplete_report_for_generated_requests(
+                    reference in "[a-zA-Z0-9]{1,8}",
+                    first in "fn_[a-z]{1,6}",
+                    second in "fn_[a-z]{1,6}",
+                ) {
+                    let default_diff = RunReport::for_request(&Request::Diff(None));
+                    prop_assert_eq!(
+                        default_diff,
+                        RunReport {
+                            coverage: None,
+                            error: None,
+                            events: None,
+                            foundation_checks: Vec::new(),
+                            mutants: Vec::new(),
+                            scope: Vec::new(),
+                            scope_request: None,
+                            selection: "HEAD versus working source".to_owned(),
+                            skipped: Vec::new(),
+                            status: Status::Incomplete,
+                            tests: None,
+                            working_tree: None,
+                            zero_mutant_functions: Vec::new(),
+                        }
+                    );
+
+                    let diff = RunReport::for_request(&Request::Diff(Some(&reference)));
+                    prop_assert_eq!(diff.status, Status::Incomplete);
+                    prop_assert_eq!(diff.selection, reference);
+                    prop_assert_eq!(diff.scope_request, None);
+                    prop_assert_eq!(diff.working_tree, None);
+
+                    let all = RunReport::for_request(&Request::AllFunctions);
+                    prop_assert_eq!(all.status, Status::Incomplete);
+                    prop_assert_eq!(all.selection, "all public functions");
+                    prop_assert_eq!(all.scope_request, Some(ScopeRequest::AllFunctions));
+
+                    let single = RunReport::for_request(&Request::Functions(
+                        FunctionSelectors::single(
+                            FunctionSelector::try_new("src/a.rs", &first).expect("valid"),
+                        ),
+                    ));
+                    prop_assert_eq!(single.status, Status::Incomplete);
+                    prop_assert_eq!(single.selection, format!("{first} in src/a.rs"));
+                    prop_assert_eq!(
+                        single.scope_request,
+                        Some(ScopeRequest::Function {
+                            file: "src/a.rs".to_owned(),
+                            function: first.clone(),
+                        })
+                    );
+
+                    let mut batch = FunctionSelectors::single(
+                        FunctionSelector::try_new("src/b.rs", &second).expect("valid"),
+                    );
+                    let inserted = batch.insert(
+                        FunctionSelector::try_new("src/a.rs", &first).expect("valid"),
+                    );
+                    prop_assert!(inserted);
+                    let multi = RunReport::for_request(&Request::Functions(batch));
+                    prop_assert_eq!(multi.status, Status::Incomplete);
+                    prop_assert_eq!(
+                        multi.selection,
+                        format!("{first} in src/a.rs, {second} in src/b.rs")
+                    );
+                    prop_assert_eq!(
+                        multi.scope_request,
+                        Some(ScopeRequest::Functions {
+                            functions: vec![
+                                ScopeFunctionRequest {
+                                    file: "src/a.rs".to_owned(),
+                                    function: first,
+                                },
+                                ScopeFunctionRequest {
+                                    file: "src/b.rs".to_owned(),
+                                    function: second,
+                                },
+                            ],
+                        })
+                    );
+                }
+            }
+        }
+
+        mod record_incomplete {
+            use super::{
+                Status, config, populated_coverage_report, populated_fast_report, prop_assert_eq,
+                proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn marks_incomplete_and_retains_all_evidence_and_metadata(
+                    name in "fn_[a-z]{1,6}",
+                    diagnostic in "[a-z ]{1,24}",
+                ) {
+                    for base in [
+                        populated_coverage_report(&name),
+                        populated_fast_report(&name),
+                    ] {
+                        let mut actual = base.clone();
+                        actual.record_incomplete(diagnostic.clone());
+                        let mut expected = base;
+                        expected.status = Status::Incomplete;
+                        expected.error = Some(diagnostic.clone());
+                        prop_assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+
+        mod record_superseded {
+            use super::{
+                RunReport, Status, config, populated_coverage_report, populated_fast_report,
+                prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn discards_invalidated_evidence_while_preserving_scope_tree_request_and_events(
+                    name in "fn_[a-z]{1,6}",
+                    diagnostic in "[a-z ]{1,24}",
+                ) {
+                    for base in [
+                        populated_coverage_report(&name),
+                        populated_fast_report(&name),
+                    ] {
+                        let mut actual = base.clone();
+                        actual.record_superseded(diagnostic.clone());
+                        let expected = RunReport {
+                            coverage: None,
+                            error: Some(diagnostic.clone()),
+                            events: base.events,
+                            foundation_checks: Vec::new(),
+                            mutants: Vec::new(),
+                            scope: base.scope,
+                            scope_request: base.scope_request,
+                            selection: base.selection,
+                            skipped: Vec::new(),
+                            status: Status::Superseded,
+                            tests: None,
+                            working_tree: base.working_tree,
+                            zero_mutant_functions: Vec::new(),
+                        };
+                        prop_assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+
+        mod withdraw_unattested {
+            use super::{
+                RunReport, config, populated_coverage_report, populated_fast_report,
+                prop_assert_eq, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn clears_only_unattested_claims_for_generated_reports(
+                    name in "fn_[a-z]{1,6}",
+                    diagnostic in "[a-z ]{1,24}",
+                ) {
+                    for mut base in [
+                        populated_coverage_report(&name),
+                        populated_fast_report(&name),
+                    ] {
+                        base.error = Some(diagnostic.clone());
+                        let mut actual = base.clone();
+                        actual.withdraw_unattested();
+                        let expected = RunReport {
+                            coverage: base.coverage,
+                            error: base.error,
+                            events: base.events,
+                            foundation_checks: Vec::new(),
+                            mutants: Vec::new(),
+                            scope: base.scope,
+                            scope_request: base.scope_request,
+                            selection: base.selection,
+                            skipped: base.skipped,
+                            status: base.status,
+                            tests: None,
+                            working_tree: base.working_tree,
+                            zero_mutant_functions: base.zero_mutant_functions,
+                        };
+                        prop_assert_eq!(actual, expected);
+                    }
                 }
             }
         }
