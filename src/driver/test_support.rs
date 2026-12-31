@@ -8,8 +8,8 @@
 use super::alloc::sync::Arc;
 use super::{
     Candidate, Challenge, Checkout, DriverError, ExecutionMode, FunctionSelector,
-    FunctionSelectors, Journal, Observation, Request, RunReport, Status, Verification, run, verify,
-    verify_with_options,
+    FunctionSelectors, Journal, Observation, Request, RunEvidence, RunReport, Status, Verification,
+    run, verify, verify_with_options,
 };
 use crate::discovery::DiscoveryError;
 use crate::execution::ExecutionError;
@@ -337,7 +337,7 @@ pub(super) fn jobs_forwarded_to_evaluate() -> TestResult {
         Ok(root),
         &tools,
     );
-    ensure!(report.status == Status::Passed, "{report:?}");
+    ensure!(report.outcome.status() == Status::Passed, "{report:?}");
     Ok(())
 }
 
@@ -656,6 +656,14 @@ fn assert_replayed_events(report: Value) -> TestResult {
     Ok(())
 }
 
+/// Borrow verification evidence when present on a report outcome.
+fn verification_evidence(report: &RunReport) -> Option<&super::VerificationEvidence> {
+    match &report.outcome.evidence()?.detail {
+        RunEvidence::Verification(verification) => Some(verification),
+        RunEvidence::FastTests(_) => None,
+    }
+}
+
 /// Verify a typed report's `events` path replays identically to its serialized JSON form.
 fn assert_replayed_report(report: &RunReport) -> TestResult {
     assert_replayed_events(serde_json::to_value(report)?)
@@ -732,15 +740,16 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
     };
     let contradictory = super::run(None, Ok(root.to_owned()), &verifier);
     ensure!(
-        contradictory.status == Status::Incomplete
+        contradictory.outcome.status() == Status::Incomplete
+            && verification_evidence(&contradictory).is_some_and(|ev| {
+                ev.mutants
+                    .iter()
+                    .map(|row| row.id.as_inner().as_str())
+                    .eq(["first", "last"])
+            })
             && contradictory
-                .mutants
-                .iter()
-                .map(|row| row.id.as_inner().as_str())
-                .eq(["first", "last"])
-            && contradictory
-                .error
-                .as_deref()
+                .outcome
+                .error()
                 .is_some_and(|error| error.contains("selected") && error.contains("duplicate")),
         "{contradictory:?}"
     );
@@ -760,15 +769,17 @@ fn check_attribution(root: &Path, tools: &Verification) -> TestResult {
     };
     let partial = super::run(None, Ok(root.to_owned()), &verifier);
     ensure!(
-        partial.status == Status::Incomplete
-            && matches!(
-                partial.mutants.as_slice(),
-                [only]
-                    if only.id.as_inner() == "first"
-                        && only.closed()
-                        && only.outcome() == "proof"
-            )
-            && partial.error.as_deref() == Some("ordinary interruption"),
+        partial.outcome.status() == Status::Incomplete
+            && verification_evidence(&partial).is_some_and(|ev| {
+                matches!(
+                    ev.mutants.as_slice(),
+                    [only]
+                        if only.id.as_inner() == "first"
+                            && only.closed()
+                            && only.outcome() == "proof"
+                )
+            })
+            && partial.outcome.error() == Some("ordinary interruption"),
         "{partial:?}"
     );
     assert_replayed_report(&partial)
@@ -898,8 +909,8 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     };
     let unchanged = super::run(None, Ok(root.to_owned()), &misleading);
     ensure!(
-        unchanged.status == Status::Incomplete
-            && unchanged.error.as_deref() == Some("superseded: source was saved"),
+        unchanged.outcome.status() == Status::Incomplete
+            && unchanged.outcome.error() == Some("superseded: source was saved"),
         "{unchanged:?}"
     );
     let document = root.join("README.md");
@@ -914,9 +925,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     };
     let report = super::run(None, Ok(root.to_owned()), &mutating);
     ensure!(
-        report.status == Status::Superseded
-            && report.mutants.is_empty()
-            && report.foundation_checks.is_empty(),
+        report.outcome.status() == Status::Superseded && report.outcome.evidence().is_none(),
         "{report:?}"
     );
     ensure!(fs::read_to_string(&src)? == SAVE);
@@ -935,7 +944,7 @@ fn check_superseded(root: &Path, tools: &Verification) -> TestResult {
     ensure!(
         saved.next().is_none()
             && event["mutant"].is_null()
-            && event["details"].as_str() == report.error.as_deref()
+            && event["details"].as_str() == report.outcome.error()
     );
     ensure!(
         Journal::replay(path.parent().context("missing journal directory")?)?
@@ -960,7 +969,7 @@ fn check_superseded_with_failed_journal(root: &Path, tools: &Verification) -> Te
     };
     let report = super::run(None, Ok(root.to_owned()), &interrupted);
     ensure!(
-        report.status == Status::Superseded && report.mutants.is_empty(),
+        report.outcome.status() == Status::Superseded && report.outcome.evidence().is_none(),
         "{report:?}"
     );
     ensure!(fs::read_to_string(&source)? == "// newer edit\n");
@@ -1904,13 +1913,15 @@ pub(super) fn zero_mutant_function() -> TestResult {
     };
     let incomplete = verify(&request, Ok(root.clone()), &failing_journal);
     ensure!(
-        incomplete.status == Status::Incomplete
-            && incomplete.error.is_some()
-            && incomplete.zero_mutant_functions.len() == 1
-            && incomplete
-                .zero_mutant_functions
-                .first()
-                .is_some_and(|entry| entry.function.as_inner() == "noop"),
+        incomplete.outcome.status() == Status::Incomplete
+            && incomplete.outcome.error().is_some()
+            && verification_evidence(&incomplete).is_some_and(|ev| {
+                ev.zero_mutant_functions.len() == 1
+                    && ev
+                        .zero_mutant_functions
+                        .first()
+                        .is_some_and(|entry| entry.function.as_inner() == "noop")
+            }),
         "{incomplete:?}"
     );
 
@@ -1930,9 +1941,9 @@ pub(super) fn zero_mutant_function() -> TestResult {
     };
     let superseded = verify(&request, Ok(root), &superseded_journal);
     ensure!(
-        superseded.status == Status::Superseded
-            && superseded.error.is_some()
-            && superseded.zero_mutant_functions.is_empty(),
+        superseded.outcome.status() == Status::Superseded
+            && superseded.outcome.error().is_some()
+            && superseded.outcome.evidence().is_none(),
         "{superseded:?}"
     );
     Ok(())
@@ -1965,9 +1976,12 @@ pub(super) fn foundation_journal_rejection() -> TestResult {
 
     let report = run(None, Ok(root.clone()), &tools);
     ensure!(
-        report.status == Status::Incomplete
-            && report.error.is_some()
-            && report.foundation_checks.is_empty(),
+        report.outcome.status() == Status::Incomplete
+            && report.outcome.error().is_some()
+            && report
+                .outcome
+                .evidence()
+                .is_some_and(|evidence| evidence.foundation_checks.is_empty()),
         "{report:?}"
     );
     assert_replayed_report(&report)?;
@@ -1992,9 +2006,12 @@ pub(super) fn foundation_journal_rejection() -> TestResult {
     };
     let withdrawn = run(None, Ok(root), &failing_journal);
     ensure!(
-        withdrawn.status == Status::Incomplete
-            && withdrawn.error.is_some()
-            && withdrawn.foundation_checks.is_empty(),
+        withdrawn.outcome.status() == Status::Incomplete
+            && withdrawn.outcome.error().is_some()
+            && withdrawn
+                .outcome
+                .evidence()
+                .is_some_and(|evidence| evidence.foundation_checks.is_empty()),
         "{withdrawn:?}"
     );
     let journal = withdrawn
@@ -2754,11 +2771,10 @@ fn check_incomplete_target_and_canonical_ambiguity(
     // Unindexable sibling `src/foo.rs` disables shorthands for target `inc_guard`, so `Foo::f` cannot steal `foo::f::ok`.
     let blocked = run_fast(&single_fn("src/lib.rs", "Foo::f"));
     ensure!(
-        blocked.status == Status::Failed
-            && blocked
-                .tests
-                .as_ref()
-                .is_some_and(|tests| !tests.missing.is_empty()),
+        blocked.outcome.status() == Status::Failed
+            && blocked.outcome.evidence().is_some_and(|evidence| {
+                matches!(&evidence.detail, RunEvidence::FastTests(tests) if !tests.missing.is_empty())
+            }),
         "{blocked:?}"
     );
 
@@ -2768,7 +2784,10 @@ fn check_incomplete_target_and_canonical_ambiguity(
         "pub struct Tests;\nimpl Tests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
     let ambiguous = run_fast(&single_fn("src/lib.rs", "Tests::f"));
-    ensure!(ambiguous.status == Status::Incomplete, "{ambiguous:?}");
+    ensure!(
+        ambiguous.outcome.status() == Status::Incomplete,
+        "{ambiguous:?}"
+    );
 
     // Cross-suite canonical collision (`Proptests::f` unit `tests::proptests::f::` vs `tests::f` property `tests::proptests::f::`).
     fs::write(
@@ -2776,7 +2795,10 @@ fn check_incomplete_target_and_canonical_ambiguity(
         "pub struct Proptests;\nimpl Proptests { pub fn f() -> u8 { 0 } }\npub mod tests { pub fn f() -> u8 { 1 } }\n",
     )?;
     let cross_suite = run_fast(&single_fn("src/lib.rs", "Proptests::f"));
-    ensure!(cross_suite.status == Status::Incomplete, "{cross_suite:?}");
+    ensure!(
+        cross_suite.outcome.status() == Status::Incomplete,
+        "{cross_suite:?}"
+    );
 
     // Unindexable root `src/lib.rs` must not block inline suites in a child file module `src/foo.rs` (Fable R6 P2-1).
     fs::remove_file(root.join("tests/unit.rs"))?;
@@ -2793,7 +2815,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
     )?;
     let child_module_pass = run_fast(&single_fn("src/foo.rs", "foo::check"));
     ensure!(
-        child_module_pass.status == Status::Passed,
+        child_module_pass.outcome.status() == Status::Passed,
         "{child_module_pass:?}"
     );
 
@@ -2813,7 +2835,7 @@ fn check_incomplete_target_and_canonical_ambiguity(
     )?;
     let separate_targets = run_fast(&Request::AllFunctions);
     ensure!(
-        separate_targets.status == Status::Passed,
+        separate_targets.outcome.status() == Status::Passed,
         "{separate_targets:?}"
     );
     Ok(())
@@ -3691,6 +3713,63 @@ pub(super) fn batched_named_property(
     ensure!(
         PROP_INVENTORY_CALLS.load(Ordering::SeqCst) == 0,
         "rejected property batch must not invoke inventory"
+    );
+    Ok(())
+}
+
+/// Exercise `verify_with_options` when a superseding edit occurs and journal recording also fails.
+pub(super) fn superseded_with_failed_journal_via_verify_with_options(marker: &str) -> TestResult {
+    fn supersede_and_corrupt_journal(
+        checkout: &Checkout,
+        _target: &Path,
+        dir: &Path,
+        _selected: &[Challenge],
+        _jobs: Option<NonZeroUsize>,
+        _observations: &mut Vec<Observation>,
+    ) -> Result<(), ExecutionError> {
+        fs::write(checkout.root().join("src/lib.rs"), "// newer edit\n")?;
+        fs::write(dir.join("events.jsonl"), "invalid journal\n")?;
+        Err(ExecutionError::Io(io::Error::other("child also failed")))
+    }
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='trial'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    fs::write(root.join(".gitignore"), "/target/\n")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        format!(
+            "pub fn check(x: u8) -> bool {{ /* {marker} */ x > 3 }} pub fn other() -> bool {{ true }}\n"
+        ),
+    )?;
+    command(&root, "cargo", &["generate-lockfile", "--offline"])?;
+    command(&root, "git", &["init", "-q"])?;
+    command(&root, "git", &["add", "."])?;
+    commit(&root, "original")?;
+    let tools = Verification {
+        inventory,
+        evaluate: supersede_and_corrupt_journal,
+        foundation: |_, _| {
+            Err(FoundationError::runner(io::Error::other(
+                "unexpected declaration verification",
+            )))
+        },
+    };
+    let report = super::verify_with_options(
+        &single_fn("src/lib.rs", "check"),
+        ExecutionMode::MutationOnly { jobs: None },
+        Ok(root),
+        &tools,
+    );
+    ensure!(
+        report.outcome.status() == Status::Superseded
+            && report.outcome.evidence().is_none()
+            && report.outcome.error().is_some(),
+        "{report:?}"
     );
     Ok(())
 }

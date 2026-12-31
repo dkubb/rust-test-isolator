@@ -8,7 +8,7 @@ use core::num::{NonZeroUsize, ParseIntError};
 use core::slice::Iter;
 use rust_test_isolator::checkout::CheckoutError;
 use rust_test_isolator::driver::{
-    CoverageDetail, CoverageRow, MutantReport, RunReport, ScopeEntry,
+    CoverageDetail, CoverageRow, MutantReport, RunEvidence, RunReport, ScopeEntry,
 };
 use rust_test_isolator::execution::{ExecutionError, OracleRequest};
 use rust_test_isolator::nominal::NominalError;
@@ -402,7 +402,7 @@ pub(super) fn invoke(
         }
         OutputMode::Human { verbose } => write_summary(out, &report, verbose)?,
     }
-    Ok(match report.status {
+    Ok(match report.outcome.status() {
         Status::Passed => ExitCode::SUCCESS,
         Status::Survived | Status::Failed => ExitCode::FAILURE,
         Status::Incomplete | Status::Superseded => ExitCode::from(2),
@@ -520,47 +520,58 @@ fn write_summary(out: &mut impl io::Write, report: &RunReport, verbose: bool) ->
     writeln!(
         out,
         "RTI {} for {} (working tree {tree})",
-        report.status, report.selection,
+        report.outcome.status(),
+        report.selection,
     )?;
-    if let Some(message) = report.error.as_deref() {
+    if let Some(message) = report.outcome.error() {
         writeln!(out, "{message}")?;
     }
-    if verbose {
-        for row in &report.skipped {
-            writeln!(out, "skipped {} ({})", row.path.display(), row.reason)?;
+    if let Some(evidence) = report.outcome.evidence() {
+        if verbose {
+            for row in &evidence.skipped {
+                writeln!(out, "skipped {} ({})", row.path.display(), row.reason)?;
+            }
         }
-    }
-    if let Some(tests) = report.tests.as_ref() {
-        writeln!(
-            out,
-            "tests {} ({} unit, {} property)",
-            if tests.passed() { "passed" } else { "failed" },
-            tests.unit_tests,
-            tests.property_tests,
-        )?;
-        for item in &tests.missing {
-            writeln!(out, "  {item}")?;
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow RunEvidence payload cleanly without ref patterns"
+        )]
+        match &evidence.detail {
+            RunEvidence::FastTests(tests) => {
+                writeln!(
+                    out,
+                    "tests {} ({} unit, {} property)",
+                    if tests.passed() { "passed" } else { "failed" },
+                    tests.unit_tests,
+                    tests.property_tests,
+                )?;
+                for item in &tests.missing {
+                    writeln!(out, "  {item}")?;
+                }
+                for failure in &tests.failures {
+                    writeln!(
+                        out,
+                        "  FAILED {}/{}: {}",
+                        failure.package, failure.target, failure.output,
+                    )?;
+                }
+            }
+            RunEvidence::Verification(verification) => {
+                if let Some(rows) = verification.coverage.as_deref() {
+                    write_coverage_rows(out, rows, &report.scope)?;
+                }
+                for row in &verification.zero_mutant_functions {
+                    writeln!(
+                        out,
+                        "zero-mutants {} ({}): {}",
+                        row.function, row.file, row.reason,
+                    )?;
+                }
+                for row in &verification.mutants {
+                    write_mutant_row(out, row)?;
+                }
+            }
         }
-        for failure in &tests.failures {
-            writeln!(
-                out,
-                "  FAILED {}/{}: {}",
-                failure.package, failure.target, failure.output,
-            )?;
-        }
-    }
-    if let Some(rows) = report.coverage.as_deref() {
-        write_coverage_rows(out, rows, &report.scope)?;
-    }
-    for row in &report.zero_mutant_functions {
-        writeln!(
-            out,
-            "zero-mutants {} ({}): {}",
-            row.function, row.file, row.reason,
-        )?;
-    }
-    for row in &report.mutants {
-        write_mutant_row(out, row)?;
     }
     if let Some(path) = report.events.as_deref() {
         writeln!(out, "Events: {}", path.display())?;
@@ -581,15 +592,16 @@ mod test_support {
     use super::{CliError, invoke};
     use crate::driver::{
         AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, ExecutionMode, FunctionHit,
-        LineSpan, Metrics, MutantReport, PrivateClientCoverage, PrivateClients, RunReport,
-        ScopeEntry, SuiteCoverage, TestsReport,
+        LineSpan, Metrics, MutantReport, PrivateClientCoverage, PrivateClients, RetainedEvidence,
+        RunEvidence, RunOutcome, RunReport, ScopeEntry, SuiteCoverage, TestBatchFailure,
+        TestsReport, VerificationEvidence,
     };
     use proptest::test_runner::{Config, FileFailurePersistence};
     use rust_test_isolator::checkout::GitTreeId;
     use rust_test_isolator::mutation::MutantId;
     use rust_test_isolator::selection::{ClientPrefixes, FunctionIdentity, TestName};
     use rust_test_isolator::workspace::{PackageName, SourcePath, TargetName};
-    use rust_test_isolator::{CheckEvidence, Status};
+    use rust_test_isolator::{CheckEvidence, NonBlankText, Status};
     use serde_json::{Value, json};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -707,25 +719,11 @@ mod test_support {
         }
     }
 
-    pub(super) fn sample(status: Status) -> RunReport {
-        if status == Status::Superseded {
-            return RunReport {
-                coverage: None,
-                error: Some("diagnostic".to_owned()),
-                events: Some(PathBuf::from("journal")),
-                foundation_checks: Vec::new(),
-                mutants: Vec::new(),
-                scope: Vec::new(),
-                scope_request: None,
-                selection: "fixture".to_owned(),
-                skipped: Vec::new(),
-                status,
-                tests: None,
-                working_tree: Some(GitTreeId::try_new(SAMPLE_TREE.to_owned()).expect("valid tree")),
-                zero_mutant_functions: Vec::new(),
-            };
-        }
-        let priv_covered = status == Status::Passed;
+    pub(super) fn non_blank(text: &str) -> NonBlankText {
+        NonBlankText::try_new(text.to_owned()).expect("non-blank diagnostic")
+    }
+
+    pub(super) fn sample_verification(priv_covered: bool) -> VerificationEvidence {
         let pub_prefixes =
             ClientPrefixes::from_contract::<&str, _>(&[], &["pub_fn"]).expect("valid prefixes");
         let mut priv_clients = PrivateClients::new();
@@ -741,7 +739,7 @@ mod test_support {
                 )
                 .expect("unique private client");
         }
-        RunReport {
+        VerificationEvidence {
             coverage: Some(vec![
                 public_coverage_row("src/lib.rs", "pub_fn", true, true, true),
                 CoverageRow {
@@ -755,11 +753,8 @@ mod test_support {
                     target: TargetName::try_new("pkg".to_owned()).expect("valid target"),
                 },
             ]),
-            error: (status == Status::Incomplete).then(|| "diagnostic".to_owned()),
-            events: Some(PathBuf::from("journal")),
-            foundation_checks: Vec::new(),
             mutants: vec![MutantReport {
-                detail: json!(42),
+                detail: json!({"proof": 42}),
                 evidence: CheckEvidence::Proof,
                 file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                 function: FunctionIdentity::try_new("f".to_owned()).expect("valid fn"),
@@ -768,32 +763,73 @@ mod test_support {
                 original: ">".to_owned(),
                 replacement: ">=".to_owned(),
             }],
-            scope: Vec::new(),
-            scope_request: None,
-            selection: "fixture".to_owned(),
-            skipped: Vec::new(),
-            status,
-            tests: None,
-            working_tree: Some(GitTreeId::try_new(SAMPLE_TREE.to_owned()).expect("valid tree")),
             zero_mutant_functions: Vec::new(),
         }
     }
 
-    pub(super) fn fast_sample(status: Status, tests: TestsReport) -> RunReport {
-        RunReport {
-            coverage: None,
-            error: None,
-            events: Some(PathBuf::from("journal")),
+    pub(super) fn sample_verification_evidence(priv_covered: bool) -> RetainedEvidence {
+        RetainedEvidence {
+            detail: RunEvidence::Verification(sample_verification(priv_covered)),
             foundation_checks: Vec::new(),
-            mutants: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    pub(super) fn sample(status: Status) -> RunReport {
+        let outcome = match status {
+            Status::Passed => {
+                RunOutcome::completed(sample_verification_evidence(true)).expect("passed")
+            }
+            Status::Survived => {
+                RunOutcome::completed(sample_verification_evidence(false)).expect("survived")
+            }
+            Status::Failed => RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::FastTests(TestsReport {
+                    failures: vec![TestBatchFailure {
+                        incomplete_tests: None,
+                        output: "boom".to_owned(),
+                        package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                        target: "pkg".to_owned(),
+                        tests: 1,
+                    }],
+                    missing: Vec::new(),
+                    property_tests: 1,
+                    unit_tests: 1,
+                }),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("failed"),
+            Status::Incomplete => RunOutcome::incomplete(
+                Some(non_blank("diagnostic")),
+                sample_verification_evidence(false),
+            )
+            .expect("incomplete"),
+            Status::Superseded => RunOutcome::superseded(non_blank("diagnostic")),
+        };
+        RunReport {
+            events: Some(PathBuf::from("journal")),
+            outcome,
             scope: Vec::new(),
             scope_request: None,
             selection: "fixture".to_owned(),
-            skipped: Vec::new(),
-            status,
-            tests: Some(tests),
             working_tree: Some(GitTreeId::try_new(SAMPLE_TREE.to_owned()).expect("valid tree")),
-            zero_mutant_functions: Vec::new(),
+        }
+    }
+
+    pub(super) fn fast_sample(tests: TestsReport) -> RunReport {
+        RunReport {
+            events: Some(PathBuf::from("journal")),
+            outcome: RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::FastTests(tests),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("valid fast outcome"),
+            scope: Vec::new(),
+            scope_request: None,
+            selection: "fixture".to_owned(),
+            working_tree: Some(GitTreeId::try_new(SAMPLE_TREE.to_owned()).expect("valid tree")),
         }
     }
 
@@ -1103,7 +1139,7 @@ mod test_support {
                         "parallel coordinator failed",
                     )));
                 };
-                if rep.status == Status::Survived {
+                if rep.outcome.status() == Status::Survived {
                     Ok(ExitCode::FAILURE)
                 } else {
                     Ok(ExitCode::SUCCESS)
@@ -1209,12 +1245,13 @@ mod tests {
     )]
     mod invoke {
         use crate::cli::test_support::{
-            SAMPLE_TREE, explicit, fast_sample, invoke_error_paths, parent_receipt,
-            public_coverage_row, request, request_with, sample, scope_entry,
+            SAMPLE_TREE, explicit, fast_sample, invoke_error_paths, non_blank, parent_receipt,
+            public_coverage_row, request, request_with, sample, sample_verification,
+            sample_verification_evidence, scope_entry,
         };
         use crate::driver::{
-            MutantReport, ScopeRequest, SkipReason, SkippedFile, SourceLocation, TestBatchFailure,
-            TestsReport, ZeroMutantFunction,
+            MutantReport, RetainedEvidence, RunEvidence, RunOutcome, ScopeRequest, SkipReason,
+            SkippedFile, SourceLocation, TestBatchFailure, TestsReport, ZeroMutantFunction,
         };
         use core::num::NonZeroUsize;
         use rust_test_isolator::mutation::MutantId;
@@ -1275,12 +1312,22 @@ mod tests {
                 Some(serde_json::to_value(&report).expect("serialize report"))
             );
 
-            let mut diagnosis = sample(Status::Incomplete);
-            diagnosis
+            let mut diagnosis_verif = sample_verification(false);
+            diagnosis_verif
                 .mutants
                 .first_mut()
                 .expect("fixture mutant")
                 .detail = Value::String("assertion rejected".into());
+            let mut diagnosis = sample(Status::Incomplete);
+            diagnosis.outcome = RunOutcome::incomplete(
+                Some(non_blank("diagnostic")),
+                RetainedEvidence {
+                    detail: RunEvidence::Verification(diagnosis_verif),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                },
+            )
+            .expect("incomplete");
             assert!(
                 request(&[], &diagnosis)
                     .output
@@ -1293,7 +1340,7 @@ mod tests {
             assert_eq!(
                 human.output,
                 format!(
-                    "RTI passed for fixture (working tree {SAMPLE_TREE})\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] covered (clients=1, combined=true)\nm f proof 42\nEvents: journal\n"
+                    "RTI passed for fixture (working tree {SAMPLE_TREE})\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] covered (clients=1, combined=true)\nm f proof {{\"proof\":42}}\nEvents: journal\n"
                 )
             );
             assert!(!human.output.contains("diagnostic\n"));
@@ -1306,15 +1353,17 @@ mod tests {
             assert_eq!(
                 incomplete_human.output,
                 format!(
-                    "RTI incomplete for fixture (working tree {SAMPLE_TREE})\ndiagnostic\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] uncovered (clients=0, combined=false)\nm f proof 42\nEvents: journal\n"
+                    "RTI incomplete for fixture (working tree {SAMPLE_TREE})\ndiagnostic\ncoverage pub_fn covered (unit=true, property=true, combined=true)\ncoverage priv_fn [private] uncovered (clients=0, combined=false)\nm f proof {{\"proof\":42}}\nEvents: journal\n"
                 )
             );
 
-            let mut with_skipped = sample(Status::Passed);
-            with_skipped.skipped.push(SkippedFile {
+            let mut skipped_evidence = sample_verification_evidence(true);
+            skipped_evidence.skipped.push(SkippedFile {
                 path: PathBuf::from("tests/integration/a.rs"),
                 reason: SkipReason::NonProduction(NonProductionReason::NonProductionCargoTarget),
             });
+            let mut with_skipped = sample(Status::Passed);
+            with_skipped.outcome = RunOutcome::completed(skipped_evidence).expect("passed");
             assert!(!request(&[], &with_skipped).output.contains("skipped "));
             assert!(
                 request(&["--verbose"], &with_skipped)
@@ -1332,19 +1381,14 @@ mod tests {
         #[test]
         fn serializes_canonical_alphabetical_json_wire_golden() {
             // Coverage passes on both public and private rows before mutation finds a surviving mutant.
-            let mut populated = sample(Status::Passed);
-            populated.status = Status::Survived;
-            populated.skipped.push(SkippedFile {
-                path: PathBuf::from("docs/guide.md"),
-                reason: SkipReason::AuxiliaryNonRustFile,
-            });
-            populated
+            let mut populated_verif = sample_verification(true);
+            populated_verif
                 .zero_mutant_functions
                 .push(ZeroMutantFunction::no_viable_sites(
                     SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid fn"),
                 ));
-            populated.mutants = vec![MutantReport {
+            populated_verif.mutants = vec![MutantReport {
                 detail: json!({"unit": "ok"}),
                 evidence: CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
                 file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
@@ -1357,6 +1401,16 @@ mod tests {
                 original: ">".to_owned(),
                 replacement: ">=".to_owned(),
             }];
+            let populated_evidence = RetainedEvidence {
+                detail: RunEvidence::Verification(populated_verif),
+                foundation_checks: Vec::new(),
+                skipped: vec![SkippedFile {
+                    path: PathBuf::from("docs/guide.md"),
+                    reason: SkipReason::AuxiliaryNonRustFile,
+                }],
+            };
+            let mut populated = sample(Status::Passed);
+            populated.outcome = RunOutcome::completed(populated_evidence).expect("survived");
             let cov_json = request(&["--json"], &populated);
             assert_eq!(cov_json.code.expect("survived"), ExitCode::FAILURE);
             let expected_cov_golden = concat!(
@@ -1368,21 +1422,18 @@ mod tests {
             );
             assert_eq!(cov_json.output, expected_cov_golden);
 
-            let mut fast = fast_sample(
-                Status::Failed,
-                TestsReport {
-                    failures: vec![TestBatchFailure {
-                        incomplete_tests: None,
-                        output: "boom".to_owned(),
-                        package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
-                        target: "pkg".to_owned(),
-                        tests: 2,
-                    }],
-                    missing: vec!["missing unit tests for pkg::f".to_owned()],
-                    property_tests: 1,
-                    unit_tests: 2,
-                },
-            );
+            let mut fast = fast_sample(TestsReport {
+                failures: vec![TestBatchFailure {
+                    incomplete_tests: None,
+                    output: "boom".to_owned(),
+                    package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                    target: "pkg".to_owned(),
+                    tests: 2,
+                }],
+                missing: vec!["missing unit tests for pkg::f".to_owned()],
+                property_tests: 1,
+                unit_tests: 2,
+            });
             fast.scope_request = Some(ScopeRequest::Function {
                 file: "src/lib.rs".to_owned(),
                 function: "pkg::f".to_owned(),
@@ -1398,15 +1449,25 @@ mod tests {
 
         #[test]
         fn formats_surviving_mutant_rows_and_missing_tree_metadata() {
-            let mut no_tree = sample(Status::Incomplete);
-            no_tree.working_tree = None;
-            no_tree.events = None;
-            no_tree
+            let mut no_tree_verif = sample_verification(false);
+            no_tree_verif
                 .zero_mutant_functions
                 .push(ZeroMutantFunction::no_viable_sites(
                     SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid fn"),
                 ));
+            let mut no_tree = sample(Status::Incomplete);
+            no_tree.working_tree = None;
+            no_tree.events = None;
+            no_tree.outcome = RunOutcome::incomplete(
+                Some(non_blank("diagnostic")),
+                RetainedEvidence {
+                    detail: RunEvidence::Verification(no_tree_verif),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                },
+            )
+            .expect("incomplete");
             let no_tree_out = request(&[], &no_tree).output;
             assert!(no_tree_out.starts_with("RTI incomplete for fixture (working tree unknown)\n"));
             assert!(
@@ -1415,12 +1476,12 @@ mod tests {
             );
             assert!(!no_tree_out.contains("Events:"));
 
-            let mut survived = sample(Status::Survived);
             let line = NonZeroUsize::new(12).expect("12 > 0");
             let column = NonZeroUsize::new(9).expect("9 > 0");
-            survived.mutants = vec![
+            let mut survived_verif = sample_verification(false);
+            survived_verif.mutants = vec![
                 MutantReport {
-                    detail: json!({}),
+                    detail: json!({"status": "survived"}),
                     evidence: CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     function: FunctionIdentity::try_new("pkg::check".to_owned()).expect("valid fn"),
@@ -1430,7 +1491,7 @@ mod tests {
                     replacement: ">=".to_owned(),
                 },
                 MutantReport {
-                    detail: json!({}),
+                    detail: json!({"status": "survived"}),
                     evidence: CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     function: FunctionIdentity::try_new("pkg::check".to_owned()).expect("valid fn"),
@@ -1440,7 +1501,7 @@ mod tests {
                     replacement: "-".to_owned(),
                 },
                 MutantReport {
-                    detail: json!({}),
+                    detail: json!({"status": "survived"}),
                     evidence: CheckEvidence::Suites(
                         UnitOutcome::Survived,
                         PropertyOutcome::Survived,
@@ -1453,7 +1514,7 @@ mod tests {
                     replacement: "!=".to_owned(),
                 },
                 MutantReport {
-                    detail: json!({}),
+                    detail: json!({"status": "open"}),
                     evidence: CheckEvidence::Open,
                     file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                     function: FunctionIdentity::try_new("pkg::check".to_owned()).expect("valid fn"),
@@ -1463,6 +1524,13 @@ mod tests {
                     replacement: "false".to_owned(),
                 },
             ];
+            let mut survived = sample(Status::Survived);
+            survived.outcome = RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::Verification(survived_verif),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("survived");
             let survived_out = request(&[], &survived).output;
             assert!(
                 survived_out
@@ -1480,12 +1548,19 @@ mod tests {
 
         #[test]
         fn qualifies_colliding_coverage_rows_by_file() {
-            let mut colliding_cov = sample(Status::Survived);
-            colliding_cov.coverage = Some(vec![
+            let mut colliding_verif = sample_verification(false);
+            colliding_verif.coverage = Some(vec![
                 public_coverage_row("src/lib.rs", "run", true, true, true),
                 public_coverage_row("src/main.rs", "run", true, false, false),
                 public_coverage_row("src/other.rs", "unique_fn", true, true, true),
             ]);
+            let mut colliding_cov = sample(Status::Survived);
+            colliding_cov.outcome = RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::Verification(colliding_verif),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("survived");
             let colliding_out = request(&[], &colliding_cov).output;
             assert!(colliding_out.contains(
                 "coverage run in src/lib.rs covered (unit=true, property=true, combined=true)\n"
@@ -1500,18 +1575,25 @@ mod tests {
 
         #[test]
         fn qualifies_single_fail_fast_coverage_row_using_full_scope() {
-            let mut fail_fast = sample(Status::Survived);
-            fail_fast.scope = vec![
-                scope_entry("src/lib.rs", "run"),
-                scope_entry("src/main.rs", "run"),
-            ];
-            fail_fast.coverage = Some(vec![public_coverage_row(
+            let mut fail_fast_verif = sample_verification(false);
+            fail_fast_verif.coverage = Some(vec![public_coverage_row(
                 "src/lib.rs",
                 "run",
                 true,
                 false,
                 false,
             )]);
+            let mut fail_fast = sample(Status::Survived);
+            fail_fast.scope = vec![
+                scope_entry("src/lib.rs", "run"),
+                scope_entry("src/main.rs", "run"),
+            ];
+            fail_fast.outcome = RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::Verification(fail_fast_verif),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("survived");
             let output = request(&[], &fail_fast).output;
             assert!(output.contains(
                 "coverage run in src/lib.rs uncovered (unit=true, property=false, combined=false)\n"
@@ -1605,21 +1687,18 @@ mod tests {
 
         #[test]
         fn formats_passing_and_failing_aggregate_test_summaries() {
-            let failed_tests = fast_sample(
-                Status::Failed,
-                TestsReport {
-                    failures: vec![TestBatchFailure {
-                        incomplete_tests: None,
-                        output: "boom".to_owned(),
-                        package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
-                        target: "pkg".to_owned(),
-                        tests: 3,
-                    }],
-                    missing: vec!["missing property tests for pkg::f".to_owned()],
-                    property_tests: 1,
-                    unit_tests: 2,
-                },
-            );
+            let failed_tests = fast_sample(TestsReport {
+                failures: vec![TestBatchFailure {
+                    incomplete_tests: None,
+                    output: "boom".to_owned(),
+                    package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                    target: "pkg".to_owned(),
+                    tests: 3,
+                }],
+                missing: vec!["missing property tests for pkg::f".to_owned()],
+                property_tests: 1,
+                unit_tests: 2,
+            });
             let reply = request(&["--no-coverage", "--no-mutate"], &failed_tests);
             assert_eq!(reply.code.expect("failed test status"), ExitCode::FAILURE);
             assert!(!reply.output.contains("coverage "));
@@ -1628,15 +1707,12 @@ mod tests {
             assert!(reply.output.contains("missing property tests for pkg::f\n"));
             assert!(reply.output.contains("FAILED pkg/pkg: boom\n"));
 
-            let passing_tests = fast_sample(
-                Status::Passed,
-                TestsReport {
-                    failures: Vec::new(),
-                    missing: Vec::new(),
-                    property_tests: 2,
-                    unit_tests: 3,
-                },
-            );
+            let passing_tests = fast_sample(TestsReport {
+                failures: Vec::new(),
+                missing: Vec::new(),
+                property_tests: 2,
+                unit_tests: 3,
+            });
             let pass_reply = request(&["--fast"], &passing_tests);
             assert_eq!(
                 pass_reply.code.expect("passed test status"),
@@ -1807,12 +1883,12 @@ mod proptests {
     mod invoke {
         use crate::cli::CliError;
         use crate::cli::test_support::{
-            cases, explicit, fast_sample, invoke_error_paths, parent_receipt, public_coverage_row,
-            request, request_with, sample, scope_entry,
+            cases, explicit, fast_sample, invoke_error_paths, non_blank, parent_receipt,
+            public_coverage_row, request, request_with, sample, sample_verification, scope_entry,
         };
         use crate::driver::{
-            ExecutionMode, MutantReport, SkipReason, SkippedFile, SourceLocation, TestBatchFailure,
-            TestsReport, ZeroMutantFunction,
+            ExecutionMode, MutantReport, RetainedEvidence, RunEvidence, RunOutcome, SkipReason,
+            SkippedFile, SourceLocation, TestBatchFailure, TestsReport, ZeroMutantFunction,
         };
         use core::num::NonZeroUsize;
         use proptest::prelude::*;
@@ -1851,19 +1927,40 @@ mod proptests {
                     prop_assert_eq!(reply.selections,[Some(reference.clone())]);
                     prop_assert_eq!(serde_json::from_str::<Value>(&reply.output).expect("JSON"),expected_json);
                     let human=request(&[&reference],&sample(status));
+                    let proof_line = "proof {\"proof\":42}\n";
                     if status == Status::Superseded {
                         prop_assert!(human.output.contains("diagnostic\n"));
                         prop_assert!(!human.output.contains("coverage "));
-                        prop_assert!(!human.output.contains("proof 42\n"));
+                        prop_assert!(!human.output.contains(proof_line));
                         prop_assert!(human.output.ends_with("Events: journal\n"));
                         continue;
                     }
-                    let mut message=sample(status);
-                    message
+                    if status == Status::Failed {
+                        prop_assert!(!human.output.contains("diagnostic\n"));
+                        prop_assert!(!human.output.contains("coverage "));
+                        prop_assert!(human.output.contains("tests failed (1 unit, 1 property)\n"));
+                        prop_assert!(human.output.contains("FAILED pkg/pkg: boom\n"));
+                        prop_assert!(human.output.ends_with("Events: journal\n"));
+                        continue;
+                    }
+                    let mut message_verif = sample_verification(status == Status::Passed);
+                    message_verif
                         .mutants
                         .first_mut()
                         .expect("fixture mutant")
                         .detail = Value::String(reference.clone());
+                    let message_evidence = RetainedEvidence {
+                        detail: RunEvidence::Verification(message_verif),
+                        foundation_checks: Vec::new(),
+                        skipped: Vec::new(),
+                    };
+                    let mut message = sample(status);
+                    message.outcome = if status == Status::Incomplete {
+                        RunOutcome::incomplete(Some(non_blank("diagnostic")), message_evidence)
+                            .expect("incomplete")
+                    } else {
+                        RunOutcome::completed(message_evidence).expect("valid status")
+                    };
                     let expected_line=format!("m f proof {reference}");
                     prop_assert!(request(&[&reference],&message).output.lines().any(|line| line==expected_line));
                     if status == Status::Incomplete {
@@ -1877,34 +1974,23 @@ mod proptests {
                     } else {
                         prop_assert!(human.output.contains("coverage priv_fn [private] uncovered (clients=0, combined=false)\n"));
                     }
-                    prop_assert!(human.output.contains("proof 42\n"));
+                    prop_assert!(human.output.contains(proof_line));
                     prop_assert!(human.output.ends_with("Events: journal\n"));
                 }
-                let mut colliding = sample(Status::Survived);
-                colliding.working_tree = None;
-                colliding.events = None;
-                colliding.scope = vec![
-                    scope_entry("src/lib.rs", &reference),
-                    scope_entry("src/main.rs", &reference),
-                    scope_entry("src/other.rs", "unique_fn"),
-                ];
-                colliding.coverage = Some(vec![
+                let mut colliding_verif = sample_verification(false);
+                colliding_verif.coverage = Some(vec![
                     public_coverage_row("src/lib.rs", &reference, true, false, false),
                     public_coverage_row("src/other.rs", "unique_fn", true, true, true),
                 ]);
-                colliding.skipped.push(SkippedFile {
-                    path: PathBuf::from(format!("docs/{reference}.md")),
-                    reason: SkipReason::AuxiliaryNonRustFile,
-                });
-                colliding.zero_mutant_functions.push(
+                colliding_verif.zero_mutant_functions.push(
                     ZeroMutantFunction::no_viable_sites(
-                        SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
+                        SourcePath::try_new("src/main.rs".to_owned()).expect("valid file"),
                         FunctionIdentity::try_new(reference.clone()).expect("valid fn"),
                     ),
                 );
-                colliding.mutants = vec![
+                colliding_verif.mutants = vec![
                     MutantReport {
-                        detail: json!({}),
+                        detail: json!({"status": "survived"}),
                         evidence: CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Survived),
                         file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                         function: FunctionIdentity::try_new(reference.clone()).expect("valid fn"),
@@ -1917,7 +2003,7 @@ mod proptests {
                         replacement: ">=".to_owned(),
                     },
                     MutantReport {
-                        detail: json!({}),
+                        detail: json!({"status": "survived"}),
                         evidence: CheckEvidence::Suites(UnitOutcome::Survived, PropertyOutcome::Killed),
                         file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                         function: FunctionIdentity::try_new(reference.clone()).expect("valid fn"),
@@ -1927,7 +2013,7 @@ mod proptests {
                         replacement: "-".to_owned(),
                     },
                     MutantReport {
-                        detail: json!({}),
+                        detail: json!({"status": "survived"}),
                         evidence: CheckEvidence::Suites(UnitOutcome::Killed, PropertyOutcome::Survived),
                         file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                         function: FunctionIdentity::try_new(reference.clone()).expect("valid fn"),
@@ -1937,7 +2023,7 @@ mod proptests {
                         replacement: "+".to_owned(),
                     },
                     MutantReport {
-                        detail: json!({}),
+                        detail: json!({"status": "open"}),
                         evidence: CheckEvidence::Open,
                         file: SourcePath::try_new("src/lib.rs".to_owned()).expect("valid file"),
                         function: FunctionIdentity::try_new(reference.clone()).expect("valid fn"),
@@ -1987,6 +2073,21 @@ mod proptests {
                         replacement: "y".to_owned(),
                     },
                 ];
+                let colliding_evidence = RetainedEvidence {
+                    detail: RunEvidence::Verification(colliding_verif),
+                    foundation_checks: Vec::new(),
+                    skipped: vec![SkippedFile {
+                        path: PathBuf::from(format!("docs/{reference}.md")),
+                        reason: SkipReason::AuxiliaryNonRustFile,
+                    }],
+                };
+                let mut colliding = sample(Status::Survived);
+                colliding.scope = vec![
+                    scope_entry("src/lib.rs", &reference),
+                    scope_entry("src/main.rs", &reference),
+                    scope_entry("src/other.rs", "unique_fn"),
+                ];
+                colliding.outcome = RunOutcome::completed(colliding_evidence).expect("survived");
                 let non_verbose_out = request(&[], &colliding).output;
                 prop_assert!(!non_verbose_out.contains("skipped "));
                 let colliding_out = request(&["--verbose"], &colliding).output;
@@ -1994,7 +2095,7 @@ mod proptests {
                     format!("coverage {reference} in src/lib.rs uncovered (unit=true, property=false, combined=false)\n"),
                     "coverage unique_fn covered (unit=true, property=true, combined=true)\n".to_owned(),
                     format!("skipped docs/{reference}.md (auxiliary non-Rust file)\n"),
-                    format!("zero-mutants {reference} (src/lib.rs): no viable mutation sites\n"),
+                    format!("zero-mutants {reference} (src/main.rs): no viable mutation sites\n"),
                     format!("SURVIVED src/lib.rs:1:1 [unit/property] m-1 {reference}: > => >=\n"),
                     format!("SURVIVED src/lib.rs [unit] m-2 {reference}: + => -\n"),
                     format!("SURVIVED src/lib.rs [property] m-3 {reference}: - => +\n"),
@@ -2008,12 +2109,26 @@ mod proptests {
                     prop_assert!(colliding_out.contains(&expected));
                 }
 
-                let mut empty_scope_colliding = sample(Status::Survived);
-                empty_scope_colliding.scope.clear();
-                empty_scope_colliding.coverage = Some(vec![
+                let mut pre_capture = sample(Status::Incomplete);
+                pre_capture.working_tree = None;
+                pre_capture.events = None;
+                let pre_capture_out = request(&[], &pre_capture).output;
+                prop_assert!(pre_capture_out.starts_with("RTI incomplete for fixture (working tree unknown)\n"));
+                prop_assert!(!pre_capture_out.contains("Events:"));
+
+                let mut empty_scope_verif = sample_verification(false);
+                empty_scope_verif.coverage = Some(vec![
                     public_coverage_row("src/lib.rs", &reference, true, true, true),
                     public_coverage_row("src/main.rs", &reference, true, false, false),
                 ]);
+                let mut empty_scope_colliding = sample(Status::Survived);
+                empty_scope_colliding.scope.clear();
+                empty_scope_colliding.outcome = RunOutcome::completed(RetainedEvidence {
+                    detail: RunEvidence::Verification(empty_scope_verif),
+                    foundation_checks: Vec::new(),
+                    skipped: Vec::new(),
+                })
+                .expect("survived");
                 let empty_scope_out = request(&[], &empty_scope_colliding).output;
                 let expected_lib_cov = format!(
                     "coverage {reference} in src/lib.rs covered (unit=true, property=true, combined=true)\n"
@@ -2024,35 +2139,29 @@ mod proptests {
                 prop_assert!(empty_scope_out.contains(&expected_lib_cov));
                 prop_assert!(empty_scope_out.contains(&expected_main_cov));
 
-                let fast_pass = fast_sample(
-                    Status::Passed,
-                    TestsReport {
-                        failures: Vec::new(),
-                        missing: Vec::new(),
-                        property_tests: 2,
-                        unit_tests: 3,
-                    },
-                );
+                let fast_pass = fast_sample(TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 2,
+                    unit_tests: 3,
+                });
                 let fast_pass_out = request(&["--fast"], &fast_pass).output;
                 prop_assert!(!fast_pass_out.contains("coverage "));
                 prop_assert!(!fast_pass_out.contains("diagnostic\n"));
                 prop_assert!(fast_pass_out.contains("tests passed (3 unit, 2 property)\n"));
 
-                let fast_fail = fast_sample(
-                    Status::Failed,
-                    TestsReport {
-                        failures: vec![TestBatchFailure {
-                            incomplete_tests: None,
-                            output: reference.clone(),
-                            package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
-                            target: "pkg".to_owned(),
-                            tests: 1,
-                        }],
-                        missing: vec![format!("missing unit tests for {reference}")],
-                        property_tests: 0,
-                        unit_tests: 1,
-                    },
-                );
+                let fast_fail = fast_sample(TestsReport {
+                    failures: vec![TestBatchFailure {
+                        incomplete_tests: None,
+                        output: reference.clone(),
+                        package: PackageName::try_new("pkg".to_owned()).expect("valid pkg"),
+                        target: "pkg".to_owned(),
+                        tests: 1,
+                    }],
+                    missing: vec![format!("missing unit tests for {reference}")],
+                    property_tests: 0,
+                    unit_tests: 1,
+                });
                 let fast_fail_out = request(&["--fast"], &fast_fail).output;
                 let expected_missing = format!("  missing unit tests for {reference}\n");
                 let expected_failed = format!("FAILED pkg/pkg: {reference}\n");

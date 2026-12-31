@@ -40,6 +40,7 @@ pub use crate::coverage::{
 use crate::declaration::QualifiedDeclaration;
 use crate::discovery::DiscoveryError;
 use crate::equivalent::EquivalentError;
+use crate::events::is_valid_mutant_witness;
 use crate::execution::{ExecutionError, Observation};
 use crate::foundation::{self, FoundationError};
 use crate::mutation::{Candidate, Challenge, ExternalSuiteScope, MutantId, MutationCampaign};
@@ -77,6 +78,8 @@ use std::process::Command;
 enum AttributionFailure {
     /// Runner emitted multiple observations for the same selected mutant ID.
     Duplicate(MutantId),
+    /// Runner emitted an observation whose witness payload failed validation.
+    InvalidWitness(MutantId),
     /// Selected mutants had no observation after a clean completion.
     Missing(Vec<MutantId>),
     /// Reviewed equivalence policy was contradicted by a test kill.
@@ -97,6 +100,7 @@ impl fmt::Display for AttributionFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Duplicate(id) => write!(f, "duplicate mutation result {id}"),
+            Self::InvalidWitness(id) => write!(f, "mutant {id} carried an invalid witness payload"),
             Self::Missing(ids) => {
                 let joined = ids
                     .iter()
@@ -227,6 +231,9 @@ enum DriverError {
         /// Qualified function identity.
         identity: String,
     },
+    /// Completed run outcome violated terminal evidence invariants.
+    #[error(transparent)]
+    InvalidRunOutcome(#[from] RunOutcomeError),
     /// Changed file bytes were not valid UTF-8.
     #[error("{} contains invalid UTF-8", path.display())]
     InvalidUtf8 {
@@ -621,6 +628,17 @@ pub fn verify(
     )
 }
 
+/// Convert a rendered driver diagnostic into [`NonBlankText`], falling back to a nonblank default.
+fn non_blank_diagnostic(message: String, fallback: &'static str) -> NonBlankText {
+    #[expect(
+        clippy::expect_used,
+        reason = "callers pass a non-blank static fallback message"
+    )]
+    NonBlankText::try_new(message).unwrap_or_else(|_blank| {
+        NonBlankText::try_new(fallback.to_owned()).expect("non-blank fallback")
+    })
+}
+
 /// Verify a requested scope with explicit execution phase selection.
 #[inline]
 #[must_use]
@@ -635,8 +653,9 @@ pub fn verify_with_options(
         .map_err(DriverError::CheckoutRoot)
         .and_then(|path| foreground(&path.canonicalize()?, request, mode, tools, &mut report))
     {
+        let was_superseded = report.outcome.status() == Status::Superseded;
         report.withdraw_unattested();
-        let diagnostic = if let Some(cause) = report.error.as_deref() {
+        let diagnostic = if let Some(cause) = report.outcome.error() {
             DriverError::WithContext {
                 context: cause.to_owned(),
                 source: Box::new(error),
@@ -644,8 +663,13 @@ pub fn verify_with_options(
         } else {
             error
         };
-        let message = format_error_chain(&diagnostic);
-        if report.status == Status::Superseded {
+        let fallback = if was_superseded {
+            "superseded: source changed"
+        } else {
+            "verification failed"
+        };
+        let message = non_blank_diagnostic(format_error_chain(&diagnostic), fallback);
+        if was_superseded {
             report.record_superseded(message);
         } else {
             report.record_incomplete(message);
@@ -784,23 +808,72 @@ fn project_regression_paths(
     Ok(seeds.into_iter().collect())
 }
 
-/// Bind the complete run and its final report to the captured tree.
-fn foreground(
+/// In-progress evidence accumulated before a run completes or records an incomplete failure.
+#[derive(Default)]
+struct PendingEvidence {
+    /// Confirmed source-independent foundation checks.
+    foundation_checks: Vec<NonBlankText>,
+    /// Non-production files skipped cleanly during diff scoping.
+    skipped: Vec<SkippedFile>,
+    /// Confirmed coverage, mutation, and zero-mutant records.
+    verification: VerificationEvidence,
+}
+
+impl PendingEvidence {
+    /// Freeze accumulated evidence into a [`RetainedEvidence`] container.
+    fn into_retained(self) -> RetainedEvidence {
+        RetainedEvidence {
+            detail: RunEvidence::Verification(self.verification),
+            foundation_checks: self.foundation_checks,
+            skipped: self.skipped,
+        }
+    }
+}
+
+/// Finalize an incomplete run outcome on tool failure, preserving both `work_err` and any outcome validation error.
+fn finalize_incomplete_outcome(
+    report: &mut RunReport,
+    pending: PendingEvidence,
+    work_err: DriverError,
+) -> DriverError {
+    match RunOutcome::incomplete(None, pending.into_retained()) {
+        Ok(incomplete) => {
+            report.outcome = incomplete;
+            work_err
+        }
+        Err(outcome_err) => DriverError::WithContext {
+            context: format_error_chain(&work_err),
+            source: Box::new(DriverError::from(outcome_err)),
+        },
+    }
+}
+
+/// Bind the complete run and its final report to the captured tree using `capture`.
+fn foreground_with_capture<F>(
     root: &Path,
     request: &Request<'_>,
     mode: ExecutionMode,
     tools: &Verification,
     report: &mut RunReport,
-) -> Result<(), DriverError> {
+    capture: F,
+) -> Result<(), DriverError>
+where
+    F: FnOnce(&Path, &Path, &[PathBuf]) -> Result<Checkout, CheckoutFailure>,
+{
     let project = metadata(root, |command| Ok(command.output()?))?;
     let target = cargo_target(&project)?;
     let seeds = regression_paths(root, &project)?;
-    let checkout = Checkout::capture_attested(root, target, &seeds).map_err(|failure| {
-        if matches!(failure, CheckoutFailure::Superseded(_)) {
-            report.status = Status::Superseded;
+    let checkout = match capture(root, target, &seeds) {
+        Ok(checkout) => checkout,
+        Err(CheckoutFailure::Superseded(edit)) => {
+            let failure = CheckoutFailure::Superseded(edit);
+            let message =
+                non_blank_diagnostic(format_error_chain(&failure), "superseded: source changed");
+            report.record_superseded(message);
+            return Ok(());
         }
-        DriverError::from(failure)
-    })?;
+        Err(failure) => return Err(DriverError::from(failure)),
+    };
     report.working_tree = Some(checkout.tree().clone());
     let runs = root.join("target/rti");
     fs::create_dir_all(&runs)?;
@@ -813,17 +886,35 @@ fn foreground(
     // A final source check is required even on tool failure. A superseding edit
     // invalidates observations collected earlier in the same invocation.
     // Compare the first Cargo metadata with the result observed under checkout supervision.
+    let mut pending = PendingEvidence::default();
     let observed = metadata(root, |command| Ok(checkout.run(command, &[])?));
     let targets_changed = observed.as_ref().is_ok_and(|value| value != &project);
-    let result = observed.and_then(|_| {
-        if targets_changed {
-            return Err(DriverError::SupersededCargoTargetsChanged);
-        }
-        checkout.check()?;
-        assess(
-            &checkout, &project, request, mode, &dir, &journal, tools, report,
-        )
-    });
+    let result = observed
+        .and_then(|_| {
+            if targets_changed {
+                return Err(DriverError::SupersededCargoTargetsChanged);
+            }
+            checkout.check()?;
+            let detail = assess(
+                &checkout,
+                &project,
+                request,
+                mode,
+                &dir,
+                &journal,
+                tools,
+                report,
+                &mut pending,
+            )?;
+            let retained = RetainedEvidence {
+                detail,
+                foundation_checks: mem::take(&mut pending.foundation_checks),
+                skipped: mem::take(&mut pending.skipped),
+            };
+            report.outcome = RunOutcome::completed(retained)?;
+            Ok(())
+        })
+        .map_err(|work_err| finalize_incomplete_outcome(report, pending, work_err));
     let attested = checkout.finish_attested();
     let superseded = targets_changed || matches!(attested, Err(CheckoutFailure::Superseded(_)));
     let completed = attested.map_err(DriverError::from);
@@ -838,18 +929,37 @@ fn foreground(
         (work, finish) => finish.and(work),
     };
     if let Err(error) = outcome {
-        let message = format_error_chain(&error);
+        let message = NonBlankText::try_new(format_error_chain(&error))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         if superseded {
             report.record_superseded(message.clone());
-            let diagnostic = NonBlankText::try_new(message)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            journal.record(&JournalEvent::SourceSuperseded { diagnostic })?;
+            journal.record(&JournalEvent::SourceSuperseded {
+                diagnostic: message,
+            })?;
         } else {
             report.record_incomplete(message);
         }
     }
     journal.finish(&serde_json::to_value(&*report)?)?;
     Ok(())
+}
+
+/// Bind the complete run and its final report to the captured tree.
+fn foreground(
+    root: &Path,
+    request: &Request<'_>,
+    mode: ExecutionMode,
+    tools: &Verification,
+    report: &mut RunReport,
+) -> Result<(), DriverError> {
+    foreground_with_capture(
+        root,
+        request,
+        mode,
+        tools,
+        report,
+        Checkout::capture_attested,
+    )
 }
 
 /// Pair a changed production declaration with its Cargo build target.
@@ -1794,7 +1904,7 @@ fn results(
     observations: Vec<Observation>,
     sources: &BTreeMap<SourcePath, String>,
     completion: Result<(), ExecutionError>,
-    report: &mut RunReport,
+    mutants: &mut Vec<MutantReport>,
 ) -> Result<(), DriverError> {
     use crate::CheckEvidence;
 
@@ -1823,7 +1933,6 @@ fn results(
     if !missing.is_empty() {
         failures.push(AttributionFailure::Missing(missing));
     }
-    let mut closed = true;
     let mut unconfirmed_claims = Vec::new();
     for observation in observations {
         let id = &observation.id;
@@ -1846,10 +1955,11 @@ fn results(
                 }
             }
         }
-        closed &= observation.evidence.closed();
-        report
-            .mutants
-            .push(format_mutant_row(&item, observation, sources));
+        if !is_valid_mutant_witness(observation.evidence, &observation.detail) {
+            failures.push(AttributionFailure::InvalidWitness(observation.id));
+            continue;
+        }
+        mutants.push(format_mutant_row(&item, observation, sources));
     }
     if !unconfirmed_claims.is_empty() {
         failures.push(AttributionFailure::PolicyLintMissing(unconfirmed_claims));
@@ -1861,11 +1971,6 @@ fn results(
         });
     }
     completion?;
-    report.status = if closed {
-        Status::Passed
-    } else {
-        Status::Survived
-    };
     Ok(())
 }
 
@@ -2063,7 +2168,7 @@ fn run_tests_only(
 /// Plan and evaluate mutations for the resolved scope, handling zero-mutant functions cleanly.
 #[expect(
     clippy::too_many_arguments,
-    reason = "mutation orchestration binds checkout, metadata, scope, policy change, run dir, journal, tools, and report"
+    reason = "mutation orchestration binds checkout, metadata, scope, policy change, run dir, journal, tools, scope entries, and pending evidence"
 )]
 fn run_mutations(
     checkout: &Checkout,
@@ -2075,7 +2180,8 @@ fn run_mutations(
     dir: &Path,
     journal: &Journal,
     tools: &Verification,
-    report: &mut RunReport,
+    report_scope: &mut Vec<ScopeEntry>,
+    verification: &mut VerificationEvidence,
 ) -> Result<(), DriverError> {
     let inventory = (tools.inventory)(checkout)?;
     let mut shorthand_table = external_shorthand_collisions(checkout, project, scope)?;
@@ -2084,11 +2190,11 @@ fn run_mutations(
         zero_mutants,
     } = challenges(scope, project, &inventory, changes, &shorthand_table)?;
     if !zero_mutants.is_empty() {
-        report.zero_mutant_functions = zero_mutants;
+        verification.zero_mutant_functions = zero_mutants;
         journal.record(&JournalEvent::activity(
             "zero_mutant_functions",
             None,
-            serde_json::to_value(&report.zero_mutant_functions)?,
+            serde_json::to_value(&verification.zero_mutant_functions)?,
         )?)?;
     }
     if let Some(change) = policy_change {
@@ -2099,12 +2205,11 @@ fn run_mutations(
             &inventory,
             &mut shorthand_table,
             &mut plan,
-            &mut report.scope,
+            report_scope,
             journal,
         )?;
     }
     if plan.is_empty() {
-        report.status = Status::Passed;
         return Ok(());
     }
     let selected: Vec<_> = plan.values().map(|item| item.challenge.clone()).collect();
@@ -2127,7 +2232,13 @@ fn run_mutations(
         jobs,
         &mut observations,
     );
-    results(plan, observations, &sources, completion, report)
+    results(
+        plan,
+        observations,
+        &sources,
+        completion,
+        &mut verification.mutants,
+    )
 }
 
 /// Record the `scope_selected` event payload in the run journal.
@@ -2138,12 +2249,13 @@ fn run_mutations(
 fn record_selected_scope(
     journal: &Journal,
     report: &RunReport,
+    skipped: &[SkippedFile],
     declarations: &[QualifiedDeclaration],
     nominal: Option<&str>,
 ) -> Result<(), DriverError> {
     let mut selected_scope = json!({"functions": &report.scope, "declarations": declarations});
-    if !report.skipped.is_empty() {
-        selected_scope["skipped"] = serde_json::to_value(&report.skipped)?;
+    if !skipped.is_empty() {
+        selected_scope["skipped"] = serde_json::to_value(skipped)?;
     }
     if let Some(explicit) = report.scope_request.as_ref() {
         selected_scope["request"] = serde_json::to_value(explicit)?;
@@ -2159,7 +2271,7 @@ fn record_selected_scope(
     Ok(())
 }
 
-/// Record source-independent foundation checks for changed declarations before updating `report`.
+/// Validate and record source-independent foundation checks for changed declarations before updating `pending`.
 #[expect(
     clippy::single_call_fn,
     reason = "keep foundation check recording separate from assess orchestration"
@@ -2170,7 +2282,7 @@ fn record_foundation_checks(
     nominal: Option<String>,
     journal: &Journal,
     tools: &Verification,
-    report: &mut RunReport,
+    pending: &mut PendingEvidence,
 ) -> Result<(), DriverError> {
     let mut checks = (tools.foundation)(checkout, project)?;
     if checks.is_empty() {
@@ -2178,17 +2290,17 @@ fn record_foundation_checks(
     }
     checks.extend(nominal);
     let validated = checks
-        .iter()
+        .into_iter()
         .map(|name| {
-            NonBlankText::try_new(name.clone())
+            NonBlankText::try_new(name)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let mut iter = validated.into_iter();
+    let mut iter = validated.iter().cloned();
     let first = iter.next().ok_or(DriverError::EmptyFoundationReceipt)?;
     let rest = iter.collect();
     journal.record(&JournalEvent::FoundationPassed { first, rest })?;
-    report.foundation_checks = checks;
+    pending.foundation_checks = validated;
     checkout.check()?;
     Ok(())
 }
@@ -2200,7 +2312,7 @@ fn record_foundation_checks(
 )]
 #[expect(
     clippy::too_many_arguments,
-    reason = "orchestration binds captured checkout, Cargo metadata, request, options, run dir, journal, tools, and report"
+    reason = "orchestration binds captured checkout, Cargo metadata, request, options, run dir, journal, tools, report, and pending evidence"
 )]
 fn assess(
     checkout: &Checkout,
@@ -2211,7 +2323,8 @@ fn assess(
     journal: &Journal,
     tools: &Verification,
     report: &mut RunReport,
-) -> Result<(), DriverError> {
+    pending: &mut PendingEvidence,
+) -> Result<RunEvidence, DriverError> {
     let root = checkout.root();
     let comparison;
     let (mut scope, changes, parent) = match request {
@@ -2231,14 +2344,20 @@ fn assess(
         ),
     };
     report.scope = scope.owners.iter().map(Owner::describe).collect();
-    report.skipped = mem::take(&mut scope.skipped);
+    pending.skipped = mem::take(&mut scope.skipped);
     let nominal = parent
         .map(|prior| nominal_check(checkout, prior, &scope.declarations, journal, project))
         .transpose()?
         .flatten();
-    record_selected_scope(journal, report, &scope.declarations, nominal.as_deref())?;
+    record_selected_scope(
+        journal,
+        report,
+        &pending.skipped,
+        &scope.declarations,
+        nominal.as_deref(),
+    )?;
     if !scope.declarations.is_empty() {
-        record_foundation_checks(checkout, project, nominal, journal, tools, report)?;
+        record_foundation_checks(checkout, project, nominal, journal, tools, pending)?;
     }
     let policy_change = changes
         .iter()
@@ -2247,22 +2366,17 @@ fn assess(
         return Err(DriverError::PolicyChangedWithoutMutate);
     }
     if scope.owners.is_empty() && policy_change.is_none() {
-        if scope.declarations.is_empty() && report.skipped.is_empty() {
+        if scope.declarations.is_empty() && pending.skipped.is_empty() {
             return Err(DriverError::NoSelectedWork);
         }
-        report.status = Status::Passed;
-        return Ok(());
+        return Ok(RunEvidence::Verification(mem::take(
+            &mut pending.verification,
+        )));
     }
     let mutation_jobs = match mode {
         ExecutionMode::FastTests { fail_fast, jobs } => {
             let summary = run_tests_only(checkout, project, &scope, jobs, fail_fast, journal)?;
-            report.status = if summary.passed() {
-                Status::Passed
-            } else {
-                Status::Failed
-            };
-            report.tests = Some(summary);
-            return Ok(());
+            return Ok(RunEvidence::FastTests(summary));
         }
         ExecutionMode::Coverage {
             fail_fast,
@@ -2270,14 +2384,11 @@ fn assess(
             then_mutate,
         } => {
             let summary = run_coverage(checkout, project, &scope, jobs, fail_fast, journal)?;
-            report.coverage = Some(summary.rows);
+            pending.verification.coverage = Some(summary.rows);
             if !then_mutate || !summary.all_passed {
-                report.status = if summary.all_passed {
-                    Status::Passed
-                } else {
-                    Status::Survived
-                };
-                return Ok(());
+                return Ok(RunEvidence::Verification(mem::take(
+                    &mut pending.verification,
+                )));
             }
             jobs
         }
@@ -2293,8 +2404,12 @@ fn assess(
         dir,
         journal,
         tools,
-        report,
-    )
+        &mut report.scope,
+        &mut pending.verification,
+    )?;
+    Ok(RunEvidence::Verification(mem::take(
+        &mut pending.verification,
+    )))
 }
 
 /// Resolve each executable and declaration in a Git diff using the captured working checkout.
@@ -2831,8 +2946,31 @@ mod tests {
                 Err("missing repo".to_owned()),
                 &tools,
             );
-            assert_eq!(all_rep.status, Status::Incomplete);
+            assert_eq!(all_rep.outcome.status(), Status::Incomplete);
+            assert_eq!(all_rep.outcome.error(), Some("missing repo"));
             assert_eq!(all_rep.scope_request, Some(ScopeRequest::AllFunctions));
+
+            let blank_rep = verify_with_options(
+                &Request::AllFunctions,
+                ExecutionMode::default(),
+                Err("   ".to_owned()),
+                &tools,
+            );
+            assert_eq!(blank_rep.outcome.status(), Status::Incomplete);
+            assert_eq!(blank_rep.outcome.error(), Some("verification failed"));
+
+            let missing_dir = tempfile::tempdir()
+                .expect("scratch dir")
+                .path()
+                .join("missing");
+            let missing_rep = verify_with_options(
+                &Request::AllFunctions,
+                ExecutionMode::default(),
+                Ok(missing_dir),
+                &tools,
+            );
+            assert_eq!(missing_rep.outcome.status(), Status::Incomplete);
+            assert!(missing_rep.outcome.error().is_some());
 
             let diff_rep = verify_with_options(
                 &Request::Diff(Some("HEAD")),
@@ -2904,6 +3042,14 @@ mod tests {
         }
 
         #[test]
+        fn preserves_superseded_status_when_journal_recording_fails()
+        -> super::super::test_support::TestResult {
+            super::super::test_support::superseded_with_failed_journal_via_verify_with_options(
+                "unit",
+            )
+        }
+
+        #[test]
         fn runs_fast_aggregate_test_mode_end_to_end() -> super::super::test_support::TestResult {
             super::super::test_support::fast_aggregate_test_mode()
         }
@@ -2950,6 +3096,290 @@ mod tests {
                 identity: FunctionIdentity::try_new(String::from("alpha")).expect("id"),
             };
             assert!(bin_key < lib_key);
+        }
+
+        #[test]
+        fn records_superseded_status_on_capture_time_supersession_and_propagates_io_errors()
+        -> super::super::test_support::TestResult {
+            use super::super::test_support::ensure_ok;
+            use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+            use super::super::{
+                CheckoutFailure, ExecutionMode, FoundationError, Request, RunReport, Status,
+                Verification, foreground_with_capture,
+            };
+            use crate::execution::ExecutionError;
+            use std::io;
+
+            let (_temp, root) = arrange_git_repo(
+                DEFAULT_MANIFEST,
+                &[("src/lib.rs", b"pub fn alpha() -> i32 { 1 }\n")],
+                &[("src/lib.rs", b"pub fn alpha() -> i32 { 2 }\n")],
+            )?;
+            let tools = Verification {
+                inventory: |_| Ok(Vec::new()),
+                foundation: |_, _| Err(FoundationError::runner(io::Error::other("unused"))),
+                evaluate: |_, _, _, _, _, _| Err(ExecutionError::Io(io::Error::other("unused"))),
+            };
+            let request = Request::Diff(None);
+            let mut report = RunReport::for_request(&request);
+            foreground_with_capture(
+                &root,
+                &request,
+                ExecutionMode::MutationOnly { jobs: None },
+                &tools,
+                &mut report,
+                |_, _, _| Err(CheckoutFailure::Superseded("concurrent edit".to_owned())),
+            )?;
+            ensure_ok(
+                report.outcome.status() == Status::Superseded
+                    && report.outcome.evidence().is_none()
+                    && report.working_tree.is_none()
+                    && report.events.is_none()
+                    && report
+                        .outcome
+                        .error()
+                        .is_some_and(|msg| msg.contains("concurrent edit")),
+                format!("unexpected capture-time superseded report: {report:?}"),
+            )?;
+
+            let mut io_report = RunReport::for_request(&request);
+            let io_err = foreground_with_capture(
+                &root,
+                &request,
+                ExecutionMode::MutationOnly { jobs: None },
+                &tools,
+                &mut io_report,
+                |_, _, _| Err(CheckoutFailure::Incomplete("capture io boom".to_owned())),
+            );
+            ensure_ok(
+                io_err.is_err() && io_report.outcome.status() == Status::Incomplete,
+                format!("expected non-superseded capture failure, got {io_err:?}"),
+            )
+        }
+
+        #[test]
+        fn preserves_skipped_files_and_wraps_work_error_when_incomplete_outcome_validation_fails() {
+            use super::super::{
+                DriverError, MutantReport, PendingEvidence, Request, RunReport, SkipReason,
+                SkippedFile, Status, finalize_incomplete_outcome,
+            };
+            use crate::mutation::MutantId;
+            use crate::selection::FunctionIdentity;
+            use crate::workspace::SourcePath;
+            use crate::{CheckEvidence, NonBlankText, format_error_chain};
+            use std::path::PathBuf;
+
+            let skipped = vec![SkippedFile {
+                path: PathBuf::from("README.md"),
+                reason: SkipReason::AuxiliaryNonRustFile,
+            }];
+            let check = NonBlankText::try_new("cargo check".to_owned()).expect("check");
+            let mut valid_pending = PendingEvidence::default();
+            valid_pending.foundation_checks.push(check.clone());
+            valid_pending.skipped.clone_from(&skipped);
+            let mut report = RunReport::for_request(&Request::Diff(None));
+            let returned = finalize_incomplete_outcome(
+                &mut report,
+                valid_pending,
+                DriverError::NoSelectedWork,
+            );
+            assert!(matches!(returned, DriverError::NoSelectedWork));
+            assert_eq!(report.outcome.status(), Status::Incomplete);
+            let retained = report.outcome.evidence().expect("retained evidence");
+            assert_eq!(retained.skipped, skipped);
+            assert_eq!(retained.foundation_checks, vec![check]);
+
+            let duplicate = MutantReport {
+                detail: serde_json::json!("verus rejected"),
+                evidence: CheckEvidence::Proof,
+                file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                id: MutantId::try_new("m-1".to_owned()).expect("id"),
+                location: None,
+                original: ">".to_owned(),
+                replacement: ">=".to_owned(),
+            };
+            let mut invalid_pending = PendingEvidence::default();
+            invalid_pending.verification.mutants = vec![duplicate.clone(), duplicate];
+            let mut invalid_report = RunReport::for_request(&Request::Diff(None));
+            let combined = finalize_incomplete_outcome(
+                &mut invalid_report,
+                invalid_pending,
+                DriverError::NoSelectedWork,
+            );
+            let chain = format_error_chain(&combined);
+            assert!(chain.contains(&format_error_chain(&DriverError::NoSelectedWork)));
+            assert!(chain.contains("duplicate mutant id `m-1`"));
+        }
+
+        fn mixed_witness_tools() -> super::super::Verification {
+            use super::super::alloc::sync::Arc;
+            use super::super::{Journal, MutationCampaign, Observation, Verification};
+            use crate::mutation::{Candidate, MutantId};
+            use crate::workspace::{PackageName, SourcePath};
+            use crate::{CheckEvidence, EditSpan, JournalEvent, SourceSubstitution};
+            use serde_json::{Value, json};
+
+            Verification {
+                inventory: |_| {
+                    let pkg = PackageName::try_new("mixed_witness".to_owned()).expect("pkg");
+                    let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("path");
+                    let mk = |id: &str, lo: usize, hi: usize, orig: &str, repl: &str| Candidate {
+                        campaign: MutationCampaign::Rust,
+                        file: file.clone(),
+                        function: None,
+                        id: MutantId::try_new(id.to_owned()).expect("id"),
+                        package: pkg.clone(),
+                        substitution: Arc::new(
+                            SourceSubstitution::try_new(
+                                EditSpan::try_new(lo, hi).expect("span"),
+                                orig.to_owned(),
+                                repl.to_owned(),
+                            )
+                            .expect("sub"),
+                        ),
+                    };
+                    Ok(vec![
+                        mk("m-valid", 33, 34, ">", ">="),
+                        mk("m-bad", 35, 36, "1", "2"),
+                    ])
+                },
+                foundation: |_, _| Ok(vec!["cargo check".to_owned()]),
+                evaluate: |checkout, _, output, challenges, _, observations| {
+                    let journal = Journal::open(output, checkout.tree())?;
+                    let valid_id = challenges
+                        .iter()
+                        .find(|challenge| challenge.candidate.id.as_inner() == "m-valid")
+                        .expect("m-valid challenge")
+                        .candidate
+                        .id
+                        .clone();
+                    let bad_id = challenges
+                        .iter()
+                        .find(|challenge| challenge.candidate.id.as_inner() == "m-bad")
+                        .expect("m-bad challenge")
+                        .candidate
+                        .id
+                        .clone();
+                    let valid = Observation {
+                        detail: json!("verus rejected"),
+                        evidence: CheckEvidence::Proof,
+                        id: valid_id,
+                    };
+                    journal.record(&JournalEvent::Restored {
+                        details: Value::Null,
+                        mutant: valid.id.clone(),
+                    })?;
+                    journal.record(&JournalEvent::MutantVerdict {
+                        details: serde_json::to_value(&valid)?,
+                        mutant: valid.id.clone(),
+                    })?;
+                    observations.push(valid);
+                    let numeric: i32 = 42;
+                    observations.push(Observation {
+                        detail: json!(numeric),
+                        evidence: CheckEvidence::Proof,
+                        id: bad_id,
+                    });
+                    Ok(())
+                },
+            }
+        }
+
+        #[test]
+        fn rejects_invalid_evaluator_witness_while_retaining_confirmed_mutants_and_skipped_files()
+        -> super::super::test_support::TestResult {
+            use super::super::test_support::ensure_ok;
+            use super::super::tests::run::arrange_git_repo;
+            use super::super::{ExecutionMode, Request, RunEvidence, Status, verify_with_options};
+            use std::path::Path;
+
+            let manifest =
+                "[package]\nname = \"mixed_witness\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+            let initial_lib = concat!(
+                "pub fn alpha(x: i32) -> bool { x > 0 }\n",
+                "#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n",
+                "#[cfg(test)] mod proptests { mod alpha { #[test] fn ok() {} } }\n",
+            );
+            let updated_lib = concat!(
+                "pub fn alpha(x: i32) -> bool { x > 1 }\n",
+                "#[cfg(test)] mod tests { mod alpha { #[test] fn ok() {} } }\n",
+                "#[cfg(test)] mod proptests { mod alpha { #[test] fn ok() {} } }\n",
+            );
+            let (_temp, root) = arrange_git_repo(
+                manifest,
+                &[
+                    ("src/lib.rs", initial_lib.as_bytes()),
+                    ("README.md", b"initial\n"),
+                    ("notes.txt", b"initial\n"),
+                ],
+                &[
+                    ("src/lib.rs", updated_lib.as_bytes()),
+                    ("README.md", b"updated\n"),
+                    ("notes.txt", b"updated\n"),
+                ],
+            )?;
+
+            let tools = mixed_witness_tools();
+            let report = verify_with_options(
+                &Request::Diff(None),
+                ExecutionMode::MutationOnly { jobs: None },
+                Ok(root),
+                &tools,
+            );
+            ensure_ok(
+                report.outcome.status() == Status::Incomplete,
+                format!("expected incomplete status, got {report:?}"),
+            )?;
+            ensure_ok(
+                report
+                    .outcome
+                    .error()
+                    .is_some_and(|msg| msg.contains("m-bad") && msg.contains("invalid witness")),
+                format!(
+                    "expected invalid witness error, got {:?}",
+                    report.outcome.error()
+                ),
+            )?;
+            let evidence = report
+                .outcome
+                .evidence()
+                .ok_or("expected retained evidence on incomplete report")?;
+            ensure_ok(
+                evidence
+                    .skipped
+                    .iter()
+                    .any(|entry| entry.path == Path::new("notes.txt")),
+                format!(
+                    "expected notes.txt retained in skipped, got {:?}",
+                    evidence.skipped
+                ),
+            )?;
+            ensure_ok(
+                evidence
+                    .foundation_checks
+                    .iter()
+                    .any(|check| check.as_inner() == "cargo check"),
+                format!(
+                    "expected foundation check retained, got {:?}",
+                    evidence.foundation_checks
+                ),
+            )?;
+            #[expect(
+                clippy::pattern_type_mismatch,
+                reason = "borrow RunEvidence cleanly without ref patterns"
+            )]
+            let RunEvidence::Verification(verif) = &evidence.detail else {
+                return Err("expected verification evidence".into());
+            };
+            ensure_ok(
+                verif.mutants.len() == 1
+                    && verif
+                        .mutants
+                        .first()
+                        .is_some_and(|row| row.id.as_inner() == "m-valid"),
+                format!("expected only m-valid retained, got {:?}", verif.mutants),
+            )
         }
     }
 
@@ -3172,8 +3602,8 @@ mod tests {
         /// Verify `assess` leaves `foundation_checks` empty when `journal.record` fails.
         pub(in crate::driver) fn check_foundation_record_order(added_type: &str) -> TestResult {
             use super::super::{
-                Checkout, DriverError, ExecutionMode, FoundationError, Journal, Request, RunReport,
-                Verification, assess, metadata,
+                Checkout, DriverError, ExecutionMode, FoundationError, Journal, PendingEvidence,
+                Request, RunReport, Verification, assess, metadata,
             };
             use crate::execution::ExecutionError;
             use std::process::Command;
@@ -3222,6 +3652,7 @@ mod tests {
             fs::create_dir_all(&run_dir)?;
             let journal = Journal::create(&run_dir, checkout.tree())?;
             let mut report = RunReport::for_request(&Request::Diff(None));
+            let mut pending = PendingEvidence::default();
             let tools = Verification {
                 inventory: |_| Ok(Vec::new()),
                 foundation: |co, _| {
@@ -3244,6 +3675,7 @@ mod tests {
                 &journal,
                 &tools,
                 &mut report,
+                &mut pending,
             );
             ensure_ok(
                 run_dir.join("foundation-called").exists(),
@@ -3254,10 +3686,10 @@ mod tests {
                 format!("expected InvalidData journal error from assess, got {result:?}"),
             )?;
             ensure_ok(
-                report.foundation_checks.is_empty(),
+                pending.foundation_checks.is_empty(),
                 format!(
                     "expected empty foundation_checks after failed journal.record, got {:?}",
-                    report.foundation_checks
+                    pending.foundation_checks
                 ),
             )
         }
@@ -3452,10 +3884,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("invalid UTF-8")),
                 format!("expected invalid UTF-8 error, got {report:?}"),
             )
@@ -3485,10 +3917,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("verify")),
                 format!("expected invalid Verus metadata error, got {report:?}"),
             )
@@ -3936,9 +4368,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == super::super::Status::Passed
+                report.outcome.status() == super::super::Status::Passed
                     && report.scope.is_empty()
-                    && report.foundation_checks == ["cargo check"],
+                    && report.outcome.evidence().is_some_and(|ev| {
+                        ev.foundation_checks
+                            .iter()
+                            .map(|check| check.as_inner().as_str())
+                            .eq(["cargo check"])
+                    }),
                 format!("expected passed foundation-only report, got {report:?}"),
             )
         }
@@ -3959,9 +4396,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed
+                report.outcome.status() == Status::Passed
                     && report.scope.is_empty()
-                    && report.foundation_checks == ["cargo check"],
+                    && report.outcome.evidence().is_some_and(|ev| {
+                        ev.foundation_checks
+                            .iter()
+                            .map(|check| check.as_inner().as_str())
+                            .eq(["cargo check"])
+                    }),
                 format!("expected passed foundation-only report, got {report:?}"),
             )
         }
@@ -3982,9 +4424,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed
+                report.outcome.status() == Status::Passed
                     && report.scope.is_empty()
-                    && report.foundation_checks == ["cargo check"],
+                    && report.outcome.evidence().is_some_and(|ev| {
+                        ev.foundation_checks
+                            .iter()
+                            .map(|check| check.as_inner().as_str())
+                            .eq(["cargo check"])
+                    }),
                 format!("expected passed report leaving empty mod tests, got {report:?}"),
             )
         }
@@ -4005,7 +4452,7 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed && report.scope.is_empty(),
+                report.outcome.status() == Status::Passed && report.scope.is_empty(),
                 format!("expected passed report on nested orphan delete, got {report:?}"),
             )
         }
@@ -4027,7 +4474,7 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed && report.scope.is_empty(),
+                report.outcome.status() == Status::Passed && report.scope.is_empty(),
                 format!("expected passed report on root direct orphan delete, got {report:?}"),
             )
         }
@@ -4051,7 +4498,7 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed && report.scope.is_empty(),
+                report.outcome.status() == Status::Passed && report.scope.is_empty(),
                 format!("expected passed report across nested/verus modules, got {report:?}"),
             )
         }
@@ -4078,9 +4525,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed
+                report.outcome.status() == Status::Passed
                     && report.scope.is_empty()
-                    && report.foundation_checks == ["cargo check"],
+                    && report.outcome.evidence().is_some_and(|ev| {
+                        ev.foundation_checks
+                            .iter()
+                            .map(|check| check.as_inner().as_str())
+                            .eq(["cargo check"])
+                    }),
                 format!("expected passed external orphan delete report, got {report:?}"),
             )
         }
@@ -4101,9 +4553,14 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Passed
+                report.outcome.status() == Status::Passed
                     && report.scope.is_empty()
-                    && report.foundation_checks == ["cargo check"],
+                    && report.outcome.evidence().is_some_and(|ev| {
+                        ev.foundation_checks
+                            .iter()
+                            .map(|check| check.as_inner().as_str())
+                            .eq(["cargo check"])
+                    }),
                 format!("expected passed report emptying external tests.rs, got {report:?}"),
             )
         }
@@ -4125,10 +4582,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("has no public owner")),
                 format!("expected retained direct external orphan rejection, got {report:?}"),
             )
@@ -4150,8 +4607,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
                 format!("expected line!() guard rejection, got {report:?}"),
@@ -4174,8 +4631,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
                 format!("expected column!() guard rejection, got {report:?}"),
@@ -4198,8 +4655,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("reordered declarations")
                     }),
@@ -4223,8 +4680,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
                 format!("expected surviving inline suite reorder rejection, got {report:?}"),
@@ -4249,8 +4706,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("reordered declarations")
                     }),
@@ -4274,8 +4731,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod plat")
                     }),
                 format!("expected cfg(test) excluded module rejection, got {report:?}"),
@@ -4299,8 +4756,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod off")
                     }),
                 format!("expected inactive-feature excluded module rejection, got {report:?}"),
@@ -4324,8 +4781,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("opaque_macro")
                     }),
@@ -4661,10 +5118,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == super::super::Status::Incomplete
+                report.outcome.status() == super::super::Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("tests::orphan")),
                 format!("expected retained inline orphan container rejection, got {report:?}"),
             )
@@ -4688,10 +5145,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("tests::orphan")),
                 format!("expected retained external orphan container rejection, got {report:?}"),
             )
@@ -4713,8 +5170,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration") && msg.contains("mod tests")
                     }),
                 format!("expected non-orphan reorder rejection, got {report:?}"),
@@ -4738,10 +5195,10 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && report
-                        .error
-                        .as_deref()
+                        .outcome
+                        .error()
                         .is_some_and(|msg| msg.contains("has no public owner")),
                 format!("expected orphan owner error, got {report:?}"),
             )
@@ -4763,8 +5220,8 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
-                    && report.error.as_deref().is_some_and(|msg| {
+                report.outcome.status() == Status::Incomplete
+                    && report.outcome.error().is_some_and(|msg| {
                         msg.contains("unsupported changed declaration")
                             && msg.contains("const LIMIT")
                             && !msg.contains("mod tests")
@@ -4792,7 +5249,7 @@ mod tests {
             let report = run(None, Ok(root), &tools);
 
             ensure_ok(
-                report.status == Status::Incomplete
+                report.outcome.status() == Status::Incomplete
                     && matches!(
                         report.scope.as_slice(),
                         [only] if only.function.as_inner() == "alpha"
@@ -5441,6 +5898,17 @@ mod proptests {
                 };
                 let all_rep = verify_with_options(&Request::AllFunctions, mode, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(all_rep.scope_request, Some(super::super::ScopeRequest::AllFunctions));
+                prop_assert_eq!(all_rep.outcome.error(), Some("no repo"));
+                let blank_rep = verify_with_options(&Request::AllFunctions, mode, Err(" \t ".to_owned()), &tools);
+                prop_assert_eq!(blank_rep.outcome.error(), Some("verification failed"));
+                let missing_dir = tempfile::tempdir()
+                    .expect("scratch dir")
+                    .path()
+                    .join(&name);
+                let missing_rep =
+                    verify_with_options(&Request::AllFunctions, mode, Ok(missing_dir), &tools);
+                prop_assert_eq!(missing_rep.outcome.status(), super::super::Status::Incomplete);
+                prop_assert!(missing_rep.outcome.error().is_some());
                 let diff_rep = verify_with_options(&Request::Diff(Some(&name)), mode, Err("no repo".to_owned()), &tools);
                 prop_assert_eq!(diff_rep.selection.as_str(), name.as_str());
                 let fn_rep = verify_with_options(
@@ -5496,6 +5964,195 @@ mod proptests {
                     &format!("Box{type_suffix}"),
                 );
                 prop_assert!(checked.is_ok(), "{checked:#?}");
+            }
+
+            #[test]
+            fn preserves_superseded_status_across_journal_failures(
+                marker in "edit_[a-z]{1,6}",
+            ) {
+                let checked =
+                    super::super::test_support::superseded_with_failed_journal_via_verify_with_options(
+                        &marker,
+                    );
+                prop_assert!(checked.is_ok(), "{checked:#?}");
+            }
+
+            #[test]
+            fn records_capture_time_supersession_and_preserves_incomplete_errors(
+                marker in "edit_[a-z]{1,6}",
+                file_stem in "[a-z]{1,6}",
+                id_stem in "[a-z][a-z0-9-]{0,6}",
+            ) {
+                use super::super::tests::run::{DEFAULT_MANIFEST, arrange_git_repo};
+                use super::super::{
+                    CheckoutFailure, DriverError, ExecutionMode, FoundationError, MutantReport,
+                    PendingEvidence, Request, RunReport, SkipReason, SkippedFile, Status,
+                    Verification, finalize_incomplete_outcome, foreground_with_capture,
+                };
+                use crate::execution::ExecutionError;
+                use crate::mutation::MutantId;
+                use crate::selection::FunctionIdentity;
+                use crate::workspace::SourcePath;
+                use crate::{CheckEvidence, format_error_chain};
+                use std::io;
+                use std::path::PathBuf;
+
+                let (_temp, root) = arrange_git_repo(
+                    DEFAULT_MANIFEST,
+                    &[("src/lib.rs", b"pub fn alpha() -> i32 { 1 }\n")],
+                    &[("src/lib.rs", b"pub fn alpha() -> i32 { 2 }\n")],
+                )
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let tools = Verification {
+                    inventory: |_| Ok(Vec::new()),
+                    foundation: |_, _| Err(FoundationError::runner(io::Error::other("unused"))),
+                    evaluate: |_, _, _, _, _, _| {
+                        Err(ExecutionError::Io(io::Error::other("unused")))
+                    },
+                };
+                let request = Request::Diff(None);
+                let mut report = RunReport::for_request(&request);
+                foreground_with_capture(
+                    &root,
+                    &request,
+                    ExecutionMode::MutationOnly { jobs: None },
+                    &tools,
+                    &mut report,
+                    |_, _, _| Err(CheckoutFailure::Superseded(marker.clone())),
+                )
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                prop_assert_eq!(report.outcome.status(), Status::Superseded);
+                prop_assert_eq!(report.outcome.evidence(), None);
+                prop_assert_eq!(report.working_tree, None);
+                prop_assert_eq!(report.events, None);
+                prop_assert!(
+                    report
+                        .outcome
+                        .error()
+                        .is_some_and(|msg| msg.contains(&marker))
+                );
+
+                let skipped = vec![SkippedFile {
+                    path: PathBuf::from(format!("{file_stem}.md")),
+                    reason: SkipReason::AuxiliaryNonRustFile,
+                }];
+                let mut valid_pending = PendingEvidence::default();
+                valid_pending.skipped.clone_from(&skipped);
+                let mut incomplete_report = RunReport::for_request(&request);
+                let returned = finalize_incomplete_outcome(
+                    &mut incomplete_report,
+                    valid_pending,
+                    DriverError::NoSelectedWork,
+                );
+                prop_assert!(matches!(returned, DriverError::NoSelectedWork));
+                prop_assert_eq!(
+                    incomplete_report
+                        .outcome
+                        .evidence()
+                        .map(|ev| ev.skipped.as_slice()),
+                    Some(skipped.as_slice())
+                );
+
+                let duplicate = MutantReport {
+                    detail: serde_json::json!("verus rejected"),
+                    evidence: CheckEvidence::Proof,
+                    file: SourcePath::try_new("src/lib.rs".to_owned()).expect("path"),
+                    function: FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn"),
+                    id: MutantId::try_new(id_stem.clone()).expect("id"),
+                    location: None,
+                    original: ">".to_owned(),
+                    replacement: ">=".to_owned(),
+                };
+                let mut bad_pending = PendingEvidence::default();
+                bad_pending.verification.mutants = vec![duplicate.clone(), duplicate];
+                let mut bad_report = RunReport::for_request(&request);
+                let combined = finalize_incomplete_outcome(
+                    &mut bad_report,
+                    bad_pending,
+                    DriverError::NoSelectedWork,
+                );
+                let chain = format_error_chain(&combined);
+                prop_assert!(chain.contains(&format_error_chain(&DriverError::NoSelectedWork)));
+                prop_assert!(chain.contains(&id_stem));
+            }
+
+            #[test]
+            fn filters_invalid_witness_before_retention_for_generated_mutants(
+                bad_id in "bad-[a-z]{1,5}",
+                good_id in "good-[a-z]{1,5}",
+                bad_num in any::<i32>(),
+            ) {
+                use super::super::alloc::sync::Arc;
+                use super::super::{BTreeMap, MutationCampaign, Observation, Planned, results};
+                use crate::mutation::{Candidate, Challenge, MutantId};
+                use crate::selection::{ClientPrefixes, FunctionIdentity};
+                use crate::workspace::{PackageName, SourcePath, TargetKind, TargetName};
+                use crate::{CheckEvidence, EditSpan, SourceSubstitution};
+                use serde_json::json;
+
+                let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("path");
+                let pkg = PackageName::try_new("pkg".to_owned()).expect("pkg");
+                let tgt = TargetName::try_new("pkg".to_owned()).expect("tgt");
+                let func = FunctionIdentity::try_new("pkg::f".to_owned()).expect("fn");
+                let pfx = ClientPrefixes::from_contract::<&str, _>(&[], &["f"]).expect("pfx");
+                let mk_planned = |id: &str| {
+                    let mid = MutantId::try_new(id.to_owned()).expect("mid");
+                    let planned = Planned {
+                        challenge: Challenge {
+                            candidate: Candidate {
+                                campaign: MutationCampaign::Rust,
+                                file: file.clone(),
+                                function: None,
+                                id: mid.clone(),
+                                package: pkg.clone(),
+                                substitution: Arc::new(
+                                    SourceSubstitution::try_new(
+                                        EditSpan::try_new(0, 1).expect("span"),
+                                        ">".to_owned(),
+                                        ">=".to_owned(),
+                                    )
+                                    .expect("sub"),
+                                ),
+                            },
+                            external_property: None,
+                            external_unit: None,
+                            property_prefixes: vec![pfx.property().clone()],
+                            target_kind: TargetKind::Lib,
+                            target_name: tgt.clone(),
+                            unit_prefixes: vec![pfx.unit().clone()],
+                            verus_verified: false,
+                        },
+                        function: func.clone(),
+                        requires_lint: false,
+                    };
+                    (mid, planned)
+                };
+                let (good_mid, good_planned) = mk_planned(&good_id);
+                let (bad_mid, bad_planned) = mk_planned(&bad_id);
+                let plan = BTreeMap::from([
+                    (good_mid.clone(), good_planned),
+                    (bad_mid.clone(), bad_planned),
+                ]);
+                let observations = vec![
+                    Observation {
+                        detail: json!("verus rejected"),
+                        evidence: CheckEvidence::Proof,
+                        id: good_mid.clone(),
+                    },
+                    Observation {
+                        detail: json!(bad_num),
+                        evidence: CheckEvidence::Proof,
+                        id: bad_mid,
+                    },
+                ];
+                let sources = BTreeMap::from([(file, ">\n".to_owned())]);
+                let mut retained = Vec::new();
+                let outcome = results(plan, observations, &sources, Ok(()), &mut retained);
+                prop_assert!(outcome.is_err());
+                let err_text = outcome.expect_err("invalid witness must fail").to_string();
+                prop_assert!(err_text.contains(&bad_id));
+                prop_assert_eq!(retained.len(), 1);
+                prop_assert_eq!(retained.first().map(|row| &row.id), Some(&good_mid));
             }
         }
     }

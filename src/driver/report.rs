@@ -13,10 +13,11 @@ use crate::workspace::{NonProductionReason, PackageName, SourcePath, TargetName}
 use crate::{CheckEvidence, NonBlankText, PropertyOutcome, UnitOutcome};
 use alloc::collections::BTreeSet;
 use core::fmt::{self, Display};
+use core::mem;
 use core::num::NonZeroUsize;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Closed classification explaining why diff scoping skipped a non-production file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -748,42 +749,45 @@ impl RunOutcome {
     }
 }
 
+/// Clear unattested mutation, foundation, and aggregate test claims while preserving coverage, skipped, and zero-mutant records.
+fn clear_unattested_claims(evidence: &mut RetainedEvidence) {
+    evidence.foundation_checks.clear();
+    #[expect(
+        clippy::pattern_type_mismatch,
+        reason = "borrow RunEvidence mutably without ref mut patterns"
+    )]
+    match &mut evidence.detail {
+        RunEvidence::FastTests(_tests) => {
+            evidence.detail = RunEvidence::Verification(VerificationEvidence::default());
+        }
+        RunEvidence::Verification(verification) => {
+            verification.mutants.clear();
+        }
+    }
+}
+
 /// Typed foreground verification report returned by the driver and serialized at egress.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+///
+/// Terminal status, diagnostic presence, and retained evidence are enforced by [`RunOutcome`].
+/// Session metadata (`working_tree`, `events`, and `selection`) remain optional or open on this
+/// struct to represent pre-capture failures and arbitrary Git ref spellings; `driver::foreground`
+/// populates `working_tree` and `events` before recording any completed outcome, and
+/// `Journal::finish` verifies non-null `working_tree` and non-blank `selection`
+/// at journal publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunReport {
-    /// Per-function isolated coverage rows when coverage executed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<Vec<CoverageRow>>,
-    /// Diagnostic recorded when a run is incomplete or superseded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
     /// Path to the append-only `events.jsonl` journal created for this run.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<PathBuf>,
-    /// Source-independent foundation checks attested for declaration changes.
-    pub foundation_checks: Vec<String>,
-    /// Corroborated mutation observations emitted by the campaign.
-    pub mutants: Vec<MutantReport>,
+    /// Validated terminal outcome pairing status, diagnostic, and retained evidence.
+    pub outcome: RunOutcome,
     /// Selected production functions and their attributable test suites.
     pub scope: Vec<ScopeEntry>,
     /// Explicit non-diff scope selector when `--function` or `--all-functions` was used.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_request: Option<ScopeRequest>,
     /// Human-readable description of the requested scope or Git comparison.
     pub selection: String,
-    /// Non-production files skipped cleanly during diff scoping.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<SkippedFile>,
-    /// Closed terminal status; journal publication verifies it via `Journal::finish` on egress.
-    pub status: Status,
-    /// Aggregate test-only verification summary when fast test mode executed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tests: Option<TestsReport>,
     /// Captured working tree Git object ID, or `None` if failure occurred before capture.
     pub working_tree: Option<GitTreeId>,
-    /// Selected production functions whose spans yielded zero viable mutation sites.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub zero_mutant_functions: Vec<ZeroMutantFunction>,
 }
 
 impl RunReport {
@@ -807,48 +811,154 @@ impl RunReport {
                 .join(", "),
         };
         Self {
-            coverage: None,
-            error: None,
             events: None,
-            foundation_checks: Vec::new(),
-            mutants: Vec::new(),
+            outcome: RunOutcome {
+                state: OutcomeState::Incomplete {
+                    error: None,
+                    evidence: RetainedEvidence::empty(),
+                },
+            },
             scope: Vec::new(),
             scope_request: ScopeRequest::from_request(request),
             selection,
-            skipped: Vec::new(),
-            status: Status::Incomplete,
-            tests: None,
             working_tree: None,
-            zero_mutant_functions: Vec::new(),
         }
     }
 
     /// Record an incomplete diagnostic while retaining already-confirmed evidence.
     #[inline]
-    pub(super) fn record_incomplete(&mut self, error: String) {
-        self.status = Status::Incomplete;
-        self.error = Some(error);
+    pub(super) fn record_incomplete(&mut self, error: NonBlankText) {
+        let placeholder = OutcomeState::Incomplete {
+            error: None,
+            evidence: RetainedEvidence::empty(),
+        };
+        let evidence = match mem::replace(&mut self.outcome.state, placeholder) {
+            OutcomeState::Completed {
+                evidence,
+                status: _status,
+            } => evidence,
+            OutcomeState::Incomplete {
+                error: _error,
+                evidence,
+            } => evidence,
+            OutcomeState::Superseded { error: _error } => RetainedEvidence::empty(),
+        };
+        self.outcome = RunOutcome {
+            state: OutcomeState::Incomplete {
+                error: Some(error),
+                evidence,
+            },
+        };
     }
 
     /// Record a superseded diagnostic and discard all evidence invalidated by newer edits.
     #[inline]
-    pub(super) fn record_superseded(&mut self, error: String) {
-        self.mutants.clear();
-        self.foundation_checks.clear();
-        self.coverage = None;
-        self.tests = None;
-        self.skipped.clear();
-        self.zero_mutant_functions.clear();
-        self.status = Status::Superseded;
-        self.error = Some(error);
+    pub(super) fn record_superseded(&mut self, error: NonBlankText) {
+        self.outcome = RunOutcome::superseded(error);
     }
 
     /// Withdraw unattested mutation, foundation, and aggregate test claims without dropping the diagnostic.
+    ///
+    /// Transitions a completed outcome to incomplete because withdrawn claims may no longer support
+    /// the prior completed verdict, while leaving superseded outcomes untouched.
     #[inline]
     pub(super) fn withdraw_unattested(&mut self) {
-        self.mutants.clear();
-        self.foundation_checks.clear();
-        self.tests = None;
+        let placeholder = OutcomeState::Incomplete {
+            error: None,
+            evidence: RetainedEvidence::empty(),
+        };
+        let next = match mem::replace(&mut self.outcome.state, placeholder) {
+            OutcomeState::Completed {
+                mut evidence,
+                status: _status,
+            } => {
+                clear_unattested_claims(&mut evidence);
+                OutcomeState::Incomplete {
+                    error: None,
+                    evidence,
+                }
+            }
+            OutcomeState::Incomplete {
+                error,
+                mut evidence,
+            } => {
+                clear_unattested_claims(&mut evidence);
+                OutcomeState::Incomplete { error, evidence }
+            }
+            OutcomeState::Superseded { error } => OutcomeState::Superseded { error },
+        };
+        self.outcome.state = next;
+    }
+}
+
+impl Serialize for RunReport {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'report> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            coverage: Option<&'report [CoverageRow]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<&'report str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            events: Option<&'report Path>,
+            foundation_checks: &'report [NonBlankText],
+            mutants: &'report [MutantReport],
+            scope: &'report [ScopeEntry],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scope_request: Option<&'report ScopeRequest>,
+            selection: &'report str,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            skipped: &'report [SkippedFile],
+            status: Status,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tests: Option<&'report TestsReport>,
+            working_tree: Option<&'report GitTreeId>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            zero_mutant_functions: &'report [ZeroMutantFunction],
+        }
+
+        let evidence = self.outcome.evidence();
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "borrow RunEvidence payload cleanly without ref patterns"
+        )]
+        let (coverage, mutants, tests, zero_mutant_functions) =
+            match evidence.map(|retained| &retained.detail) {
+                Some(RunEvidence::FastTests(summary)) => {
+                    (None, [].as_slice(), Some(summary), [].as_slice())
+                }
+                Some(RunEvidence::Verification(verification)) => (
+                    verification.coverage.as_deref(),
+                    verification.mutants.as_slice(),
+                    None,
+                    verification.zero_mutant_functions.as_slice(),
+                ),
+                None => (None, [].as_slice(), None, [].as_slice()),
+            };
+        let foundation_checks = evidence.map_or([].as_slice(), |retained| {
+            retained.foundation_checks.as_slice()
+        });
+        let skipped = evidence.map_or([].as_slice(), |retained| retained.skipped.as_slice());
+        Wire {
+            coverage,
+            error: self.outcome.error(),
+            events: self.events.as_deref(),
+            foundation_checks,
+            mutants,
+            scope: self.scope.as_slice(),
+            scope_request: self.scope_request.as_ref(),
+            selection: self.selection.as_str(),
+            skipped,
+            status: self.outcome.status(),
+            tests,
+            working_tree: self.working_tree.as_ref(),
+            zero_mutant_functions,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -1864,11 +1974,10 @@ mod tests {
             reason = "fixed test report fixtures are valid and JSON serialization is infallible"
         )]
         use super::super::{
-            MutantReport, RunReport, ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason,
-            SkippedFile, ZeroMutantFunction,
+            MutantReport, RetainedEvidence, RunEvidence, RunOutcome, RunReport, ScopeEntry,
+            ScopeFunctionRequest, ScopeRequest, SkipReason, SkippedFile, VerificationEvidence,
+            ZeroMutantFunction,
         };
-        use crate::CheckEvidence;
-        use crate::Status;
         use crate::checkout::GitTreeId;
         use crate::coverage::{
             AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
@@ -1878,8 +1987,13 @@ mod tests {
         use crate::mutation::MutantId;
         use crate::selection::{FunctionIdentity, TestName, TestPrefix};
         use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{CheckEvidence, NonBlankText, Status};
         use serde_json::json;
         use std::path::PathBuf;
+
+        fn non_blank(text: &str) -> NonBlankText {
+            NonBlankText::try_new(text.to_owned()).expect("non-blank")
+        }
 
         fn sample_tree() -> GitTreeId {
             GitTreeId::try_new("0123456789abcdef0123456789abcdef01234567".to_owned())
@@ -1895,6 +2009,55 @@ mod tests {
             }
         }
 
+        fn populated_coverage_evidence() -> RetainedEvidence {
+            let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
+            let demo_fn = FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn");
+            let noop_fn = FunctionIdentity::try_new("pkg::noop".to_owned()).expect("valid fn");
+            let package = PackageName::try_new("pkg".to_owned()).expect("valid pkg");
+            let target = TargetName::try_new("pkg".to_owned()).expect("valid target");
+            let unit_test = TestName::try_new("tests::demo::unit_case".to_owned()).expect("valid");
+            let prop_test =
+                TestName::try_new("proptests::demo::prop_case".to_owned()).expect("valid");
+            RetainedEvidence {
+                detail: RunEvidence::Verification(VerificationEvidence {
+                    coverage: Some(vec![CoverageRow {
+                        detail: CoverageDetail::Public {
+                            combined: CombinedCoverage::Measured(complete_metrics()),
+                            property: SuiteCoverage::Measured {
+                                metrics: complete_metrics(),
+                                tests_run: vec![prop_test],
+                            },
+                            unit: SuiteCoverage::Measured {
+                                metrics: complete_metrics(),
+                                tests_run: vec![unit_test],
+                            },
+                        },
+                        file: file.clone(),
+                        function: demo_fn.clone(),
+                        package,
+                        span_lines: LineSpan::try_new(1, 5).expect("valid span"),
+                        target,
+                    }]),
+                    mutants: vec![MutantReport {
+                        detail: json!("proof witness"),
+                        evidence: CheckEvidence::Proof,
+                        file: file.clone(),
+                        function: demo_fn,
+                        id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                        location: None,
+                        original: ">".to_owned(),
+                        replacement: ">=".to_owned(),
+                    }],
+                    zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(file, noop_fn)],
+                }),
+                foundation_checks: vec![non_blank("cargo check")],
+                skipped: vec![SkippedFile {
+                    path: PathBuf::from("README.md"),
+                    reason: SkipReason::AuxiliaryNonRustFile,
+                }],
+            }
+        }
+
         fn populated_coverage_report() -> RunReport {
             let file = SourcePath::try_new("src/lib.rs".to_owned()).expect("valid path");
             let demo_fn = FunctionIdentity::try_new("pkg::demo".to_owned()).expect("valid fn");
@@ -1906,11 +2069,12 @@ mod tests {
             let noop_unit = TestPrefix::try_new("tests::noop::".to_owned()).expect("valid");
             let noop_prop = TestPrefix::try_new("proptests::noop::".to_owned()).expect("valid");
             let mut report = RunReport::for_request(&Request::Diff(Some("HEAD")));
-            report.status = Status::Passed;
+            report.outcome =
+                RunOutcome::completed(populated_coverage_evidence()).expect("valid passed");
             report.working_tree = Some(sample_tree());
             report.scope.push(ScopeEntry {
                 file: file.clone(),
-                function: demo_fn.clone(),
+                function: demo_fn,
                 name: "demo".to_owned(),
                 package: package.clone(),
                 property_prefixes: vec![prop_prefix],
@@ -1918,55 +2082,29 @@ mod tests {
                 unit_prefixes: vec![unit_prefix],
             });
             report.scope.push(ScopeEntry {
-                file: file.clone(),
-                function: noop_fn.clone(),
+                file,
+                function: noop_fn,
                 name: "noop".to_owned(),
-                package: package.clone(),
+                package,
                 property_prefixes: vec![noop_prop],
-                target: target.clone(),
+                target,
                 unit_prefixes: vec![noop_unit],
             });
-            report.foundation_checks.push("cargo check".to_owned());
-            report.mutants.push(MutantReport {
-                detail: json!("proof witness"),
-                evidence: CheckEvidence::Proof,
-                file: file.clone(),
-                function: demo_fn.clone(),
-                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
-                location: None,
-                original: ">".to_owned(),
-                replacement: ">=".to_owned(),
-            });
-            let unit_test = TestName::try_new("tests::demo::unit_case".to_owned()).expect("valid");
-            let prop_test =
-                TestName::try_new("proptests::demo::prop_case".to_owned()).expect("valid");
-            report.coverage = Some(vec![CoverageRow {
-                detail: CoverageDetail::Public {
-                    combined: CombinedCoverage::Measured(complete_metrics()),
-                    property: SuiteCoverage::Measured {
-                        metrics: complete_metrics(),
-                        tests_run: vec![prop_test],
-                    },
-                    unit: SuiteCoverage::Measured {
-                        metrics: complete_metrics(),
-                        tests_run: vec![unit_test],
-                    },
-                },
-                file: file.clone(),
-                function: demo_fn,
-                package,
-                span_lines: LineSpan::try_new(1, 5).expect("valid span"),
-                target,
-            }]);
-            report.skipped.push(SkippedFile {
-                path: PathBuf::from("README.md"),
-                reason: SkipReason::AuxiliaryNonRustFile,
-            });
-            report
-                .zero_mutant_functions
-                .push(ZeroMutantFunction::no_viable_sites(file, noop_fn));
             report.events = Some(PathBuf::from("target/rti/run-1/events.jsonl"));
             report
+        }
+
+        fn populated_fast_evidence() -> RetainedEvidence {
+            RetainedEvidence {
+                detail: RunEvidence::FastTests(TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 1,
+                    unit_tests: 1,
+                }),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            }
         }
 
         fn populated_fast_report() -> RunReport {
@@ -1977,7 +2115,8 @@ mod tests {
             let unit_prefix = TestPrefix::try_new("tests::demo::".to_owned()).expect("valid");
             let prop_prefix = TestPrefix::try_new("proptests::demo::".to_owned()).expect("valid");
             let mut report = RunReport::for_request(&Request::AllFunctions);
-            report.status = Status::Passed;
+            report.outcome =
+                RunOutcome::completed(populated_fast_evidence()).expect("valid fast passed");
             report.working_tree = Some(sample_tree());
             report.scope.push(ScopeEntry {
                 file,
@@ -1987,12 +2126,6 @@ mod tests {
                 property_prefixes: vec![prop_prefix],
                 target,
                 unit_prefixes: vec![unit_prefix],
-            });
-            report.tests = Some(TestsReport {
-                failures: Vec::new(),
-                missing: Vec::new(),
-                property_tests: 1,
-                unit_tests: 1,
             });
             report.events = Some(PathBuf::from("target/rti/run-2/events.jsonl"));
             report
@@ -2009,7 +2142,7 @@ mod tests {
                 let default_diff = RunReport::for_request(&Request::Diff(None));
                 assert_eq!(default_diff.selection, "HEAD versus working source");
                 assert_eq!(default_diff.scope_request, None);
-                assert_eq!(default_diff.status, Status::Incomplete);
+                assert_eq!(default_diff.outcome.status(), Status::Incomplete);
                 assert_eq!(
                     serde_json::to_value(&default_diff).expect("serialize default diff"),
                     json!({
@@ -2070,76 +2203,197 @@ mod tests {
         }
 
         mod record_incomplete {
-            use super::{Status, populated_coverage_report, populated_fast_report};
+            use super::{
+                RetainedEvidence, RunOutcome, non_blank, populated_coverage_report,
+                populated_fast_report,
+            };
 
             #[test]
             fn marks_incomplete_with_diagnostic_while_retaining_all_evidence_and_metadata() {
                 for base in [populated_coverage_report(), populated_fast_report()] {
+                    let retained = base.outcome.evidence().expect("completed evidence").clone();
                     let mut actual = base.clone();
-                    actual.record_incomplete("interrupted".to_owned());
+                    actual.record_incomplete(non_blank("interrupted"));
                     let mut expected = base;
-                    expected.status = Status::Incomplete;
-                    expected.error = Some("interrupted".to_owned());
+                    expected.outcome =
+                        RunOutcome::incomplete(Some(non_blank("interrupted")), retained)
+                            .expect("valid incomplete");
                     assert_eq!(actual, expected);
+
+                    let mut from_incomplete = actual.clone();
+                    from_incomplete.record_incomplete(non_blank("second failure"));
+                    expected.outcome = RunOutcome::incomplete(
+                        Some(non_blank("second failure")),
+                        actual.outcome.evidence().expect("evidence").clone(),
+                    )
+                    .expect("valid incomplete");
+                    assert_eq!(from_incomplete, expected);
+
+                    let mut from_superseded = actual.clone();
+                    from_superseded.record_superseded(non_blank("superseded: edit"));
+                    from_superseded.record_incomplete(non_blank("fallback"));
+                    expected.outcome = RunOutcome::incomplete(
+                        Some(non_blank("fallback")),
+                        RetainedEvidence::empty(),
+                    )
+                    .expect("valid incomplete");
+                    assert_eq!(from_superseded, expected);
                 }
             }
         }
 
         mod record_superseded {
-            use super::{RunReport, Status, populated_coverage_report, populated_fast_report};
+            use super::{
+                RunOutcome, RunReport, non_blank, populated_coverage_report, populated_fast_report,
+            };
 
             #[test]
             fn discards_invalidated_evidence_while_preserving_scope_tree_request_and_events() {
                 for base in [populated_coverage_report(), populated_fast_report()] {
                     let mut actual = base.clone();
-                    actual.record_superseded("superseded: edit".to_owned());
+                    actual.record_superseded(non_blank("superseded: edit"));
                     let expected = RunReport {
-                        coverage: None,
-                        error: Some("superseded: edit".to_owned()),
                         events: base.events,
-                        foundation_checks: Vec::new(),
-                        mutants: Vec::new(),
+                        outcome: RunOutcome::superseded(non_blank("superseded: edit")),
                         scope: base.scope,
                         scope_request: base.scope_request,
                         selection: base.selection,
-                        skipped: Vec::new(),
-                        status: Status::Superseded,
-                        tests: None,
                         working_tree: base.working_tree,
-                        zero_mutant_functions: Vec::new(),
                     };
                     assert_eq!(actual, expected);
                 }
             }
         }
 
-        mod withdraw_unattested {
-            use super::{RunReport, populated_coverage_report, populated_fast_report};
+        mod serialize {
+            use super::{non_blank, populated_coverage_report, populated_fast_report, sample_tree};
+            use serde_json::{Value, json};
 
             #[test]
-            fn clears_mutants_foundation_and_tests_while_preserving_scope_tree_request_and_events()
-            {
-                for mut base in [populated_coverage_report(), populated_fast_report()] {
-                    base.error = Some("prior cause".to_owned());
-                    let mut actual = base.clone();
-                    actual.withdraw_unattested();
-                    let expected = RunReport {
-                        coverage: base.coverage,
-                        error: base.error,
-                        events: base.events,
-                        foundation_checks: Vec::new(),
-                        mutants: Vec::new(),
-                        scope: base.scope,
-                        scope_request: base.scope_request,
-                        selection: base.selection,
-                        skipped: base.skipped,
-                        status: base.status,
-                        tests: None,
-                        working_tree: base.working_tree,
-                        zero_mutant_functions: base.zero_mutant_functions,
-                    };
-                    assert_eq!(actual, expected);
+            fn serializes_verification_fast_incomplete_and_superseded_wire_shapes() {
+                let cov = populated_coverage_report();
+                let cov_json = serde_json::to_value(&cov).expect("serialize coverage report");
+                assert_eq!(cov_json.get("status"), Some(&json!("passed")));
+                assert_eq!(
+                    cov_json.get("foundation_checks"),
+                    Some(&json!(["cargo check"]))
+                );
+                assert_eq!(
+                    cov_json.get("working_tree"),
+                    Some(&json!(sample_tree().as_inner()))
+                );
+                assert!(cov_json.get("error").is_none());
+                assert!(cov_json.get("tests").is_none());
+                assert!(cov_json.get("coverage").is_some_and(Value::is_array));
+                assert!(cov_json.get("mutants").is_some_and(Value::is_array));
+                assert!(cov_json.get("skipped").is_some_and(Value::is_array));
+                assert!(
+                    cov_json
+                        .get("zero_mutant_functions")
+                        .is_some_and(Value::is_array)
+                );
+
+                let one: usize = 1;
+                let fast = populated_fast_report();
+                let fast_json = serde_json::to_value(&fast).expect("serialize fast report");
+                assert_eq!(fast_json.get("status"), Some(&json!("passed")));
+                assert_eq!(fast_json.get("foundation_checks"), Some(&json!([])));
+                assert_eq!(fast_json.get("mutants"), Some(&json!([])));
+                assert!(fast_json.get("coverage").is_none());
+                assert!(fast_json.get("skipped").is_none());
+                assert!(fast_json.get("zero_mutant_functions").is_none());
+                assert_eq!(
+                    fast_json.get("tests"),
+                    Some(&json!({
+                        "failures": [],
+                        "missing": [],
+                        "passed": true,
+                        "property_tests": one,
+                        "unit_tests": one,
+                    }))
+                );
+
+                let mut superseded = cov;
+                superseded.record_superseded(non_blank("superseded: newer edit"));
+                let sup_json = serde_json::to_value(&superseded).expect("serialize superseded");
+                assert_eq!(sup_json.get("status"), Some(&json!("superseded")));
+                assert_eq!(
+                    sup_json.get("error"),
+                    Some(&json!("superseded: newer edit"))
+                );
+                assert_eq!(sup_json.get("foundation_checks"), Some(&json!([])));
+                assert_eq!(sup_json.get("mutants"), Some(&json!([])));
+                assert!(sup_json.get("coverage").is_none());
+                assert!(sup_json.get("skipped").is_none());
+                assert!(sup_json.get("tests").is_none());
+                assert!(sup_json.get("zero_mutant_functions").is_none());
+            }
+        }
+
+        mod withdraw_unattested {
+            use super::{
+                RetainedEvidence, RunEvidence, RunOutcome, RunReport, VerificationEvidence,
+                non_blank, populated_coverage_report, populated_fast_report,
+            };
+
+            #[test]
+            fn clears_mutants_foundation_and_tests_across_completed_incomplete_and_superseded() {
+                let mut completed_cov = populated_coverage_report();
+                let base_cov_ev = completed_cov
+                    .outcome
+                    .evidence()
+                    .expect("cov evidence")
+                    .clone();
+                let base_verif = match base_cov_ev.detail {
+                    RunEvidence::Verification(verif) => Some(verif),
+                    RunEvidence::FastTests(_) => None,
                 }
+                .expect("expected verification evidence");
+                completed_cov.withdraw_unattested();
+                let expected_cov_withdrawn = RetainedEvidence {
+                    detail: RunEvidence::Verification(VerificationEvidence {
+                        coverage: base_verif.coverage,
+                        mutants: Vec::new(),
+                        zero_mutant_functions: base_verif.zero_mutant_functions,
+                    }),
+                    foundation_checks: Vec::new(),
+                    skipped: base_cov_ev.skipped,
+                };
+                assert_eq!(
+                    completed_cov.outcome,
+                    RunOutcome::incomplete(None, expected_cov_withdrawn.clone())
+                        .expect("valid incomplete")
+                );
+
+                let mut incomplete_cov = populated_coverage_report();
+                incomplete_cov.record_incomplete(non_blank("prior cause"));
+                incomplete_cov.withdraw_unattested();
+                assert_eq!(
+                    incomplete_cov.outcome,
+                    RunOutcome::incomplete(Some(non_blank("prior cause")), expected_cov_withdrawn)
+                        .expect("valid incomplete")
+                );
+
+                let mut completed_fast = populated_fast_report();
+                completed_fast.withdraw_unattested();
+                assert_eq!(
+                    completed_fast.outcome,
+                    RunOutcome::incomplete(None, RetainedEvidence::empty())
+                        .expect("valid incomplete")
+                );
+
+                let mut superseded = populated_coverage_report();
+                superseded.record_superseded(non_blank("superseded: edit"));
+                let expected_superseded = RunReport {
+                    events: superseded.events.clone(),
+                    outcome: RunOutcome::superseded(non_blank("superseded: edit")),
+                    scope: superseded.scope.clone(),
+                    scope_request: superseded.scope_request.clone(),
+                    selection: superseded.selection.clone(),
+                    working_tree: superseded.working_tree.clone(),
+                };
+                superseded.withdraw_unattested();
+                assert_eq!(superseded, expected_superseded);
             }
         }
     }
@@ -3276,11 +3530,10 @@ mod proptests {
             reason = "generated report fixtures are valid and JSON serialization is infallible"
         )]
         use super::super::{
-            MutantReport, RunReport, ScopeEntry, ScopeFunctionRequest, ScopeRequest, SkipReason,
-            SkippedFile, ZeroMutantFunction,
+            MutantReport, RetainedEvidence, RunEvidence, RunOutcome, RunReport, ScopeEntry,
+            ScopeFunctionRequest, ScopeRequest, SkipReason, SkippedFile, VerificationEvidence,
+            ZeroMutantFunction,
         };
-        use crate::CheckEvidence;
-        use crate::Status;
         use crate::checkout::GitTreeId;
         use crate::coverage::{
             AxisCoverage, CombinedCoverage, CoverageDetail, CoverageRow, FunctionHit, LineSpan,
@@ -3290,6 +3543,7 @@ mod proptests {
         use crate::mutation::MutantId;
         use crate::selection::{FunctionIdentity, TestName, TestPrefix};
         use crate::workspace::{PackageName, SourcePath, TargetName};
+        use crate::{CheckEvidence, NonBlankText, Status};
         use proptest::prelude::*;
         use proptest::test_runner::{Config, FileFailurePersistence};
         use serde_json::json;
@@ -3303,6 +3557,10 @@ mod proptests {
                 ))),
                 ..Config::default()
             }
+        }
+
+        fn non_blank(text: &str) -> NonBlankText {
+            NonBlankText::try_new(text.to_owned()).expect("non-blank")
         }
 
         fn sample_tree() -> GitTreeId {
@@ -3334,12 +3592,57 @@ mod proptests {
                 TestPrefix::try_new(format!("tests::{noop_name}::")).expect("valid noop unit");
             let noop_prop =
                 TestPrefix::try_new(format!("proptests::{noop_name}::")).expect("valid noop prop");
+            let unit_test =
+                TestName::try_new(format!("tests::{name}::unit_case")).expect("valid unit test");
+            let prop_test = TestName::try_new(format!("proptests::{name}::prop_case"))
+                .expect("valid prop test");
             let mut report = RunReport::for_request(&Request::Diff(Some(name)));
-            report.status = Status::Passed;
+            report.outcome = RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::Verification(VerificationEvidence {
+                    coverage: Some(vec![CoverageRow {
+                        detail: CoverageDetail::Public {
+                            combined: CombinedCoverage::Measured(complete_metrics()),
+                            property: SuiteCoverage::Measured {
+                                metrics: complete_metrics(),
+                                tests_run: vec![prop_test],
+                            },
+                            unit: SuiteCoverage::Measured {
+                                metrics: complete_metrics(),
+                                tests_run: vec![unit_test],
+                            },
+                        },
+                        file: file.clone(),
+                        function: demo_fn.clone(),
+                        package: package.clone(),
+                        span_lines: LineSpan::try_new(1, 5).expect("valid span"),
+                        target: target.clone(),
+                    }]),
+                    mutants: vec![MutantReport {
+                        detail: json!("proof witness"),
+                        evidence: CheckEvidence::Proof,
+                        file: file.clone(),
+                        function: demo_fn.clone(),
+                        id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
+                        location: None,
+                        original: ">".to_owned(),
+                        replacement: ">=".to_owned(),
+                    }],
+                    zero_mutant_functions: vec![ZeroMutantFunction::no_viable_sites(
+                        file.clone(),
+                        noop_fn.clone(),
+                    )],
+                }),
+                foundation_checks: vec![non_blank("cargo check")],
+                skipped: vec![SkippedFile {
+                    path: PathBuf::from("README.md"),
+                    reason: SkipReason::AuxiliaryNonRustFile,
+                }],
+            })
+            .expect("valid passed");
             report.working_tree = Some(sample_tree());
             report.scope.push(ScopeEntry {
                 file: file.clone(),
-                function: demo_fn.clone(),
+                function: demo_fn,
                 name: name.to_owned(),
                 package: package.clone(),
                 property_prefixes: vec![prop_prefix],
@@ -3347,54 +3650,14 @@ mod proptests {
                 unit_prefixes: vec![unit_prefix],
             });
             report.scope.push(ScopeEntry {
-                file: file.clone(),
-                function: noop_fn.clone(),
+                file,
+                function: noop_fn,
                 name: noop_name,
-                package: package.clone(),
+                package,
                 property_prefixes: vec![noop_prop],
-                target: target.clone(),
+                target,
                 unit_prefixes: vec![noop_unit],
             });
-            report.foundation_checks.push("cargo check".to_owned());
-            report.mutants.push(MutantReport {
-                detail: json!("proof witness"),
-                evidence: CheckEvidence::Proof,
-                file: file.clone(),
-                function: demo_fn.clone(),
-                id: MutantId::try_new("m-1".to_owned()).expect("valid id"),
-                location: None,
-                original: ">".to_owned(),
-                replacement: ">=".to_owned(),
-            });
-            let unit_test =
-                TestName::try_new(format!("tests::{name}::unit_case")).expect("valid unit test");
-            let prop_test = TestName::try_new(format!("proptests::{name}::prop_case"))
-                .expect("valid prop test");
-            report.coverage = Some(vec![CoverageRow {
-                detail: CoverageDetail::Public {
-                    combined: CombinedCoverage::Measured(complete_metrics()),
-                    property: SuiteCoverage::Measured {
-                        metrics: complete_metrics(),
-                        tests_run: vec![prop_test],
-                    },
-                    unit: SuiteCoverage::Measured {
-                        metrics: complete_metrics(),
-                        tests_run: vec![unit_test],
-                    },
-                },
-                file: file.clone(),
-                function: demo_fn,
-                package,
-                span_lines: LineSpan::try_new(1, 5).expect("valid span"),
-                target,
-            }]);
-            report.skipped.push(SkippedFile {
-                path: PathBuf::from("README.md"),
-                reason: SkipReason::AuxiliaryNonRustFile,
-            });
-            report
-                .zero_mutant_functions
-                .push(ZeroMutantFunction::no_viable_sites(file, noop_fn));
             report.events = Some(PathBuf::from("target/rti/run-1/events.jsonl"));
             report
         }
@@ -3409,7 +3672,17 @@ mod proptests {
             let prop_prefix =
                 TestPrefix::try_new(format!("proptests::{name}::")).expect("valid prop prefix");
             let mut report = RunReport::for_request(&Request::AllFunctions);
-            report.status = Status::Passed;
+            report.outcome = RunOutcome::completed(RetainedEvidence {
+                detail: RunEvidence::FastTests(TestsReport {
+                    failures: Vec::new(),
+                    missing: Vec::new(),
+                    property_tests: 1,
+                    unit_tests: 1,
+                }),
+                foundation_checks: Vec::new(),
+                skipped: Vec::new(),
+            })
+            .expect("valid fast passed");
             report.working_tree = Some(sample_tree());
             report.scope.push(ScopeEntry {
                 file,
@@ -3420,20 +3693,15 @@ mod proptests {
                 target,
                 unit_prefixes: vec![unit_prefix],
             });
-            report.tests = Some(TestsReport {
-                failures: Vec::new(),
-                missing: Vec::new(),
-                property_tests: 1,
-                unit_tests: 1,
-            });
             report.events = Some(PathBuf::from("target/rti/run-2/events.jsonl"));
             report
         }
 
         mod for_request {
             use super::{
-                FunctionSelector, FunctionSelectors, Request, RunReport, ScopeFunctionRequest,
-                ScopeRequest, Status, config, prop_assert, prop_assert_eq, proptest,
+                FunctionSelector, FunctionSelectors, Request, RetainedEvidence, RunOutcome,
+                RunReport, ScopeFunctionRequest, ScopeRequest, Status, config, prop_assert,
+                prop_assert_eq, proptest,
             };
 
             proptest! {
@@ -3448,30 +3716,24 @@ mod proptests {
                     prop_assert_eq!(
                         default_diff,
                         RunReport {
-                            coverage: None,
-                            error: None,
                             events: None,
-                            foundation_checks: Vec::new(),
-                            mutants: Vec::new(),
+                            outcome: RunOutcome::incomplete(None, RetainedEvidence::empty())
+                                .expect("valid incomplete"),
                             scope: Vec::new(),
                             scope_request: None,
                             selection: "HEAD versus working source".to_owned(),
-                            skipped: Vec::new(),
-                            status: Status::Incomplete,
-                            tests: None,
                             working_tree: None,
-                            zero_mutant_functions: Vec::new(),
                         }
                     );
 
                     let diff = RunReport::for_request(&Request::Diff(Some(&reference)));
-                    prop_assert_eq!(diff.status, Status::Incomplete);
+                    prop_assert_eq!(diff.outcome.status(), Status::Incomplete);
                     prop_assert_eq!(diff.selection, reference);
                     prop_assert_eq!(diff.scope_request, None);
                     prop_assert_eq!(diff.working_tree, None);
 
                     let all = RunReport::for_request(&Request::AllFunctions);
-                    prop_assert_eq!(all.status, Status::Incomplete);
+                    prop_assert_eq!(all.outcome.status(), Status::Incomplete);
                     prop_assert_eq!(all.selection, "all public functions");
                     prop_assert_eq!(all.scope_request, Some(ScopeRequest::AllFunctions));
 
@@ -3480,7 +3742,7 @@ mod proptests {
                             FunctionSelector::try_new("src/a.rs", &first).expect("valid"),
                         ),
                     ));
-                    prop_assert_eq!(single.status, Status::Incomplete);
+                    prop_assert_eq!(single.outcome.status(), Status::Incomplete);
                     prop_assert_eq!(single.selection, format!("{first} in src/a.rs"));
                     prop_assert_eq!(
                         single.scope_request,
@@ -3498,7 +3760,7 @@ mod proptests {
                     );
                     prop_assert!(inserted);
                     let multi = RunReport::for_request(&Request::Functions(batch));
-                    prop_assert_eq!(multi.status, Status::Incomplete);
+                    prop_assert_eq!(multi.outcome.status(), Status::Incomplete);
                     prop_assert_eq!(
                         multi.selection,
                         format!("{first} in src/a.rs, {second} in src/b.rs")
@@ -3524,8 +3786,8 @@ mod proptests {
 
         mod record_incomplete {
             use super::{
-                Status, config, populated_coverage_report, populated_fast_report, prop_assert_eq,
-                proptest,
+                RetainedEvidence, RunOutcome, config, non_blank, populated_coverage_report,
+                populated_fast_report, prop_assert_eq, proptest,
             };
 
             proptest! {
@@ -3533,18 +3795,39 @@ mod proptests {
                 #[test]
                 fn marks_incomplete_and_retains_all_evidence_and_metadata(
                     name in "fn_[a-z]{1,6}",
-                    diagnostic in "[a-z ]{1,24}",
+                    diagnostic in "[a-z][a-z ]{0,23}",
                 ) {
                     for base in [
                         populated_coverage_report(&name),
                         populated_fast_report(&name),
                     ] {
+                        let retained = base.outcome.evidence().expect("evidence").clone();
                         let mut actual = base.clone();
-                        actual.record_incomplete(diagnostic.clone());
+                        actual.record_incomplete(non_blank(&diagnostic));
                         let mut expected = base;
-                        expected.status = Status::Incomplete;
-                        expected.error = Some(diagnostic.clone());
-                        prop_assert_eq!(actual, expected);
+                        expected.outcome =
+                            RunOutcome::incomplete(Some(non_blank(&diagnostic)), retained)
+                                .expect("valid incomplete");
+                        prop_assert_eq!(&actual, &expected);
+
+                        let mut from_incomplete = actual.clone();
+                        from_incomplete.record_incomplete(non_blank("second"));
+                        expected.outcome = RunOutcome::incomplete(
+                            Some(non_blank("second")),
+                            actual.outcome.evidence().expect("evidence").clone(),
+                        )
+                        .expect("valid incomplete");
+                        prop_assert_eq!(&from_incomplete, &expected);
+
+                        let mut from_superseded = actual;
+                        from_superseded.record_superseded(non_blank(&diagnostic));
+                        from_superseded.record_incomplete(non_blank("after superseded"));
+                        expected.outcome = RunOutcome::incomplete(
+                            Some(non_blank("after superseded")),
+                            RetainedEvidence::empty(),
+                        )
+                        .expect("valid incomplete");
+                        prop_assert_eq!(from_superseded, expected);
                     }
                 }
             }
@@ -3552,8 +3835,8 @@ mod proptests {
 
         mod record_superseded {
             use super::{
-                RunReport, Status, config, populated_coverage_report, populated_fast_report,
-                prop_assert_eq, proptest,
+                RunOutcome, RunReport, config, non_blank, populated_coverage_report,
+                populated_fast_report, prop_assert_eq, proptest,
             };
 
             proptest! {
@@ -3561,28 +3844,21 @@ mod proptests {
                 #[test]
                 fn discards_invalidated_evidence_while_preserving_scope_tree_request_and_events(
                     name in "fn_[a-z]{1,6}",
-                    diagnostic in "[a-z ]{1,24}",
+                    diagnostic in "[a-z][a-z ]{0,23}",
                 ) {
                     for base in [
                         populated_coverage_report(&name),
                         populated_fast_report(&name),
                     ] {
                         let mut actual = base.clone();
-                        actual.record_superseded(diagnostic.clone());
+                        actual.record_superseded(non_blank(&diagnostic));
                         let expected = RunReport {
-                            coverage: None,
-                            error: Some(diagnostic.clone()),
                             events: base.events,
-                            foundation_checks: Vec::new(),
-                            mutants: Vec::new(),
+                            outcome: RunOutcome::superseded(non_blank(&diagnostic)),
                             scope: base.scope,
                             scope_request: base.scope_request,
                             selection: base.selection,
-                            skipped: Vec::new(),
-                            status: Status::Superseded,
-                            tests: None,
                             working_tree: base.working_tree,
-                            zero_mutant_functions: Vec::new(),
                         };
                         prop_assert_eq!(actual, expected);
                     }
@@ -3590,10 +3866,59 @@ mod proptests {
             }
         }
 
+        mod serialize {
+            use super::{
+                config, json, non_blank, populated_coverage_report, populated_fast_report,
+                prop_assert, prop_assert_eq, proptest,
+            };
+            use serde_json::Value;
+
+            proptest! {
+                #![proptest_config(config())]
+                #[test]
+                fn preserves_wire_invariants_across_verification_fast_and_superseded_reports(
+                    name in "fn_[a-z]{1,6}",
+                    diagnostic in "[a-z][a-z ]{0,23}",
+                ) {
+                    let cov = populated_coverage_report(&name);
+                    let cov_json = serde_json::to_value(&cov).expect("serialize cov");
+                    prop_assert_eq!(cov_json.get("status"), Some(&json!("passed")));
+                    prop_assert!(cov_json.get("error").is_none());
+                    prop_assert!(cov_json.get("tests").is_none());
+                    prop_assert!(cov_json.get("coverage").is_some_and(Value::is_array));
+                    prop_assert!(cov_json.get("skipped").is_some_and(Value::is_array));
+                    prop_assert!(
+                        cov_json
+                            .get("zero_mutant_functions")
+                            .is_some_and(Value::is_array)
+                    );
+
+                    let fast = populated_fast_report(&name);
+                    let fast_json = serde_json::to_value(&fast).expect("serialize fast");
+                    prop_assert_eq!(fast_json.get("status"), Some(&json!("passed")));
+                    prop_assert!(fast_json.get("coverage").is_none());
+                    prop_assert!(fast_json.get("error").is_none());
+                    prop_assert!(fast_json.get("tests").is_some_and(Value::is_object));
+
+                    let mut sup = cov;
+                    sup.record_superseded(non_blank(&diagnostic));
+                    let sup_json = serde_json::to_value(&sup).expect("serialize sup");
+                    prop_assert_eq!(sup_json.get("status"), Some(&json!("superseded")));
+                    prop_assert_eq!(sup_json.get("error"), Some(&json!(diagnostic)));
+                    prop_assert_eq!(sup_json.get("foundation_checks"), Some(&json!([])));
+                    prop_assert_eq!(sup_json.get("mutants"), Some(&json!([])));
+                    prop_assert!(sup_json.get("coverage").is_none());
+                    prop_assert!(sup_json.get("skipped").is_none());
+                    prop_assert!(sup_json.get("tests").is_none());
+                    prop_assert!(sup_json.get("zero_mutant_functions").is_none());
+                }
+            }
+        }
+
         mod withdraw_unattested {
             use super::{
-                RunReport, config, populated_coverage_report, populated_fast_report,
-                prop_assert_eq, proptest,
+                RetainedEvidence, RunEvidence, RunOutcome, VerificationEvidence, config, non_blank,
+                populated_coverage_report, populated_fast_report, prop_assert_eq, proptest,
             };
 
             proptest! {
@@ -3601,32 +3926,57 @@ mod proptests {
                 #[test]
                 fn clears_only_unattested_claims_for_generated_reports(
                     name in "fn_[a-z]{1,6}",
-                    diagnostic in "[a-z ]{1,24}",
+                    diagnostic in "[a-z][a-z ]{0,23}",
                 ) {
-                    for mut base in [
-                        populated_coverage_report(&name),
-                        populated_fast_report(&name),
-                    ] {
-                        base.error = Some(diagnostic.clone());
-                        let mut actual = base.clone();
-                        actual.withdraw_unattested();
-                        let expected = RunReport {
-                            coverage: base.coverage,
-                            error: base.error,
-                            events: base.events,
-                            foundation_checks: Vec::new(),
-                            mutants: Vec::new(),
-                            scope: base.scope,
-                            scope_request: base.scope_request,
-                            selection: base.selection,
-                            skipped: base.skipped,
-                            status: base.status,
-                            tests: None,
-                            working_tree: base.working_tree,
-                            zero_mutant_functions: base.zero_mutant_functions,
-                        };
-                        prop_assert_eq!(actual, expected);
+                    let mut completed_cov = populated_coverage_report(&name);
+                    let cov_ev = completed_cov
+                        .outcome
+                        .evidence()
+                        .expect("cov evidence")
+                        .clone();
+                    let verif = match cov_ev.detail {
+                        RunEvidence::Verification(verif) => Some(verif),
+                        RunEvidence::FastTests(_) => None,
                     }
+                    .expect("populated_coverage_report always uses Verification");
+                    let expected_cov_ev = RetainedEvidence {
+                        detail: RunEvidence::Verification(VerificationEvidence {
+                            coverage: verif.coverage,
+                            mutants: Vec::new(),
+                            zero_mutant_functions: verif.zero_mutant_functions,
+                        }),
+                        foundation_checks: Vec::new(),
+                        skipped: cov_ev.skipped,
+                    };
+                    completed_cov.withdraw_unattested();
+                    prop_assert_eq!(
+                        completed_cov.outcome,
+                        RunOutcome::incomplete(None, expected_cov_ev.clone())
+                            .expect("valid incomplete")
+                    );
+
+                    let mut incomplete_cov = populated_coverage_report(&name);
+                    incomplete_cov.record_incomplete(non_blank(&diagnostic));
+                    incomplete_cov.withdraw_unattested();
+                    prop_assert_eq!(
+                        incomplete_cov.outcome,
+                        RunOutcome::incomplete(Some(non_blank(&diagnostic)), expected_cov_ev)
+                            .expect("valid incomplete")
+                    );
+
+                    let mut completed_fast = populated_fast_report(&name);
+                    completed_fast.withdraw_unattested();
+                    prop_assert_eq!(
+                        completed_fast.outcome,
+                        RunOutcome::incomplete(None, RetainedEvidence::empty())
+                            .expect("valid incomplete")
+                    );
+
+                    let mut superseded = populated_coverage_report(&name);
+                    superseded.record_superseded(non_blank(&diagnostic));
+                    let before_superseded = superseded.clone();
+                    superseded.withdraw_unattested();
+                    prop_assert_eq!(superseded, before_superseded);
                 }
             }
         }
